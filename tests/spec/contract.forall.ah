@@ -56,3 +56,10 @@ fn main() {
 fn main() {
     forall(0..3);
 }
+
+//# any_iterator: run
+fn main() {
+    let xs = [1, 2, 3];
+    println("{forall(xs.iter().map(|x| x * 2), |x| x % 2 == 0)} {exists((0..9).skip(8), |x| x < 8)}");
+}
+//= true false

@@ -74,7 +74,8 @@ impl Vm<'_, '_> {
                 self.items(vs, out, span)?;
                 out.push_str(if vs.len() == 1 { ",)" } else { ")" });
             }
-            Value::Array(vs) | Value::Vec(vs) | Value::Iter(vs) => {
+            Value::Iter(vs) => self.text(&Value::Vec(vs.clone().into()), debug, out, span)?,
+            Value::Array(vs) | Value::Vec(vs) => {
                 out.push('[');
                 self.items(vs, out, span)?;
                 out.push(']');

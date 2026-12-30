@@ -1,0 +1,125 @@
+//# chains: run
+fn main() {
+    let xs = Vec::from([1, 2, 3, 4, 5, 6]);
+    println("{xs.iter().filter(|x| **x % 2 == 0).map(|x| x * 10).collect():?}");
+    println("{(1..=4).fold(1, |a, b| a * b)} {(0..10).skip(2).take(3).collect():?}");
+    println("{xs.iter().zip("abc".chars()).collect():?}");
+    println("{(0..2).chain(5..7).collect():?} {(1..4).flat_map(|n| 0..n).collect():?}");
+    println("{xs.iter().any(|x| *x > 5)} {xs.iter().all(|x| *x > 5)} {(0..5).count()}");
+    println("{(1..100).find(|x| x * x > 50):?} {xs.iter().position(|x| *x == 3):?}");
+    println("{(1..100).take_while(|x| *x < 4).collect():?} {(0..3).last():?}");
+}
+//= [20, 40, 60]
+//= 24 [2, 3, 4]
+//= [(1, 'a'), (2, 'b'), (3, 'c')]
+//= [0, 1, 5, 6] [0, 0, 1, 0, 1, 2]
+//= true false 5
+//= Some(8) Some(2)
+//= [1, 2, 3] Some(2)
+
+//# own_iterator: run
+struct Countdown {
+    n: u32,
+}
+
+impl Iterator for Countdown {
+    type Item = u32;
+
+    fn next(&mut self) -> Option<u32> {
+        if self.n == 0 {
+            return None;
+        }
+        self.n -= 1;
+        Some(self.n + 1)
+    }
+}
+
+fn main() {
+    'all: for i in (Countdown { n: 5 }) {
+        if i == 4 {
+            continue;
+        }
+        if i == 1 {
+            break 'all;
+        }
+        println("{i}");
+    }
+    println("{Countdown { n: 3 }.map(|x| x + 1).collect():?}");
+}
+//= 5
+//= 3
+//= 2
+//= [4, 3, 2]
+
+//# nothing_runs_early: run
+fn main() {
+    let mut log = Vec::new();
+    let mut it = (0..3).map(|x| {
+        println("make {x}");
+        x
+    });
+    log.push(it.next());
+    println("{log:?}");
+}
+//= make 0
+//= [Some(0)]
+
+//# passed_around: run
+fn evens(n: u32) -> impl Iterator<Item = u32> {
+    (0..n).filter(|x| x % 2 == 0)
+}
+
+fn total(xs: impl Iterator<Item = u32>) -> u32 {
+    let mut sum = 0;
+    for x in xs {
+        sum += x;
+    }
+    sum
+}
+
+fn first<I: Iterator>(items: &mut I) -> Option<I::Item> {
+    for x in items {
+        return Some(x);
+    }
+    None
+}
+
+fn main() {
+    println("{total(evens(7))}");
+    let mut it = evens(7);
+    first(&mut it);
+    println("{first(&mut it):?} {it.collect():?}");
+}
+//= 12
+//= Some(2) [4, 6]
+
+//# changing_and_taking: run
+fn main() {
+    let mut xs = Vec::from(["a".to_string(), "b".to_string()]);
+    xs.iter_mut().for_each(|s| s.push('!'));
+    for s in xs.into_iter().filter(|s| !s.starts_with("a")) {
+        println(&s);
+    }
+}
+//= b!
+
+//# largest_range: run
+fn main() {
+    let mut r = 254..=255u8;
+    println("{r.next():?} {r.next():?} {r.next():?}");
+}
+//= Some(254) Some(255) None
+
+//# not_an_iterator: error E0201
+struct S;
+
+fn main() {
+    for x in S {}
+}
+
+//# wrong_item: error E0201
+fn total(xs: impl Iterator<Item = u32>) {}
+
+fn main() {
+    total("ab".chars());
+}

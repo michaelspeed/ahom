@@ -4,7 +4,7 @@
 use crate::defs::Checker;
 use crate::tir::*;
 use crate::traits::{Answer, Source};
-use crate::ty::{AdtId, Cap, IntTy, TraitRef, Ty, trait_op};
+use crate::ty::{AdtId, Cap, ITERATOR, IntTy, TraitRef, Ty, trait_op};
 use ahom_syntax::{Diagnostic, Span};
 use std::collections::HashMap;
 
@@ -484,6 +484,9 @@ impl Mono<'_, '_> {
                 return ExprKind::Text(vec![TextPart::Value { expr: es.remove(0), debug: true }]);
             }
             _ => {}
+        }
+        if tr == ITERATOR {
+            return ExprKind::Builtin(Builtin::Next, es);
         }
         let first = Box::new(es.remove(0));
         if es.is_empty() {

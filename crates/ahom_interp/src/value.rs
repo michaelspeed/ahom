@@ -1,5 +1,6 @@
 use ahom_check::ty::IntTy;
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 type End = Option<(i128, IntTy)>;
@@ -22,7 +23,7 @@ pub enum Value {
     Ref(Place),
     /// Start, end, and whether the end is included.
     Range(Rc<(End, End, bool)>),
-    Iter(Vec<Value>),
+    Iter(VecDeque<Value>),
     Fn(usize),
     /// Its code, and the variables it uses, by their number there. Those that it only borrows are
     /// shared with the place where it was made.

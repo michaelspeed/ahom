@@ -603,7 +603,8 @@ impl<'p, 'o> Vm<'p, 'o> {
                     }
                 }
             }
-            Value::Array(vs) | Value::Vec(vs) | Value::Iter(vs) => {
+            Value::Iter(vs) => return self.walk(Value::Vec(vs.into()), span, turn),
+            Value::Array(vs) | Value::Vec(vs) => {
                 for v in vs {
                     if turn(self, v)? {
                         break;

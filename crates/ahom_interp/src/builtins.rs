@@ -3,6 +3,7 @@ use crate::value::{Place, Proj, Value};
 use ahom_check::tir::Builtin as B;
 use ahom_check::ty::{IntTy, Ty};
 use ahom_syntax::ast::BinOp;
+use std::rc::Rc;
 
 /// An error is the message of a panic.
 type Res = Result<Value, String>;
@@ -211,7 +212,7 @@ pub fn call(b: B, mut args: Vec<Value>, ty: &Ty) -> Res {
             vec(&args[0], |vs| vs.truncate(n))?;
             Value::unit()
         }
-        B::Items => {
+        B::Items | B::ItemsMut => {
             let Value::Ref(p) = &args[0] else { unreachable!() };
             let (start, len) = p.items().ok_or(GONE)?;
             let whole = Place { view: None, ..p.clone() };
@@ -248,14 +249,38 @@ pub fn call(b: B, mut args: Vec<Value>, ty: &Ty) -> Res {
             let Value::Ref(p) = &args[0] else { unreachable!() };
             p.with(|old| std::mem::replace(old, v)).ok_or(GONE)?
         }
-        B::Enumerate => {
-            let Value::Iter(vs) = args.remove(0) else { unreachable!() };
-            let pairs = vs.into_iter().enumerate();
-            Value::Iter(pairs.map(|(i, v)| Value::Tuple(vec![Value::usize(i), v])).collect())
+        B::IntoItems => {
+            let Value::Vec(vs) = args.remove(0) else { unreachable!() };
+            Value::Iter(vs.into())
+        }
+        B::Next => {
+            let Value::Ref(p) = &args[0] else { unreachable!() };
+            let next = p.with(|v| match v {
+                Value::Iter(vs) => Ok(vs.pop_front()),
+                Value::Range(r) => {
+                    let (lo, hi, inclusive) = **r;
+                    let (at, t) = lo.expect("checked to have a start");
+                    if let Some((end, _)) = hi {
+                        let order = ops::order(at, end, t);
+                        if order.is_gt() || order.is_eq() && !inclusive {
+                            return Ok(None);
+                        }
+                    }
+                    *r = Rc::new(match ops::int(BinOp::Add, at, 1, t) {
+                        Some(next) => (Some((next, t)), hi, inclusive),
+                        // The last value of the type: what is left is empty.
+                        None if hi.is_some() => (lo, lo, false),
+                        None => return Err(format!("this range overflows `{}`", t.name())),
+                    });
+                    Ok(Some(Value::Int(at, t)))
+                }
+                _ => Err(GONE.to_string()),
+            });
+            option(next.ok_or(GONE)??)
         }
         B::Rev => {
             let Value::Iter(mut vs) = args.remove(0) else { unreachable!() };
-            vs.reverse();
+            vs.make_contiguous().reverse();
             Value::Iter(vs)
         }
         B::IntMax(t) => Value::Int(t.max() as i128, t),

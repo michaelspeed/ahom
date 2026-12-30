@@ -412,7 +412,11 @@ pub enum Builtin {
     BoxNew,
     /// Puts a value where a reference points and returns the old one.
     Replace,
-    Enumerate,
+    /// The next item of an iterator or range that the compiler knows.
+    Next,
+    /// The items of a `Vec` by value, or as `&mut`.
+    IntoItems,
+    ItemsMut,
     Rev,
     /// The largest or smallest value of an integer type.
     IntMax(IntTy),

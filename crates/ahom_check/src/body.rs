@@ -4,7 +4,9 @@ use crate::builtins::{OPTION, RESULT};
 use crate::defs::{Checker, ClosureDef, Def, ModId, Ns, PathError, SelfKind, TyScope};
 use crate::tir::{self, Builtin, Expr, ExprKind, FnId, FnKind, LocalId, LoopId, Shape};
 use crate::traits::{Answer, Source};
-use crate::ty::{AdtId, Cap, FN, FN_ONCE, IntTy, NEG, NOT, Pred, TraitRef, Ty, op_trait, trait_op};
+use crate::ty::{
+    AdtId, Cap, FN, FN_ONCE, ITERATOR, IntTy, NEG, NOT, Pred, TraitRef, Ty, op_trait, trait_op,
+};
 use ahom_syntax::ast::{self, BinOp, Block, Cond, Ident, LitKind, StmtKind, UnOp};
 use ahom_syntax::{Diagnostic, Span};
 use std::collections::HashMap;
@@ -1398,6 +1400,7 @@ impl<'c, 'a> Body<'c, 'a> {
                     _ => iter,
                 };
                 let item = self.iterated(&iter);
+                let by_next = self.by_next(&iter.ty) && item != Ty::Error;
                 self.scoped(|s| {
                     let mut names = Vec::new();
                     let pat = s.pattern(pat, &item, &mut names);
@@ -1413,9 +1416,12 @@ impl<'c, 'a> Body<'c, 'a> {
                         stmts.push(start);
                         body = inner;
                     }
-                    let kind =
-                        ExprKind::For { id, pat, iter: Box::new(iter), body: Box::new(body) };
-                    let e = mk(kind, Ty::unit(), span);
+                    let e = if by_next {
+                        s.next_loop_expr(id, pat, iter, body, span)
+                    } else {
+                        let (iter, body) = (Box::new(iter), Box::new(body));
+                        mk(ExprKind::For { id, pat, iter, body }, Ty::unit(), span)
+                    };
                     if stmts.is_empty() {
                         return e;
                     }
@@ -1675,6 +1681,60 @@ impl<'c, 'a> Body<'c, 'a> {
         at
     }
 
+    /// Whether `for` has to call `next` on a type that it can walk.
+    pub fn by_next(&self, ty: &Ty) -> bool {
+        match self.at(ty) {
+            Ty::Range(_) | Ty::Vec(_) | Ty::Array(..) | Ty::Iter(_) | Ty::Error => false,
+            Ty::Ref(_, t) => !matches!(self.at(&t), Ty::Vec(_) | Ty::Array(..) | Ty::Slice(_)),
+            _ => true,
+        }
+    }
+
+    /// The items of a type that implements `Iterator` in Ahom.
+    fn iterator_item(&mut self, ty: &Ty, span: Span) -> Option<Ty> {
+        let ty = self.ck.normalize(&self.full(ty));
+        let known = matches!(ty, Ty::Infer(_) | Ty::Iter(_) | Ty::Range(_));
+        let tr = TraitRef { id: ITERATOR, args: Vec::new() };
+        if known || matches!(self.ck.solve(&ty, &tr), Answer::No) {
+            return None;
+        }
+        let item = Ty::Assoc(Box::new(ty.clone()), tr.clone(), "Item".into());
+        self.require(&[Pred { ty, tr, assoc: Vec::new() }], &[], span);
+        Some(self.inst(&item, &[], span))
+    }
+
+    /// `for` over a type that implements `Iterator`: calls `next` until it gives `None`.
+    fn next_loop_expr(
+        &mut self,
+        id: LoopId,
+        pat: tir::Pat,
+        iter: Expr,
+        body: Expr,
+        span: Span,
+    ) -> Expr {
+        let (ty, at) = (iter.ty.clone(), iter.span);
+        let items = self.local("items", ty.clone(), true, at);
+        let kind = tir::PatKind::Bind(items, tir::Bind::Move, None);
+        let bind = tir::Pat { kind, ty: ty.clone(), span: at };
+        let place = mk(ExprKind::Local(items), ty.clone(), at);
+        let place = self.borrow(place, true);
+        let next = self.ck.traits[ITERATOR].fns["next"];
+        let option = Ty::Adt(crate::builtins::OPTION, vec![pat.ty.clone()]);
+        let next = mk(ExprKind::Call(next, vec![ty], vec![place]), option.clone(), at);
+        let arm = |pat, body| tir::Arm { pat, guard: None, body };
+        let pat_span = pat.span;
+        let some = tir::PatKind::Variant(crate::builtins::OPTION, 1, vec![pat]);
+        let some = tir::Pat { kind: some, ty: option.clone(), span: pat_span };
+        let none = tir::PatKind::Variant(crate::builtins::OPTION, 0, Vec::new());
+        let none = tir::Pat { kind: none, ty: option, span: pat_span };
+        let end = mk(ExprKind::Break(id, None), Ty::Never, at);
+        let arms = vec![arm(some, body), arm(none, end)];
+        let turn = mk(ExprKind::Match(Box::new(next), arms), Ty::unit(), span);
+        let e = mk(ExprKind::Loop(id, Box::new(turn)), Ty::unit(), span);
+        let init = tir::Stmt::Let { pat: bind, init: iter, els: None };
+        mk(ExprKind::Block(vec![init], Some(Box::new(e))), Ty::unit(), span)
+    }
+
     pub fn iterated(&mut self, iter: &Expr) -> Ty {
         let ty = self.at(&iter.ty);
         match &ty {
@@ -1692,6 +1752,9 @@ impl<'c, 'a> Body<'c, 'a> {
             }
             Ty::Error | Ty::Never => return Ty::Error,
             _ => {}
+        }
+        if let Some(item) = self.iterator_item(&ty, iter.span) {
+            return item;
         }
         let mut d =
             Diagnostic::error("E0201", iter.span, format!("`for` cannot walk {}", self.quote(&ty)));
@@ -2566,7 +2629,16 @@ impl<'c, 'a> Body<'c, 'a> {
             if let Some(e) = self.builtin_method(&place, name, args, span) {
                 return e;
             }
-            match &self.find_trait(&ty, &name.name, true, span)[..] {
+            let mut found = self.find_trait(&ty, &name.name, true, span);
+            if let (Ty::Ref(_, inner), [tr]) = (&ty, &found[..]) {
+                // `x.next()` with `x: &mut I` is about `I`, although `&mut I` has `next` as well.
+                let id = self.ck.traits[tr.id].fns[&name.name];
+                let by_ref = matches!(self.ck.fns[id].self_kind, Some(SelfKind::Ref(_)));
+                if by_ref && !self.find_trait(inner, &name.name, true, span).is_empty() {
+                    found.clear();
+                }
+            }
+            match &found[..] {
                 [] => {}
                 [tr] => {
                     let id = self.ck.traits[tr.id].fns[&name.name];

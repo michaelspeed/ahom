@@ -3,7 +3,7 @@
 
 use crate::body::{Body, KindOf, Later, mk};
 use crate::tir::{Builtin, Expr, ExprKind, FnKind};
-use crate::ty::{Cap, IntTy, Ty};
+use crate::ty::{Cap, ITERATOR, IntTy, Ty};
 use ahom_syntax::Span;
 use ahom_syntax::ast::{self, BinOp, Ident};
 
@@ -40,8 +40,14 @@ impl<'a> Body<'_, 'a> {
             return mk(ExprKind::Assert(Box::new(c)), Ty::unit(), span);
         }
         if let (Builtin::ForAll | Builtin::Exists, [items, holds]) = (b, args) {
-            let items = self.expr(items, None);
+            let mut items = self.expr(items, None);
             let item = self.iterated(&items);
+            if self.by_next(&items.ty) && item != Ty::Error {
+                let collect = self.ck.traits[ITERATOR].fns["collect"];
+                let (ty, at) = (items.ty.clone(), items.span);
+                let call = ExprKind::Call(collect, vec![ty], vec![items]);
+                items = mk(call, Ty::Vec(Box::new(item.clone())), at);
+            }
             let wanted = Ty::Fn(vec![item], Box::new(Ty::Bool));
             let f = self.expr(holds, Some(&wanted));
             if let Ty::Closure(id, _) = self.at(&f.ty) {
@@ -197,15 +203,16 @@ impl<'a> Body<'_, 'a> {
             }
             (Ty::Vec(t), "remove") => (B::Remove, Mut, vec![usize], (**t).clone(), None),
             (Ty::Vec(_), "truncate") => (B::Truncate, Mut, vec![usize], Ty::unit(), None),
-            (Ty::Iter(t), "enumerate") => {
-                let pair = Ty::Tuple(vec![usize, (**t).clone()]);
-                (B::Enumerate, Value, vec![], Ty::Iter(Box::new(pair)), None)
-            }
+            (Ty::Vec(t), "into_iter") => (B::IntoItems, Value, vec![], Ty::Iter(t.clone()), None),
             (Ty::Iter(_), "rev") => (B::Rev, Value, vec![], ty.clone(), None),
             _ => {
                 let t = items?;
                 match n {
                     "iter" => (B::Items, Ref, vec![], Ty::Iter(Box::new(t.shared())), None),
+                    "iter_mut" => {
+                        let item = Ty::Ref(true, Box::new(t));
+                        (B::ItemsMut, Mut, vec![], Ty::Iter(Box::new(item)), None)
+                    }
                     "contains" => (B::Has, Ref, one(&t), Ty::Bool, Some((t, Cap::Eq))),
                     "first" => (B::First, Ref, vec![], option(t.shared()), None),
                     "last" => (B::Last, Ref, vec![], option(t.shared()), None),

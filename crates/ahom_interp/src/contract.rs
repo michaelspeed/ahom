@@ -381,7 +381,8 @@ impl<'p> Vm<'p, '_> {
             Value::Char(v) => out.push_str(&format!("{v:?}")),
             Value::Str(_) | Value::String(_) => out.push_str(&format!("{:?}", v.str())),
             Value::Tuple(vs) => list(out, "(", vs, if vs.len() == 1 { ",)" } else { ")" }),
-            Value::Array(vs) | Value::Vec(vs) | Value::Iter(vs) => list(out, "[", vs, "]"),
+            Value::Array(vs) | Value::Vec(vs) => list(out, "[", vs, "]"),
+            Value::Iter(vs) => list(out, "[", &Vec::from(vs.clone()), "]"),
             Value::Adt(adt, variant, vs) => {
                 let v = &self.program.adts[*adt as usize].variants[*variant as usize];
                 out.push_str(&v.name);
@@ -439,9 +440,13 @@ impl<'p> Vm<'p, '_> {
                 differ(a.str() == b.str())
             }
             (Value::Tuple(xs), Value::Tuple(ys)) => lists(xs, ys, &|i| format!(".{i}")),
-            (Value::Array(xs), Value::Array(ys))
-            | (Value::Vec(xs), Value::Vec(ys))
-            | (Value::Iter(xs), Value::Iter(ys)) => lists(xs, ys, &|i| format!("[{i}]")),
+            (Value::Array(xs), Value::Array(ys)) | (Value::Vec(xs), Value::Vec(ys)) => {
+                lists(xs, ys, &|i| format!("[{i}]"))
+            }
+            (Value::Iter(xs), Value::Iter(ys)) => {
+                let (xs, ys) = (Vec::from(xs.clone()), Vec::from(ys.clone()));
+                lists(&xs, &ys, &|i| format!("[{i}]"))
+            }
             (Value::Adt(id, v, xs), Value::Adt(_, w, ys)) => {
                 if v != w {
                     return Some(String::new());
@@ -479,7 +484,7 @@ pub fn snapshot(v: &Value) -> Value {
         Value::Tuple(vs) => Value::Tuple(all(vs)),
         Value::Array(vs) => Value::Array(all(vs)),
         Value::Vec(vs) => Value::Vec(all(vs)),
-        Value::Iter(vs) => Value::Iter(all(vs)),
+        Value::Iter(vs) => Value::Iter(vs.iter().map(snapshot).collect()),
         Value::Adt(id, variant, vs) => Value::Adt(*id, *variant, all(vs)),
         Value::Box(v) => Value::Box(Box::new(snapshot(v))),
         Value::Dyn(v, t) => Value::Dyn(Box::new(snapshot(v)), *t),

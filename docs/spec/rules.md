@@ -46,7 +46,8 @@
 - `expr.block` (now): a block's value is its last expression without `;`, or `()`.
 - `expr.if` (now): both branches have the same type. Without `else` the type is `()`. A condition is `bool`; numbers do not convert.
 - `expr.loop` (now): `loop` gives the value passed to `break`. `while` and `for` give `()`. Labels pick an outer loop.
-- `expr.for` (now): `for` walks integer ranges, arrays, `Vec`, and references to them. User-written iterators come in step 2.
+- `expr.for` (now): `for` walks integer ranges, arrays, `Vec`, and references to them. It also walks every type that implements `Iterator`, by calling `next` until it gives `None`.
+- `trait.iterator` (now): `Iterator` needs `type Item` and `next`, and brings `map`, `filter`, `flat_map`, `enumerate`, `zip`, `chain`, `take`, `skip`, `take_while`, `for_each`, `fold`, `collect`, `count`, `last`, `all`, `any`, `find` and `position`. Nothing runs until items are asked for. Ranges are iterators; `iter`, `iter_mut` and `into_iter` make one from a `Vec`.
 - `expr.text` (now): `"{x}"` puts the text of a number, `bool`, `char` or string into a `String`. `"{x:?}"` does so for any type with `Debug`. `{{` and `}}` are plain braces. A string literal without insertions is a `&str`.
 - `expr.eq` (now): `==` and `<` compare values of one type, which needs `Eq` or `Ord`. Operators look through references. Floats follow IEEE 754, so NaN equals nothing.
 - `expr.assign` (now): only a `mut` variable, or what a `&mut` points to, can be changed. The new value is computed before the place that receives it.

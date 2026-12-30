@@ -2,7 +2,7 @@
 
 use crate::defs::{Checker, Def, FnDef, ImplDef, ModId, Ns, PathError, TyScope};
 use crate::tir::{ConstId, FnId};
-use crate::ty::{Cap, FN, FN_MUT, FN_ONCE, OPS, Pred, TraitId, TraitRef, Ty, trait_op};
+use crate::ty::{Cap, FN, FN_MUT, FN_ONCE, ITERATOR, OPS, Pred, TraitId, TraitRef, Ty, trait_op};
 use ahom_syntax::ast::*;
 use ahom_syntax::{Diagnostic, Span};
 use std::collections::HashMap;
@@ -252,9 +252,8 @@ impl<'a> Checker<'a> {
             return (best, args);
         }
         for p in &def.preds {
-            let p = p.subst(&args);
-            let on = self.normalize(&p.ty);
-            match self.solve_at(&on, &p.tr, depth + 1) {
+            let p = self.normalize_pred(&p.subst(&args));
+            match self.solve_at(&p.ty, &p.tr, depth + 1) {
                 Answer::Yes(_) => {}
                 Answer::Maybe(_) => best = Fit::Maybe,
                 Answer::No => return (Fit::No, args),
@@ -275,6 +274,9 @@ impl<'a> Checker<'a> {
             let Some((params, _)) = self.callable(ty) else { return Fit::No };
             // Whether a closure can be called this way is known once its body is checked.
             return fit(&Ty::Tuple(params), &tr.args[0], &mut []);
+        }
+        if tr.id == ITERATOR {
+            return if matches!(ty, Ty::Iter(_) | Ty::Range(_)) { Fit::Yes } else { Fit::No };
         }
         let shift = trait_op(tr.id).is_some_and(|o| matches!(o, BinOp::Shl | BinOp::Shr));
         if tr.id < Cap::ALL.len() + OPS.len() + 2 && builtin_op(ty, tr.id) {
@@ -303,7 +305,10 @@ impl<'a> Checker<'a> {
             Answer::Yes(Source::Builtin) if tr.id >= FN && tr.id <= FN_ONCE => {
                 self.callable(ty).map_or(Ty::Error, |(_, ret)| self.normalize(&ret))
             }
-            Answer::Yes(Source::Builtin) => ty.clone(),
+            Answer::Yes(Source::Builtin) => match ty {
+                Ty::Iter(t) | Ty::Range(t) if tr.id == ITERATOR => (**t).clone(),
+                _ => ty.clone(),
+            },
             _ => Ty::Assoc(Box::new(ty.clone()), tr.clone(), name.into()),
         }
     }

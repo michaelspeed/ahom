@@ -115,6 +115,140 @@ pub trait FnOnce<Args> {
     type Output;
 }
 
+/// Gives one item after the other. The compiler implements it for ranges and for what `.iter()`
+/// and similar methods of its own types return.
+pub trait Iterator {
+    type Item;
+
+    fn next(&mut self) -> Option<Self::Item>;
+
+    fn map<B, F: FnMut(Self::Item) -> B>(self, f: F) -> Map<Self, F, B> {
+        Map { items: self, f }
+    }
+
+    fn filter<F: FnMut(&Self::Item) -> bool>(self, f: F) -> Filter<Self, F> {
+        Filter { items: self, f }
+    }
+
+    /// Joins the items of the iterators that `f` makes.
+    fn flat_map<J: Iterator, F: FnMut(Self::Item) -> J>(self, f: F) -> FlatMap<Self, F, J> {
+        FlatMap { items: self, f, now: None }
+    }
+
+    /// Pairs each item with its position.
+    fn enumerate(self) -> Enumerate<Self> {
+        Enumerate { items: self, at: 0 }
+    }
+
+    /// Ends as soon as one of the two does.
+    fn zip<J: Iterator>(self, other: J) -> Zip<Self, J> {
+        Zip { a: self, b: other }
+    }
+
+    fn chain<J: Iterator<Item = Self::Item>>(self, other: J) -> Chain<Self, J> {
+        Chain { a: Some(self), b: other }
+    }
+
+    fn take(self, n: usize) -> Take<Self> {
+        Take { items: self, left: n }
+    }
+
+    fn skip(self, n: usize) -> Skip<Self> {
+        Skip { items: self, left: n }
+    }
+
+    fn take_while<F: FnMut(&Self::Item) -> bool>(self, f: F) -> TakeWhile<Self, F> {
+        TakeWhile { items: self, f, done: false }
+    }
+
+    fn for_each<F: FnMut(Self::Item)>(self, f: F) {
+        let mut items = self;
+        let mut f = f;
+        while let Some(x) = items.next() {
+            f(x);
+        }
+    }
+
+    fn fold<B, F: FnMut(B, Self::Item) -> B>(self, start: B, f: F) -> B {
+        let mut items = self;
+        let mut f = f;
+        let mut out = start;
+        while let Some(x) = items.next() {
+            out = f(out, x);
+        }
+        out
+    }
+
+    fn collect(self) -> Vec<Self::Item> {
+        let mut items = self;
+        let mut out = Vec::new();
+        while let Some(x) = items.next() {
+            out.push(x);
+        }
+        out
+    }
+
+    fn count(self) -> usize {
+        let mut items = self;
+        let mut n = 0;
+        while let Some(_) = items.next() {
+            n += 1;
+        }
+        n
+    }
+
+    fn last(self) -> Option<Self::Item> {
+        let mut items = self;
+        let mut out = None;
+        while let Some(x) = items.next() {
+            out = Some(x);
+        }
+        out
+    }
+
+    fn all<F: FnMut(Self::Item) -> bool>(&mut self, f: F) -> bool {
+        let mut f = f;
+        while let Some(x) = self.next() {
+            if !f(x) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn any<F: FnMut(Self::Item) -> bool>(&mut self, f: F) -> bool {
+        let mut f = f;
+        while let Some(x) = self.next() {
+            if f(x) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn find<F: FnMut(&Self::Item) -> bool>(&mut self, f: F) -> Option<Self::Item> {
+        let mut f = f;
+        while let Some(x) = self.next() {
+            if f(&x) {
+                return Some(x);
+            }
+        }
+        None
+    }
+
+    fn position<F: FnMut(Self::Item) -> bool>(&mut self, f: F) -> Option<usize> {
+        let mut f = f;
+        let mut at = 0;
+        while let Some(x) = self.next() {
+            if f(x) {
+                return Some(at);
+            }
+            at += 1;
+        }
+        None
+    }
+}
+
 #[derive(Copy, Clone, Eq, Ord, Debug)]
 pub enum Option<T> {
     None,
@@ -225,4 +359,179 @@ pub enum Ordering {
     Less,
     Equal,
     Greater,
+}
+
+impl<I: Iterator> Iterator for &mut I {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<I::Item> {
+        (**self).next()
+    }
+}
+
+pub struct Map<I, F, B> {
+    items: I,
+    f: F,
+}
+
+impl<B, I: Iterator, F: FnMut(I::Item) -> B> Iterator for Map<I, F, B> {
+    type Item = B;
+
+    fn next(&mut self) -> Option<B> {
+        match self.items.next() {
+            Some(x) => Some((self.f)(x)),
+            None => None,
+        }
+    }
+}
+
+pub struct Filter<I, F> {
+    items: I,
+    f: F,
+}
+
+impl<I: Iterator, F: FnMut(&I::Item) -> bool> Iterator for Filter<I, F> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<I::Item> {
+        while let Some(x) = self.items.next() {
+            if (self.f)(&x) {
+                return Some(x);
+            }
+        }
+        None
+    }
+}
+
+pub struct FlatMap<I, F, J> {
+    items: I,
+    f: F,
+    now: Option<J>,
+}
+
+impl<I: Iterator, J: Iterator, F: FnMut(I::Item) -> J> Iterator for FlatMap<I, F, J> {
+    type Item = J::Item;
+
+    fn next(&mut self) -> Option<J::Item> {
+        loop {
+            if let Some(now) = &mut self.now {
+                if let Some(x) = now.next() {
+                    return Some(x);
+                }
+            }
+            match self.items.next() {
+                Some(x) => self.now = Some((self.f)(x)),
+                None => return None,
+            }
+        }
+    }
+}
+
+pub struct Enumerate<I> {
+    items: I,
+    at: usize,
+}
+
+impl<I: Iterator> Iterator for Enumerate<I> {
+    type Item = (usize, I::Item);
+
+    fn next(&mut self) -> Option<(usize, I::Item)> {
+        match self.items.next() {
+            Some(x) => {
+                self.at += 1;
+                Some((self.at - 1, x))
+            }
+            None => None,
+        }
+    }
+}
+
+pub struct Zip<I, J> {
+    a: I,
+    b: J,
+}
+
+impl<I: Iterator, J: Iterator> Iterator for Zip<I, J> {
+    type Item = (I::Item, J::Item);
+
+    fn next(&mut self) -> Option<(I::Item, J::Item)> {
+        let Some(a) = self.a.next() else { return None };
+        let Some(b) = self.b.next() else { return None };
+        Some((a, b))
+    }
+}
+
+pub struct Chain<I, J> {
+    a: Option<I>,
+    b: J,
+}
+
+impl<I: Iterator, J: Iterator<Item = I::Item>> Iterator for Chain<I, J> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<I::Item> {
+        if let Some(a) = &mut self.a {
+            if let Some(x) = a.next() {
+                return Some(x);
+            }
+            self.a = None;
+        }
+        self.b.next()
+    }
+}
+
+pub struct Take<I> {
+    items: I,
+    left: usize,
+}
+
+impl<I: Iterator> Iterator for Take<I> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<I::Item> {
+        if self.left == 0 {
+            return None;
+        }
+        self.left -= 1;
+        self.items.next()
+    }
+}
+
+pub struct Skip<I> {
+    items: I,
+    left: usize,
+}
+
+impl<I: Iterator> Iterator for Skip<I> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<I::Item> {
+        while self.left > 0 {
+            self.left -= 1;
+            let Some(_) = self.items.next() else { return None };
+        }
+        self.items.next()
+    }
+}
+
+pub struct TakeWhile<I, F> {
+    items: I,
+    f: F,
+    done: bool,
+}
+
+impl<I: Iterator, F: FnMut(&I::Item) -> bool> Iterator for TakeWhile<I, F> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<I::Item> {
+        if self.done {
+            return None;
+        }
+        let Some(x) = self.items.next() else { return None };
+        if (self.f)(&x) {
+            return Some(x);
+        }
+        self.done = true;
+        None
+    }
 }
