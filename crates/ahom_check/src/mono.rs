@@ -27,20 +27,34 @@ pub fn build(ck: &Checker, main: FnId) -> Result<Program, Diagnostic> {
         table_ids: HashMap::new(),
         tables: Vec::new(),
         error: None,
+        implements: HashMap::new(),
     };
+    for (i, imp) in ck.trait_impls.iter().enumerate() {
+        m.implements.extend(imp.fns.values().map(|f| (*f, i)));
+    }
     let main = m.function(main, Vec::new());
+    let mut examples = ck.examples.clone();
+    for x in &mut examples {
+        x.clause.iter_mut().flat_map(|c| c.exprs()).chain(&mut x.body).for_each(|e| m.expr(e, &[]));
+    }
     while let Some(t) = m.todo.pop() {
         match t {
             Todo::Fn(at, id, args) => {
                 let mut f = ck.fns[id].out.clone().expect("checked");
                 f.params.iter_mut().for_each(|p| m.pat(p, &args));
                 m.expr(&mut f.body.expr, &args);
+                f.olds.iter_mut().for_each(|o| m.expr(&mut o.1, &args));
+                m.contracts(&mut f, id, &args);
                 m.fns[at] = Some(f);
             }
             Todo::Const(at, id, args) => {
                 let mut c = ck.consts[id].out.clone().expect("checked");
                 m.expr(&mut c.expr, &args);
                 m.consts[at] = Some(c);
+            }
+            Todo::Invariant(at, id, args) => {
+                let c = m.contract(ck.adts[id].invariant.as_ref().expect("checked"), &args);
+                m.adts[at].as_mut().unwrap().invariant = Some(c);
             }
         }
         if let Some(e) = m.error {
@@ -54,6 +68,7 @@ pub fn build(ck: &Checker, main: FnId) -> Result<Program, Diagnostic> {
         // A type can mention a closure whose code nothing reaches.
         closures: m.closures.into_iter().map(|c| c.unwrap_or_else(no_code)).collect(),
         tables: m.tables,
+        examples,
         main,
     })
 }
@@ -61,6 +76,7 @@ pub fn build(ck: &Checker, main: FnId) -> Result<Program, Diagnostic> {
 enum Todo {
     Fn(usize, FnId, Vec<Ty>),
     Const(usize, ConstId, Vec<Ty>),
+    Invariant(usize, AdtId, Vec<Ty>),
 }
 
 struct Mono<'c, 'a> {
@@ -77,6 +93,8 @@ struct Mono<'c, 'a> {
     table_ids: HashMap<(TraitRef, Ty), usize>,
     tables: Vec<Vec<FnId>>,
     error: Option<Diagnostic>,
+    /// The `impl` of a trait that a function belongs to.
+    implements: HashMap<FnId, usize>,
 }
 
 /// Where a call of a trait's function ends up.
@@ -153,6 +171,9 @@ impl Mono<'_, '_> {
             }
         }
         let caps = Cap::ALL.iter().map(|c| c.1).filter(|c| self.ck.has(&ty, *c, false)).collect();
+        if !def.invariants.is_empty() {
+            self.todo.push(Todo::Invariant(at, id, args.clone()));
+        }
         self.adts[at] = Some(Adt {
             name: def.name.clone(),
             is_enum: def.is_enum,
@@ -160,8 +181,48 @@ impl Mono<'_, '_> {
             caps,
             glue,
             variants,
+            invariant: None,
         });
         at
+    }
+
+    fn contract(&mut self, c: &Contract, args: &[Ty]) -> Contract {
+        let mut c = c.clone();
+        c.params.iter_mut().for_each(|p| self.pat(p, args));
+        c.exprs().into_iter().for_each(|e| self.expr(e, args));
+        c
+    }
+
+    /// Finds everything that a call of the function has to check.
+    fn contracts(&mut self, f: &mut Fn, id: FnId, args: &[Ty]) {
+        let ck = self.ck;
+        if let Some(&i) = self.implements.get(&id) {
+            let imp = &ck.trait_impls[i];
+            let tr = imp.of_trait.as_ref().unwrap();
+            if let Some(&wanted) = ck.traits[tr.id].fns.get(&f.name)
+                && let Some(c) = &ck.fns[wanted].contract
+            {
+                let tys = std::iter::once(&imp.ty).chain(&tr.args);
+                let mut full: Vec<Ty> = tys.map(|t| self.concrete(t, args)).collect();
+                full.extend_from_slice(&args[imp.generics..]);
+                f.contracts.push(self.contract(c, &full));
+            }
+        }
+        if let Some(c) = &ck.fns[id].contract {
+            f.contracts.push(self.contract(c, args));
+        }
+        let Some(own) = &ck.fns[id].self_ty else { return };
+        let own = self.concrete(own, args);
+        if let Ty::Adt(adt, adt_args) = &own
+            && !ck.adts[*adt].invariants.is_empty()
+        {
+            f.own = Some(self.adt(*adt, adt_args.clone()));
+            for (i, t) in ck.fns[id].params.iter().enumerate() {
+                if matches!(self.concrete(t, args), Ty::Ref(true, t) if *t == own) {
+                    f.keeps.push(i);
+                }
+            }
+        }
     }
 
     /// Still in terms of the checker's types, so that traits can be looked up.
@@ -257,7 +318,15 @@ impl Mono<'_, '_> {
         let expr = Expr { kind: body(self, values), ty, span, moves: false };
         let locals = params.len();
         let body = Body { locals, expr };
-        self.fns.push(Some(Fn { name: def.name.clone(), params, body }));
+        self.fns.push(Some(Fn {
+            name: def.name.clone(),
+            params,
+            body,
+            olds: Vec::new(),
+            contracts: Vec::new(),
+            own: None,
+            keeps: Vec::new(),
+        }));
         self.fns.len() - 1
     }
 

@@ -1,0 +1,58 @@
+//# meaning: run
+fn main() {
+    let xs = [1, 2, 3];
+    println("{forall(0..3, |i| xs[i] > 0)} {forall(&xs, |x| *x > 1)}");
+    println("{exists(&xs, |x| *x == 2)} {exists(0..0, |i: i32| true)} {forall(0..0, |i: i32| false)}");
+}
+//= true false
+//= true false true
+
+//# says_which: panic requires `forall(1..xs.len(), |i| xs[i - 1] <= xs[i])`; xs = [1, 5, 3], false for 2
+fn find(xs: &[i32], x: i32) -> Option<usize>
+    requires forall(1..xs.len(), |i| xs[i - 1] <= xs[i])
+{
+    None
+}
+
+fn main() {
+    find(&[1, 5, 3], 3);
+}
+
+//# nested: panic false for 1, then 2
+fn f(n: i32)
+    requires forall(0..n, |a| forall(0..n, |b| a != 1 || b != 2))
+{
+}
+
+fn main() {
+    f(4);
+}
+
+//# function: run
+fn even(n: i32) -> bool {
+    n % 2 == 0
+}
+
+fn main() {
+    println("{forall([2, 4], even)}");
+}
+//= true
+
+//# not_a_condition: error E0201
+fn main() {
+    forall(0..3, |i| i);
+}
+
+//# changes: error E0205
+fn main() {
+    let mut n = 0;
+    forall(0..3, |i| {
+        n += i;
+        true
+    });
+}
+
+//# count: error E0204
+fn main() {
+    forall(0..3);
+}

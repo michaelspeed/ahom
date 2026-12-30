@@ -1,0 +1,58 @@
+// Contracts say what code promises. Run this with `ahom run`, and check it with `ahom test`.
+
+struct Account {
+    owner: String,
+    balance: i64,
+    invariant self.balance >= 0,
+}
+
+impl Account {
+    fn withdraw(&mut self, amount: i64) -> i64
+        requires amount > 0
+        requires amount <= self.balance
+        ensures self.balance == old(self.balance) - amount
+        modifies { self.balance }
+    {
+        self.balance -= amount;
+        self.balance
+    }
+}
+
+fn search(xs: &[i32], x: i32) -> Option<usize>
+    requires forall(1..xs.len(), |i| xs[i - 1] <= xs[i])
+    ensures match result {
+        Some(i) => xs[i] == x,
+        None => !xs.contains(&x),
+    }
+    example search(&[1, 3, 5], 3) == Some(1)
+    example search(&[], 3) == None
+{
+    let (mut lo, mut hi) = (0, xs.len());
+    while lo < hi {
+        invariant lo <= hi && hi <= xs.len();
+        invariant forall(0..lo, |i| xs[i] < x);
+        invariant forall(hi..xs.len(), |i| xs[i] > x);
+        decreases hi - lo;
+        let mid = lo + (hi - lo) / 2;
+        if xs[mid] == x {
+            return Some(mid);
+        }
+        if xs[mid] < x {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    None
+}
+
+test "withdraw takes money" {
+    let mut a = Account { owner: "Ada".to_string(), balance: 100 };
+    assert(a.withdraw(30) == 70);
+}
+
+fn main() {
+    println("{search(&[1, 4, 6, 9], 6):?}");
+    let mut a = Account { owner: "Ada".to_string(), balance: 100 };
+    println("{a.owner} has {a.withdraw(30)} left");
+}

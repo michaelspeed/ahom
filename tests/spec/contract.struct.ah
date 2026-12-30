@@ -1,0 +1,146 @@
+//# kept: run
+struct Account {
+    balance: i64,
+    limit: i64,
+    invariant self.balance >= -self.limit,
+}
+
+impl Account {
+    fn new(limit: i64) -> Account
+        requires limit >= 0
+    {
+        Account { balance: 0, limit }
+    }
+
+    fn withdraw(&mut self, n: i64) -> bool {
+        if self.balance - n < -self.limit {
+            return false;
+        }
+        self.balance -= n;
+        true
+    }
+}
+
+fn main() {
+    let mut a = Account::new(10);
+    println("{a.withdraw(8)} {a.withdraw(8)} {a.balance}");
+}
+//= true false -8
+
+//# literal: panic this `Range2` breaks `invariant self.lo <= self.hi`; self.lo = 3, self.hi = 1
+struct Range2 {
+    lo: i32,
+    hi: i32,
+    invariant self.lo <= self.hi,
+}
+
+fn main() {
+    let r = Range2 { lo: 3, hi: 1 };
+}
+
+//# method: panic `drop_one` left a `Bag` that breaks `invariant self.count == self.items.len()`
+struct Bag {
+    items: Vec<i32>,
+    count: usize,
+    invariant self.count == self.items.len(),
+}
+
+impl Bag {
+    fn drop_one(&mut self) {
+        self.items.pop();
+    }
+}
+
+fn main() {
+    let mut b = Bag { items: Vec::from([1]), count: 1 };
+    b.drop_one();
+}
+
+//# result: panic `broken` left a `N` that breaks
+struct N {
+    n: i32,
+    invariant self.n > 0,
+}
+
+impl N {
+    fn broken() -> Option<N> {
+        let mut n = N { n: 1 };
+        n.n = 0;
+        Some(n)
+    }
+}
+
+fn main() {
+    N::broken();
+}
+
+//# open_between_its_own_functions: run
+struct Bag {
+    items: Vec<i32>,
+    count: usize,
+    invariant self.count == self.items.len(),
+}
+
+impl Bag {
+    fn push(&mut self, n: i32) {
+        self.store(n);
+        self.count += 1;
+    }
+
+    fn store(&mut self, n: i32) {
+        self.items.push(n);
+    }
+}
+
+fn main() {
+    let mut b = Bag { items: Vec::new(), count: 0 };
+    b.push(4);
+    println("{b.count}");
+}
+//= 1
+
+//# change_from_outside: error E0404
+struct N {
+    n: i32,
+    invariant self.n > 0,
+}
+
+fn main() {
+    let mut n = N { n: 1 };
+    n.n = 0;
+}
+
+//# borrow_from_outside: error E0404
+struct N {
+    n: Vec<i32>,
+    invariant self.n.len() > 0,
+}
+
+fn main() {
+    let mut n = N { n: Vec::from([1]) };
+    n.n.clear();
+}
+
+//# pattern_from_outside: error E0404
+struct N {
+    n: i32,
+    invariant self.n > 0,
+}
+
+fn main() {
+    let mut n = N { n: 1 };
+    let N { n: x } = &mut n;
+    *x = 0;
+}
+
+//# generic: panic this `Pair` breaks
+struct Pair<T: Ord> {
+    a: T,
+    b: T,
+    invariant self.a <= self.b,
+}
+
+fn main() {
+    let x = Pair { a: "a".to_string(), b: "b".to_string() };
+    let y = Pair { a: 2, b: 1 };
+}

@@ -61,6 +61,7 @@ fn binary(op: &str) -> Option<(BinOp, u8)> {
         ">=" => (Ge, COMPARE),
         "&&" => (And, AND),
         "||" => (Or, 2),
+        "==>" => (Implies, 1),
         _ => return None,
     })
 }
@@ -548,8 +549,13 @@ impl Parser {
                 ClauseKind::Requires(self.head_expr()?)
             } else if self.eat_word("ensures") {
                 ClauseKind::Ensures(self.head_expr()?)
+            } else if self.eat_word("modifies") {
+                self.expect("{")?;
+                ClauseKind::Modifies(self.with_struct(true, |p| p.list("}", Self::expr))?)
             } else if self.eat_word("decreases") {
                 ClauseKind::Decreases(self.head_expr()?)
+            } else if self.eat_word("example") {
+                ClauseKind::Example(self.head_expr()?)
             } else {
                 return Ok(out);
             };
@@ -1159,7 +1165,9 @@ impl Parser {
                 return Ok(lhs);
             }
             let op_span = self.bump().span;
-            let rhs = self.nested(|p| p.binary(level))?;
+            // `a ==> b ==> c` means `a ==> (b ==> c)`.
+            let inner = if op == BinOp::Implies { level - 1 } else { level };
+            let rhs = self.nested(|p| p.binary(inner))?;
             if op.is_comparison()
                 && let Tok::P(p) = *self.tok()
                 && binary(p).is_some_and(|(op, _)| op.is_comparison())

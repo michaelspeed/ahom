@@ -1,8 +1,8 @@
 //! Types of the operations that are built into the compiler. Most of these move into `std`, written
 //! in Ahom, once traits exist.
 
-use crate::body::{Body, Later, mk};
-use crate::tir::{Builtin, Expr, ExprKind};
+use crate::body::{Body, KindOf, Later, mk};
+use crate::tir::{Builtin, Expr, ExprKind, FnKind};
 use crate::ty::{Cap, IntTy, Ty};
 use ahom_syntax::Span;
 use ahom_syntax::ast::{self, BinOp, Ident};
@@ -35,7 +35,31 @@ impl<'a> Body<'_, 'a> {
         wanted: Option<&Ty>,
         span: Span,
     ) -> Expr {
+        if b == Builtin::Assert && args.len() == 1 {
+            let c = self.condition(&args[0], Some(&Ty::Bool));
+            return mk(ExprKind::Assert(Box::new(c)), Ty::unit(), span);
+        }
+        if let (Builtin::ForAll | Builtin::Exists, [items, holds]) = (b, args) {
+            let items = self.expr(items, None);
+            let item = self.iterated(&items);
+            let wanted = Ty::Fn(vec![item], Box::new(Ty::Bool));
+            let f = self.expr(holds, Some(&wanted));
+            if let Ty::Closure(id, _) = self.at(&f.ty) {
+                self.kinds.push((id, KindOf::Trait(FnKind::Fn), holds.span));
+                self.sync_closures();
+                let (ps, r) = self.ck.callable(&f.ty).unwrap();
+                let found = Ty::Fn(ps, Box::new(r));
+                if !self.unify(&wanted, &found) {
+                    self.mismatch(holds.span, &wanted, &found);
+                }
+                return mk(ExprKind::Builtin(b, vec![items, f]), Ty::Bool, span);
+            }
+            let f = self.coerce(f, &wanted);
+            return mk(ExprKind::Builtin(b, vec![items, f]), Ty::Bool, span);
+        }
         let (params, ret) = match (b, ty) {
+            // Only reached with the wrong number of arguments.
+            (Builtin::ForAll | Builtin::Exists, _) => (vec![Ty::Error, Ty::Error], Ty::Bool),
             (Builtin::Print | Builtin::Println, _) => (vec![Ty::str_ref()], Ty::unit()),
             (Builtin::Panic, _) => (vec![Ty::str_ref()], Ty::Never),
             (Builtin::Assert, _) => (vec![Ty::Bool], Ty::unit()),
@@ -86,14 +110,7 @@ impl<'a> Body<'_, 'a> {
             }
             _ => unreachable!("not called by path"),
         };
-        let mut out = self.arguments(args, &params, span);
-        if b == Builtin::Assert
-            && let Some(a) = args.first()
-        {
-            // The message shows the condition as it was written.
-            let text = &self.ck.map.file(a.span.file).text[a.span.lo as usize..a.span.hi as usize];
-            out.push(mk(ExprKind::Str(text.to_string()), Ty::str_ref(), a.span));
-        }
+        let out = self.arguments(args, &params, span);
         mk(ExprKind::Builtin(b, out), ret, span)
     }
 

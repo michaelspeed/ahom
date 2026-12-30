@@ -1,0 +1,64 @@
+//# result: panic `abs` did not ensure `result >= 0`; result = -2
+fn abs(n: i32) -> i32
+    ensures result >= 0
+{
+    n
+}
+
+fn main() {
+    abs(-2);
+}
+
+//# argument_as_passed: run
+fn count(mut n: i32, xs: Vec<i32>) -> usize
+    ensures n == 3 && result == xs.len()
+{
+    n = 0;
+    let ys = xs;
+    ys.len()
+}
+
+fn main() {
+    println("{count(3, Vec::from([1, 2]))}");
+}
+//= 2
+
+//# early_return: panic did not ensure
+fn f(n: i32) -> i32
+    ensures result != 0
+{
+    if n == 0 {
+        return 0;
+    }
+    n
+}
+
+fn main() {
+    f(1);
+    f(0);
+}
+
+//# parameter_called_result: error E0102
+fn f(result: i32) -> i32
+    ensures result > 0
+{
+    result
+}
+
+fn main() {}
+
+//# reference_shows_the_end: run
+fn fill(xs: &mut Vec<i32>, n: usize)
+    ensures xs.len() == n
+{
+    while xs.len() < n {
+        xs.push(0);
+    }
+}
+
+fn main() {
+    let mut xs = Vec::new();
+    fill(&mut xs, 2);
+    println("{xs:?}");
+}
+//= [0, 0]

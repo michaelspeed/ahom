@@ -1,0 +1,26 @@
+//# right: passes
+fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+test "adding" {
+    let x = add(1, 2);
+    assert(x == 3);
+}
+
+fn main() {}
+
+//# wrong: fails assertion failed: x == 4; x = 3
+test "adding" {
+    let x = 3;
+    assert(x == 4);
+}
+
+fn main() {}
+
+//# checked_without_running: error E0201
+test "a" {
+    let x: i32 = true;
+}
+
+fn main() {}

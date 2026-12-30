@@ -1,0 +1,65 @@
+//# right: passes
+fn clamp(n: i32, lo: i32, hi: i32) -> i32
+    requires lo <= hi
+    ensures lo <= result && result <= hi
+    example clamp(5, 0, 3) == 3
+    example clamp(-5, 0, 3) == 0
+{
+    if n < lo {
+        lo
+    } else if n > hi {
+        hi
+    } else {
+        n
+    }
+}
+
+fn main() {}
+
+//# wrong: fails this example of `double` is false: `double(2) == 5`
+fn double(n: i32) -> i32
+    example double(2) == 5
+{
+    n * 2
+}
+
+fn main() {}
+
+//# keeps_to_the_contract: fails `half` requires `n % 2 == 0`; n = 3
+fn half(n: i32) -> i32
+    requires n % 2 == 0
+    example half(3) == 1
+{
+    n / 2
+}
+
+fn main() {}
+
+//# method: passes
+struct P {
+    x: i32,
+}
+
+impl P {
+    fn moved(&self, by: i32) -> P
+        example (P { x: 1 }).moved(2).x == 3
+        example {
+            let mut p = Self { x: 1 };
+            p.x = 4;
+            p.moved(1).x == 5
+        }
+    {
+        P { x: self.x + by }
+    }
+}
+
+fn main() {}
+
+//# uses_a_parameter: error E0101
+fn f(n: i32) -> i32
+    example f(n) == 1
+{
+    n
+}
+
+fn main() {}

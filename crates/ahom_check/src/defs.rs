@@ -2,6 +2,7 @@
 
 use crate::Checked;
 use crate::body;
+use crate::contract;
 use crate::tir::{self, Builtin, ConstId, FnId, Shape};
 use crate::traits::{Answer, Source, TraitDef, header_span};
 use crate::ty::{AdtId, Cap, IntTy, Pred, TraitId, TraitRef, Ty};
@@ -87,6 +88,8 @@ pub struct AdtDef<'a> {
     pub caps: Vec<Cap>,
     pub variants: Vec<VariantDef>,
     pub module: ModId,
+    pub invariants: &'a [Expr],
+    pub invariant: Option<tir::Contract>,
     item: &'a Item,
 }
 
@@ -121,6 +124,7 @@ pub struct FnDef<'a> {
     pub visible: Visible,
     pub span: Span,
     pub out: Option<tir::Fn>,
+    pub contract: Option<tir::Contract>,
 }
 
 pub struct ConstDef<'a> {
@@ -187,6 +191,8 @@ pub struct Checker<'a> {
     pub traits: Vec<TraitDef<'a>>,
     pub trait_impls: Vec<ImplDef>,
     pub closures: Vec<ClosureDef>,
+    tests: Vec<(ModId, &'a TestItem)>,
+    pub examples: Vec<tir::Example>,
     pub dyn_checks: Vec<(TraitId, Vec<String>, Span)>,
     /// The bounds that are in force.
     pub env: Vec<Pred>,
@@ -249,6 +255,8 @@ impl<'a> Checker<'a> {
             traits: Vec::new(),
             trait_impls: Vec::new(),
             closures: Vec::new(),
+            tests: Vec::new(),
+            examples: Vec::new(),
             dyn_checks: Vec::new(),
             env: Vec::new(),
             headers: Vec::new(),
@@ -272,13 +280,28 @@ impl<'a> Checker<'a> {
         self.declare(ROOT, &root.items);
         self.headers();
         self.check_uses(ROOT);
-        let mut next = (0, 0);
+        let mut next = (0, 0, 0, 0);
         // Bodies can declare more items, so the lists may grow.
-        while next.0 < self.fns.len() || next.1 < self.consts.len() {
+        while next.0 < self.fns.len()
+            || next.1 < self.consts.len()
+            || next.2 < self.adts.len()
+            || next.3 < self.tests.len()
+        {
             if next.0 < self.fns.len() {
                 let out = body::check_fn(&mut self, next.0);
                 self.fns[next.0].out = Some(out);
+                self.fns[next.0].contract = contract::check_contract(&mut self, next.0);
+                let examples = contract::check_examples(&mut self, next.0);
+                self.examples.extend(examples);
                 next.0 += 1;
+            } else if next.2 < self.adts.len() {
+                self.adts[next.2].invariant = contract::check_invariants(&mut self, next.2);
+                next.2 += 1;
+            } else if next.3 < self.tests.len() {
+                let (module, test) = self.tests[next.3];
+                let test = contract::check_test(&mut self, module, test);
+                self.examples.push(test);
+                next.3 += 1;
             } else {
                 let out = body::check_const(&mut self, next.1);
                 self.consts[next.1].out = Some(out);
@@ -312,6 +335,7 @@ impl<'a> Checker<'a> {
                 generics: a.generics.len(),
                 caps: a.caps.clone(),
                 glue: [None; 6],
+                invariant: None,
                 variants: a
                     .variants
                     .iter()
@@ -506,9 +530,6 @@ impl<'a> Checker<'a> {
                 if s.linear {
                     self.later(s.name.span, "linear structs are", 2);
                 }
-                if let Some(e) = s.invariants.first() {
-                    self.later(e.span, "invariants are", 3);
-                }
                 let id = self.adts.len();
                 self.adts.push(AdtDef {
                     name: s.name.name.clone(),
@@ -518,6 +539,8 @@ impl<'a> Checker<'a> {
                     caps: caps.iter().map(|c| c.0).collect(),
                     variants: Vec::new(),
                     module,
+                    invariants: &s.invariants,
+                    invariant: None,
                     item,
                 });
                 self.headers.push(Header::Adt(id));
@@ -546,6 +569,8 @@ impl<'a> Checker<'a> {
                     caps: caps.iter().map(|c| c.0).collect(),
                     variants,
                     module,
+                    invariants: &[],
+                    invariant: None,
                     item,
                 });
                 self.headers.push(Header::Adt(id));
@@ -615,7 +640,10 @@ impl<'a> Checker<'a> {
                 self.add(module, Ns::Type, &s.name, vis, Def::Error);
             }
             ItemKind::Layer(l) => self.later(l.path.span, "layers are", 3),
-            ItemKind::Test(t) => self.later(t.name.span, "tests are", 3),
+            ItemKind::Test(t) if t.params.is_some() => {
+                self.later(t.name.span, "a test with parameters is", 3);
+            }
+            ItemKind::Test(t) => self.tests.push((module, t)),
         }
     }
 
@@ -797,6 +825,8 @@ impl<'a> Checker<'a> {
                 "println" => Builtin::Println,
                 "panic" => Builtin::Panic,
                 "assert" => Builtin::Assert,
+                "forall" => Builtin::ForAll,
+                "exists" => Builtin::Exists,
                 "replace" => Builtin::Replace,
                 _ => return None,
             }));
@@ -929,6 +959,7 @@ impl<'a> Checker<'a> {
             visible,
             span: ast.name.span,
             out: None,
+            contract: None,
         });
         self.headers.push(Header::Fn(self.fns.len() - 1));
         self.fns.len() - 1
@@ -1286,7 +1317,7 @@ impl<'a> Checker<'a> {
                     }
                 }
                 ClauseKind::Fails(_) => self.later(c.span, "`fails` is", 3),
-                _ => self.later(c.span, "contracts are", 3),
+                _ => {}
             }
         }
         let f = &mut self.fns[id];

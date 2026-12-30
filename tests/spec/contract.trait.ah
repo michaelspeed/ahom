@@ -1,0 +1,87 @@
+//# every_impl: panic `area` did not ensure `result >= 0.0`; result = -1.0
+trait Shape {
+    fn area(&self) -> f64
+        ensures result >= 0.0;
+}
+
+struct Good;
+struct Bad;
+
+impl Shape for Good {
+    fn area(&self) -> f64 {
+        1.0
+    }
+}
+
+impl Shape for Bad {
+    fn area(&self) -> f64 {
+        -1.0
+    }
+}
+
+fn main() {
+    println("{Good.area()}");
+    let b: Box<dyn Shape> = Box::new(Bad);
+    b.area();
+}
+//= 1.0
+
+//# generic_trait: panic `get` requires `i < self.size()`; i = 3
+trait Seq<T> {
+    fn size(&self) -> usize;
+
+    fn get<U: Copy>(&self, i: usize, u: U) -> T
+        requires i < self.size();
+}
+
+impl<T: Copy> Seq<T> for Vec<T> {
+    fn size(&self) -> usize {
+        self.len()
+    }
+
+    fn get<U: Copy>(&self, i: usize, u: U) -> T
+        ensures i > 0 ==> self.len() > 1
+    {
+        self[i]
+    }
+}
+
+fn main() {
+    let xs = Vec::from([5, 6]);
+    println("{Seq::get(&xs, 1, 'a')}");
+    Seq::get(&xs, 3, 'a');
+}
+//= 6
+
+//# impl_requires_more: error E0208
+trait T {
+    fn f(&self, n: i32);
+}
+
+struct S;
+
+impl T for S {
+    fn f(&self, n: i32)
+        requires n > 0
+    {
+    }
+}
+
+fn main() {}
+
+//# default: panic `twice` did not ensure
+trait T {
+    fn twice(&self, n: i32) -> i32
+        ensures result == n * 2
+    {
+        n
+    }
+}
+
+struct S;
+
+impl T for S {}
+
+fn main() {
+    S.twice(1);
+}

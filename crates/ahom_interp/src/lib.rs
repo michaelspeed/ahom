@@ -2,12 +2,14 @@
 //! backends are tested against it.
 
 mod builtins;
+mod contract;
 mod glue;
 mod ops;
 mod value;
 
 use ahom_check::tir::{
-    Arm, Bind, Builtin, Expr, ExprKind, FnId, LoopId, Pat, PatKind, Program, Stmt, TextPart, UnOp,
+    Arm, Bind, Builtin, Example, Expr, ExprKind, Fn, FnId, LoopId, Pat, PatKind, Program, Stmt,
+    TextPart, UnOp,
 };
 use ahom_check::ty::{IntTy, Ty};
 use ahom_syntax::Span;
@@ -20,14 +22,37 @@ use value::{Place, Proj, Slot, Value, View};
 pub struct Panic {
     pub message: String,
     pub span: Span,
+    /// Another place that has to do with it, and how.
+    pub note: Option<(String, Span)>,
+}
+
+/// Runs one example or test.
+pub fn run_example(
+    program: &Program,
+    example: &Example,
+    out: &mut dyn Write,
+    stack: usize,
+) -> Result<(), Panic> {
+    let mut vm = Vm::new(program, out, stack);
+    let mut frame = vec![None; example.locals];
+    let result = match (&example.clause, &example.body) {
+        (Some(c), _) => vm.example(c, &example.name, &mut frame),
+        (_, Some(e)) => match vm.eval(e, &mut frame) {
+            Err(Flow::Return(_)) | Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        },
+        _ => Ok(()),
+    };
+    let _ = vm.out.flush();
+    match result {
+        Err(Flow::Panic(p)) => Err(p),
+        _ => Ok(()),
+    }
 }
 
 /// Returns the exit status.
 pub fn run(program: &Program, out: &mut dyn Write, stack: usize) -> Result<u8, Panic> {
-    let marker = 0u8;
-    // Some room is kept for what runs between two checks.
-    let floor = (&raw const marker as usize).saturating_sub(stack - (1 << 20));
-    let mut vm = Vm { program, out, floor };
+    let mut vm = Vm::new(program, out, stack);
     let result = vm.call(program.main, Vec::new(), Span::default());
     let _ = vm.out.flush();
     match result {
@@ -52,20 +77,48 @@ struct Vm<'p, 'o> {
     out: &'o mut dyn Write,
     /// The lowest address that the stack may reach.
     floor: usize,
+    /// What contracts need to know between calls.
+    watch: contract::Watch,
 }
 
 type Frame = Vec<Option<Slot>>;
 
 fn panic<T>(message: impl Into<String>, span: Span) -> Res<T> {
-    Err(Flow::Panic(Panic { message: message.into(), span }))
+    Err(Flow::Panic(Panic { message: message.into(), span, note: None }))
 }
 
-impl Vm<'_, '_> {
+impl<'p, 'o> Vm<'p, 'o> {
+    fn new(program: &'p Program, out: &'o mut dyn Write, stack: usize) -> Vm<'p, 'o> {
+        let marker = 0u8;
+        // Some room is kept for what runs between two checks.
+        let floor = (&raw const marker as usize).saturating_sub(stack - (1 << 20));
+        Vm { program, out, floor, watch: Default::default() }
+    }
+
     fn call(&mut self, f: FnId, args: Vec<Value>, span: Span) -> Res {
         self.room(span)?;
         let program = self.program;
-        let f = &program.fns[f];
-        self.enter(&f.params, args, &f.body.expr, vec![None; f.body.locals])
+        let def = &program.fns[f];
+        let outer = std::mem::replace(&mut self.watch.own, def.own);
+        let watched = !def.contracts.is_empty() || def.own.is_some();
+        let result = if watched && self.watch.quiet == 0 {
+            self.call_watched(f, args, outer, span)
+        } else {
+            self.call_plain(def, args)
+        };
+        self.watch.own = outer;
+        result
+    }
+
+    fn call_plain(&mut self, f: &Fn, args: Vec<Value>) -> Res {
+        let mut frame: Frame = vec![None; f.body.locals];
+        if !f.olds.is_empty() && self.watch.quiet == 0 {
+            for (p, v) in f.params.iter().zip(&args) {
+                self.bind(p, &Place::new(v.clone()), &mut frame, true)?;
+            }
+            self.fill_olds(&f.olds, &mut frame)?;
+        }
+        self.enter(&f.params, args, &f.body.expr, frame)
     }
 
     fn enter(&mut self, params: &[Pat], args: Vec<Value>, body: &Expr, mut frame: Frame) -> Res {
@@ -165,7 +218,7 @@ impl Vm<'_, '_> {
                         out[*i] = self.read(&p.then(Proj::Field(*i)), *moves, span)?;
                     }
                 }
-                Value::Adt(*adt as u32, *variant as u32, out)
+                self.created(Value::Adt(*adt as u32, *variant as u32, out), *adt, span)?
             }
             ExprKind::Unary(op, e) => {
                 let v = self.eval(e, f)?;
@@ -182,10 +235,10 @@ impl Vm<'_, '_> {
                     _ => unreachable!(),
                 }
             }
-            ExprKind::Binary(op @ (BinOp::And | BinOp::Or), a, b) => {
+            ExprKind::Binary(op @ (BinOp::And | BinOp::Or | BinOp::Implies), a, b) => {
                 match (op, self.eval(a, f)?.bool()) {
                     (BinOp::And, false) => Value::Bool(false),
-                    (BinOp::Or, true) => Value::Bool(true),
+                    (BinOp::Or, true) | (BinOp::Implies, false) => Value::Bool(true),
                     _ => self.eval(b, f)?,
                 }
             }
@@ -364,6 +417,23 @@ impl Vm<'_, '_> {
                 self.for_loop(*id, pat, iter, body, f)?;
                 Value::unit()
             }
+            ExprKind::LoopStart(last) => {
+                f[*last] = None;
+                Value::unit()
+            }
+            ExprKind::LoopCheck(c) => {
+                if self.watch.quiet == 0 {
+                    self.loop_check(c, f)?;
+                }
+                Value::unit()
+            }
+            ExprKind::Assert(c) => {
+                if !self.eval(&c.expr, f)?.bool() {
+                    let shown = self.shown(c, f);
+                    return panic(format!("assertion failed: {}{shown}", c.text), span);
+                }
+                Value::unit()
+            }
             ExprKind::Break(id, v) => {
                 let v = match v {
                     Some(v) => self.eval(v, f)?,
@@ -470,10 +540,19 @@ impl Vm<'_, '_> {
         f: &mut Frame,
     ) -> Res<()> {
         let source = self.eval(iter, f)?;
-        let mut turn = |s: &mut Self, v: Value| -> Res<bool> {
+        self.walk(source, iter.span, &mut |s, v| {
             s.bind(pat, &Place::new(v), f, true)?;
             Ok(s.turn(id, body, f)?.is_some())
-        };
+        })
+    }
+
+    /// Hands out each item until `turn` gives `true`.
+    fn walk(
+        &mut self,
+        source: Value,
+        span: Span,
+        turn: &mut dyn FnMut(&mut Self, Value) -> Res<bool>,
+    ) -> Res<()> {
         match source {
             Value::Range(r) => {
                 let (lo, t) = r.0.expect("checked to have a start");
@@ -493,10 +572,7 @@ impl Vm<'_, '_> {
                         // `0..=u8::MAX` ends after its last value.
                         None if r.1.is_some() => return Ok(()),
                         None => {
-                            return panic(
-                                format!("this range overflows `{}`", t.name()),
-                                iter.span,
-                            );
+                            return panic(format!("this range overflows `{}`", t.name()), span);
                         }
                     }
                 }
@@ -762,10 +838,10 @@ impl Vm<'_, '_> {
                 Ok(Value::unit())
             }
             Builtin::Panic => panic(args[0].str(), span),
-            Builtin::Assert => match args[0].bool() {
-                true => Ok(Value::unit()),
-                false => panic(format!("assertion failed: {}", args[1].str()), span),
-            },
+            Builtin::ForAll | Builtin::Exists => {
+                let f = args.remove(1);
+                Ok(Value::Bool(self.quantify(b == Builtin::ForAll, args.remove(0), f, span)?))
+            }
             Builtin::Clone => {
                 let v = self.look(&args[0], span)?;
                 self.clone_value(&v, span)
@@ -802,9 +878,8 @@ impl Vm<'_, '_> {
                 p.list(|old| old.clone_from_slice(&vs));
                 Ok(Value::unit())
             }
-            _ => {
-                builtins::call(b, args, ty).map_err(|message| Flow::Panic(Panic { message, span }))
-            }
+            _ => builtins::call(b, args, ty)
+                .map_err(|message| Flow::Panic(Panic { message, span, note: None })),
         }
     }
 }

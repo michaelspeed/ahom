@@ -57,7 +57,7 @@ impl Value {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Proj {
     Field(usize),
     Index(usize),

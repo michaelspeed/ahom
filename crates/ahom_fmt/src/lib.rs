@@ -503,7 +503,12 @@ impl<'a> Formatter<'a> {
                 ClauseKind::Fails(ts) => ("fails ", self.set(ts), false),
                 ClauseKind::Requires(e) => ("requires ", self.expr(e), true),
                 ClauseKind::Ensures(e) => ("ensures ", self.expr(e), true),
+                ClauseKind::Modifies(es) => {
+                    let es = es.iter().map(|e| self.expr(e)).collect();
+                    ("modifies ", commas("{", es, "}", true), true)
+                }
                 ClauseKind::Decreases(e) => ("decreases ", self.expr(e), true),
+                ClauseKind::Example(e) => ("example ", self.expr(e), true),
             };
             rows.push(if own_line { Doc::Hard } else { text(" ") });
             rows.push(text(word));

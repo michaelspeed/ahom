@@ -654,6 +654,15 @@ impl<'a> Checker<'a> {
             self.trait_impls[at].fns.iter().map(|(n, f)| (n.clone(), *f)).collect();
         fns.sort_by_key(|f| f.1);
         for (fn_name, id) in fns {
+            let ast = self.fns[id].ast;
+            for c in &ast.clauses {
+                if let ClauseKind::Requires(_) = c.kind {
+                    let message = "an `impl` cannot require more than its trait does";
+                    let d = Diagnostic::error("E0208", c.span, message)
+                        .help(format!("put this `requires` on `{fn_name}` in the trait"));
+                    self.diags.push(d);
+                }
+            }
             if let Some(&wanted) = self.traits[tr.id].fns.get(&fn_name) {
                 self.same_signature(id, wanted, generics, &full);
             } else {

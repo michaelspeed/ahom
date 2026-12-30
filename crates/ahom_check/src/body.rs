@@ -29,7 +29,7 @@ pub struct Local {
     pub span: Span,
 }
 
-struct LoopCx {
+pub struct LoopCx {
     label: Option<String>,
     id: LoopId,
     /// The type that `break` gives, for a `loop`.
@@ -55,21 +55,37 @@ pub struct Body<'c, 'a> {
     pub scopes: Vec<Vec<(String, LocalId)>>,
     pub module: ModId,
     generics: Vec<String>,
-    self_ty: Option<Ty>,
-    ret: Option<Ty>,
-    loops: Vec<LoopCx>,
+    pub self_ty: Option<Ty>,
+    pub ret: Option<Ty>,
+    pub loops: Vec<LoopCx>,
     next_loop: LoopId,
     pub later: Vec<Later>,
     /// `None` allows every service.
     needs: Option<Vec<usize>>,
     const_uses: Vec<usize>,
     /// Associated types that the `impl` around the body sets.
-    assoc: HashMap<String, Ty>,
+    pub assoc: HashMap<String, Ty>,
     goals: Vec<Goal>,
     /// Closures of this body, whose types can still be open.
     closures: Vec<usize>,
     /// Closures that are used in a way that asks for a certain kind.
     pub kinds: Vec<(usize, KindOf, Span)>,
+    /// Inside a contract, which only looks at values.
+    pub pure: bool,
+    /// Whether `old(..)` has a meaning here, and the uses of it.
+    pub can_old: bool,
+    pub olds: Vec<Old>,
+    /// The variables below this number exist when the function starts.
+    pub entry: LocalId,
+    /// Statements that were read as part of a loop's contract.
+    pub read_clauses: Vec<Span>,
+}
+
+pub struct Old {
+    pub id: LocalId,
+    pub expr: Expr,
+    /// Variables that belong to the expression itself.
+    pub inside: std::ops::Range<LocalId>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -134,6 +150,8 @@ pub fn check_fn<'a>(ck: &mut Checker<'a>, id: FnId) -> tir::Fn {
         });
     }
     b.scopes.push(names);
+    b.entry = b.locals.len();
+    b.can_old = true;
     let expr = match &ast.body {
         Some(block) => {
             let e = b.block(block, Some(&ret));
@@ -144,12 +162,14 @@ pub fn check_fn<'a>(ck: &mut Checker<'a>, id: FnId) -> tir::Fn {
     };
     let mut body = tir::Body { locals: 0, expr };
     b.finish(&mut pats, &mut body);
+    let olds = b.fin_olds();
     let hidden = b.full(&hidden);
     if hidden.any(|t| matches!(t, Ty::Opaque(f, _) if *f == id)) {
         b.error("E0206", ast.name.span, "the type that this function returns contains itself");
     }
     ck.fns[id].hidden = Some(hidden);
-    tir::Fn { name: ast.name.name.clone(), params: pats, body }
+    let name = ast.name.name.clone();
+    tir::Fn { name, params: pats, body, olds, contracts: Vec::new(), own: None, keeps: Vec::new() }
 }
 
 pub fn check_const(ck: &mut Checker, id: usize) -> tir::Body {
@@ -193,7 +213,7 @@ enum Value {
 }
 
 impl<'c, 'a> Body<'c, 'a> {
-    fn new(
+    pub fn new(
         ck: &'c mut Checker<'a>,
         module: ModId,
         generics: Vec<String>,
@@ -219,6 +239,11 @@ impl<'c, 'a> Body<'c, 'a> {
             goals: Vec::new(),
             closures: Vec::new(),
             kinds: Vec::new(),
+            pure: false,
+            can_old: false,
+            olds: Vec::new(),
+            entry: 0,
+            read_clauses: Vec::new(),
         }
     }
 
@@ -728,7 +753,7 @@ impl<'c, 'a> Body<'c, 'a> {
 
     // Statements
 
-    fn scoped<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+    pub fn scoped<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         self.scopes.push(Vec::new());
         let out = f(self);
         self.scopes.pop();
@@ -823,7 +848,10 @@ impl<'c, 'a> Body<'c, 'a> {
                 None
             }
             StmtKind::Invariant(_) | StmtKind::Decreases(_) => {
-                self.ck.later(s.span, "contracts are", 3);
+                if !self.read_clauses.contains(&s.span) {
+                    let message = "this belongs at the start of a loop's body";
+                    self.error("E0002", s.span, message);
+                }
                 None
             }
             StmtKind::Ghost(_) => {
@@ -873,7 +901,7 @@ impl<'c, 'a> Body<'c, 'a> {
         self.ck.def_ty(def, args, span, &mut scope)
     }
 
-    fn find_local(&self, name: &str) -> Option<LocalId> {
+    pub fn find_local(&self, name: &str) -> Option<LocalId> {
         let all = self.scopes.iter().rev().flat_map(|s| s.iter().rev());
         all.into_iter().find(|(n, _)| n == name).map(|(_, id)| *id)
     }
@@ -1102,7 +1130,9 @@ impl<'c, 'a> Body<'c, 'a> {
             } else {
                 // Nothing will ever use these.
                 for a in &tr.args {
-                    self.unify(a, &Ty::Error);
+                    if let Ty::Infer(v) = a {
+                        self.vars[*v].value = Some(Ty::Error);
+                    }
                 }
             }
         }
@@ -1296,20 +1326,34 @@ impl<'c, 'a> Body<'c, 'a> {
             A::Match(subject, arms) => self.match_expr(subject, arms, wanted, span),
             A::Loop { label, body } => {
                 let value = wanted.cloned().unwrap_or_else(|| self.any(span));
+                let check = self.loop_check(body);
                 let (id, broken, body) = self.in_loop(label, Some(value.clone()), |s| {
                     let b = s.block(body, None);
                     s.coerce(b, &Ty::unit())
                 });
                 let ty = if broken { value } else { Ty::Never };
-                mk(ExprKind::Loop(id, Box::new(body)), ty, span)
+                let Some(check) = check else {
+                    return mk(ExprKind::Loop(id, Box::new(body)), ty, span);
+                };
+                let (start, body) = checked(check, body);
+                let e = mk(ExprKind::Loop(id, Box::new(body)), ty.clone(), span);
+                mk(ExprKind::Block(vec![start], Some(Box::new(e))), ty, span)
             }
             A::While { label, cond, body } => self.scoped(|s| {
+                let check = s.loop_check(body);
                 let cond = s.cond(cond, span);
                 let (id, _, body) = s.in_loop(label, None, |s| {
                     let b = s.block(body, None);
                     s.coerce(b, &Ty::unit())
                 });
-                mk(ExprKind::While(id, Box::new(cond), Box::new(body)), Ty::unit(), span)
+                let Some(check) = check else {
+                    let kind = ExprKind::While(id, Box::new(cond), Box::new(body));
+                    return mk(kind, Ty::unit(), span);
+                };
+                // The check comes before the condition, so it also runs after the last turn.
+                let (start, cond) = checked(check, cond);
+                let e = mk(ExprKind::While(id, Box::new(cond), Box::new(body)), Ty::unit(), span);
+                mk(ExprKind::Block(vec![start], Some(Box::new(e))), Ty::unit(), span)
             }),
             A::For { label, pat, iter, body } => {
                 let iter = self.expr(iter, None);
@@ -1327,13 +1371,24 @@ impl<'c, 'a> Body<'c, 'a> {
                     let mut names = Vec::new();
                     let pat = s.pattern(pat, &item, &mut names);
                     s.bind_names(names);
-                    let (id, _, body) = s.in_loop(label, None, |s| {
+                    let check = s.loop_check(body);
+                    let (id, _, mut body) = s.in_loop(label, None, |s| {
                         let b = s.block(body, None);
                         s.coerce(b, &Ty::unit())
                     });
+                    let mut stmts = Vec::new();
+                    if let Some(check) = check {
+                        let (start, inner) = checked(check, body);
+                        stmts.push(start);
+                        body = inner;
+                    }
                     let kind =
                         ExprKind::For { id, pat, iter: Box::new(iter), body: Box::new(body) };
-                    mk(kind, Ty::unit(), span)
+                    let e = mk(kind, Ty::unit(), span);
+                    if stmts.is_empty() {
+                        return e;
+                    }
+                    mk(ExprKind::Block(stmts, Some(Box::new(e))), Ty::unit(), span)
                 })
             }
             A::Break(label, value) => {
@@ -1589,7 +1644,7 @@ impl<'c, 'a> Body<'c, 'a> {
         at
     }
 
-    fn iterated(&mut self, iter: &Expr) -> Ty {
+    pub fn iterated(&mut self, iter: &Expr) -> Ty {
         let ty = self.at(&iter.ty);
         match &ty {
             Ty::Range(t) => {
@@ -1654,7 +1709,7 @@ impl<'c, 'a> Body<'c, 'a> {
     }
 
     /// Operators look through references.
-    fn peel(&mut self, mut e: Expr) -> Expr {
+    pub fn peel(&mut self, mut e: Expr) -> Expr {
         while let Ty::Ref(_, t) = self.at(&e.ty) {
             if self.at(&t) == Ty::Str {
                 break;
@@ -1673,7 +1728,7 @@ impl<'c, 'a> Body<'c, 'a> {
         wanted: Option<&Ty>,
         span: Span,
     ) -> Expr {
-        if matches!(op, BinOp::And | BinOp::Or) {
+        if matches!(op, BinOp::And | BinOp::Or | BinOp::Implies) {
             let (a, b) = (self.check(a, &Ty::Bool), self.check(b, &Ty::Bool));
             return mk(ExprKind::Binary(op, Box::new(a), Box::new(b)), Ty::Bool, span);
         }
@@ -1810,9 +1865,11 @@ impl<'c, 'a> Body<'c, 'a> {
                     self.ck.diags.push(d);
                 }
             }
-            ExprKind::Field(e, _) | ExprKind::Index(e, _) | ExprKind::Slice(e, _) => {
+            ExprKind::Field(e, _) => {
+                self.guard_field(&e.ty, place.span);
                 self.need_mut(e)
             }
+            ExprKind::Index(e, _) | ExprKind::Slice(e, _) => self.need_mut(e),
             ExprKind::Deref(e) => match self.at(&e.ty) {
                 Ty::Box(_) => self.need_mut(e),
                 Ty::Ref(false, _) => {
@@ -2134,10 +2191,16 @@ impl<'c, 'a> Body<'c, 'a> {
     }
 
     fn check_needs(&mut self, needs: &[usize], name: &str, span: Span) {
-        let Some(allowed) = &self.needs else { return };
+        let Some(allowed) = self.needs.clone() else { return };
         for n in needs {
             if !allowed.contains(n) {
                 let service = crate::defs::SERVICES[*n];
+                if self.pure {
+                    let message =
+                        format!("`{name}` needs `{service}`, and a contract has no services");
+                    self.error("E0501", span, message);
+                    continue;
+                }
                 let message = format!("`{name}` needs `{service}`, which this function does not");
                 let d = Diagnostic::error("E0501", span, message)
                     .help(format!("add `needs {{ {service} }}` to the function's header"));
@@ -2157,6 +2220,9 @@ impl<'c, 'a> Body<'c, 'a> {
             let f = self.expr(f, None);
             return self.call_value(f, args, span);
         };
+        if self.pure && matches!(&p.segments[..], [one] if one.ident.name == "old") {
+            return self.old(args, span);
+        }
         match self.lookup(p) {
             Value::Variant(adt, variant, targs) => {
                 let v = &self.ck.adts[adt].variants[variant];
@@ -2185,7 +2251,7 @@ impl<'c, 'a> Body<'c, 'a> {
                 mk(ExprKind::Adt { adt, variant, fields, base: None }, ty, span)
             }
             Value::Fn(id, targs) => {
-                if self.ret.is_none() {
+                if self.ret.is_none() && !self.pure {
                     return self.later(span, "calling a function in a constant is", 2);
                 }
                 let (params, ret) = self.signature(id, &targs, span);
@@ -2534,4 +2600,13 @@ fn could_match(a: &Ty, b: &Ty) -> bool {
         }
         _ => a == b,
     }
+}
+
+/// Puts a loop's check before `inner`, and gives the statement that has to run before the loop.
+fn checked(check: tir::LoopCheck, inner: Expr) -> (tir::Stmt, Expr) {
+    let (span, ty, last) = (inner.span, inner.ty.clone(), check.last);
+    let unit = |kind| tir::Stmt::Expr(mk(kind, Ty::unit(), span));
+    let check = unit(ExprKind::LoopCheck(Box::new(check)));
+    let inner = mk(ExprKind::Block(vec![check], Some(Box::new(inner))), ty, span);
+    (unit(ExprKind::LoopStart(last)), inner)
 }

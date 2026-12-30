@@ -1,14 +1,5 @@
-//# test: error E0900
-test "a" {}
-
-fn main() {}
-
-//# contract: error E0900
-fn f(n: i32) -> i32
-    requires n > 0
-{
-    n
-}
+//# test_with_values: error E0900
+test "a" (n: i32) {}
 
 fn main() {}
 

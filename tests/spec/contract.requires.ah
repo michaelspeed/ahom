@@ -1,0 +1,67 @@
+//# holds: run
+fn half(n: i32) -> i32
+    requires n % 2 == 0
+{
+    n / 2
+}
+
+fn main() {
+    println("{half(4)}");
+}
+//= 2
+
+//# caller_at_fault: panic `half` requires `n % 2 == 0`; n = 3
+fn half(n: i32) -> i32
+    requires n % 2 == 0
+{
+    n / 2
+}
+
+fn main() {
+    half(3);
+}
+
+//# method: panic `take` requires `n <= self.left`; n = 5, self.left = 2
+struct Stock {
+    left: u32,
+}
+
+impl Stock {
+    fn take(&mut self, n: u32)
+        requires n > 0
+        requires n <= self.left
+    {
+        self.left -= n;
+    }
+}
+
+fn main() {
+    let mut s = Stock { left: 2 };
+    s.take(5);
+}
+
+//# generic: panic `first` requires `!xs.is_empty()`; xs = []
+fn first<T: Copy>(xs: &[T]) -> T
+    requires !xs.is_empty()
+{
+    xs[0]
+}
+
+fn main() {
+    println("{first(&[1, 2])}");
+    let none: [u8; 0] = [];
+    first(&none);
+}
+//= 1
+
+//# through_a_function_value: panic `half` requires
+fn half(n: i32) -> i32
+    requires n % 2 == 0
+{
+    n / 2
+}
+
+fn main() {
+    let f = half;
+    f(1);
+}

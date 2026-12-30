@@ -141,7 +141,11 @@ pub enum ClauseKind {
     Fails(Vec<Type>),
     Requires(Expr),
     Ensures(Expr),
+    /// The places behind `&mut` parameters that may change.
+    Modifies(Vec<Expr>),
     Decreases(Expr),
+    /// Holds for a certain call. `ahom test` runs it.
+    Example(Expr),
 }
 
 #[derive(Clone, Debug)]
@@ -392,6 +396,8 @@ pub enum BinOp {
     Ge,
     And,
     Or,
+    /// `a ==> b`: if `a` holds, then `b` does too.
+    Implies,
 }
 
 impl BinOp {
@@ -416,6 +422,7 @@ impl BinOp {
             Ge => ">=",
             And => "&&",
             Or => "||",
+            Implies => "==>",
         }
     }
 

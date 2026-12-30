@@ -10,6 +10,22 @@ use ahom_syntax::{Diagnostic, Span};
 
 impl Body<'_, '_> {
     pub fn finish(&mut self, params: &mut [Pat], body: &mut tir::Body) {
+        self.settle_all();
+        self.fin_params(params);
+        self.value(&mut body.expr);
+        self.check_kinds();
+        body.locals = self.locals.len();
+    }
+
+    pub fn fin_params(&mut self, params: &mut [Pat]) {
+        for p in params.iter_mut() {
+            self.fin_pat(p);
+            self.irrefutable(p, "a parameter");
+        }
+    }
+
+    /// Decides every type that is still open, and checks what waited for that.
+    pub fn settle_all(&mut self) {
         self.progress();
         self.default_numbers();
         self.progress();
@@ -33,17 +49,10 @@ impl Body<'_, '_> {
         for l in std::mem::take(&mut self.later) {
             self.settle(l);
         }
-        for p in params.iter_mut() {
-            self.fin_pat(p);
-            self.irrefutable(p, "a parameter");
-        }
         self.sync_closures();
-        self.value(&mut body.expr);
-        self.check_kinds();
-        body.locals = self.locals.len();
     }
 
-    fn check_kinds(&mut self) {
+    pub fn check_kinds(&mut self) {
         for (id, wanted, span) in std::mem::take(&mut self.kinds) {
             let c = &self.ck.closures[id];
             let message = match (wanted, c.kind) {
@@ -192,7 +201,7 @@ impl Body<'_, '_> {
     }
 
     /// Finishes an expression whose value is used.
-    fn value(&mut self, e: &mut Expr) {
+    pub fn value(&mut self, e: &mut Expr) {
         self.place(e);
         if !e.kind.is_place() {
             return;
@@ -203,7 +212,7 @@ impl Body<'_, '_> {
             self.ck.diags.push(d);
             return;
         }
-        e.moves = !self.ck.has(&e.ty, Cap::Copy, false);
+        e.moves = !self.pure && !self.ck.has(&e.ty, Cap::Copy, false);
         if e.moves {
             self.can_move(e, e.span);
         }
@@ -243,7 +252,7 @@ impl Body<'_, '_> {
     }
 
     /// Finishes an expression that may be used as a place.
-    fn place(&mut self, e: &mut Expr) {
+    pub fn place(&mut self, e: &mut Expr) {
         e.ty = self.full(&e.ty);
         let span = e.span;
         match &mut e.kind {
@@ -291,7 +300,7 @@ impl Body<'_, '_> {
                     self.place(&mut b.expr);
                     for (i, ty, moves) in &mut b.fields {
                         *ty = self.full(ty);
-                        *moves = !self.ck.has(ty, Cap::Copy, false);
+                        *moves = !self.pure && !self.ck.has(ty, Cap::Copy, false);
                         if *moves && b.expr.kind.is_place() {
                             let kind = ExprKind::Field(b.expr.clone(), *i);
                             let f = Expr { kind, ty: ty.clone(), span: b.expr.span, moves: true };
@@ -347,11 +356,12 @@ impl Body<'_, '_> {
                     self.irrefutable(p, "a parameter");
                 }
                 self.value(&mut code.body);
-                let mut uses = Uses::new(code.locals.clone());
+                let olds: Vec<_> = self.olds.iter().map(|o| o.id).collect();
+                let mut uses = Uses::new(code.locals.clone(), &olds);
                 uses.walk(&mut code.body);
                 for (local, (used, at)) in uses.found {
                     let ty = self.full(&self.locals[local].ty.clone());
-                    let copy = self.ck.has(&ty, Cap::Copy, false);
+                    let copy = self.pure || self.ck.has(&ty, Cap::Copy, false);
                     code.kind = code.kind.max(used);
                     let how = match used {
                         _ if code.takes && copy => Bind::Copy,
@@ -421,6 +431,11 @@ impl Body<'_, '_> {
                 }
                 self.exhaustive(&subject.ty, arms, subject.span);
             }
+            ExprKind::LoopCheck(c) => {
+                c.invariants.iter_mut().for_each(|c| self.fin_clause(c));
+                c.decreases.iter_mut().for_each(|c| self.fin_measure(c));
+            }
+            ExprKind::Assert(c) => self.fin_clause(c),
             ExprKind::Loop(_, b) => self.value(b),
             ExprKind::While(_, c, b) => {
                 self.value(c);
@@ -442,6 +457,7 @@ impl Body<'_, '_> {
             | ExprKind::Char(_)
             | ExprKind::Str(_)
             | ExprKind::Local(_)
+            | ExprKind::LoopStart(_)
             | ExprKind::Continue(_)
             | ExprKind::Error => {}
         }
@@ -458,7 +474,7 @@ impl Body<'_, '_> {
         p.ty = self.full(&p.ty);
         match &mut p.kind {
             PatKind::Bind(_, how, sub) => {
-                if *how == Bind::Move && self.ck.has(&p.ty, Cap::Copy, false) {
+                if *how == Bind::Move && (self.pure || self.ck.has(&p.ty, Cap::Copy, false)) {
                     *how = Bind::Copy;
                 }
                 if let Some(s) = sub {
@@ -507,6 +523,10 @@ impl Body<'_, '_> {
 
     /// Reports names that would move parts out of a borrowed subject.
     fn moved_by(&mut self, p: &Pat, subject: &Expr) {
+        self.guard_pat(p);
+        if self.pure {
+            return;
+        }
         if let Some((span, ty, borrowed)) = moving(p, false) {
             if borrowed {
                 let message =

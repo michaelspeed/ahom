@@ -61,6 +61,8 @@ pub fn call(b: B, mut args: Vec<Value>, ty: &Ty) -> Res {
         | B::Println
         | B::Panic
         | B::Assert
+        | B::ForAll
+        | B::Exists
         | B::Clone
         | B::ToString
         | B::Cmp

@@ -1,0 +1,67 @@
+//# holds: run
+fn sum(xs: &[i32]) -> i32 {
+    let mut total = 0;
+    let mut i = 0;
+    while i < xs.len() {
+        invariant i <= xs.len();
+        decreases xs.len() - i;
+        total += xs[i];
+        i += 1;
+    }
+    total
+}
+
+fn main() {
+    println("{sum(&[1, 2, 3])}");
+}
+//= 6
+
+//# after_the_last_turn: panic the loop broke `invariant n < 3`; n = 3
+fn main() {
+    let mut n = 0;
+    while n < 3 {
+        invariant n < 3;
+        n += 1;
+    }
+}
+
+//# for: panic the loop broke `invariant i < 2`; i = 2
+fn main() {
+    for i in 0..5 {
+        invariant i < 2;
+    }
+}
+
+//# in_a_closure: run
+fn main() {
+    let limit = 3;
+    let count = || {
+        let mut n = 0;
+        loop {
+            invariant n <= limit;
+            if n == limit {
+                break n;
+            }
+            n += 1;
+        }
+    };
+    println("{count()}");
+}
+//= 3
+
+//# not_at_the_start: error E0002
+fn main() {
+    let mut n = 0;
+    while n < 3 {
+        n += 1;
+        invariant n > 0;
+    }
+}
+
+//# ordinary_name: run
+fn main() {
+    let invariant = 1;
+    let decreases = 2;
+    println("{invariant + decreases}");
+}
+//= 3

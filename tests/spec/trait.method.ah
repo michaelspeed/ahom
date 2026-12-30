@@ -100,3 +100,23 @@ fn main() {
     println("{1.visit('a')} {2.visit(Some(3))}");
 }
 //= 1'a' 2Some(3)
+
+//# trait_with_parameters_through_self: run
+trait Seq<T> {
+    fn size(&self) -> usize;
+
+    fn big(&self) -> bool {
+        self.size() > 3
+    }
+}
+
+impl<T> Seq<T> for Vec<T> {
+    fn size(&self) -> usize {
+        self.len()
+    }
+}
+
+fn main() {
+    println("{Seq::big(&Vec::from([1, 2]))}");
+}
+//= false

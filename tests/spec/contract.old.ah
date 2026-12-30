@@ -1,0 +1,64 @@
+//# behind_references: run
+fn push_all(xs: &mut Vec<i32>, ys: &[i32])
+    ensures xs.len() == old(xs.len()) + ys.len()
+    ensures forall(0..old(xs).len(), |i| xs[i] == old(xs)[i])
+{
+    for y in ys {
+        invariant xs.len() >= old(xs.len());
+        xs.push(*y);
+    }
+}
+
+fn main() {
+    let mut xs = Vec::from([1]);
+    push_all(&mut xs, &[2, 3]);
+    println("{xs:?}");
+}
+//= [1, 2, 3]
+
+//# broken: panic did not ensure `*n == old(*n) + 1`; *n = 7, old(*n) = 5
+fn bump(n: &mut i32)
+    ensures *n == old(*n) + 1
+{
+    *n += 2;
+}
+
+fn main() {
+    let mut n = 5;
+    bump(&mut n);
+}
+
+//# closure_variable: error E0403
+fn f(xs: &mut Vec<i32>)
+    ensures forall(0..xs.len(), |i| xs[i] == old(xs[i]))
+{
+}
+
+fn main() {}
+
+//# of_result: error E0403
+fn f() -> i32
+    ensures old(result) == 1
+{
+    1
+}
+
+fn main() {}
+
+//# in_requires: error E0101
+fn f(n: i32)
+    requires old(n) == 1
+{
+}
+
+fn main() {}
+
+//# ordinary_name: run
+fn old(n: i32) -> i32 {
+    n + 1
+}
+
+fn main() {
+    println("{old(1)}");
+}
+//= 2

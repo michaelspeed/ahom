@@ -25,7 +25,7 @@ type unsafe use where while
 ```
 
 These have a meaning only where the grammar expects them, and are ordinary names elsewhere:
-`needs fails requires ensures invariant decreases from service layer linear test`.
+`needs fails requires ensures modifies decreases example invariant from service layer linear test`.
 
 ## Items
 
@@ -39,7 +39,8 @@ kind     = function | struct | enum | trait | impl | type | const | static | mod
 function = 'const'? 'unsafe'? 'fn' ident generics? '(' param,* ')' ('->' type origin?)? clause* where? (block | ';')
 param    = attr* ('self' | '&' 'mut'? 'self' | 'mut' 'self' | pattern ':' type)
 origin   = 'from' (ident | '{' ident,* '}')
-clause   = 'needs' '{' type,* '}' | 'fails' '{' type,* '}' | 'requires' expr | 'ensures' expr | 'decreases' expr
+clause   = 'needs' '{' type,* '}' | 'fails' '{' type,* '}' | 'requires' expr | 'ensures' expr
+         | 'modifies' '{' expr,* '}' | 'decreases' expr | 'example' expr
 generics = '<' (ident (':' bounds)? ('=' type)? | 'const' ident ':' type),* '>'
 bounds   = type ('+' type)*
 where    = 'where' (type ':' bounds),*

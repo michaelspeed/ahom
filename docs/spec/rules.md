@@ -78,9 +78,25 @@
 - `fail.question` (now): `x?` gives the value inside `Some` or `Ok`. For `None` or `Err` it returns that from the function, whose result must have the same kind and the same error type.
 - `fail.row` (step 3): `fails`, `fail`, `try` and `catch`, and `?` on calls that fail.
 - `defer.run` (step 3): `defer` and `errdefer`.
-- `test.item` (step 3): `test "name" { .. }`.
-- `contract.runtime` (step 3): `requires`, `ensures`, `invariant` and `decreases` are checked while running.
 - `task.scope` (step 3): `scope` and `race`.
+
+## Contracts
+
+A contract says what code promises, next to the code. It is checked while the program runs, and a broken one is a panic that shows the condition, the values it talks about, and the place at fault. Later, `ahom verify` proves the same clauses.
+
+- `contract.pure` (now): a contract only looks at values. It cannot change anything outside of itself or use a service. Nothing moves when a contract reads it, whether or not its type is `Copy`. Functions that a contract calls run without checks of their own contracts.
+- `contract.requires` (now): `requires e` must hold when the function is called. If it does not, the caller is at fault.
+- `contract.ensures` (now): `ensures e` must hold when the function returns. `result` is what it returns. A parameter stands for the argument that was passed, and a `&mut` parameter shows what is behind it at the end.
+- `contract.old` (now): `old(e)` in `ensures`, or in the contract of a loop, is what `e` was when the function started, together with everything behind references. It can only use the function's parameters, so `old(xs)[i]` is right and `old(xs[i])` is not if `i` belongs to a closure.
+- `contract.modifies` (now): `modifies { self.count, xs[i] }` lists all that may change behind `&mut` parameters. Without it, everything there may change.
+- `contract.decreases` (now): `decreases e` on a function gets smaller with every call to itself, and on a loop with every turn. It is an integer that stays at zero or above, or a tuple of them, in which the first part that differs decides.
+- `contract.loop` (now): `invariant e;` at the start of a loop's body holds before each turn. For `while` it also holds after the last one, and it cannot use names from the loop's condition. For `for` it can use the loop's variable.
+- `contract.struct` (now): `invariant e` after the fields of a struct holds for each value that a literal makes, and when a function of the struct's `impl`s returns to code outside of them. Only those functions can change the fields.
+- `contract.trait` (now): the contract of a trait's function binds every `impl`. An `impl` can ensure more, but cannot require more.
+- `contract.implies` (now): `a ==> b` is false only if `a` holds and `b` does not. It groups to the right, below `||`.
+- `contract.forall` (now): `forall(items, |x| e)` and `exists(items, |x| e)` take whatever `for` can walk.
+- `contract.example` (now): `example e` on a function is a condition that uses no parameters, usually a call and its result. `ahom test` checks it.
+- `test.item` (now): `ahom test` runs each `test "name" { .. }`, which fails if it panics. A test with parameters comes in step 3.
 - `contract.proof` (step 6): `ahom verify` and `#[verified]`.
 
 ## Programs

@@ -9,15 +9,17 @@ use std::ops::Range;
 pub struct Uses {
     pub found: BTreeMap<LocalId, (FnKind, Span)>,
     inside: Range<LocalId>,
+    /// Variables for `old(..)`. They have numbers inside, but belong to the function.
+    olds: Vec<LocalId>,
 }
 
 impl Uses {
-    pub fn new(inside: Range<LocalId>) -> Uses {
-        Uses { found: BTreeMap::new(), inside }
+    pub fn new(inside: Range<LocalId>, olds: &[LocalId]) -> Uses {
+        Uses { found: BTreeMap::new(), inside, olds: olds.to_vec() }
     }
 
     fn add(&mut self, id: LocalId, used: FnKind, span: Span) {
-        if self.inside.contains(&id) {
+        if self.inside.contains(&id) && !self.olds.contains(&id) {
             return;
         }
         let e = self.found.entry(id).or_insert((used, span));

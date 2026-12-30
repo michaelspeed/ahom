@@ -17,6 +17,7 @@ pub struct Program {
     pub closures: Vec<ClosureCode>,
     /// The functions behind each `dyn Trait`, for each type used as one.
     pub tables: Vec<Vec<FnId>>,
+    pub examples: Vec<Example>,
     pub main: FnId,
 }
 
@@ -28,6 +29,7 @@ pub struct Adt {
     /// Functions from an `impl` of the traits in `Cap`, by their position there.
     pub glue: [Option<FnId>; 6],
     pub variants: Vec<Variant>,
+    pub invariant: Option<Contract>,
 }
 
 pub struct Variant {
@@ -48,6 +50,14 @@ pub struct Fn {
     pub name: String,
     pub params: Vec<Pat>,
     pub body: Body,
+    /// What `old(..)` in the contracts of loops stands for, computed at the start.
+    pub olds: Vec<(LocalId, Expr)>,
+    /// Its own contract, after the one of the trait that it implements.
+    pub contracts: Vec<Contract>,
+    /// The struct with invariants that its `impl` belongs to.
+    pub own: Option<AdtId>,
+    /// The parameters that are `&mut` references to that struct.
+    pub keeps: Vec<usize>,
 }
 
 #[derive(Clone)]
@@ -149,6 +159,10 @@ pub enum ExprKind {
         iter: Box<Expr>,
         body: Box<Expr>,
     },
+    /// Starts counting the turns of a loop that has a `decreases`.
+    LoopStart(LocalId),
+    LoopCheck(Box<LoopCheck>),
+    Assert(Box<Clause>),
     Break(LoopId, Option<Box<Expr>>),
     Continue(LoopId),
     Return(Option<Box<Expr>>),
@@ -165,6 +179,81 @@ impl ExprKind {
                 | ExprKind::Slice(..)
                 | ExprKind::Deref(_)
         )
+    }
+}
+
+/// A condition that is checked while running, with what its message needs.
+#[derive(Clone, Debug)]
+pub struct Clause {
+    pub expr: Expr,
+    /// As it was written.
+    pub text: String,
+    /// The variables that belong to it.
+    pub locals: std::ops::Range<LocalId>,
+    /// It only looks at values. Reading one copies it, whatever its type is.
+    pub pure: bool,
+    /// Places whose values help to see why it is false.
+    pub shown: Vec<(String, Expr)>,
+}
+
+/// An `example` clause or a `test` block.
+#[derive(Clone, Debug)]
+pub struct Example {
+    pub name: String,
+    pub span: Span,
+    pub locals: usize,
+    /// For an `example`: what has to be true.
+    pub clause: Option<Clause>,
+    pub body: Option<Expr>,
+}
+
+/// Checked before each turn of a loop.
+#[derive(Clone, Debug)]
+pub struct LoopCheck {
+    pub invariants: Vec<Clause>,
+    pub decreases: Option<Clause>,
+    /// Holds what `decreases` gave in the turn before.
+    pub last: LocalId,
+}
+
+/// The contract of a function, or the invariants of a struct, whose only parameter is `&self`. It
+/// has its own variables, and its parameters keep the values from the start of the call.
+#[derive(Clone, Debug)]
+pub struct Contract {
+    pub name: String,
+    pub params: Vec<Pat>,
+    pub locals: usize,
+    pub requires: Vec<Clause>,
+    pub olds: Vec<(LocalId, Expr)>,
+    pub result: Option<LocalId>,
+    pub ensures: Vec<Clause>,
+    pub modifies: Option<Modifies>,
+    pub decreases: Option<Clause>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Modifies {
+    pub span: Span,
+    pub places: Vec<Expr>,
+    /// Every `&mut` parameter: its position and its name.
+    pub params: Vec<(usize, String)>,
+}
+
+impl Clause {
+    pub fn exprs(&mut self) -> impl Iterator<Item = &mut Expr> {
+        std::iter::once(&mut self.expr).chain(self.shown.iter_mut().map(|s| &mut s.1))
+    }
+}
+
+impl Contract {
+    pub fn exprs(&mut self) -> Vec<&mut Expr> {
+        let mut out: Vec<&mut Expr> = Vec::new();
+        for c in self.requires.iter_mut().chain(&mut self.ensures).chain(&mut self.decreases) {
+            out.extend(c.exprs());
+        }
+        out.extend(self.olds.iter_mut().map(|o| &mut o.1));
+        out.extend(self.modifies.iter_mut().flat_map(|m| &mut m.places));
+        out
     }
 }
 
@@ -252,7 +341,11 @@ pub enum Builtin {
     Print,
     Println,
     Panic,
+    /// Turned into its own expression as soon as it is called.
     Assert,
+    /// Whether a function holds for every item, or for one.
+    ForAll,
+    Exists,
     Clone,
     ToString,
     Wrapping(BinOp),
@@ -319,7 +412,11 @@ impl Expr {
         use ExprKind::*;
         match &mut self.kind {
             Int(_) | Float(_) | Bool(_) | Char(_) | Str(_) | Const(..) | FnValue(..) | Local(_)
-            | Continue(_) | Error => Vec::new(),
+            | LoopStart(_) | Continue(_) | Error => Vec::new(),
+            Assert(c) => c.exprs().collect(),
+            LoopCheck(c) => {
+                c.invariants.iter_mut().chain(&mut c.decreases).flat_map(|c| c.exprs()).collect()
+            }
             Closure { code, .. } => code.iter_mut().map(|c| &mut c.body).collect(),
             CallValue(f, es) => std::iter::once(&mut **f).chain(es).collect(),
             Text(parts) => parts

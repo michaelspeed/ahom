@@ -3,6 +3,7 @@
 mod body;
 mod builtins;
 mod capture;
+mod contract;
 mod defs;
 mod exhaust;
 mod finish;

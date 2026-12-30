@@ -2,7 +2,7 @@
 //!
 //! `//# name: kind` starts a program, and `//= text` lines give the output that it must print.
 //! The kinds are `run`, `status N`, `panic TEXT`, `error CODE TEXT` and `warn CODE`, where the text
-//! must appear in the message.
+//! must appear in the message. `passes` and `fails TEXT` run the examples and tests instead.
 
 use ahom_syntax::{Diagnostic, SourceMap, parser};
 use std::collections::BTreeSet;
@@ -82,6 +82,16 @@ fn judge(case: &Case) -> Result<(), String> {
     }
     expect(diags.is_empty(), format!("unexpected messages:\n{shown}"))?;
     let mut out = Vec::new();
+    if kind == "passes" || kind == "fails" {
+        let mut results =
+            program.examples.iter().map(|x| ahom_interp::run_example(&program, x, &mut out, STACK));
+        let failed = results.find_map(Result::err).map(|p| p.message);
+        return match (kind, failed) {
+            ("passes", None) => expect(!program.examples.is_empty(), "no examples".into()),
+            ("fails", Some(m)) if m.contains(rest) => Ok(()),
+            (_, failed) => Err(format!("ended with {failed:?}")),
+        };
+    }
     let result = ahom_interp::run(&program, &mut out, STACK);
     let out = String::from_utf8(out).unwrap();
     // Trailing spaces are easy to lose in the expected text.

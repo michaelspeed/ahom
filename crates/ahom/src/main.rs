@@ -9,6 +9,7 @@ Usage: ahom <command> [path]
 Commands:
   run [PATH]              check a program and run it
   check [PATH]            check a program
+  test [PATH]             check a program and run its examples and tests
   fmt [--check] PATH...   rewrite files in the standard layout; --check only lists them
 
 PATH is a source file, or a folder that holds `src/main.ah` or `main.ah`. It defaults to the
@@ -35,6 +36,10 @@ fn command(args: &[String]) -> u8 {
             None => 1,
         }),
         Some("check") => one_path(rest, |p| if check(p).is_some() { 0 } else { 1 }),
+        Some("test") => one_path(rest, |p| match check(p) {
+            Some((program, map)) => test(&program, &map),
+            None => 1,
+        }),
         Some("fmt") => fmt(rest),
         Some("--version" | "-V") => {
             println!("ahom {}", env!("CARGO_PKG_VERSION"));
@@ -110,11 +115,37 @@ fn run(program: &ahom_check::tir::Program, map: &SourceMap) -> u8 {
         Ok(status) => status,
         Err(p) => {
             let _ = out.flush();
-            let at = map.position(p.span.file, p.span.lo);
-            eprintln!("panic at {}:{}:{}: {}", at.file, at.line, at.column, p.message);
+            eprint!("{}", describe(&p, map));
             101
         }
     }
+}
+
+fn describe(p: &ahom_interp::Panic, map: &SourceMap) -> String {
+    let at = map.position(p.span.file, p.span.lo);
+    let mut out = format!("panic at {}:{}:{}: {}\n", at.file, at.line, at.column, p.message);
+    // `main` is called from nowhere.
+    if let Some((note, span)) = p.note.as_ref().filter(|n| n.1 != Default::default()) {
+        let at = map.position(span.file, span.lo);
+        out += &format!("  {note}: {}:{}:{}\n", at.file, at.line, at.column);
+    }
+    out
+}
+
+fn test(program: &ahom_check::tir::Program, map: &SourceMap) -> u8 {
+    let mut failed = 0;
+    for x in &program.examples {
+        let mut out = BufWriter::new(std::io::stdout().lock());
+        if let Err(p) = ahom_interp::run_example(program, x, &mut out, STACK) {
+            let _ = out.flush();
+            drop(out);
+            failed += 1;
+            let kind = if x.clause.is_some() { "example of" } else { "test" };
+            print!("FAILED {kind} `{}`\n{}", x.name, describe(&p, map));
+        }
+    }
+    println!("{} passed, {failed} failed", program.examples.len() - failed);
+    if failed == 0 { 0 } else { 1 }
 }
 
 fn collect(path: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {

@@ -1,0 +1,96 @@
+//# changes: error E0401
+fn f(xs: &mut Vec<i32>)
+    ensures xs.pop() == None
+{
+}
+
+fn main() {}
+
+//# assigns: error E0403
+fn f(mut n: i32)
+    requires {
+        n = 3;
+        true
+    }
+{
+}
+
+fn main() {}
+
+//# service: error E0501
+fn f()
+    requires {
+        println("a");
+        true
+    }
+{
+}
+
+fn main() {}
+
+//# type: error E0201
+fn f(n: i32)
+    requires n
+{
+}
+
+fn main() {}
+
+//# leaves: error E0002
+fn f(n: i32) -> bool {
+    while n > 0 {
+        invariant return true;
+    }
+    false
+}
+
+fn main() {}
+
+//# own_variables_and_no_moves: run
+struct S {
+    xs: Vec<i32>,
+}
+
+fn total(xs: Vec<i32>) -> i32 {
+    let mut n = 0;
+    for x in xs {
+        n += x;
+    }
+    n
+}
+
+fn f(s: S) -> S
+    requires {
+        let mut n = 0;
+        n += total(s.xs);
+        n == total(s.xs)
+    }
+    ensures total(result.xs) == total(s.xs)
+{
+    s
+}
+
+fn main() {
+    println("{f(S { xs: Vec::from([1, 2]) }).xs:?}");
+}
+//= [1, 2]
+
+//# used_in_its_own_contract: run
+fn size(n: u32) -> u32
+    ensures result == size(n)
+{
+    n + 1
+}
+
+fn main() {
+    println("{size(1)}");
+}
+//= 2
+
+//# one_message_for_a_bad_parameter: error E0101
+fn f(n: Missing)
+    requires true
+{
+}
+
+fn main() {}
