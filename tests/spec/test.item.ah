@@ -24,3 +24,46 @@ test "a" {
 }
 
 fn main() {}
+
+//# made_up_values: passes
+test "reversing twice" (xs: Vec<i32>) {
+    let mut ys = xs.clone();
+    ys.reverse();
+    ys.reverse();
+    assert(ys == xs);
+}
+
+fn main() {}
+
+//# smallest_values: fails xs = [0, 0, 0]: assertion failed: xs.len() < 3
+test "short lists" (xs: Vec<i64>) {
+    assert(xs.len() < 3);
+}
+
+fn main() {}
+
+//# several_kinds_of_values: passes
+enum Tree {
+    Leaf(char),
+    Node(Box<Tree>, Box<Tree>),
+}
+
+fn leaves(t: &Tree) -> usize {
+    match t {
+        Tree::Leaf(_) => 1,
+        Tree::Node(a, b) => leaves(a) + leaves(b),
+    }
+}
+
+test "all kinds" (t: Tree, s: &str, (a, b): (u128, Option<bool>), f: f64, xs: [i8; 2]) {
+    assert(leaves(&t) > 0);
+    assert("{s}{b:?}".len() > s.len());
+    assert(xs.len() == 2 && a >= 0);
+}
+
+fn main() {}
+
+//# no_values: fails skipped
+test "functions" (f: fn(i32) -> i32) {}
+
+fn main() {}

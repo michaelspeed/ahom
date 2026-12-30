@@ -96,7 +96,8 @@ A contract says what code promises, next to the code. It is checked while the pr
 - `contract.implies` (now): `a ==> b` is false only if `a` holds and `b` does not. It groups to the right, below `||`.
 - `contract.forall` (now): `forall(items, |x| e)` and `exists(items, |x| e)` take whatever `for` can walk.
 - `contract.example` (now): `example e` on a function is a condition that uses no parameters, usually a call and its result. `ahom test` checks it.
-- `test.item` (now): `ahom test` runs each `test "name" { .. }`, which fails if it panics. A test with parameters comes in step 3.
+- `contract.search` (now): `ahom test` also calls each function that has a contract and needs no service with made-up arguments that its `requires` and the invariants allow. Numbers stand in for type parameters. It reports the smallest failing arguments that it finds. The arguments are the same on every run.
+- `test.item` (now): `ahom test` runs each `test "name" { .. }`, which fails if it panics. A test with parameters, `test "name" (n: i32, xs: Vec<u8>) { .. }`, runs with many made-up values.
 - `contract.proof` (step 6): `ahom verify` and `#[verified]`.
 
 ## Programs

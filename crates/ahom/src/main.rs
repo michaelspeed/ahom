@@ -133,8 +133,31 @@ fn describe(p: &ahom_interp::Panic, map: &SourceMap) -> String {
 }
 
 fn test(program: &ahom_check::tir::Program, map: &SourceMap) -> u8 {
-    let mut failed = 0;
-    for x in &program.examples {
+    let (mut passed, mut failed) = (0, 0);
+    let mut tried = |what: String, trial: Option<ahom_interp::Trial>| {
+        let Some(t) = trial else {
+            println!("skipped {what}, because no values can be made for its parameters");
+            return;
+        };
+        if let Some((args, p)) = t.failure {
+            failed += 1;
+            print!("FAILED {what} with {args}\n{}", describe(&p, map));
+            return;
+        }
+        passed += (t.ran > 0) as usize;
+        if t.ran < 20 {
+            let why = if t.cut > 0 { "the others took too long" } else { "few fit its `requires`" };
+            println!("note: {what} ran with only {} inputs, because {why}", t.ran);
+        }
+    };
+    for s in &program.subjects {
+        let what = format!("contract of `{}`", program.fns[s.id].name);
+        tried(what, ahom_interp::try_function(program, s, STACK));
+    }
+    for x in program.examples.iter().filter(|x| !x.params.is_empty()) {
+        tried(format!("test `{}`", x.name), ahom_interp::try_test(program, x, STACK));
+    }
+    for x in program.examples.iter().filter(|x| x.params.is_empty()) {
         let mut out = BufWriter::new(std::io::stdout().lock());
         if let Err(p) = ahom_interp::run_example(program, x, &mut out, STACK) {
             let _ = out.flush();
@@ -142,9 +165,11 @@ fn test(program: &ahom_check::tir::Program, map: &SourceMap) -> u8 {
             failed += 1;
             let kind = if x.clause.is_some() { "example of" } else { "test" };
             print!("FAILED {kind} `{}`\n{}", x.name, describe(&p, map));
+        } else {
+            passed += 1;
         }
     }
-    println!("{} passed, {failed} failed", program.examples.len() - failed);
+    println!("{passed} passed, {failed} failed");
     if failed == 0 { 0 } else { 1 }
 }
 

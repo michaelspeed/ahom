@@ -1,0 +1,99 @@
+//# finds_overflow: fails `+` overflows `i32`
+fn midpoint(a: i32, b: i32) -> i32
+    requires a <= b
+    ensures a <= result && result <= b
+{
+    (a + b) / 2
+}
+
+fn main() {}
+
+//# corrected: passes
+fn midpoint(a: i32, b: i32) -> i32
+    requires 0 <= a && a <= b
+    ensures a <= result && result <= b
+{
+    a + (b - a) / 2
+}
+
+fn main() {}
+
+//# invariant: fails `push` left a `Queue` that breaks
+struct Queue<T> {
+    items: Vec<T>,
+    limit: usize,
+    invariant self.items.len() <= self.limit,
+}
+
+impl<T> Queue<T> {
+    fn push(&mut self, x: T) -> bool
+        ensures result ==> self.items.len() == old(self.items.len()) + 1
+    {
+        if self.items.len() > self.limit {
+            return false;
+        }
+        self.items.push(x);
+        true
+    }
+}
+
+fn main() {}
+
+//# equal_neighbours: fails xs = [0, 0, 0]: `dedup` did not ensure
+fn dedup(xs: &mut Vec<i32>)
+    ensures forall(1..xs.len(), |i| xs[i - 1] != xs[i])
+{
+    let mut i = 0;
+    while i + 1 < xs.len() {
+        if xs[i] == xs[i + 1] {
+            xs.remove(i);
+        }
+        i += 1;
+    }
+}
+
+fn main() {}
+
+//# sorted_lists: passes
+fn largest(xs: &[i32]) -> i32
+    requires xs.len() > 1
+    requires forall(1..xs.len(), |i| xs[i - 1] <= xs[i])
+    ensures forall(xs, |x| *x <= result)
+{
+    xs[xs.len() - 1]
+}
+
+fn main() {}
+
+//# contract_of_a_trait: fails result = -1
+trait Size {
+    fn size(&self) -> i32
+        ensures result >= 0;
+}
+
+struct S;
+
+impl Size for S {
+    fn size(&self) -> i32 {
+        -1
+    }
+}
+
+fn main() {}
+
+//# without_an_end: fails nothing ran
+fn spin(n: u32) -> u32
+    ensures result == 1
+{
+    loop {}
+}
+
+fn main() {}
+
+//# impossible: fails nothing ran
+fn f(n: u32)
+    requires n < 0
+{
+}
+
+fn main() {}

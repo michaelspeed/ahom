@@ -83,11 +83,23 @@ fn judge(case: &Case) -> Result<(), String> {
     expect(diags.is_empty(), format!("unexpected messages:\n{shown}"))?;
     let mut out = Vec::new();
     if kind == "passes" || kind == "fails" {
-        let mut results =
-            program.examples.iter().map(|x| ahom_interp::run_example(&program, x, &mut out, STACK));
-        let failed = results.find_map(Result::err).map(|p| p.message);
+        let mut failed = None;
+        for x in &program.examples {
+            let trial = if x.params.is_empty() {
+                ahom_interp::run_example(&program, x, &mut out, STACK).err().map(|p| p.message)
+            } else {
+                failure(ahom_interp::try_test(&program, x, STACK))
+            };
+            failed = failed.or(trial);
+        }
+        for s in &program.subjects {
+            failed = failed.or(failure(ahom_interp::try_function(&program, s, STACK)));
+        }
         return match (kind, failed) {
-            ("passes", None) => expect(!program.examples.is_empty(), "no examples".into()),
+            ("passes", None) => expect(
+                !program.examples.is_empty() || !program.subjects.is_empty(),
+                "nothing to test".into(),
+            ),
             ("fails", Some(m)) if m.contains(rest) => Ok(()),
             (_, failed) => Err(format!("ended with {failed:?}")),
         };
@@ -111,6 +123,15 @@ fn judge(case: &Case) -> Result<(), String> {
     }
     let same = trim(&out) == trim(&case.output);
     expect(same, format!("expected:\n{}\nprinted:\n{out}", case.output))
+}
+
+/// The input that failed and the message, or a note that nothing could run.
+fn failure(trial: Option<ahom_interp::Trial>) -> Option<String> {
+    let Some(t) = trial else { return Some("skipped".into()) };
+    match t.failure {
+        Some((args, p)) => Some(format!("{args}: {}", p.message)),
+        None => (t.ran == 0).then(|| "nothing ran".into()),
+    }
 }
 
 fn all_cases() -> Vec<Case> {

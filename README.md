@@ -30,11 +30,11 @@ fn main() {
 Ahom is at an early stage, and nothing is stable yet. Programs run in an interpreter. The [plan](docs/plan.md) has eight steps, and the first one is done:
 
 1. **Core (done):** the specification, parser, formatter, type checker and interpreter.
-2. **Native and safe (in progress):** traits and operators work; next are closures, iterators, borrow checking, native code, C calls.
-3. **Effects and tests:** providing services, typed failures, contracts, tasks, `ahom test`.
+2. **Native and safe (in progress):** traits, operators, closures, `dyn` and `impl Trait` work; next are iterators, borrow checking, native code, C calls.
+3. **Effects and tests (contracts and `ahom test` work already):** providing services, typed failures, refined types, tasks.
 4. **Backend:** the application layer, HTTP, JSON, PostgreSQL.
 5. **UI:** one GPU-drawn interface for macOS, Windows and Linux.
-6. **Proofs:** checking contracts with the Z3 solver.
+6. **Proofs:** proving contracts with the Z3 solver, so that they hold for every input.
 7. **Toolchain 1.0:** packages, API checks, documentation, debugging.
 8. **Self-hosting:** the compiler rewritten in Ahom.
 
@@ -53,12 +53,52 @@ target/release/ahom run examples/hello.ah
 |---|---|
 | `ahom run [PATH]` | checks a program and runs it |
 | `ahom check [PATH]` | only checks it |
+| `ahom test [PATH]` | runs its examples and tests, and searches for inputs that break a contract |
 | `ahom fmt PATH...` | rewrites files in the standard layout |
 | `ahom fmt --check PATH...` | lists the files that need it |
 
 `PATH` is a source file, or a folder that holds `src/main.ah` or `main.ah`. The default is the current folder.
 
 [`examples/`](examples) holds complete programs. [`calculator.ah`](examples/calculator.ah) is a good second one to read.
+
+## Contracts
+
+A function can say what it needs, what it promises and what it changes:
+
+```rust
+fn withdraw(&mut self, amount: i64) -> i64
+    requires amount > 0
+    requires amount <= self.balance
+    ensures self.balance == old(self.balance) - amount
+    modifies { self.balance }
+```
+
+| Contract | Meaning |
+|---|---|
+| `requires e` | the caller has to make sure of `e` |
+| `ensures e` | holds at the end; can use `result` and `old(..)` |
+| `modifies { places }` | nothing else behind a `&mut` parameter changes |
+| `decreases n` | recursion and loops come to an end |
+| `invariant e` | holds for every value of a struct, or on every turn of a loop |
+| `example f(2) == 4` | a call and its result, checked by `ahom test` |
+
+Conditions can use `a ==> b`, `forall(items, |x| ..)` and `exists(items, |x| ..)`. The contract of a trait's function binds every `impl`.
+
+A broken contract names who is at fault and shows the values:
+
+```text
+panic at bank.ah:55:5: `withdraw` requires `amount <= self.balance`; amount = 130, self.balance = 100
+  required here: bank.ah:10:18
+```
+
+`ahom test` also calls functions that have contracts with made-up arguments, and reports small ones that fail. For a `midpoint` that computes `(a + b) / 2`, it finds the overflow:
+
+```text
+FAILED contract of `midpoint` with a = -2147483646, b = -3
+panic at mid.ah:5:6: `+` overflows `i32`
+```
+
+This gives a programmer or an AI a precise answer after each change, without tests written by hand. It is a search, not a proof: proofs come in step 6. Until then, contracts are checked each time the code runs. [`contracts.ah`](examples/contracts.ah) is a complete example.
 
 ## What differs from Rust
 

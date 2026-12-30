@@ -3,9 +3,12 @@
 
 mod builtins;
 mod contract;
+mod generate;
 mod glue;
 mod ops;
 mod value;
+
+pub use generate::{Trial, try_function, try_test};
 
 use ahom_check::tir::{
     Arm, Bind, Builtin, Example, Expr, ExprKind, Fn, FnId, LoopId, Pat, PatKind, Program, Stmt,
@@ -79,6 +82,8 @@ struct Vm<'p, 'o> {
     floor: usize,
     /// What contracts need to know between calls.
     watch: contract::Watch,
+    /// How many more calls and turns of loops may run, when that is limited.
+    fuel: Option<u64>,
 }
 
 type Frame = Vec<Option<Slot>>;
@@ -92,7 +97,7 @@ impl<'p, 'o> Vm<'p, 'o> {
         let marker = 0u8;
         // Some room is kept for what runs between two checks.
         let floor = (&raw const marker as usize).saturating_sub(stack - (1 << 20));
-        Vm { program, out, floor, watch: Default::default() }
+        Vm { program, out, floor, watch: Default::default(), fuel: None }
     }
 
     fn call(&mut self, f: FnId, args: Vec<Value>, span: Span) -> Res {
@@ -154,8 +159,21 @@ impl<'p, 'o> Vm<'p, 'o> {
         }
     }
 
+    /// Ends a run with made-up arguments that takes too long.
+    fn burn(&mut self, span: Span) -> Res<()> {
+        match &mut self.fuel {
+            None => Ok(()),
+            Some(0) => panic(generate::TOO_LONG, span),
+            Some(left) => {
+                *left -= 1;
+                Ok(())
+            }
+        }
+    }
+
     /// Stops a recursion before it fills the stack.
-    fn room(&self, span: Span) -> Res<()> {
+    fn room(&mut self, span: Span) -> Res<()> {
+        self.burn(span)?;
         let marker = 0u8;
         if (&raw const marker as usize) < self.floor {
             return panic("the stack is full; this recursion is too deep", span);
@@ -523,6 +541,7 @@ impl<'p, 'o> Vm<'p, 'o> {
 
     /// Runs a loop's body once. A value means that the loop is over.
     fn turn(&mut self, id: LoopId, body: &Expr, f: &mut Frame) -> Res<Option<Value>> {
+        self.burn(body.span)?;
         match self.eval(body, f) {
             Ok(_) => Ok(None),
             Err(Flow::Continue(at)) if at == id => Ok(None),

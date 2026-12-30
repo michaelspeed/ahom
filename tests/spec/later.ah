@@ -1,8 +1,3 @@
-//# test_with_values: error E0900
-test "a" (n: i32) {}
-
-fn main() {}
-
 //# fails: error E0900
 fn f() fails { Error } {}
 

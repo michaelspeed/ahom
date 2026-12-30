@@ -12,7 +12,7 @@ use std::collections::HashMap;
 
 pub type ModId = usize;
 pub const ROOT: ModId = 0;
-const PRELUDE: ModId = 1;
+pub const PRELUDE: ModId = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Ns {
@@ -640,9 +640,6 @@ impl<'a> Checker<'a> {
                 self.add(module, Ns::Type, &s.name, vis, Def::Error);
             }
             ItemKind::Layer(l) => self.later(l.path.span, "layers are", 3),
-            ItemKind::Test(t) if t.params.is_some() => {
-                self.later(t.name.span, "a test with parameters is", 3);
-            }
             ItemKind::Test(t) => self.tests.push((module, t)),
         }
     }
@@ -1550,6 +1547,11 @@ impl<'a> Checker<'a> {
         self.bounds(&ty, bounds, scope, &mut preds);
         self.fns[f].opaque = preds;
         ty
+    }
+
+    /// A type outside of anything generic.
+    pub fn plain_ty(&mut self, t: &'a Type, module: ModId) -> Ty {
+        self.ty(t, &mut TyScope::new(module, &[]))
     }
 
     fn later_ty(&mut self, span: Span, what: &str) -> Ty {

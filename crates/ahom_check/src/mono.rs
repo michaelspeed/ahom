@@ -4,7 +4,7 @@
 use crate::defs::Checker;
 use crate::tir::*;
 use crate::traits::{Answer, Source};
-use crate::ty::{AdtId, Cap, TraitRef, Ty, trait_op};
+use crate::ty::{AdtId, Cap, IntTy, TraitRef, Ty, trait_op};
 use ahom_syntax::{Diagnostic, Span};
 use std::collections::HashMap;
 
@@ -36,7 +36,9 @@ pub fn build(ck: &Checker, main: FnId) -> Result<Program, Diagnostic> {
     let mut examples = ck.examples.clone();
     for x in &mut examples {
         x.clause.iter_mut().flat_map(|c| c.exprs()).chain(&mut x.body).for_each(|e| m.expr(e, &[]));
+        x.params.iter_mut().for_each(|p| m.pat(p, &[]));
     }
+    let subjects = m.subjects();
     while let Some(t) = m.todo.pop() {
         match t {
             Todo::Fn(at, id, args) => {
@@ -69,6 +71,7 @@ pub fn build(ck: &Checker, main: FnId) -> Result<Program, Diagnostic> {
         closures: m.closures.into_iter().map(|c| c.unwrap_or_else(no_code)).collect(),
         tables: m.tables,
         examples,
+        subjects,
         main,
     })
 }
@@ -184,6 +187,45 @@ impl Mono<'_, '_> {
             invariant: None,
         });
         at
+    }
+
+    /// The functions that promise something and need nothing from outside.
+    fn subjects(&mut self) -> Vec<Subject> {
+        let ck = self.ck;
+        let mut out = Vec::new();
+        for (id, f) in ck.fns.iter().enumerate() {
+            let from_trait = self.implements.get(&id).is_some_and(|&i| {
+                let tr = ck.trait_impls[i].of_trait.as_ref().unwrap();
+                ck.traits[tr.id].fns.get(&f.name).is_some_and(|w| ck.fns[*w].contract.is_some())
+            });
+            if f.contract.is_none() && !from_trait
+                || f.module == crate::defs::PRELUDE
+                || f.in_trait.is_some()
+                || !f.needs.is_empty()
+                || f.params.is_empty()
+            {
+                continue;
+            }
+            // Numbers stand in for type parameters.
+            let args = vec![Ty::Int(IntTy::I32); f.generics.len()];
+            let fits = f.outer_preds.iter().chain(&f.preds).all(|p| {
+                let p = p.subst(&args);
+                p.assoc.is_empty() && matches!(ck.solve(&p.ty, &p.tr), Answer::Yes(_))
+            });
+            if !fits {
+                continue;
+            }
+            let names = f.ast.params.iter().map(|p| match &p.kind {
+                ahom_syntax::ast::ParamKind::Typed(p, _) => {
+                    let span = p.span;
+                    ck.map.file(span.file).text[span.lo as usize..span.hi as usize].to_string()
+                }
+                _ => "self".to_string(),
+            });
+            let names = names.collect();
+            out.push(Subject { id: self.function(id, args), names });
+        }
+        out
     }
 
     fn contract(&mut self, c: &Contract, args: &[Ty]) -> Contract {

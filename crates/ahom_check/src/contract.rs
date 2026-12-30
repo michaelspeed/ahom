@@ -171,7 +171,8 @@ pub fn check_examples(ck: &mut Checker, id: FnId) -> Vec<tir::Example> {
         b.check_kinds();
         let locals = b.locals.len();
         let (name, clause) = (name.clone(), Some(clause));
-        out.push(tir::Example { name, span: c.span, locals, clause, body: None });
+        let (params, names) = (Vec::new(), Vec::new());
+        out.push(tir::Example { name, span: c.span, locals, clause, body: None, params, names });
     }
     out
 }
@@ -183,17 +184,38 @@ pub fn check_test<'a>(
 ) -> tir::Example {
     ck.enter(&[]);
     let unit = Ty::unit();
+    let given = test.params.as_deref().unwrap_or(&[]);
+    let mut tys = Vec::new();
+    for p in given {
+        let ParamKind::Typed(_, t) = &p.kind else {
+            ck.error("E0002", p.span, "a test has no `self`");
+            continue;
+        };
+        let ty = ck.plain_ty(t, module);
+        ck.sized(&ty, t.span);
+        tys.push(ty);
+    }
     let mut b = Body::new(ck, module, Vec::new(), None, Some(unit.clone()), None);
+    let (mut params, mut names, mut bound) = (Vec::new(), Vec::new(), Vec::new());
+    let typed = given.iter().filter_map(|p| match &p.kind {
+        ParamKind::Typed(pat, _) => Some(pat),
+        _ => None,
+    });
+    for (pat, ty) in typed.zip(&tys) {
+        names.push(b.text(pat.span));
+        params.push(b.pattern(pat, ty, &mut bound));
+    }
+    b.scopes.push(bound);
     let e = b.block(&test.body, Some(&unit));
     let expr = b.coerce(e, &unit);
     let mut body = tir::Body { locals: 0, expr };
-    b.finish(&mut [], &mut body);
+    b.finish(&mut params, &mut body);
     let name = match &test.name.kind {
         ast::LitKind::Str(s) => s.clone(),
         _ => String::new(),
     };
     let (span, locals) = (test.name.span, body.locals);
-    tir::Example { name, span, locals, clause: None, body: Some(body.expr) }
+    tir::Example { name, span, locals, clause: None, body: Some(body.expr), params, names }
 }
 
 /// The parameters are checked again for a contract, and would report the same mistakes.

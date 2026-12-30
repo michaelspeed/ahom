@@ -23,7 +23,7 @@ fn update(s: &mut Counter, msg: Msg) needs { Store } fails { IoError }
 - **Memory:** moves, borrows with inferred lifetimes, destructors, `Box`, shared pointers, arenas, opt-in `linear struct`. No garbage collector.
 - **Effects and errors:** `needs`, `provide`, `fails`, `?`, `defer`. Panics abort.
 - **Concurrency:** scoped tasks, `race`, timeouts, channels, locks, atomics, with data races rejected at compile time. No `async`/`await` split.
-- **Correctness:** `requires`, `ensures`, `invariant`, `decreases`, `ghost`, `#[total]`, `#[verified]`.
+- **Correctness:** `requires`, `ensures`, `modifies`, `invariant`, `decreases`, `example`, `forall`, `exists`, `ghost`, `#[total]`, `#[verified]`.
 - **Code generation:** `#[derive]` and typed compile-time functions instead of Rust's text-like macros.
 - **Low level:** `unsafe`, raw pointers, C calls in both directions, memory layout control, SIMD.
 - **One `ahom` command:** new, run, build, check, test, verify, fmt, lint, doc, bench, package manager, language server, debugger support.

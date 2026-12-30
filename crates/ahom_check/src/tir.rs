@@ -18,6 +18,7 @@ pub struct Program {
     /// The functions behind each `dyn Trait`, for each type used as one.
     pub tables: Vec<Vec<FnId>>,
     pub examples: Vec<Example>,
+    pub subjects: Vec<Subject>,
     pub main: FnId,
 }
 
@@ -205,6 +206,16 @@ pub struct Example {
     /// For an `example`: what has to be true.
     pub clause: Option<Clause>,
     pub body: Option<Expr>,
+    /// Values that a test asks for.
+    pub params: Vec<Pat>,
+    pub names: Vec<String>,
+}
+
+/// A function with a contract, which `ahom test` can call with made-up arguments.
+#[derive(Clone, Debug)]
+pub struct Subject {
+    pub id: FnId,
+    pub names: Vec<String>,
 }
 
 /// Checked before each turn of a loop.

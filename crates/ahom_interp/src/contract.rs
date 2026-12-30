@@ -170,6 +170,33 @@ impl<'p> Vm<'p, '_> {
         Ok(v.bool())
     }
 
+    /// Whether the function's contracts let it be called like this.
+    pub fn admits(&mut self, id: FnId, args: &[Value]) -> bool {
+        let program = self.program;
+        program.fns[id].contracts.iter().all(|c| {
+            let mut frame: Frame = vec![None; c.locals];
+            let mut bound = c.params.iter().zip(args);
+            bound.all(|(p, v)| self.bind(p, &Place::new(v.clone()), &mut frame, true).is_ok())
+                && c.requires.iter().all(|r| matches!(self.holds(r, &mut frame), Ok(true)))
+        })
+    }
+
+    /// Whether every struct in a value keeps its invariants.
+    pub fn sound(&mut self, v: &Value) -> bool {
+        match v {
+            Value::Adt(_, _, vs) => {
+                vs.iter().all(|v| self.sound(v))
+                    && self.keeps(&Place::new(v.clone()), "", Span::default()).is_ok()
+            }
+            Value::Tuple(vs) | Value::Array(vs) | Value::Vec(vs) => {
+                vs.iter().all(|v| self.sound(v))
+            }
+            Value::Box(v) => self.sound(v),
+            Value::Ref(p) => p.with(|v| v.clone()).is_some_and(|v| self.sound(&v)),
+            _ => true,
+        }
+    }
+
     pub fn example(&mut self, c: &Clause, name: &str, f: &mut Frame) -> Res<()> {
         self.watch.witnesses.clear();
         if self.eval(&c.expr, f)?.bool() {
@@ -446,7 +473,7 @@ impl<'p> Vm<'p, '_> {
 }
 
 /// A copy that later changes cannot reach, with a copy of everything behind references too.
-fn snapshot(v: &Value) -> Value {
+pub fn snapshot(v: &Value) -> Value {
     let all = |vs: &[Value]| vs.iter().map(snapshot).collect();
     match v {
         Value::Tuple(vs) => Value::Tuple(all(vs)),
