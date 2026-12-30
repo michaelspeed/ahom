@@ -32,7 +32,8 @@
 - `trait.assoc` (now): `type Output;` in a trait is chosen by each `impl`. `T::Output` names it, and `T: Add<Output = T>` fixes it.
 - `trait.operator` (now): `+ - * / % & | ^ << >>` and unary `-` and `!` call `Add`, `Sub`, `Mul`, `Div`, `Rem`, `BitAnd`, `BitOr`, `BitXor`, `Shl`, `Shr`, `Neg` and `Not`. `a += b` means `a = a + b`.
 - `trait.core` (now): `==`, `<`, `.clone()`, `"{x}"` and `"{x:?}"` use `Eq`, `Ord`, `Clone`, `Display` and `Debug`. Derive them, or write an `impl`, which also applies when the value is inside another one.
-- `trait.dyn` (step 2): `dyn Trait` and `impl Trait`.
+- `trait.dyn` (now): `&dyn Trait` and `Box<dyn Trait>` hold a value of any type with the trait, and pick its functions while running. Each function of the trait must take `&self` or `&mut self`, have no type parameters, and not mention `Self`.
+- `trait.hidden` (now): `impl Trait` as a parameter accepts any type with the trait. As a result it hides the type, and callers only know the trait.
 - `type.comptime` (step 2): `const fn`, constant generic arguments and typed derives.
 
 ## Expressions
@@ -50,7 +51,8 @@
 - `expr.eq` (now): `==` and `<` compare values of one type, which needs `Eq` or `Ord`. Operators look through references. Floats follow IEEE 754, so NaN equals nothing.
 - `expr.assign` (now): only a `mut` variable, or what a `&mut` points to, can be changed. The new value is computed before the place that receives it.
 - `expr.method` (now): `x.f()` finds `f` on the type of `x`, then on what `x` refers to, and borrows `x` as `f` needs.
-- `expr.closure` (step 2): closures, and functions used as values.
+- `expr.closure` (now): `|x| x + n` is a function that can use the variables around it. It borrows them, or takes them if it moves them or starts with `move`. It is `Fn`, or `FnMut` if it changes something outside, or `FnOnce` if it moves something out.
+- `expr.function` (now): the name of a function or constructor is a value of type `fn(A) -> B`, and so is a closure that uses nothing from outside.
 - `expr.unsafe` (step 2): raw pointers, `unsafe` and `extern`.
 
 ## Patterns
@@ -71,7 +73,7 @@
 ## Effects, failures and panics
 
 - `panic.abort` (now): a panic prints its message and position to standard error and ends the process with status 101. Nothing is unwound.
-- `need.declare` (now): a function that uses a service, directly or through a call, lists it in `needs`. `main` has the host's services without listing them. The only service so far is `Stdio`.
+- `need.declare` (now): a function that uses a service, directly or through a call, lists it in `needs`. `main` has the host's services without listing them. The only service so far is `Stdio`. A closure can use what the function that makes it may use, and calling it needs nothing more.
 - `need.provide` (step 3): `service`, `layer` and `provide`.
 - `fail.question` (now): `x?` gives the value inside `Some` or `Ok`. For `None` or `Err` it returns that from the function, whose result must have the same kind and the same error type.
 - `fail.row` (step 3): `fails`, `fail`, `try` and `catch`, and `?` on calls that fail.

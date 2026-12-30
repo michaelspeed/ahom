@@ -2,7 +2,7 @@
 
 use crate::defs::{Checker, Def, FnDef, ImplDef, ModId, Ns, PathError, TyScope};
 use crate::tir::{ConstId, FnId};
-use crate::ty::{Cap, OPS, Pred, TraitId, TraitRef, Ty, trait_op};
+use crate::ty::{Cap, FN, FN_MUT, FN_ONCE, OPS, Pred, TraitId, TraitRef, Ty, trait_op};
 use ahom_syntax::ast::*;
 use ahom_syntax::{Diagnostic, Span};
 use std::collections::HashMap;
@@ -24,8 +24,8 @@ pub struct TraitDef<'a> {
 /// Why a type implements a trait.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Source {
-    /// A bound that is in force.
-    Env(usize),
+    /// A bound that is in force, or part of the type itself.
+    Given(Pred),
     /// An `impl`, with its type arguments.
     Impl(usize, Vec<Ty>),
     Builtin,
@@ -72,6 +72,21 @@ fn fit(pat: &Ty, ty: &Ty, binds: &mut [Option<Ty>]) -> Fit {
         | (Ty::Slice(a), Ty::Slice(b))
         | (Ty::Range(a), Ty::Range(b))
         | (Ty::Iter(a), Ty::Iter(b)) => all(binds, &[a], &[b]),
+        (Ty::Closure(x, xs), Ty::Closure(y, ys)) | (Ty::Opaque(x, xs), Ty::Opaque(y, ys))
+            if x == y =>
+        {
+            all(binds, &xs.iter().collect::<Vec<_>>(), &ys.iter().collect::<Vec<_>>())
+        }
+        (Ty::Fn(xs, a), Ty::Fn(ys, b)) if xs.len() == ys.len() => {
+            let xs: Vec<&Ty> = xs.iter().chain([&**a]).collect();
+            let ys: Vec<&Ty> = ys.iter().chain([&**b]).collect();
+            all(binds, &xs, &ys)
+        }
+        (Ty::Dyn(x, a), Ty::Dyn(y, b)) if x.id == y.id && a.len() == b.len() => {
+            let xs: Vec<&Ty> = x.args.iter().chain(a.iter().map(|a| &a.1)).collect();
+            let ys: Vec<&Ty> = y.args.iter().chain(b.iter().map(|b| &b.1)).collect();
+            all(binds, &xs, &ys)
+        }
         (Ty::Assoc(a, x, n), Ty::Assoc(b, y, m)) if n == m && x.id == y.id => {
             let xs: Vec<&Ty> = x.args.iter().chain([&**a]).collect();
             let ys: Vec<&Ty> = y.args.iter().chain([&**b]).collect();
@@ -97,6 +112,12 @@ impl<'a> Checker<'a> {
             if out.contains(&p) {
                 continue;
             }
+            if p.tr.id == FN || p.tr.id == FN_MUT {
+                // What can be called often can be called once.
+                let mut next = p.clone();
+                next.tr.id += 1;
+                todo.push((next, depth));
+            }
             let t = &self.traits[p.tr.id];
             let args: Vec<Ty> = std::iter::once(p.ty.clone()).chain(p.tr.args.clone()).collect();
             if depth < 4 {
@@ -118,6 +139,42 @@ impl<'a> Checker<'a> {
         out
     }
 
+    /// What an `impl Trait` or `dyn Trait` says about itself.
+    pub fn own_bounds(&self, ty: &Ty) -> Vec<Pred> {
+        match ty {
+            Ty::Opaque(f, args) => {
+                let bounds = self.fns[*f].opaque.iter().map(|p| p.subst(args)).collect();
+                self.elaborate(bounds)
+            }
+            Ty::Dyn(tr, assoc) => {
+                let p = Pred { ty: ty.clone(), tr: tr.clone(), assoc: assoc.clone() };
+                self.elaborate(vec![p])
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The parameters and result of a function pointer or closure.
+    pub fn callable(&self, ty: &Ty) -> Option<(Vec<Ty>, Ty)> {
+        match ty {
+            Ty::Fn(params, ret) => Some((params.clone(), (**ret).clone())),
+            Ty::Closure(id, args) => {
+                let c = &self.closures[*id];
+                Some((c.params.iter().map(|t| t.subst(args)).collect(), c.ret.subst(args)))
+            }
+            Ty::Ref(_, t) | Ty::Box(t) => {
+                if let Ty::Dyn(tr, assoc) = &**t
+                    && (FN..=FN_ONCE).contains(&tr.id)
+                    && let Ty::Tuple(params) = &tr.args[0]
+                {
+                    return Some((params.clone(), assoc[0].1.clone()));
+                }
+                self.callable(t)
+            }
+            _ => None,
+        }
+    }
+
     /// Makes other bounds apply, and returns the ones that did.
     pub fn enter(&mut self, preds: &[Pred]) -> Vec<Pred> {
         let env = self.elaborate(preds.to_vec());
@@ -136,11 +193,12 @@ impl<'a> Checker<'a> {
             return Answer::No;
         }
         let mut maybe = Vec::new();
-        for (i, p) in self.env.iter().enumerate().filter(|(_, p)| p.tr.id == tr.id) {
+        let own = self.own_bounds(ty);
+        for p in self.env.iter().chain(&own).filter(|p| p.tr.id == tr.id) {
             let args = p.tr.args.iter().zip(&tr.args).map(|(a, b)| fit(a, b, &mut []));
             match args.fold(fit(&p.ty, ty, &mut []), Fit::min) {
-                Fit::Yes => return Answer::Yes(Source::Env(i)),
-                Fit::Maybe => maybe.push(Source::Env(i)),
+                Fit::Yes => return Answer::Yes(Source::Given(p.clone())),
+                Fit::Maybe => maybe.push(Source::Given(p.clone())),
                 Fit::No => {}
             }
         }
@@ -213,6 +271,11 @@ impl<'a> Checker<'a> {
                 (false, _) => Fit::No,
             };
         }
+        if (FN..=FN_ONCE).contains(&tr.id) {
+            let Some((params, _)) = self.callable(ty) else { return Fit::No };
+            // Whether a closure can be called this way is known once its body is checked.
+            return fit(&Ty::Tuple(params), &tr.args[0], &mut []);
+        }
         let shift = trait_op(tr.id).is_some_and(|o| matches!(o, BinOp::Shl | BinOp::Shr));
         if tr.id < Cap::ALL.len() + OPS.len() + 2 && builtin_op(ty, tr.id) {
             return match tr.args.first() {
@@ -226,7 +289,8 @@ impl<'a> Checker<'a> {
 
     /// An associated type of `ty`. It stays open if only a bound is known.
     pub fn project(&self, ty: &Ty, tr: &TraitRef, name: &str) -> Ty {
-        let given = self.env.iter().filter(|p| p.ty == *ty && p.tr == *tr);
+        let own = self.own_bounds(ty);
+        let given = self.env.iter().chain(&own).filter(|p| p.ty == *ty && p.tr == *tr);
         if let Some((_, t)) = given.flat_map(|p| &p.assoc).find(|(n, _)| n == name) {
             return t.clone();
         }
@@ -235,7 +299,10 @@ impl<'a> Checker<'a> {
                 Some(t) => self.normalize(&t.subst(&args)),
                 None => Ty::Error,
             },
-            // The only one is the `Output` of an operator.
+            // The only one is the `Output` of an operator or a function.
+            Answer::Yes(Source::Builtin) if tr.id >= FN && tr.id <= FN_ONCE => {
+                self.callable(ty).map_or(Ty::Error, |(_, ret)| self.normalize(&ret))
+            }
             Answer::Yes(Source::Builtin) => ty.clone(),
             _ => Ty::Assoc(Box::new(ty.clone()), tr.clone(), name.into()),
         }
@@ -265,6 +332,10 @@ impl<'a> Checker<'a> {
 
     pub fn show_trait(&self, tr: &TraitRef) -> String {
         let name = &self.traits[tr.id].name;
+        if let (true, [Ty::Tuple(ps)]) = ((FN..=FN_ONCE).contains(&tr.id), &tr.args[..]) {
+            let ps: Vec<String> = ps.iter().map(|t| self.show(t)).collect();
+            return format!("{name}({})", ps.join(", "));
+        }
         match &tr.args[..] {
             [] => name.clone(),
             args => {
@@ -272,6 +343,25 @@ impl<'a> Checker<'a> {
                 format!("{name}<{}>", args.join(", "))
             }
         }
+    }
+
+    pub fn show_bound(&self, p: &Pred) -> String {
+        let mut out = self.show_trait(&p.tr);
+        if (FN..=FN_ONCE).contains(&p.tr.id) {
+            match p.assoc.first() {
+                Some((_, t)) if !t.is_unit() => out += &format!(" -> {}", self.show(t)),
+                _ => {}
+            }
+            return out;
+        }
+        for (n, t) in &p.assoc {
+            let more = format!("{n} = {}", self.show(t));
+            match out.strip_suffix('>') {
+                Some(rest) => out = format!("{rest}, {more}>"),
+                None => out += &format!("<{more}>"),
+            }
+        }
+        out
     }
 
     // Declarations
@@ -288,7 +378,18 @@ impl<'a> Checker<'a> {
     pub fn bound(&mut self, on: &Ty, b: &Type, scope: &mut TyScope) -> Option<Pred> {
         let TypeKind::Path(p) = &b.kind else {
             match b.kind {
-                TypeKind::FnTrait(..) => self.later(b.span, "function bounds are", 2),
+                TypeKind::FnTrait(ref name, ref params, ref ret) => {
+                    let id = match name.name.as_str() {
+                        "Fn" => FN,
+                        "FnMut" => FN_MUT,
+                        _ => FN_ONCE,
+                    };
+                    let params = params.iter().map(|t| self.ty(t, scope)).collect();
+                    let ret = ret.as_ref().map_or(Ty::unit(), |t| self.ty(t, scope));
+                    let tr = TraitRef { id, args: vec![Ty::Tuple(params)] };
+                    let assoc = vec![("Output".to_string(), ret)];
+                    return Some(Pred { ty: on.clone(), tr, assoc });
+                }
                 _ => self.error("E0101", b.span, "this is not a trait"),
             }
             return None;
@@ -633,6 +734,83 @@ impl<'a> Checker<'a> {
         }
         self.env = before;
         self.diags.extend(diags);
+    }
+}
+
+/// Why a trait cannot be used as `dyn`, if that is so.
+fn not_dyn(ck: &Checker, id: TraitId) -> Option<String> {
+    let mut names: Vec<(&String, &FnId)> = ck.traits[id].fns.iter().collect();
+    names.sort_by_key(|f| f.1);
+    for (name, f) in names {
+        // The header may not be read yet, so this goes by what is written.
+        let ast = ck.fns[*f].ast;
+        let by_ref =
+            matches!(ast.params.first(), Some(p) if matches!(p.kind, ParamKind::SelfRef { .. }));
+        if !by_ref {
+            return Some(format!("`{name}` does not take `&self` or `&mut self`"));
+        }
+        if !ast.generics.params.is_empty() {
+            return Some(format!("`{name}` has type parameters"));
+        }
+        let this = |t: &Type| matches!(&t.kind, TypeKind::Path(p) if p.segments.len() == 1 && p.segments[0].ident.name == "Self");
+        let typed = ast.params.iter().filter_map(|p| match &p.kind {
+            ParamKind::Typed(_, t) => Some(t),
+            _ => None,
+        });
+        for t in typed.chain(&ast.ret) {
+            let inner = if let TypeKind::Ref(_, t) = &t.kind { t } else { t };
+            if this(inner) {
+                return Some(format!("`{name}` mentions `Self`"));
+            }
+        }
+    }
+    None
+}
+
+impl<'a> Checker<'a> {
+    pub fn dyn_ty(&mut self, bounds: &[Type], span: Span, scope: &mut TyScope) -> Ty {
+        let [one] = bounds else {
+            self.error("E0002", span, "`dyn` takes one trait; combine several in a new trait");
+            return Ty::Error;
+        };
+        // The type itself is not known, so no bound can depend on it.
+        let Some(p) = self.bound(&Ty::Error, one, scope) else { return Ty::Error };
+        self.dyn_checks.push((p.tr.id, p.assoc.iter().map(|a| a.0.clone()).collect(), span));
+        Ty::Dyn(p.tr, p.assoc)
+    }
+
+    /// Checks the uses of `dyn` once every trait is known.
+    pub fn check_dyns(&mut self) {
+        for (id, given, span) in std::mem::take(&mut self.dyn_checks) {
+            let name = self.traits[id].name.clone();
+            let all = self.elaborate(vec![Pred {
+                ty: Ty::Error,
+                tr: TraitRef { id, args: vec![Ty::Error; self.traits[id].generics.len() - 1] },
+                assoc: Vec::new(),
+            }]);
+            if let Some(why) = all.iter().find_map(|p| not_dyn(self, p.tr.id)) {
+                let message = format!("`{name}` cannot be used as `dyn {name}`, because {why}");
+                self.error("E0205", span, message);
+            } else if let Some((n, _)) =
+                self.traits[id].assoc.iter().find(|(n, _)| !given.contains(n))
+            {
+                let message = format!("`dyn {name}` has to say what `{n}` is");
+                let help = format!("write `dyn {name}<{n} = ..>`");
+                self.diags.push(Diagnostic::error("E0205", span, message).help(help));
+            }
+        }
+    }
+
+    /// The functions in the table of a `dyn Trait`, in order.
+    pub fn table(&self, tr: &TraitRef) -> Vec<(TraitRef, FnId)> {
+        let this = Ty::Dyn(tr.clone(), Vec::new());
+        let mut out = Vec::new();
+        for p in self.own_bounds(&this) {
+            let mut fns: Vec<FnId> = self.traits[p.tr.id].fns.values().copied().collect();
+            fns.sort();
+            out.extend(fns.into_iter().map(|f| (p.tr.clone(), f)));
+        }
+        out
     }
 }
 

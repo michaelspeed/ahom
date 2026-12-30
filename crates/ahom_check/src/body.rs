@@ -1,10 +1,10 @@
 //! Checks one body: infers types, and makes borrows, dereferences and conversions explicit.
 
 use crate::builtins::{OPTION, RESULT};
-use crate::defs::{Checker, Def, ModId, Ns, PathError, SelfKind, TyScope};
-use crate::tir::{self, Builtin, Expr, ExprKind, FnId, LocalId, LoopId, Shape};
+use crate::defs::{Checker, ClosureDef, Def, ModId, Ns, PathError, SelfKind, TyScope};
+use crate::tir::{self, Builtin, Expr, ExprKind, FnId, FnKind, LocalId, LoopId, Shape};
 use crate::traits::{Answer, Source};
-use crate::ty::{AdtId, Cap, IntTy, NEG, NOT, Pred, TraitRef, Ty, op_trait, trait_op};
+use crate::ty::{AdtId, Cap, FN, FN_ONCE, IntTy, NEG, NOT, Pred, TraitRef, Ty, op_trait, trait_op};
 use ahom_syntax::ast::{self, BinOp, Block, Cond, Ident, LitKind, StmtKind, UnOp};
 use ahom_syntax::{Diagnostic, Span};
 use std::collections::HashMap;
@@ -45,6 +45,7 @@ pub enum Later {
     Not(Ty, Span),
     Int(Ty, Span),
     Cast(Ty, Ty, Span),
+    Sized(Ty, Span),
 }
 
 pub struct Body<'c, 'a> {
@@ -65,6 +66,17 @@ pub struct Body<'c, 'a> {
     /// Associated types that the `impl` around the body sets.
     assoc: HashMap<String, Ty>,
     goals: Vec<Goal>,
+    /// Closures of this body, whose types can still be open.
+    closures: Vec<usize>,
+    /// Closures that are used in a way that asks for a certain kind.
+    pub kinds: Vec<(usize, KindOf, Span)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum KindOf {
+    Trait(FnKind),
+    /// A plain function pointer, which cannot carry anything along.
+    Pointer,
 }
 
 /// Something about traits that has to be true, and may also tell what a type is.
@@ -92,6 +104,21 @@ pub fn check_fn<'a>(ck: &mut Checker<'a>, id: FnId) -> tir::Fn {
     let ret = ck.normalize(&ck.fns[id].ret);
     let mut b = Body::new(ck, module, generics, self_ty, Some(ret.clone()), needs);
     b.assoc = assoc;
+    // Inside the function, `impl Trait` is a type to be found out.
+    let opaque = b.ck.fns[id].opaque.clone();
+    let hidden = b.any(ast.name.span);
+    let open =
+        |t: &Ty| t.map(&mut |t| matches!(t, Ty::Opaque(f, _) if *f == id).then(|| hidden.clone()));
+    let ret = open(&ret);
+    b.ret = Some(ret.clone());
+    if opaque.is_empty() {
+        b.unify(&hidden, &Ty::unit());
+    }
+    for p in &opaque {
+        let assoc = p.assoc.iter().map(|(n, t)| (n.clone(), open(t))).collect();
+        let p = Pred { ty: open(&p.ty), tr: p.tr.clone(), assoc };
+        b.goals.push(Goal::Holds(p, ast.ret.as_ref().map_or(ast.name.span, |t| t.span)));
+    }
     let mut pats = Vec::new();
     let mut names = Vec::new();
     for (p, ty) in ast.params.iter().zip(&params) {
@@ -117,6 +144,11 @@ pub fn check_fn<'a>(ck: &mut Checker<'a>, id: FnId) -> tir::Fn {
     };
     let mut body = tir::Body { locals: 0, expr };
     b.finish(&mut pats, &mut body);
+    let hidden = b.full(&hidden);
+    if hidden.any(|t| matches!(t, Ty::Opaque(f, _) if *f == id)) {
+        b.error("E0206", ast.name.span, "the type that this function returns contains itself");
+    }
+    ck.fns[id].hidden = Some(hidden);
     tir::Fn { name: ast.name.name.clone(), params: pats, body }
 }
 
@@ -185,6 +217,8 @@ impl<'c, 'a> Body<'c, 'a> {
             const_uses: Vec::new(),
             assoc: HashMap::new(),
             goals: Vec::new(),
+            closures: Vec::new(),
+            kinds: Vec::new(),
         }
     }
 
@@ -286,6 +320,26 @@ impl<'c, 'a> Body<'c, 'a> {
                 x == y && xs.iter().zip(ys).all(|(x, y)| self.unify(x, y))
             }
             (Ty::Array(x, n), Ty::Array(y, m)) => n == m && self.unify(x, y),
+            (Ty::Closure(x, xs), Ty::Closure(y, ys)) | (Ty::Opaque(x, xs), Ty::Opaque(y, ys)) => {
+                x == y && xs.iter().zip(ys).all(|(x, y)| self.unify(x, y))
+            }
+            (Ty::Fn(xs, a), Ty::Fn(ys, b)) => {
+                xs.len() == ys.len()
+                    && xs.iter().zip(ys).all(|(x, y)| self.unify(x, y))
+                    && self.unify(a, b)
+            }
+            (Ty::Dyn(x, a), Ty::Dyn(y, b)) => {
+                x.id == y.id
+                    && x.args.iter().zip(&y.args).all(|(x, y)| self.unify(x, y))
+                    && a.len() == b.len()
+                    && a.iter().zip(b).all(|((_, x), (_, y))| self.unify(x, y))
+            }
+            (Ty::Assoc(x, a, n), Ty::Assoc(y, b, m)) => {
+                n == m
+                    && a.id == b.id
+                    && self.unify(x, y)
+                    && a.args.iter().zip(&b.args).all(|(x, y)| self.unify(x, y))
+            }
             (Ty::Ref(m, x), Ty::Ref(n, y)) => m == n && self.unify(x, y),
             (Ty::Slice(x), Ty::Slice(y))
             | (Ty::Vec(x), Ty::Vec(y))
@@ -357,12 +411,23 @@ impl<'c, 'a> Body<'c, 'a> {
     pub fn progress(&mut self) {
         let mut moved = true;
         while std::mem::take(&mut moved) {
+            self.sync_closures();
             for g in std::mem::take(&mut self.goals) {
                 match self.pursue(g) {
                     Ok(()) => moved = true,
                     Err(g) => self.goals.push(g),
                 }
             }
+        }
+    }
+
+    /// Tells the solver what is known about the types of closures.
+    pub fn sync_closures(&mut self) {
+        for &id in &self.closures {
+            let c = &self.ck.closures[id];
+            let params = c.params.iter().map(|t| self.full(t)).collect();
+            let ret = self.full(&c.ret);
+            (self.ck.closures[id].params, self.ck.closures[id].ret) = (params, ret);
         }
     }
 
@@ -376,7 +441,7 @@ impl<'c, 'a> Body<'c, 'a> {
             Answer::Yes(s) => s,
             Answer::Maybe(found) => {
                 // With one candidate left, its shape is what the open types must be.
-                let open = tr.args.iter().any(Ty::is_open);
+                let open = tr.args.iter().any(Ty::is_open) || (FN..=FN_ONCE).contains(&tr.id);
                 match &found[..] {
                     [s] if open && !matches!(ty, Ty::Infer(_)) => self.commit(s, &ty, &tr, span),
                     _ => {}
@@ -395,6 +460,22 @@ impl<'c, 'a> Body<'c, 'a> {
             }
         };
         self.commit(&source, &ty, &tr, span);
+        if (FN..=FN_ONCE).contains(&tr.id) {
+            self.sync_closures();
+            let mut kind = [FnKind::Fn, FnKind::Mut, FnKind::Once][tr.id - FN];
+            let mut at = &ty;
+            while let Ty::Ref(..) | Ty::Box(_) = at {
+                (kind, at) = match at {
+                    Ty::Ref(false, t) => (FnKind::Fn, t),
+                    Ty::Ref(true, t) => (kind.min(FnKind::Mut), t),
+                    Ty::Box(t) => (kind, t),
+                    _ => unreachable!(),
+                };
+            }
+            if let (Ty::Closure(id, _), Goal::Holds(..)) = (at, &g) {
+                self.kinds.push((*id, KindOf::Trait(kind), span));
+            }
+        }
         let tr = self.full_ref(&tr);
         match g {
             Goal::Holds(p, _) => {
@@ -424,7 +505,7 @@ impl<'c, 'a> Body<'c, 'a> {
     /// Makes the open arguments of a trait those of the chosen candidate.
     fn commit(&mut self, s: &Source, ty: &Ty, tr: &TraitRef, span: Span) {
         let args = match s {
-            Source::Env(i) => self.ck.env[*i].tr.args.clone(),
+            Source::Given(p) => p.tr.args.clone(),
             Source::Impl(i, _) => {
                 let def = &self.ck.trait_impls[*i];
                 let (n, on) = (def.generics, def.ty.clone());
@@ -443,6 +524,10 @@ impl<'c, 'a> Body<'c, 'a> {
                 }
                 return;
             }
+            Source::Builtin if (FN..=FN_ONCE).contains(&tr.id) => match self.ck.callable(ty) {
+                Some((params, _)) => vec![Ty::Tuple(params)],
+                None => return,
+            },
             Source::Builtin => {
                 let shift = trait_op(tr.id).is_some_and(|o| matches!(o, BinOp::Shl | BinOp::Shr));
                 if shift { return } else { vec![ty.clone(); tr.args.len()] }
@@ -524,6 +609,26 @@ impl<'c, 'a> Body<'c, 'a> {
             let r = mk(ExprKind::Ref(false, Box::new(e)), Ty::String.shared(), span);
             return mk(ExprKind::Unsize(Box::new(r)), Ty::str_ref(), span);
         }
+        if let (Ty::Fn(params, ret), Ty::Closure(id, _)) = (&to, &from) {
+            self.sync_closures();
+            let (ps, r) = self.ck.callable(&from).unwrap();
+            let same =
+                ps.len() == params.len() && ps.iter().zip(params).all(|(a, b)| self.unify(a, b));
+            if !same || !self.unify(&r, ret) {
+                let found = Ty::Fn(ps, Box::new(r));
+                self.mismatch(e.span, wanted, &found);
+                return self.err(e.span);
+            }
+            self.kinds.push((*id, KindOf::Pointer, e.span));
+            let span = e.span;
+            return mk(ExprKind::Unsize(Box::new(e)), to, span);
+        }
+        if let (Ty::Box(goal), Ty::Box(inner)) = (&to, &from)
+            && let (Ty::Dyn(..), false) =
+                (self.at(goal), matches!(self.at(inner), Ty::Dyn(..) | Ty::Infer(_) | Ty::Error))
+        {
+            return self.to_dyn(e, inner, to.clone());
+        }
         if let (Ty::Ref(m_to, to_inner), Ty::Ref(m_from, from_inner)) = (&to, &from)
             && (*m_from || !m_to)
         {
@@ -533,6 +638,19 @@ impl<'c, 'a> Body<'c, 'a> {
             if matches!(goal, Ty::Infer(_)) && m_from == m_to && !*m_from {
                 self.unify(to_inner, from_inner);
                 return e;
+            }
+            if let Ty::Dyn(..) = goal {
+                let mut end = inner.clone();
+                while let Ty::Ref(_, t) | Ty::Box(t) = end {
+                    end = self.at(&t);
+                }
+                self.close_number(&end);
+                if !matches!(self.at(&end), Ty::Dyn(..) | Ty::Infer(_) | Ty::Error) {
+                    let ty = Ty::Ref(*m_to, Box::new(inner.clone()));
+                    let place = mk(ExprKind::Deref(Box::new(e)), inner.clone(), span);
+                    let e = mk(ExprKind::Ref(*m_to, Box::new(place)), ty, span);
+                    return self.to_dyn(e, &inner, to.clone());
+                }
             }
             // `&mut` is borrowed again rather than moved, and `&&T` works as `&T`.
             let mut derefs = 0;
@@ -579,6 +697,28 @@ impl<'c, 'a> Body<'c, 'a> {
             return self.err(e.span);
         }
         e
+    }
+
+    /// Gives an open number its default type, where more would have to be known.
+    fn close_number(&mut self, ty: &Ty) {
+        if let Ty::Infer(v) = self.at(ty) {
+            match self.vars[v].kind {
+                VarKind::Int => self.unify(ty, &Ty::Int(IntTy::I32)),
+                VarKind::Float => self.unify(ty, &Ty::Float(64)),
+                VarKind::Any => false,
+            };
+        }
+    }
+
+    /// Turns a reference or box into one of a `dyn Trait`.
+    fn to_dyn(&mut self, e: Expr, inner: &Ty, to: Ty) -> Expr {
+        let span = e.span;
+        let (Ty::Ref(_, goal) | Ty::Box(goal)) = &to else { unreachable!() };
+        let Ty::Dyn(tr, assoc) = self.full(goal) else { unreachable!() };
+        self.goals.push(Goal::Holds(Pred { ty: inner.clone(), tr, assoc }, span));
+        self.later.push(Later::Sized(inner.clone(), span));
+        self.progress();
+        mk(ExprKind::ToDyn(Box::new(e), 0), to, span)
     }
 
     pub fn check(&mut self, e: &'a ast::Expr, wanted: &Ty) -> Expr {
@@ -707,6 +847,8 @@ impl<'c, 'a> Body<'c, 'a> {
             self_ty: self.self_ty.as_ref(),
             preds: self.ck.env.clone(),
             assoc: Some(&self.assoc),
+            unnamed: None,
+            result_of: None,
             infer: Some(&mut infer),
         };
         self.ck.ty(t, &mut scope)
@@ -724,6 +866,8 @@ impl<'c, 'a> Body<'c, 'a> {
             self_ty: self.self_ty.as_ref(),
             preds: self.ck.env.clone(),
             assoc: Some(&self.assoc),
+            unnamed: None,
+            result_of: None,
             infer: Some(&mut infer),
         };
         self.ck.def_ty(def, args, span, &mut scope)
@@ -844,8 +988,9 @@ impl<'c, 'a> Body<'c, 'a> {
         span: Span,
     ) -> Vec<Ty> {
         let wanted = self.ck.fns[f].generics.len() - args.len();
-        if !given.is_empty() && given.len() != wanted {
-            let message = format!("expected {wanted} type arguments, found {}", given.len());
+        let named = wanted - self.ck.fns[f].unnamed;
+        if !given.is_empty() && given.len() != named {
+            let message = format!("expected {named} type arguments, found {}", given.len());
             self.error("E0204", span, message);
         }
         for i in 0..wanted {
@@ -931,9 +1076,9 @@ impl<'c, 'a> Body<'c, 'a> {
             }
         };
         let mut out: Vec<TraitRef> = Vec::new();
-        for p in &self.ck.env {
+        for p in self.ck.env.iter().cloned().chain(self.ck.own_bounds(&ty)) {
             if p.ty == ty && has(self, p.tr.id) && !out.contains(&p.tr) {
-                out.push(p.tr.clone());
+                out.push(p.tr);
             }
         }
         if !out.is_empty() {
@@ -1235,7 +1380,9 @@ impl<'c, 'a> Body<'c, 'a> {
                 mk(ExprKind::Return(value), Ty::Never, span)
             }
             A::Unsafe(_) => self.later(span, "`unsafe` is", 2),
-            A::Closure { .. } => self.later(span, "closures are", 2),
+            A::Closure { is_move, params, ret, body } => {
+                self.closure(*is_move, params, ret.as_ref(), body, wanted, span)
+            }
             A::Question(e) => self.question(e, span),
             A::Catch(..) | A::Try(_) => self.later(span, "`try` and `catch` are", 3),
             A::Fail(_) => self.later(span, "`fail` is", 3),
@@ -1703,7 +1850,7 @@ impl<'c, 'a> Body<'c, 'a> {
                     self.error("E0204", span, message);
                     return self.err(span);
                 }
-                self.later(span, "using a constructor as a function value is", 2)
+                self.constructor_value(adt, variant, args, span)
             }
             Value::Const(id, args) => {
                 self.const_uses.push(id);
@@ -1716,8 +1863,18 @@ impl<'c, 'a> Body<'c, 'a> {
             Value::Builtin(b @ (Builtin::IntMax(t) | Builtin::IntMin(t)), _) => {
                 mk(ExprKind::Builtin(b, Vec::new()), Ty::Int(t), span)
             }
-            Value::Fn(..) | Value::Builtin(..) => {
-                self.later(span, "using a function as a value is", 2)
+            Value::Fn(id, targs) => {
+                let (params, ret) = self.signature(id, &targs, span);
+                let f = &self.ck.fns[id];
+                let (needs, name) = (f.needs.clone(), f.name.clone());
+                self.check_needs(&needs, &name, span);
+                mk(ExprKind::FnValue(id, targs), Ty::Fn(params, Box::new(ret)), span)
+            }
+            Value::Builtin(..) => {
+                let d = Diagnostic::error("E0201", span, "this function cannot be used as a value")
+                    .help("wrap it in a closure, as in `|x| f(x)`");
+                self.ck.diags.push(d);
+                self.err(span)
             }
             Value::Error => self.err(span),
         }
@@ -1998,11 +2155,7 @@ impl<'c, 'a> Body<'c, 'a> {
     ) -> Expr {
         let ast::ExprKind::Path(p) = &f.kind else {
             let f = self.expr(f, None);
-            if self.at(&f.ty) != Ty::Error {
-                let message = format!("{} cannot be called", self.quote(&f.ty));
-                self.error("E0201", f.span, message);
-            }
-            return self.err(span);
+            return self.call_value(f, args, span);
         };
         match self.lookup(p) {
             Value::Variant(adt, variant, targs) => {
@@ -2060,18 +2213,170 @@ impl<'c, 'a> Body<'c, 'a> {
                 self.err(span)
             }
             Value::Local(id) => {
-                let ty = self.locals[id].ty.clone();
-                if self.at(&ty) != Ty::Error {
-                    let message = format!("{} cannot be called", self.quote(&ty));
-                    self.error("E0201", f.span, message);
-                }
-                self.err(span)
+                let f = mk(ExprKind::Local(id), self.locals[id].ty.clone(), f.span);
+                self.call_value(f, args, span)
             }
             Value::Const(..) => {
-                self.error("E0201", f.span, "a constant cannot be called");
-                self.err(span)
+                let f = self.path(p, f.span);
+                self.call_value(f, args, span)
             }
         }
+    }
+
+    /// Calls a closure, a function pointer, or something with an `Fn` bound.
+    fn call_value(&mut self, mut f: Expr, args: &'a [ast::Expr], span: Span) -> Expr {
+        self.settle_ty(&f.ty);
+        self.close_number(&f.ty);
+        self.sync_closures();
+        let (params, ret) = loop {
+            let ty = self.ck.normalize(&self.full(&f.ty));
+            let bounds = self.ck.env.iter().cloned().chain(self.ck.own_bounds(&ty));
+            // `Fn` comes first, and asks the least of `f`.
+            let bound = bounds
+                .filter(|p| p.ty == ty && (FN..=FN_ONCE).contains(&p.tr.id))
+                .min_by_key(|p| p.tr.id);
+            if let Some(p) = bound {
+                let Ty::Tuple(params) = p.tr.args[0].clone() else { return self.err(span) };
+                break (params, p.assoc[0].1.clone());
+            }
+            match ty {
+                Ty::Ref(_, t) | Ty::Box(t) => {
+                    let s = f.span;
+                    f = mk(ExprKind::Deref(Box::new(f)), *t, s);
+                }
+                Ty::Error | Ty::Never => {
+                    args.iter().for_each(|a| drop(self.expr(a, None)));
+                    return self.err(span);
+                }
+                Ty::Infer(_) => return self.unknown(f.span),
+                ty => match self.ck.callable(&ty) {
+                    Some(found) => break found,
+                    None => {
+                        let message = format!("{} cannot be called", self.quote(&ty));
+                        self.error("E0201", f.span, message);
+                        return self.err(span);
+                    }
+                },
+            }
+        };
+        let args = self.arguments(args, &params, span);
+        self.progress();
+        mk(ExprKind::CallValue(Box::new(f), args), ret, span)
+    }
+
+    /// What the context says about a closure's parameters and result.
+    fn closure_hint(&self, wanted: Option<&Ty>) -> Option<(Vec<Ty>, Ty)> {
+        let wanted = self.at(wanted?);
+        match &wanted {
+            Ty::Fn(params, ret) => return Some((params.clone(), (**ret).clone())),
+            Ty::Dyn(tr, assoc) if (FN..=FN_ONCE).contains(&tr.id) => {
+                let Ty::Tuple(params) = self.at(&tr.args[0]) else { return None };
+                return Some((params, assoc[0].1.clone()));
+            }
+            Ty::Infer(_) => {}
+            _ => return None,
+        }
+        self.goals.iter().find_map(|g| match g {
+            Goal::Holds(p, _) if self.at(&p.ty) == wanted && (FN..=FN_ONCE).contains(&p.tr.id) => {
+                let Ty::Tuple(params) = self.at(&p.tr.args[0]) else { return None };
+                Some((params, p.assoc.first()?.1.clone()))
+            }
+            _ => None,
+        })
+    }
+
+    fn closure(
+        &mut self,
+        takes: bool,
+        params: &'a [(ast::Pat, Option<ast::Type>)],
+        ret: Option<&'a ast::Type>,
+        body: &'a ast::Expr,
+        wanted: Option<&Ty>,
+        span: Span,
+    ) -> Expr {
+        let hint = self.closure_hint(wanted).filter(|h| h.0.len() == params.len());
+        let mut tys = Vec::new();
+        for (i, (p, t)) in params.iter().enumerate() {
+            let ty = match (t, &hint) {
+                (Some(t), _) => {
+                    let ty = self.ty(t);
+                    self.ck.sized(&ty, t.span);
+                    ty
+                }
+                (None, Some((ps, _))) => self.full(&ps[i]),
+                (None, None) => self.any(p.span),
+            };
+            tys.push(ty);
+        }
+        let ret = match (ret, hint) {
+            (Some(t), _) => self.ty(t),
+            (None, Some((_, r))) => r,
+            (None, None) => self.any(body.span),
+        };
+        let first = self.locals.len();
+        let outer = (self.ret.replace(ret.clone()), std::mem::take(&mut self.loops));
+        let (pats, body) = self.scoped(|s| {
+            let mut names = Vec::new();
+            let pats =
+                params.iter().zip(&tys).map(|((p, _), t)| s.pattern(p, t, &mut names)).collect();
+            s.bind_names(names);
+            let body = s.expr(body, Some(&ret));
+            (pats, s.coerce(body, &ret))
+        });
+        (self.ret, self.loops) = outer;
+        self.make_closure(takes, tys, ret, pats, body, first, span)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_closure(
+        &mut self,
+        takes: bool,
+        params: Vec<Ty>,
+        ret: Ty,
+        pats: Vec<tir::Pat>,
+        body: Expr,
+        first: LocalId,
+        span: Span,
+    ) -> Expr {
+        let id = self.ck.closures.len();
+        let (kind, keeps) = (FnKind::Fn, Vec::new());
+        self.ck.closures.push(ClosureDef {
+            params,
+            ret,
+            kind,
+            keeps,
+            changes: false,
+            looks: false,
+        });
+        self.closures.push(id);
+        let locals = first..self.locals.len();
+        let code = tir::ClosureCode { params: pats, body, locals, takes, kind };
+        let args = self.generics.iter().enumerate().map(|(i, n)| Ty::Param(i, n.clone()));
+        let ty = Ty::Closure(id, args.collect());
+        mk(ExprKind::Closure { id, captures: Vec::new(), code: Some(Box::new(code)) }, ty, span)
+    }
+
+    /// `Some` as a value means `|x| Some(x)`.
+    fn constructor_value(&mut self, adt: AdtId, variant: usize, args: Vec<Ty>, span: Span) -> Expr {
+        let fields = &self.ck.adts[adt].variants[variant].fields;
+        let tys: Vec<Ty> = fields.iter().map(|f| f.ty.clone()).collect();
+        let hidden: Vec<_> = fields.iter().map(|f| (f.visible, f.name.clone())).collect();
+        for (visible, name) in hidden {
+            self.seen(visible, &Ident { name, span });
+        }
+        let tys: Vec<Ty> = tys.iter().map(|t| self.inst(t, &args, span)).collect();
+        let first = self.locals.len();
+        let mut pats = Vec::new();
+        let mut fields = Vec::new();
+        for (i, ty) in tys.iter().enumerate() {
+            let id = self.local("value", ty.clone(), false, span);
+            let kind = tir::PatKind::Bind(id, tir::Bind::Move, None);
+            pats.push(tir::Pat { kind, ty: ty.clone(), span });
+            fields.push((i, mk(ExprKind::Local(id), ty.clone(), span)));
+        }
+        let ret = Ty::Adt(adt, args);
+        let body = mk(ExprKind::Adt { adt, variant, fields, base: None }, ret.clone(), span);
+        self.make_closure(false, tys, ret, pats, body, first, span)
     }
 
     /// The types of a call, which also has to meet the function's bounds.
@@ -2080,6 +2385,9 @@ impl<'c, 'a> Body<'c, 'a> {
         let (params, ret) = (f.params.clone(), f.ret.clone());
         let preds: Vec<Pred> = f.outer_preds.iter().chain(&f.preds).cloned().collect();
         self.require(&preds, targs, span);
+        // A trait's function also works on a `dyn` value, which is always behind a reference.
+        let first = self.ck.fns[id].in_trait.is_some() as usize;
+        self.later.extend(targs[first..].iter().map(|t| Later::Sized(t.clone(), span)));
         let params = params.iter().map(|t| self.inst(t, targs, span)).collect();
         (params, self.inst(&ret, targs, span))
     }
@@ -2205,7 +2513,7 @@ impl<'c, 'a> Body<'c, 'a> {
 
 /// Whether operators on a type come from traits.
 fn is_user(ty: &Ty) -> bool {
-    matches!(ty, Ty::Adt(..) | Ty::Param(..) | Ty::Assoc(..))
+    matches!(ty, Ty::Adt(..) | Ty::Param(..) | Ty::Assoc(..) | Ty::Opaque(..))
 }
 
 /// Whether solving the open parts of both types could make them equal.
@@ -2220,6 +2528,7 @@ fn could_match(a: &Ty, b: &Ty) -> bool {
         }
         (Ty::Array(a, n), Ty::Array(b, m)) => n == m && could_match(a, b),
         (Ty::Ref(m, a), Ty::Ref(n, b)) => m == n && could_match(a, b),
+        (Ty::Fn(..), Ty::Fn(..)) => true,
         (Ty::Vec(a), Ty::Vec(b)) | (Ty::Box(a), Ty::Box(b)) | (Ty::Slice(a), Ty::Slice(b)) => {
             could_match(a, b)
         }

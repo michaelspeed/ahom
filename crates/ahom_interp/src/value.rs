@@ -23,9 +23,17 @@ pub enum Value {
     /// Start, end, and whether the end is included.
     Range(Rc<(End, End, bool)>),
     Iter(Vec<Value>),
+    Fn(usize),
+    /// Its code, and the variables it uses, by their number there. Those that it only borrows are
+    /// shared with the place where it was made.
+    Closure(usize, Rc<Vec<(usize, Slot)>>),
+    /// A `Box<dyn Trait>`: the box and its table.
+    Dyn(Box<Value>, usize),
     /// What is left where a value was moved away.
     Moved,
 }
+
+pub type Slot = Rc<RefCell<Value>>;
 
 impl Value {
     pub fn unit() -> Value {
@@ -61,8 +69,15 @@ pub enum Proj {
 pub struct Place {
     pub root: Rc<RefCell<Value>>,
     pub path: Vec<Proj>,
-    /// For a slice: its first item and its length.
-    pub view: Option<(usize, usize)>,
+    pub view: Option<View>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum View {
+    /// Part of a list: its first item and its length.
+    Part(usize, usize),
+    /// The value as a `dyn Trait`, with its table.
+    Dyn(usize),
 }
 
 impl Place {
@@ -86,6 +101,10 @@ impl Place {
                 (Proj::Field(i), Value::Tuple(vs) | Value::Adt(_, _, vs)) => vs.get_mut(*i)?,
                 (Proj::Index(i), Value::Vec(vs) | Value::Array(vs)) => vs.get_mut(*i)?,
                 (Proj::Unbox, Value::Box(v)) => v,
+                (Proj::Unbox, Value::Dyn(v, _)) => match &mut **v {
+                    Value::Box(v) => v,
+                    _ => return None,
+                },
                 _ => return None,
             };
         }
@@ -100,8 +119,8 @@ impl Place {
 
     /// The first position and the length of the list here.
     pub fn items(&self) -> Option<(usize, usize)> {
-        if let Some(view) = self.view {
-            return Some(view);
+        if let Some(View::Part(start, len)) = self.view {
+            return Some((start, len));
         }
         self.with(|v| match v {
             Value::Vec(vs) | Value::Array(vs) => Some((0, vs.len())),

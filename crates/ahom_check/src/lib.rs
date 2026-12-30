@@ -2,6 +2,7 @@
 
 mod body;
 mod builtins;
+mod capture;
 mod defs;
 mod exhaust;
 mod finish;

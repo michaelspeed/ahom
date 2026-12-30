@@ -14,6 +14,9 @@ pub struct Program {
     pub adts: Vec<Adt>,
     pub fns: Vec<Fn>,
     pub consts: Vec<Body>,
+    pub closures: Vec<ClosureCode>,
+    /// The functions behind each `dyn Trait`, for each type used as one.
+    pub tables: Vec<Vec<FnId>>,
     pub main: FnId,
 }
 
@@ -108,6 +111,18 @@ pub enum ExprKind {
     /// The type arguments are gone once `mono` has run, and so are calls of trait functions.
     Call(FnId, Vec<Ty>, Vec<Expr>),
     Builtin(Builtin, Vec<Expr>),
+    /// A function as a value.
+    FnValue(FnId, Vec<Ty>),
+    /// Calls a value: a function pointer, a closure, or a reference to either.
+    CallValue(Box<Expr>, Vec<Expr>),
+    /// Calls entry `slot` of the table that belongs to the first argument, a `&dyn Trait`.
+    CallDyn(usize, Vec<Expr>),
+    /// The code is there until `mono` moves it to `Program::closures`.
+    Closure {
+        id: usize,
+        captures: Vec<Capture>,
+        code: Option<Box<ClosureCode>>,
+    },
     // Places
     Local(LocalId),
     Field(Box<Expr>, usize),
@@ -119,6 +134,8 @@ pub enum ExprKind {
     Ref(bool, Box<Expr>),
     /// `&Vec<T>` or `&[T; N]` to `&[T]`, or `&String` to `&str`.
     Unsize(Box<Expr>),
+    /// Makes a `&dyn Trait` or `Box<dyn Trait>`, with a table from `Program::tables`.
+    ToDyn(Box<Expr>, usize),
     Block(Vec<Stmt>, Option<Box<Expr>>),
     /// Tests a pattern, and binds its names when it matches.
     Let(Pat, Box<Expr>),
@@ -149,6 +166,34 @@ impl ExprKind {
                 | ExprKind::Deref(_)
         )
     }
+}
+
+/// How a call uses the closure or function that it calls.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum FnKind {
+    Fn,
+    Mut,
+    Once,
+}
+
+#[derive(Clone, Debug)]
+pub struct Capture {
+    /// The variable, by its number outside. The closure's code uses the same number.
+    pub local: LocalId,
+    pub how: Bind,
+    pub ty: Ty,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClosureCode {
+    pub params: Vec<Pat>,
+    pub body: Expr,
+    /// The variables that belong to the closure are the ones in this range.
+    pub locals: std::ops::Range<LocalId>,
+    /// Given by `move`: takes every captured variable by value.
+    pub takes: bool,
+    pub kind: FnKind,
 }
 
 #[derive(Clone, Debug)]
@@ -273,8 +318,10 @@ impl Expr {
     pub fn children(&mut self) -> Vec<&mut Expr> {
         use ExprKind::*;
         match &mut self.kind {
-            Int(_) | Float(_) | Bool(_) | Char(_) | Str(_) | Const(..) | Local(_) | Continue(_)
-            | Error => Vec::new(),
+            Int(_) | Float(_) | Bool(_) | Char(_) | Str(_) | Const(..) | FnValue(..) | Local(_)
+            | Continue(_) | Error => Vec::new(),
+            Closure { code, .. } => code.iter_mut().map(|c| &mut c.body).collect(),
+            CallValue(f, es) => std::iter::once(&mut **f).chain(es).collect(),
             Text(parts) => parts
                 .iter_mut()
                 .filter_map(|p| match p {
@@ -282,7 +329,9 @@ impl Expr {
                     TextPart::Text(_) => None,
                 })
                 .collect(),
-            Tuple(es) | Array(es) | Call(_, _, es) | Builtin(_, es) => es.iter_mut().collect(),
+            Tuple(es) | Array(es) | Call(_, _, es) | Builtin(_, es) | CallDyn(_, es) => {
+                es.iter_mut().collect()
+            }
             Adt { fields, base, .. } => {
                 let base = base.iter_mut().map(|b| &mut *b.expr);
                 fields.iter_mut().map(|f| &mut f.1).chain(base).collect()
@@ -294,6 +343,7 @@ impl Expr {
             | Deref(e)
             | Ref(_, e)
             | Unsize(e)
+            | ToDyn(e, _)
             | Let(_, e)
             | Loop(_, e) => vec![e],
             Assign(_, place, value) => vec![value, place],
@@ -336,6 +386,7 @@ impl Expr {
         match &mut self.kind {
             ExprKind::Let(p, _) | ExprKind::For { pat: p, .. } => vec![p],
             ExprKind::Match(_, arms) => arms.iter_mut().map(|a| &mut a.pat).collect(),
+            ExprKind::Closure { code: Some(c), .. } => c.params.iter_mut().collect(),
             ExprKind::Block(stmts, _) => stmts
                 .iter_mut()
                 .filter_map(|s| match s {

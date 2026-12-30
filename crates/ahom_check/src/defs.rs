@@ -108,6 +108,11 @@ pub struct FnDef<'a> {
     pub assoc: HashMap<String, Ty>,
     /// The trait that declares it.
     pub in_trait: Option<TraitId>,
+    /// How many of the last type parameters come from `impl Trait`.
+    pub unnamed: usize,
+    /// The bounds of an `impl Trait` that it returns, and the type behind it.
+    pub opaque: Vec<Pred>,
+    pub hidden: Option<Ty>,
     pub self_ty: Option<Ty>,
     pub self_kind: Option<SelfKind>,
     pub params: Vec<Ty>,
@@ -131,6 +136,18 @@ pub struct ConstDef<'a> {
     /// Constants that its value uses.
     pub uses: Vec<ConstId>,
     pub out: Option<tir::Body>,
+}
+
+/// Types may stay open until the function around the closure is checked.
+pub struct ClosureDef {
+    pub params: Vec<Ty>,
+    pub ret: Ty,
+    pub kind: tir::FnKind,
+    /// The types of what it keeps by value, and whether it changes anything outside.
+    pub keeps: Vec<Ty>,
+    pub changes: bool,
+    /// Whether it refers to variables outside.
+    pub looks: bool,
 }
 
 struct AliasDef<'a> {
@@ -169,6 +186,8 @@ pub struct Checker<'a> {
     pub impls: HashMap<AdtId, Vec<ImplDef>>,
     pub traits: Vec<TraitDef<'a>>,
     pub trait_impls: Vec<ImplDef>,
+    pub closures: Vec<ClosureDef>,
+    pub dyn_checks: Vec<(TraitId, Vec<String>, Span)>,
     /// The bounds that are in force.
     pub env: Vec<Pred>,
     headers: Vec<Header<'a>>,
@@ -182,13 +201,26 @@ pub struct TyScope<'s> {
     pub preds: Vec<Pred>,
     /// Associated types that the `impl` around it sets.
     pub assoc: Option<&'s HashMap<String, Ty>>,
+    /// Collects the type parameters that `impl Trait` stands for.
+    pub unnamed: Option<Vec<String>>,
+    /// The function whose result is read.
+    pub result_of: Option<FnId>,
     /// `_` and left out arguments become unknown types here, if they are allowed.
     pub infer: Option<&'s mut dyn FnMut(Span) -> Ty>,
 }
 
 impl<'s> TyScope<'s> {
     pub fn new(module: ModId, generics: &'s [String]) -> TyScope<'s> {
-        TyScope { module, generics, self_ty: None, preds: Vec::new(), assoc: None, infer: None }
+        TyScope {
+            module,
+            generics,
+            self_ty: None,
+            preds: Vec::new(),
+            assoc: None,
+            unnamed: None,
+            result_of: None,
+            infer: None,
+        }
     }
 }
 
@@ -216,6 +248,8 @@ impl<'a> Checker<'a> {
             impls: HashMap::new(),
             traits: Vec::new(),
             trait_impls: Vec::new(),
+            closures: Vec::new(),
+            dyn_checks: Vec::new(),
             env: Vec::new(),
             headers: Vec::new(),
         }
@@ -884,6 +918,9 @@ impl<'a> Checker<'a> {
             preds: Vec::new(),
             assoc: HashMap::new(),
             in_trait: None,
+            unnamed: 0,
+            opaque: Vec::new(),
+            hidden: None,
             self_ty,
             self_kind: None,
             params: Vec::new(),
@@ -965,6 +1002,7 @@ impl<'a> Checker<'a> {
         for id in adts {
             self.adt_checks(id);
         }
+        self.check_dyns();
         for i in first_impl..self.trait_impls.len() {
             self.check_impl(i);
         }
@@ -1114,6 +1152,18 @@ impl<'a> Checker<'a> {
             Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Never | Ty::Error => true,
             Ty::Infer(_) => true,
             Ty::Str => !matches!(cap, Cap::Copy | Cap::Clone),
+            Ty::Fn(..) => matches!(cap, Cap::Copy | Cap::Clone),
+            Ty::Closure(id, args) => {
+                let c = &self.closures[*id];
+                matches!(cap, Cap::Copy | Cap::Clone)
+                    && !c.changes
+                    && c.keeps.iter().all(|t| self.has(&t.subst(args), cap, params))
+            }
+            Ty::Opaque(..) => self.own_bounds(ty).iter().any(|p| p.tr.id == cap as usize),
+            Ty::Dyn(..) => {
+                matches!(cap, Cap::Debug | Cap::Display)
+                    && self.own_bounds(ty).iter().any(|p| p.tr.id == cap as usize)
+            }
             Ty::Assoc(..) if params => true,
             Ty::Assoc(..) => self.env.iter().any(|p| p.ty == *ty && p.tr.id == cap as usize),
             Ty::String => cap != Cap::Copy,
@@ -1173,7 +1223,7 @@ impl<'a> Checker<'a> {
         scope.assoc = Some(&assoc);
         let outer = scope.preds.len();
         self.preds(&ast.generics, generics.len() - ast.generics.params.len(), &mut scope);
-        self.fns[id].preds = scope.preds[outer..].to_vec();
+        scope.unnamed = Some(Vec::new());
         let mut params = Vec::new();
         let mut kind = None;
         for (i, p) in ast.params.iter().enumerate() {
@@ -1195,6 +1245,17 @@ impl<'a> Checker<'a> {
             kind = Some(k);
             params.push(ty.unwrap_or(Ty::Error));
         }
+        let unnamed = scope.unnamed.take().unwrap();
+        let preds = scope.preds;
+        self.fns[id].preds = preds[outer..].to_vec();
+        self.fns[id].unnamed = unnamed.len();
+        self.fns[id].generics.extend(unnamed);
+        let generics = self.fns[id].generics.clone();
+        let mut scope = TyScope::new(module, &generics);
+        scope.self_ty = self_ty.as_ref();
+        scope.preds = preds;
+        scope.assoc = Some(&assoc);
+        scope.result_of = Some(id);
         let ret = match &ast.ret {
             Some(t) => {
                 let ty = self.ty(t, &mut scope);
@@ -1384,7 +1445,7 @@ impl<'a> Checker<'a> {
     // Types
 
     pub fn sized(&mut self, ty: &Ty, span: Span) {
-        if matches!(ty, Ty::Str | Ty::Slice(_)) {
+        if matches!(ty, Ty::Str | Ty::Slice(_) | Ty::Dyn(..)) {
             let message = format!("`{}` has no fixed size", self.show(ty));
             let help = format!("use a reference, `&{}`", self.show(ty));
             self.diags.push(Diagnostic::error("E0201", span, message).help(help));
@@ -1414,9 +1475,50 @@ impl<'a> Checker<'a> {
                 }
             },
             TypeKind::Ptr(..) => self.later_ty(t.span, "raw pointers are"),
-            TypeKind::Fn(..) | TypeKind::FnTrait(..) => self.later_ty(t.span, "function types are"),
-            TypeKind::Dyn(_) | TypeKind::Impl(_) => self.later_ty(t.span, "traits are"),
+            TypeKind::Fn(ps, r) => {
+                let ps = ps.iter().map(|t| self.sized_ty(t, scope)).collect();
+                let r = r.as_ref().map_or(Ty::unit(), |t| self.sized_ty(t, scope));
+                Ty::Fn(ps, Box::new(r))
+            }
+            TypeKind::FnTrait(name, ..) => {
+                let d = Diagnostic::error("E0101", t.span, format!("`{}` is a trait", name.name))
+                    .help("write `impl` or `dyn` before it, or `fn(..)` for a plain function");
+                self.diags.push(d);
+                Ty::Error
+            }
+            TypeKind::Dyn(bounds) => self.dyn_ty(bounds, t.span, scope),
+            TypeKind::Impl(bounds) => self.impl_ty(bounds, t.span, scope),
         }
+    }
+
+    /// `impl Trait`: another type parameter for a function's parameter, and a hidden type for its
+    /// result.
+    fn impl_ty(&mut self, bounds: &[Type], span: Span, scope: &mut TyScope) -> Ty {
+        if let Some(names) = &mut scope.unnamed {
+            let i = scope.generics.len() + names.len();
+            let name = &self.map.file(span.file).text[span.lo as usize..span.hi as usize];
+            names.push(name.to_string());
+            let ty = Ty::Param(i, name.to_string());
+            let mut preds = Vec::new();
+            self.bounds(&ty, bounds, scope, &mut preds);
+            scope.preds.extend(preds);
+            return ty;
+        }
+        let Some(f) = scope.result_of.filter(|f| self.fns[*f].opaque.is_empty()) else {
+            let message = "`impl Trait` can only be a parameter, or stand once in a result";
+            self.error("E0101", span, message);
+            return Ty::Error;
+        };
+        if self.fns[f].in_trait.is_some() {
+            self.error("E0101", span, "a trait's function cannot return `impl Trait`");
+            return Ty::Error;
+        }
+        let args = scope.generics.iter().enumerate().map(|(i, n)| Ty::Param(i, n.clone()));
+        let ty = Ty::Opaque(f, args.collect());
+        let mut preds = Vec::new();
+        self.bounds(&ty, bounds, scope, &mut preds);
+        self.fns[f].opaque = preds;
+        ty
     }
 
     fn later_ty(&mut self, span: Span, what: &str) -> Ty {
@@ -1552,6 +1654,8 @@ impl<'a> Checker<'a> {
         let mut tys = Vec::new();
         for a in args {
             match a {
+                // What a box holds can have any size.
+                GenericArg::Type(t) if def == Def::Box => tys.push(self.ty(t, scope)),
                 GenericArg::Type(t) => tys.push(self.sized_ty(t, scope)),
                 GenericArg::Assoc(n, _) => {
                     self.error("E0204", n.span, "only a trait takes named types");
@@ -1625,6 +1729,18 @@ impl<'a> Checker<'a> {
             Ty::Adt(id, ts) if ts.is_empty() => self.adts[*id].name.clone(),
             Ty::Adt(id, ts) => format!("{}<{}>", self.adts[*id].name, list(ts)),
             Ty::Param(_, n) => n.clone(),
+            Ty::Fn(ps, r) if r.is_unit() => format!("fn({})", list(ps)),
+            Ty::Fn(ps, r) => format!("fn({}) -> {}", list(ps), self.show(r)),
+            Ty::Closure(..) => "closure".into(),
+            Ty::Opaque(f, _) => {
+                let bounds: Vec<String> =
+                    self.fns[*f].opaque.iter().map(|p| self.show_bound(p)).collect();
+                format!("impl {}", bounds.join(" + "))
+            }
+            Ty::Dyn(tr, assoc) => {
+                let p = Pred { ty: Ty::Error, tr: tr.clone(), assoc: assoc.clone() };
+                format!("dyn {}", self.show_bound(&p))
+            }
             Ty::Assoc(t, _, n) => format!("{}::{n}", self.show(t)),
             Ty::Infer(_) | Ty::Error => "_".into(),
         }

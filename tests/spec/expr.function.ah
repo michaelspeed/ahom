@@ -1,0 +1,65 @@
+//# values: run
+fn double(x: i32) -> i32 {
+    x * 2
+}
+
+fn map(xs: &[i32], f: fn(i32) -> i32) -> Vec<i32> {
+    let mut out = Vec::new();
+    for x in xs {
+        out.push(f(*x));
+    }
+    out
+}
+
+fn wrap<T, U>(x: T, f: impl Fn(T) -> U) -> U {
+    f(x)
+}
+
+fn main() {
+    println("{map(&[1, 2], double):?} {map(&[1, 2], |x| x * x):?}");
+    println("{wrap(3, Some):?} {wrap(4, double)} {wrap(5, i32::abs2)}");
+}
+
+trait Abs2 {
+    fn abs2(self) -> i32;
+}
+
+impl Abs2 for i32 {
+    fn abs2(self) -> i32 {
+        self + 100
+    }
+}
+//= [2, 4] [1, 4]
+//= Some(3) 8 105
+
+//# in_a_field: run
+struct Op {
+    name: String,
+    run: fn(i32, i32) -> i32,
+}
+
+fn main() {
+    let ops = [
+        Op { name: "add".to_string(), run: |a, b| a + b },
+        Op { name: "mul".to_string(), run: |a, b| a * b },
+    ];
+    for op in &ops {
+        println("{op.name} {(op.run)(3, 4)}");
+    }
+}
+//= add 7
+//= mul 12
+
+//# carries_something: error E0205
+fn call(f: fn() -> i32) {}
+
+fn main() {
+    let n = 1;
+    call(|| n);
+}
+
+//# not_a_function: error E0201
+fn main() {
+    let n = 1;
+    n(2);
+}

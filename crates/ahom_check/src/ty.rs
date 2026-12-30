@@ -125,6 +125,14 @@ pub enum Ty {
     /// A struct or an enum.
     Adt(AdtId, Vec<Ty>),
     Param(usize, String),
+    /// A pointer to a function.
+    Fn(Vec<Ty>, Box<Ty>),
+    /// Each closure has a type of its own. The arguments are the type parameters around it.
+    Closure(usize, Vec<Ty>),
+    /// What a function returns as `impl Trait`. Only the function itself knows more.
+    Opaque(usize, Vec<Ty>),
+    /// `dyn Trait<args, Name = Type>`.
+    Dyn(TraitRef, Vec<(String, Ty)>),
     /// `<T as Trait>::Name`, where `T` is not known well enough to say more.
     Assoc(Box<Ty>, TraitRef, String),
     /// A type that inference has not found yet.
@@ -165,6 +173,17 @@ impl Ty {
             Ty::Ref(m, t) => Ty::Ref(*m, one(t)),
             Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| t.map(f)).collect()),
             Ty::Adt(id, ts) => Ty::Adt(*id, ts.iter().map(|t| t.map(f)).collect()),
+            Ty::Closure(id, ts) => Ty::Closure(*id, ts.iter().map(|t| t.map(f)).collect()),
+            Ty::Opaque(id, ts) => Ty::Opaque(*id, ts.iter().map(|t| t.map(f)).collect()),
+            Ty::Fn(ps, r) => {
+                let ps = ps.iter().map(|t| t.map(f)).collect();
+                Ty::Fn(ps, Box::new(r.map(f)))
+            }
+            Ty::Dyn(tr, assoc) => {
+                let args = tr.args.iter().map(|t| t.map(f)).collect();
+                let assoc = assoc.iter().map(|(n, t)| (n.clone(), t.map(f))).collect();
+                Ty::Dyn(TraitRef { id: tr.id, args }, assoc)
+            }
             Ty::Assoc(t, tr, name) => {
                 let t = Box::new(t.map(f));
                 let args = tr.args.iter().map(|t| t.map(f)).collect();
@@ -251,6 +270,11 @@ pub const OPS: [(BinOp, &str); 10] = [
 ];
 pub const NEG: TraitId = Cap::ALL.len() + OPS.len();
 pub const NOT: TraitId = NEG + 1;
+
+/// `Fn`, `FnMut` and `FnOnce`. Their argument is a tuple of the parameters.
+pub const FN: TraitId = NOT + 1;
+pub const FN_MUT: TraitId = FN + 1;
+pub const FN_ONCE: TraitId = FN + 2;
 
 /// The trait behind an arithmetic operator.
 pub fn op_trait(op: BinOp) -> TraitId {

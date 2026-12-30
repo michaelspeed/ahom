@@ -1,7 +1,7 @@
 //! Text, comparisons and copies of whole values. Types with their own `impl` are asked for it, no
 //! matter how deep inside a value they are.
 
-use crate::value::{Place, Value};
+use crate::value::{Place, Value, View};
 use crate::{Res, Vm, ops, panic};
 use ahom_check::tir::{BinOp, FnId, Shape};
 use ahom_check::ty::{Cap, IntTy};
@@ -20,8 +20,8 @@ impl Vm<'_, '_> {
     pub fn look(&self, v: &Value, span: Span) -> Res {
         let Value::Ref(p) = v else { return Ok(v.clone()) };
         let found = match p.view {
-            Some(_) => p.list(|vs| Value::Array(vs.to_vec())),
-            None => p.with(|v| v.clone()),
+            Some(View::Part(..)) => p.list(|vs| Value::Array(vs.to_vec())),
+            _ => p.with(|v| v.clone()),
         };
         match found {
             Some(v) => Ok(v),
@@ -124,6 +124,8 @@ impl Vm<'_, '_> {
                     self.text(&Value::Int(v, t), debug, out, span)?;
                 }
             }
+            Value::Dyn(v, _) => self.text(v, debug, out, span)?,
+            Value::Fn(_) | Value::Closure(..) => unreachable!("functions have no text"),
             Value::Moved => return panic(MOVED, span),
         }
         Ok(())

@@ -1,9 +1,10 @@
 //! The last pass over a body, when every type is known.
 
-use crate::body::{Body, Later, VarKind};
+use crate::body::{Body, KindOf, Later, VarKind};
+use crate::capture::Uses;
 use crate::exhaust::{Cx, P, lower};
-use crate::tir::{self, Arm, Bind, Expr, ExprKind, Lit, Pat, PatKind, Stmt, TextPart};
-use crate::ty::{Cap, IntTy, Ty};
+use crate::tir::{self, Arm, Bind, Expr, ExprKind, FnKind, Lit, Pat, PatKind, Stmt, TextPart};
+use crate::ty::{Cap, FN, FN_MUT, IntTy, Ty};
 use ahom_syntax::ast::{BinOp, UnOp};
 use ahom_syntax::{Diagnostic, Span};
 
@@ -36,8 +37,46 @@ impl Body<'_, '_> {
             self.fin_pat(p);
             self.irrefutable(p, "a parameter");
         }
+        self.sync_closures();
         self.value(&mut body.expr);
+        self.check_kinds();
         body.locals = self.locals.len();
+    }
+
+    fn check_kinds(&mut self) {
+        for (id, wanted, span) in std::mem::take(&mut self.kinds) {
+            let c = &self.ck.closures[id];
+            let message = match (wanted, c.kind) {
+                (KindOf::Pointer, _) if c.changes || !c.keeps.is_empty() || c.looks => {
+                    "this closure uses variables from outside, so it is not a plain function"
+                }
+                (KindOf::Trait(k), found) if found > k => match (found, k) {
+                    (FnKind::Once, _) => {
+                        "this closure can only be called once, because it moves something out"
+                    }
+                    _ => "this closure changes something, so it is `FnMut` and not `Fn`",
+                },
+                _ => continue,
+            };
+            self.error("E0205", span, message);
+        }
+    }
+
+    /// How a call uses what it calls.
+    fn call_kind(&self, ty: &Ty) -> FnKind {
+        match ty {
+            Ty::Closure(id, _) => self.ck.closures[*id].kind,
+            Ty::Fn(..) => FnKind::Fn,
+            _ => {
+                let bounds = self.ck.own_bounds(ty);
+                let all = self.ck.env.iter().chain(&bounds).filter(|p| p.ty == *ty);
+                match all.map(|p| p.tr.id).filter(|i| *i >= FN).min() {
+                    Some(FN) | None => FnKind::Fn,
+                    Some(FN_MUT) => FnKind::Mut,
+                    _ => FnKind::Once,
+                }
+            }
+        }
     }
 
     fn default_numbers(&mut self) {
@@ -54,6 +93,10 @@ impl Body<'_, '_> {
 
     fn settle(&mut self, l: Later) {
         match l {
+            Later::Sized(ty, span) => {
+                let ty = self.full(&ty);
+                self.ck.sized(&ty, span);
+            }
             Later::Has(ty, cap, span, why) => {
                 let ty = self.full(&ty);
                 if self.ck.has(&ty, cap, false) {
@@ -154,7 +197,7 @@ impl Body<'_, '_> {
         if !e.kind.is_place() {
             return;
         }
-        if matches!(e.ty, Ty::Str | Ty::Slice(_)) {
+        if matches!(e.ty, Ty::Str | Ty::Slice(_) | Ty::Dyn(..)) {
             let message = format!("`{}` has no fixed size", self.ck.show(&e.ty));
             let d = Diagnostic::error("E0201", e.span, message).help("borrow it with `&`");
             self.ck.diags.push(d);
@@ -268,7 +311,64 @@ impl Body<'_, '_> {
             ExprKind::Range { lo, hi, .. } => {
                 lo.iter_mut().chain(hi).for_each(|e| self.value(e));
             }
-            ExprKind::Repeat(e, _) | ExprKind::Cast(e) | ExprKind::Unsize(e) => self.value(e),
+            ExprKind::Repeat(e, _)
+            | ExprKind::Cast(e)
+            | ExprKind::Unsize(e)
+            | ExprKind::ToDyn(e, _) => self.value(e),
+            ExprKind::FnValue(_, targs) => targs.iter_mut().for_each(|t| *t = self.full(t)),
+            ExprKind::CallDyn(_, es) => es.iter_mut().for_each(|e| self.value(e)),
+            ExprKind::CallValue(f, es) => {
+                es.iter_mut().for_each(|e| self.value(e));
+                self.place(f);
+                let kind = self.call_kind(&f.ty);
+                // `Box<dyn FnOnce()>` is used up as a whole.
+                if let (FnKind::Once, Ty::Dyn(..), ExprKind::Deref(inner)) =
+                    (kind, &f.ty, &mut f.kind)
+                {
+                    **f = (**inner).clone();
+                }
+                if kind == FnKind::Once || matches!(f.ty, Ty::Fn(..)) {
+                    self.value(f);
+                    return;
+                }
+                if kind == FnKind::Mut && f.kind.is_place() {
+                    self.need_mut(f);
+                }
+                let m = kind == FnKind::Mut;
+                let (ty, span) = (Ty::Ref(m, Box::new(f.ty.clone())), f.span);
+                let inner = std::mem::replace(&mut f.kind, ExprKind::Error);
+                let place = Expr { kind: inner, ty: f.ty.clone(), span, moves: f.moves };
+                **f = Expr { kind: ExprKind::Ref(m, Box::new(place)), ty, span, moves: false };
+            }
+            ExprKind::Closure { id, captures, code } => {
+                let code = code.as_mut().unwrap();
+                for p in &mut code.params {
+                    self.fin_pat(p);
+                    self.irrefutable(p, "a parameter");
+                }
+                self.value(&mut code.body);
+                let mut uses = Uses::new(code.locals.clone());
+                uses.walk(&mut code.body);
+                for (local, (used, at)) in uses.found {
+                    let ty = self.full(&self.locals[local].ty.clone());
+                    let copy = self.ck.has(&ty, Cap::Copy, false);
+                    code.kind = code.kind.max(used);
+                    let how = match used {
+                        _ if code.takes && copy => Bind::Copy,
+                        _ if code.takes => Bind::Move,
+                        FnKind::Fn => Bind::Ref(false),
+                        FnKind::Mut => Bind::Ref(true),
+                        FnKind::Once => Bind::Move,
+                    };
+                    captures.push(tir::Capture { local, how, ty, span: at });
+                }
+                let c = &mut self.ck.closures[*id];
+                c.kind = code.kind;
+                c.changes = code.kind != FnKind::Fn;
+                c.looks = captures.iter().any(|c| matches!(c.how, Bind::Ref(_)));
+                let keeps = captures.iter().filter(|c| !matches!(c.how, Bind::Ref(_)));
+                c.keeps = keeps.map(|c| c.ty.clone()).collect();
+            }
             ExprKind::Field(inner, _) | ExprKind::Ref(_, inner) => self.place(inner),
             ExprKind::Deref(inner) => self.place(inner),
             ExprKind::Index(a, i) | ExprKind::Slice(a, i) => {

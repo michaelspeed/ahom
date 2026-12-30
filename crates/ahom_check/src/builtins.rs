@@ -66,7 +66,20 @@ impl<'a> Body<'_, 'a> {
                 };
                 (vec![Ty::Array(t.clone(), n)], ty.clone())
             }
-            (Builtin::BoxNew, Ty::Box(t)) => (vec![(**t).clone()], ty.clone()),
+            (Builtin::BoxNew, Ty::Box(t)) => {
+                // `Box<dyn Fn(i32)>` tells a closure what its parameters are.
+                if let (
+                    Some(Ty::Box(d)),
+                    [one @ ast::Expr { kind: ast::ExprKind::Closure { .. }, .. }],
+                ) = (wanted.map(|w| self.full(w)), args)
+                    && let Ty::Dyn(..) = *d
+                {
+                    let e = self.expr(one, Some(&d));
+                    let e = self.coerce(e, t);
+                    return mk(ExprKind::Builtin(b, vec![e]), ty.clone(), span);
+                }
+                (vec![(**t).clone()], ty.clone())
+            }
             (Builtin::IntMax(_) | Builtin::IntMin(_), _) => {
                 self.error("E0201", span, "this is a constant, not a function");
                 return self.err(span);

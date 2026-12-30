@@ -101,6 +101,20 @@ pub trait Not {
     fn not(self) -> Self::Output;
 }
 
+// `Fn(A, B) -> C` stands for `Fn<(A, B), Output = C>`, and only that form can be written. The
+// compiler implements these for functions and closures.
+pub trait Fn<Args> {
+    type Output;
+}
+
+pub trait FnMut<Args> {
+    type Output;
+}
+
+pub trait FnOnce<Args> {
+    type Output;
+}
+
 #[derive(Copy, Clone, Eq, Ord, Debug)]
 pub enum Option<T> {
     None,

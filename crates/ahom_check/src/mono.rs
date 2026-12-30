@@ -22,6 +22,10 @@ pub fn build(ck: &Checker, main: FnId) -> Result<Program, Diagnostic> {
         fns: Vec::new(),
         consts: Vec::new(),
         adts: Vec::new(),
+        closure_ids: HashMap::new(),
+        closures: Vec::new(),
+        table_ids: HashMap::new(),
+        tables: Vec::new(),
         error: None,
     };
     let main = m.function(main, Vec::new());
@@ -47,6 +51,9 @@ pub fn build(ck: &Checker, main: FnId) -> Result<Program, Diagnostic> {
         fns: m.fns.into_iter().map(Option::unwrap).collect(),
         consts: m.consts.into_iter().map(Option::unwrap).collect(),
         adts: m.adts.into_iter().map(Option::unwrap).collect(),
+        // A type can mention a closure whose code nothing reaches.
+        closures: m.closures.into_iter().map(|c| c.unwrap_or_else(no_code)).collect(),
+        tables: m.tables,
         main,
     })
 }
@@ -65,12 +72,18 @@ struct Mono<'c, 'a> {
     fns: Vec<Option<Fn>>,
     consts: Vec<Option<Body>>,
     adts: Vec<Option<Adt>>,
+    closure_ids: HashMap<(usize, Vec<Ty>), usize>,
+    closures: Vec<Option<ClosureCode>>,
+    table_ids: HashMap<(TraitRef, Ty), usize>,
+    tables: Vec<Vec<FnId>>,
     error: Option<Diagnostic>,
 }
 
 /// Where a call of a trait's function ends up.
 enum Callee {
     Fn(FnId, Vec<Ty>),
+    /// An entry of the table of a `dyn Trait`.
+    Dyn(usize),
     /// The compiler does it.
     Builtin,
 }
@@ -153,7 +166,18 @@ impl Mono<'_, '_> {
 
     /// Still in terms of the checker's types, so that traits can be looked up.
     fn concrete(&self, ty: &Ty, args: &[Ty]) -> Ty {
-        self.ck.normalize(&ty.subst(args))
+        self.reveal(&self.ck.normalize(&self.reveal(&ty.subst(args))))
+    }
+
+    /// Replaces `impl Trait` by the type behind it.
+    fn reveal(&self, ty: &Ty) -> Ty {
+        ty.map(&mut |t| match t {
+            Ty::Opaque(f, args) => {
+                let hidden = self.ck.fns[*f].hidden.as_ref().expect("checked");
+                Some(self.reveal(&self.ck.normalize(&hidden.subst(args))))
+            }
+            _ => None,
+        })
     }
 
     fn ty(&mut self, ty: &Ty, args: &[Ty]) -> Ty {
@@ -164,6 +188,14 @@ impl Mono<'_, '_> {
     fn lower(&mut self, ty: &Ty) -> Ty {
         ty.map(&mut |t| match t {
             Ty::Adt(id, args) => Some(Ty::Adt(self.adt(*id, args.clone()), Vec::new())),
+            Ty::Closure(id, args) => {
+                let next = self.closures.len();
+                let at = *self.closure_ids.entry((*id, args.clone())).or_insert(next);
+                if at == next {
+                    self.closures.push(None);
+                }
+                Some(Ty::Closure(at, Vec::new()))
+            }
             _ => None,
         })
     }
@@ -179,7 +211,72 @@ impl Mono<'_, '_> {
             impl_args.extend_from_slice(&args[n..]);
             return Callee::Fn(f, impl_args);
         }
+        if let Ty::Dyn(on, _) = &args[0]
+            && let Some(slot) =
+                self.ck.table(on).iter().position(|(t, f)| *f == id && self.same(t, &of))
+        {
+            return Callee::Dyn(slot);
+        }
         if f.ast.body.is_some() { Callee::Fn(id, args) } else { Callee::Builtin }
+    }
+
+    fn same(&self, a: &TraitRef, b: &TraitRef) -> bool {
+        a.id == b.id
+            && a.args
+                .iter()
+                .zip(&b.args)
+                .all(|(a, b)| self.concrete(a, &[]) == self.concrete(b, &[]))
+    }
+
+    /// A trait's function for certain types, as something with an address.
+    fn address(&mut self, id: FnId, args: Vec<Ty>) -> usize {
+        match self.callee(id, args.clone()) {
+            Callee::Fn(f, args) => self.function(f, args),
+            Callee::Dyn(slot) => self.wrapper(id, &args, |_, es| ExprKind::CallDyn(slot, es)),
+            Callee::Builtin => self.wrapper(id, &args, |m, es| m.operation(id, es)),
+        }
+    }
+
+    /// Writes a function around something that is not one.
+    fn wrapper(
+        &mut self,
+        id: FnId,
+        args: &[Ty],
+        body: impl FnOnce(&Self, Vec<Expr>) -> ExprKind,
+    ) -> usize {
+        let def = &self.ck.fns[id];
+        let span = def.span;
+        let mut params = Vec::new();
+        let mut values = Vec::new();
+        for (i, t) in def.params.iter().enumerate() {
+            let ty = self.ty(t, args);
+            params.push(Pat { kind: PatKind::Bind(i, Bind::Move, None), ty: ty.clone(), span });
+            values.push(Expr { kind: ExprKind::Local(i), ty, span, moves: true });
+        }
+        let ty = self.ty(&def.ret, args);
+        let expr = Expr { kind: body(self, values), ty, span, moves: false };
+        let locals = params.len();
+        let body = Body { locals, expr };
+        self.fns.push(Some(Fn { name: def.name.clone(), params, body }));
+        self.fns.len() - 1
+    }
+
+    fn table(&mut self, tr: &TraitRef, ty: &Ty) -> usize {
+        let key = (tr.clone(), ty.clone());
+        if let Some(at) = self.table_ids.get(&key) {
+            return *at;
+        }
+        let at = self.tables.len();
+        self.tables.push(Vec::new());
+        self.table_ids.insert(key, at);
+        let mut fns = Vec::new();
+        for (t, f) in self.ck.table(tr) {
+            let args = t.args.iter().map(|t| self.concrete(t, &[]));
+            let args = std::iter::once(ty.clone()).chain(args).collect();
+            fns.push(self.address(f, args));
+        }
+        self.tables[at] = fns;
+        at
     }
 
     fn const_of(&self, id: ConstId, args: Vec<Ty>) -> (ConstId, Vec<Ty>) {
@@ -195,12 +292,28 @@ impl Mono<'_, '_> {
     }
 
     fn expr(&mut self, e: &mut Expr, args: &[Ty]) {
+        if let ExprKind::ToDyn(inner, at) = &mut e.kind
+            && let Ty::Ref(_, to) | Ty::Box(to) = self.concrete(&e.ty, args)
+            && let Ty::Ref(_, from) | Ty::Box(from) = self.concrete(&inner.ty, args)
+            && let Ty::Dyn(tr, _) = *to
+        {
+            *at = self.table(&tr, &from);
+        }
         e.ty = self.ty(&e.ty, args);
         let mut call = None;
         match &mut e.kind {
             ExprKind::Call(id, targs, _) => {
                 let targs = targs.iter().map(|t| self.concrete(t, args)).collect();
                 call = Some(self.callee(*id, targs));
+            }
+            ExprKind::FnValue(id, targs) => {
+                let targs = targs.iter().map(|t| self.concrete(t, args)).collect();
+                e.kind = ExprKind::FnValue(self.address(*id, targs), Vec::new());
+            }
+            ExprKind::Closure { id, captures, .. } => {
+                let Ty::Closure(at, _) = e.ty else { unreachable!() };
+                *id = at;
+                captures.iter_mut().for_each(|c| c.ty = self.ty(&c.ty, args));
             }
             ExprKind::Const(id, targs) => {
                 let targs = targs.iter().map(|t| self.concrete(t, args)).collect();
@@ -230,6 +343,11 @@ impl Mono<'_, '_> {
                     targs.clear();
                 }
             }
+            Some(Callee::Dyn(slot)) => {
+                if let ExprKind::Call(_, _, es) = &mut e.kind {
+                    e.kind = ExprKind::CallDyn(slot, std::mem::take(es));
+                }
+            }
             Some(Callee::Builtin) => {
                 let ExprKind::Call(id, _, es) = std::mem::replace(&mut e.kind, ExprKind::Error)
                 else {
@@ -238,6 +356,9 @@ impl Mono<'_, '_> {
                 e.kind = self.operation(id, es);
             }
             None => {}
+        }
+        if let ExprKind::Closure { id, code, .. } = &mut e.kind {
+            self.closures[*id] = code.take().map(|c| *c);
         }
     }
 
@@ -271,6 +392,12 @@ impl Mono<'_, '_> {
             self.pat(c, args);
         }
     }
+}
+
+fn no_code() -> ClosureCode {
+    let span = Span::default();
+    let body = Expr { kind: ExprKind::Error, ty: Ty::Never, span, moves: false };
+    ClosureCode { params: Vec::new(), body, locals: 0..0, takes: false, kind: FnKind::Fn }
 }
 
 fn depth(ty: &Ty) -> usize {

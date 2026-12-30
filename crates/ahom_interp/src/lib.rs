@@ -15,7 +15,7 @@ use ahom_syntax::ast::BinOp;
 use std::cell::RefCell;
 use std::io::Write;
 use std::rc::Rc;
-use value::{Place, Proj, Value};
+use value::{Place, Proj, Slot, Value, View};
 
 pub struct Panic {
     pub message: String,
@@ -54,7 +54,7 @@ struct Vm<'p, 'o> {
     floor: usize,
 }
 
-type Frame = Vec<Option<Rc<RefCell<Value>>>>;
+type Frame = Vec<Option<Slot>>;
 
 fn panic<T>(message: impl Into<String>, span: Span) -> Res<T> {
     Err(Flow::Panic(Panic { message: message.into(), span }))
@@ -62,20 +62,52 @@ fn panic<T>(message: impl Into<String>, span: Span) -> Res<T> {
 
 impl Vm<'_, '_> {
     fn call(&mut self, f: FnId, args: Vec<Value>, span: Span) -> Res {
+        self.room(span)?;
+        let program = self.program;
+        let f = &program.fns[f];
+        self.enter(&f.params, args, &f.body.expr, vec![None; f.body.locals])
+    }
+
+    fn enter(&mut self, params: &[Pat], args: Vec<Value>, body: &Expr, mut frame: Frame) -> Res {
+        for (p, v) in params.iter().zip(args) {
+            let place = Place::new(v);
+            self.bind(p, &place, &mut frame, true)?;
+        }
+        match self.eval(body, &mut frame) {
+            Err(Flow::Return(v)) => Ok(v),
+            r => r,
+        }
+    }
+
+    /// Calls a function or closure, or what a reference or box to one leads to.
+    fn call_value(&mut self, mut f: Value, args: Vec<Value>, span: Span) -> Res {
+        loop {
+            f = match f {
+                Value::Fn(id) => return self.call(id, args, span),
+                Value::Closure(id, kept) => {
+                    self.room(span)?;
+                    let program = self.program;
+                    let code = &program.closures[id];
+                    let mut frame: Frame = vec![None; code.locals.end];
+                    for (local, slot) in kept.iter() {
+                        frame[*local] = Some(slot.clone());
+                    }
+                    return self.enter(&code.params, args, &code.body, frame);
+                }
+                Value::Box(v) | Value::Dyn(v, _) => *v,
+                Value::Moved => return panic("this value was already moved", span),
+                v => self.look(&v, span)?,
+            };
+        }
+    }
+
+    /// Stops a recursion before it fills the stack.
+    fn room(&self, span: Span) -> Res<()> {
         let marker = 0u8;
         if (&raw const marker as usize) < self.floor {
             return panic("the stack is full; this recursion is too deep", span);
         }
-        let f = &self.program.fns[f];
-        let mut frame: Frame = vec![None; f.body.locals];
-        for (p, v) in f.params.iter().zip(args) {
-            let place = Place::new(v);
-            self.bind(p, &place, &mut frame, true)?;
-        }
-        match self.eval(&f.body.expr, &mut frame) {
-            Err(Flow::Return(v)) => Ok(v),
-            r => r,
-        }
+        Ok(())
     }
 
     fn read(&self, p: &Place, moves: bool, span: Span) -> Res {
@@ -210,6 +242,39 @@ impl Vm<'_, '_> {
                 let args = self.all(args, f)?;
                 self.call(*id, args, span)?
             }
+            ExprKind::FnValue(id, _) => Value::Fn(*id),
+            ExprKind::CallValue(callee, args) => {
+                let args = self.all(args, f)?;
+                let callee = self.eval(callee, f)?;
+                self.call_value(callee, args, span)?
+            }
+            ExprKind::CallDyn(slot, args) => {
+                let mut args = self.all(args, f)?;
+                let Value::Ref(p) = &mut args[0] else { unreachable!() };
+                let Some(View::Dyn(table)) = p.view.take() else { unreachable!() };
+                self.call(self.program.tables[table][*slot], args, span)?
+            }
+            ExprKind::Closure { id, captures, .. } => {
+                let mut kept = Vec::new();
+                for c in captures {
+                    let Some(slot) = f[c.local].clone() else {
+                        return panic("this value was already moved", c.span);
+                    };
+                    let slot = match c.how {
+                        Bind::Ref(_) => slot,
+                        how => {
+                            let p = Place { root: slot, path: Vec::new(), view: None };
+                            Rc::new(RefCell::new(self.read(&p, how == Bind::Move, c.span)?))
+                        }
+                    };
+                    kept.push((c.local, slot));
+                }
+                Value::Closure(*id, Rc::new(kept))
+            }
+            ExprKind::ToDyn(e, table) => match self.eval(e, f)? {
+                Value::Ref(p) => Value::Ref(Place { view: Some(View::Dyn(*table)), ..p }),
+                v => Value::Dyn(Box::new(v), *table),
+            },
             ExprKind::Builtin(b, args) => {
                 let args = self.all(args, f)?;
                 self.builtin(*b, args, &e.ty, span)?
@@ -469,7 +534,11 @@ impl Vm<'_, '_> {
             ExprKind::Deref(inner) => {
                 let p = self.place(inner, f)?;
                 if matches!(inner.ty, Ty::Box(_)) {
-                    return Ok(p.then(Proj::Unbox));
+                    let table = p.with(|v| match v {
+                        Value::Dyn(_, t) => Some(View::Dyn(*t)),
+                        _ => None,
+                    });
+                    return Ok(Place { view: table.flatten(), ..p.then(Proj::Unbox) });
                 }
                 match self.read(&p, false, span)? {
                     Value::Ref(target) => target,
@@ -522,7 +591,7 @@ impl Vm<'_, '_> {
                             return panic(format!("byte {at} is inside a character"), span);
                         }
                     },
-                    None => Place { view: Some((start + lo, hi - lo)), ..p },
+                    None => Place { view: Some(View::Part(start + lo, hi - lo)), ..p },
                 }
             }
             _ => Place::new(self.eval(e, f)?),
@@ -667,7 +736,7 @@ impl Vm<'_, '_> {
                     self.bind(sub, &item, f, take)?;
                 }
                 if let Some((Some(middle), b)) = back {
-                    let view = Some((start + front.len(), len - front.len() - b.len()));
+                    let view = Some(View::Part(start + front.len(), len - front.len() - b.len()));
                     self.bind(middle, &Place { view, ..p.clone() }, f, take)?;
                 }
             }

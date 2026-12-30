@@ -1,0 +1,58 @@
+//# parameter_and_result: run
+trait Area {
+    fn area(&self) -> i32;
+}
+
+struct Sq(i32);
+
+impl Area for Sq {
+    fn area(&self) -> i32 {
+        self.0 * self.0
+    }
+}
+
+fn make(n: i32) -> impl Area {
+    Sq(n)
+}
+
+fn sum(a: impl Area, b: impl Area) -> i32 {
+    a.area() + b.area()
+}
+
+fn main() {
+    println("{sum(make(2), Sq(3))}");
+}
+//= 13
+
+//# stays_hidden: error E0207
+trait T {}
+
+struct S {
+    n: i32,
+}
+
+impl T for S {}
+
+fn make() -> impl T {
+    S { n: 1 }
+}
+
+fn main() {
+    println("{make().n}");
+}
+
+//# result_lacks_it: error E0205
+trait T {}
+
+fn make() -> impl T {
+    1
+}
+
+fn main() {}
+
+//# in_a_variable: error E0101
+trait T {}
+
+fn main() {
+    let x: impl T = 1;
+}
