@@ -1,0 +1,10 @@
+[package]
+name = "ahom_lsp"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+ahom_syntax.workspace = true
+ahom_fmt.workspace = true
+ahom_check.workspace = true

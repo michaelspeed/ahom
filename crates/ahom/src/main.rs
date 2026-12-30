@@ -12,6 +12,7 @@ Commands:
   check [PATH]            check a program
   test [PATH]             check a program and run its examples and tests
   fmt [--check] PATH...   rewrite files in the standard layout; --check only lists them
+  lsp                     talk to an editor over standard input and output
 
 PATH is a source file, or a folder that holds `src/main.ah` or `main.ah`. It defaults to the
 current folder. `fmt` also takes folders, and formats every `.ah` file inside.
@@ -51,6 +52,10 @@ fn command(args: &[String]) -> u8 {
             None => 1,
         }),
         Some("fmt") => fmt(rest),
+        Some("lsp") => {
+            let (input, output) = (std::io::stdin().lock(), std::io::stdout().lock());
+            ahom_lsp::serve(input, output)
+        }
         Some("--version" | "-V") => {
             println!("ahom {}", env!("CARGO_PKG_VERSION"));
             0

@@ -9,6 +9,7 @@ dependencies = [
  "ahom_check",
  "ahom_fmt",
  "ahom_interp",
+ "ahom_lsp",
  "ahom_native",
  "ahom_syntax",
 ]
@@ -32,6 +33,15 @@ name = "ahom_interp"
 version = "0.1.0"
 dependencies = [
  "ahom_check",
+ "ahom_syntax",
+]
+
+[[package]]
+name = "ahom_lsp"
+version = "0.1.0"
+dependencies = [
+ "ahom_check",
+ "ahom_fmt",
  "ahom_syntax",
 ]
 

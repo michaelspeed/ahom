@@ -35,6 +35,20 @@ pub struct SourceFile {
     line_starts: Vec<usize>,
 }
 
+impl SourceFile {
+    pub fn new(name: String, text: String) -> SourceFile {
+        let line_starts =
+            std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
+        SourceFile { name, text, line_starts }
+    }
+
+    /// The line of an offset, counted from 0, and where it starts.
+    pub fn line(&self, offset: usize) -> (usize, usize) {
+        let line = self.line_starts.partition_point(|&s| s <= offset) - 1;
+        (line, self.line_starts[line])
+    }
+}
+
 #[derive(Default)]
 pub struct SourceMap {
     files: Vec<SourceFile>,
@@ -51,10 +65,12 @@ pub struct Position<'a> {
 
 impl SourceMap {
     pub fn add(&mut self, name: String, text: String) -> FileId {
-        let line_starts =
-            std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
-        self.files.push(SourceFile { name, text, line_starts });
+        self.files.push(SourceFile::new(name, text));
         FileId(self.files.len() as u32 - 1)
+    }
+
+    pub fn files(&self) -> impl Iterator<Item = (FileId, &SourceFile)> {
+        self.files.iter().enumerate().map(|(i, f)| (FileId(i as u32), f))
     }
 
     pub fn file(&self, id: FileId) -> &SourceFile {
@@ -64,8 +80,7 @@ impl SourceMap {
     pub fn position(&self, file: FileId, offset: u32) -> Position<'_> {
         let f = self.file(file);
         let offset = (offset as usize).min(f.text.len());
-        let line = f.line_starts.partition_point(|&s| s <= offset) - 1;
-        let start = f.line_starts[line];
+        let (line, start) = f.line(offset);
         let text = f.text[start..].lines().next().unwrap_or("");
         let column = f.text[start..offset].chars().count() + 1;
         Position { file: &f.name, line: line + 1, column, text }

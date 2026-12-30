@@ -1006,6 +1006,24 @@ impl<'c, 'a> Body<'c, 'a> {
     }
 
     fn lookup(&mut self, p: &ast::Path) -> Value {
+        let v = self.find(p);
+        if self.ck.notes.is_some()
+            && let Some(last) = p.segments.last()
+        {
+            let from = last.ident.span;
+            match v {
+                Value::Local(id) => self.ck.note_link(from, self.locals[id].span),
+                Value::Fn(id, _) if p.segments.len() > 1 => self.ck.note_def(from, Def::Fn(id)),
+                Value::Const(id, _) if p.segments.len() > 1 => {
+                    self.ck.note_def(from, Def::Const(id))
+                }
+                _ => {}
+            }
+        }
+        v
+    }
+
+    fn find(&mut self, p: &ast::Path) -> Value {
         if let [one] = &p.segments[..]
             && !p.global
             && one.args.is_empty()
@@ -2401,6 +2419,7 @@ impl<'c, 'a> Body<'c, 'a> {
             return None;
         };
         let (visible, ty) = (v.fields[i].visible, v.fields[i].ty.clone());
+        self.ck.note_link(name.span, v.fields[i].name_span);
         self.seen(visible, name);
         Some((i, self.inst(&ty, args, name.span)))
     }
@@ -2799,6 +2818,21 @@ impl<'c, 'a> Body<'c, 'a> {
     }
 
     fn method(
+        &mut self,
+        recv: &'a ast::Expr,
+        name: &Ident,
+        targs: &'a [ast::GenericArg],
+        args: &'a [ast::Expr],
+        span: Span,
+    ) -> Expr {
+        let out = self.find_method(recv, name, targs, args, span);
+        if let ExprKind::Call(id, ..) = &out.kind {
+            self.ck.note_def(name.span, Def::Fn(*id));
+        }
+        out
+    }
+
+    fn find_method(
         &mut self,
         recv: &'a ast::Expr,
         name: &Ident,

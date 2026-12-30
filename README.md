@@ -25,12 +25,31 @@ fn main() {
 }
 ```
 
+## In an editor
+
+`ahom lsp` is a language server. It shows errors while you type, formats files, shows types and
+comments, finds declarations and uses, and lists what a file holds. For Helix, put this into
+`languages.toml`:
+
+```toml
+[language-server.ahom]
+command = "ahom"
+args = ["lsp"]
+
+[[language]]
+name = "ahom"
+scope = "source.ahom"
+file-types = ["ah"]
+comment-token = "//"
+language-servers = ["ahom"]
+```
+
 ## Status
 
 Ahom is at an early stage, and nothing is stable yet. `ahom run` interprets a program, and `ahom build` turns it into a native one. The [plan](docs/plan.md) has eight steps, and the first one is done:
 
 1. **Core (done):** the specification, parser, formatter, type checker and interpreter.
-2. **Native and safe (in progress):** traits, operators, closures, `dyn`, `impl Trait`, iterators, move and borrow checking, native code, `unsafe` and C calls, `const fn`, destructors, linear structs and constant type parameters work; next are typed derives and a language server.
+2. **Native and safe (in progress):** traits, operators, closures, `dyn`, `impl Trait`, iterators, move and borrow checking, native code, `unsafe` and C calls, `const fn`, destructors, linear structs and constant type parameters work, along with a language server; next are derives that programs define themselves.
 3. **Effects and tests (contracts and `ahom test` work already):** providing services, typed failures, tasks.
 4. **Backend:** the application layer, HTTP, JSON, PostgreSQL.
 5. **UI:** one GPU-drawn interface for macOS, Windows and Linux.

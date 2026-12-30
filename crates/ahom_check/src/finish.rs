@@ -289,6 +289,7 @@ impl Body<'_, '_> {
     /// Finishes an expression that may be used as a place.
     pub fn place(&mut self, e: &mut Expr) {
         e.ty = self.full(&e.ty);
+        self.ck.note_type(e.span, &e.ty);
         let span = e.span;
         match &mut e.kind {
             ExprKind::Int(v) => {
@@ -514,6 +515,7 @@ impl Body<'_, '_> {
 
     fn fin_pat(&mut self, p: &mut Pat) {
         p.ty = self.full(&p.ty);
+        self.ck.note_type(p.span, &p.ty);
         match &mut p.kind {
             PatKind::Bind(_, how, sub) => {
                 if *how == Bind::Move && (self.pure || self.ck.has(&p.ty, Cap::Copy, false)) {

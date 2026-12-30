@@ -13,6 +13,7 @@ ahom_fmt = { path = "crates/ahom_fmt" }
 ahom_check = { path = "crates/ahom_check" }
 ahom_interp = { path = "crates/ahom_interp" }
 ahom_native = { path = "crates/ahom_native" }
+ahom_lsp = { path = "crates/ahom_lsp" }
 
 [profile.dev]
 opt-level = 1

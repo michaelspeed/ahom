@@ -71,7 +71,9 @@ pub struct FieldDef {
     pub name: String,
     pub ty: Ty,
     pub visible: Visible,
+    /// Its type.
     pub span: Span,
+    pub name_span: Span,
 }
 
 pub struct VariantDef {
@@ -255,6 +257,7 @@ pub struct Checker<'a> {
     /// The bounds that are in force.
     pub env: Vec<Pred>,
     headers: Vec<Header<'a>>,
+    pub notes: crate::notes::Collector,
 }
 
 /// Where a type is written.
@@ -326,6 +329,7 @@ impl<'a> Checker<'a> {
             libraries: Vec::new(),
             dyn_checks: Vec::new(),
             env: Vec::new(),
+            notes: None,
             headers: Vec::new(),
         }
     }
@@ -396,7 +400,8 @@ impl<'a> Checker<'a> {
             },
             _ => None,
         };
-        Checked { program, diags: self.diags }
+        let notes = self.notes.take().map(|n| n.into_inner()).unwrap_or_default();
+        Checked { program, diags: self.diags, notes }
     }
 
     /// Checks moves, once everything has its type.
@@ -1059,7 +1064,26 @@ impl<'a> Checker<'a> {
 
     pub fn resolve(&self, m: ModId, path: &Path, ns: Ns) -> Resolved {
         let names: Vec<&str> = path.segments.iter().map(|s| s.ident.name.as_str()).collect();
-        self.resolve_from(m, &names, path.global, ns, &mut Vec::new())
+        let found = self.resolve_from(m, &names, path.global, ns, &mut Vec::new());
+        if self.notes.is_some()
+            && let Ok((def, n)) = found
+        {
+            self.note_def(path.segments[n - 1].ident.span, def);
+            // The enum before a variant.
+            if let Def::Variant(id, _) = def
+                && n > 1
+            {
+                self.note_def(path.segments[n - 2].ident.span, Def::Adt(id));
+            }
+        }
+        found
+    }
+
+    pub fn variant_span(&self, id: AdtId, v: usize) -> Span {
+        match &self.adts[id].item.kind {
+            ItemKind::Enum(e) => e.variants[v].name.span,
+            _ => self.adts[id].span,
+        }
     }
 
     fn resolve_from(
@@ -1308,7 +1332,8 @@ impl<'a> Checker<'a> {
                 };
                 let is_enum = self.adts[id].is_enum;
                 let visible = if is_enum { None } else { self.visible(f.vis, module) };
-                defs.push(FieldDef { name: f.name.name.clone(), ty, visible, span: f.ty.span });
+                let (name, name_span) = (f.name.name.clone(), f.name.span);
+                defs.push(FieldDef { name, ty, visible, span: f.ty.span, name_span });
             }
             out.push(VariantDef { name: name.name.clone(), shape: shape(fields), fields: defs });
         }
