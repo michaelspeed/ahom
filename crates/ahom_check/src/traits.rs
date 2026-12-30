@@ -712,6 +712,9 @@ impl<'a> Checker<'a> {
             Ty::Adt(id, _) if self.adts[*id].module == crate::defs::PRELUDE => {
                 "only the types of this program can get a destructor"
             }
+            Ty::Adt(id, _) if self.adts[*id].linear => {
+                "a linear value has to be used up, so it never ends by itself"
+            }
             Ty::Adt(_, args) => {
                 let apart = args.iter().enumerate();
                 let general = apart

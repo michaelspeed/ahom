@@ -20,6 +20,7 @@ fn main() {
         _ => {}
     }
 }
+
 //= 1 2 100 0 0
 //= got 7
 
@@ -36,5 +37,18 @@ fn main() {
     match (1, 'a') {
         (x, 'a') | (1, x) => {}
         _ => {}
+    }
+}
+
+//# moved_by_guard: error E0402 a guard cannot move a value out of what is matched
+fn eat(s: String) -> bool {
+    s.len() > 100
+}
+
+fn main() {
+    match Some("x".to_string()) {
+        Some(t) if eat(t) => println(&t),
+        Some(t) => println(&t),
+        None => {}
     }
 }

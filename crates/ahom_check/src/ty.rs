@@ -196,6 +196,11 @@ impl Ty {
         }
     }
 
+    /// Whether a type parameter is part of it.
+    pub fn is_generic(&self) -> bool {
+        self.any(|t| matches!(t, Ty::Param(..)))
+    }
+
     /// Whether `f` holds for some part.
     pub fn any(&self, f: impl Fn(&Ty) -> bool) -> bool {
         let mut found = false;

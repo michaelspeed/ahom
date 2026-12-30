@@ -84,6 +84,7 @@ impl Flow<'_, '_> {
                 self.missing(s, &p, true, act.span, out);
                 s.gone.insert(p, Gone::Moved(act.span, clones));
             }
+            Kind::Spent => drop(s.gone.insert(p, Gone::Moved(act.span, false))),
             Kind::Look => self.missing(s, &p, false, act.span, out),
             // This changes something that a reference or list in the part leads to.
             Kind::Write if !exact => self.missing(s, &p, true, act.span, out),
@@ -108,7 +109,7 @@ impl Flow<'_, '_> {
                 s.gone.insert(p, Gone::Unset(act.span));
             }
             Kind::End => s.gone.retain(|q, _| q.0 != p.0),
-            Kind::Hold | Kind::Drop => {}
+            Kind::Hold | Kind::Drop | Kind::Peek => {}
         }
     }
 

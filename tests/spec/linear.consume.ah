@@ -1,0 +1,254 @@
+//# used: run
+linear struct Transaction {
+    name: String,
+    steps: i32,
+}
+
+fn begin(name: &str) -> Transaction {
+    Transaction { name: name.to_string(), steps: 0 }
+}
+
+impl Transaction {
+    fn step(self) -> Transaction {
+        let Transaction { name, steps } = self;
+        Transaction { name, steps: steps + 1 }
+    }
+
+    fn done(&self) -> bool {
+        self.steps == 2
+    }
+
+    fn commit(self) -> String {
+        let Transaction { name, steps } = self;
+        "{name} after {steps}"
+    }
+
+    fn cancel(self) {
+        let Transaction { .. } = self;
+    }
+}
+
+fn maybe(n: i32) -> Option<Transaction> {
+    if n > 0 { Some(begin("maybe")) } else { None }
+}
+
+fn main() {
+    let mut t = begin("first");
+    while !t.done() {
+        t = t.step();
+    }
+    println(&t.commit());
+    for n in 0..2 {
+        match maybe(n) {
+            Some(t) if n > 5 => t.cancel(),
+            Some(t) => println(&t.commit()),
+            None => println("none"),
+        }
+    }
+    let (a, n) = (begin("pair"), 1);
+    if n == 1 {
+        a.cancel();
+    } else {
+        println(&a.commit());
+    }
+}
+
+//= first after 2
+//= none
+//= maybe after 0
+
+//# forgotten: error E0412 `t` has to be used up
+linear struct T {}
+
+fn main() {
+    let t = T {};
+}
+
+//# one_way: error E0412 `t` has to be used up
+linear struct T {}
+
+fn end(t: T) {
+    let T {} = t;
+}
+
+fn main() {
+    let t = T {};
+    if 1 < 2 {
+        end(t);
+    }
+}
+
+//# early: error E0412 `t` has to be used up
+linear struct T {}
+
+fn end(t: T) {
+    let T {} = t;
+}
+
+fn find(x: Option<i32>) -> Option<i32> {
+    let t = T {};
+    let n = x?;
+    end(t);
+    Some(n)
+}
+
+fn main() {
+    find(None);
+}
+
+//# parameter: error E0412 `t` has to be used up
+linear struct T {}
+
+fn lose(t: T) {}
+
+fn main() {
+    lose(T {});
+}
+
+//# result: error E0412 this `T` has to be used up
+linear struct T {}
+
+fn make() -> T {
+    T {}
+}
+
+fn main() {
+    make();
+}
+
+//# replaced: error E0412 `t` has to be used up
+linear struct T {}
+
+fn end(t: T) {
+    let T {} = t;
+}
+
+fn main() {
+    let mut t = T {};
+    t = T {};
+    end(t);
+}
+
+//# twice: error E0405 `t` was moved away before
+linear struct T {}
+
+fn end(t: T) {
+    let T {} = t;
+}
+
+fn main() {
+    let t = T {};
+    end(t);
+    end(t);
+}
+
+//# skipped: error E0412 this `T` has to be used up
+linear struct T {}
+
+linear struct Two {
+    a: T,
+    n: i32,
+}
+
+fn main() {
+    let two = Two { a: T {}, n: 1 };
+    let Two { n, .. } = two;
+}
+
+//# in_a_list: error E0412 a linear value cannot be kept here
+linear struct T {}
+
+fn all(ts: Vec<T>) {}
+
+fn main() {}
+
+//# in_a_struct: error E0412 only a `linear struct` can hold a linear value
+linear struct T {}
+
+struct Holder {
+    t: T,
+}
+
+fn main() {}
+
+//# generic: error E0412 `drop` works on every type, so it could lose a linear value
+linear struct T {}
+
+fn main() {
+    drop(T {});
+}
+
+//# captured: error E0412 a linear value cannot be kept here
+linear struct T {}
+
+fn end(t: T) {
+    let T {} = t;
+}
+
+fn main() {
+    let t = T {};
+    let f = move || end(t);
+}
+
+//# copied: error E0412 a linear value stands for one thing, so it cannot be copied
+#[derive(Clone)]
+linear struct T {}
+
+fn main() {}
+
+//# destructor: error E0208 a linear value has to be used up
+linear struct T {}
+
+impl Drop for T {
+    fn drop(&mut self) {}
+}
+
+fn main() {}
+
+//# taken_apart: run
+linear struct T {}
+
+fn end(t: T) {
+    let T {} = t;
+}
+
+fn get(n: i32) -> Result<T, String> {
+    if n > 0 { Ok(T {}) } else { Err("no {n}".to_string()) }
+}
+
+fn run(n: i32) -> Result<i32, String>
+    needs { Stdio }
+{
+    let r = get(1);
+    println("{r.is_ok()}");
+    if let Ok(t) = r {
+        end(t);
+    }
+    let Some(t) = Some(T {}) else { return Ok(1) };
+    end(t);
+    match Some(T {}) {
+        Some(t) => end(t),
+        _ => {}
+    }
+    let t = get(n)?;
+    end(t);
+    Ok(2)
+}
+
+fn main() {
+    println("{run(0):?} {run(1):?}");
+}
+
+//= true
+//= true
+//= Err("no 0") Ok(2)
+
+//# half_checked: error E0412 `r` has to be used up
+linear struct T {}
+
+fn main() {
+    let r: Result<i32, T> = Err(T {});
+    if let Ok(n) = r {
+        println("{n}");
+    }
+}

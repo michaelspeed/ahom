@@ -88,6 +88,8 @@ pub struct AdtDef<'a> {
     pub caps: Vec<Cap>,
     pub variants: Vec<VariantDef>,
     pub module: ModId,
+    /// Whether each value has to be used up.
+    pub linear: bool,
     pub invariants: &'a [Expr],
     pub invariant: Option<tir::Contract>,
     pub span: Span,
@@ -685,9 +687,6 @@ impl<'a> Checker<'a> {
                 self.add(module, Ns::Value, &f.name, vis, Def::Fn(id));
             }
             ItemKind::Struct(s) => {
-                if s.linear {
-                    self.later(s.name.span, "linear structs are", 2);
-                }
                 let id = self.adts.len();
                 self.adts.push(AdtDef {
                     name: s.name.name.clone(),
@@ -697,6 +696,7 @@ impl<'a> Checker<'a> {
                     caps: caps.iter().map(|c| c.0).collect(),
                     variants: Vec::new(),
                     module,
+                    linear: s.linear,
                     invariants: &s.invariants,
                     span: s.name.span,
                     invariant: None,
@@ -729,6 +729,7 @@ impl<'a> Checker<'a> {
                     caps: caps.iter().map(|c| c.0).collect(),
                     variants,
                     module,
+                    linear: false,
                     invariants: &[],
                     span: e.name.span,
                     invariant: None,
@@ -1282,6 +1283,7 @@ impl<'a> Checker<'a> {
     }
 
     fn adt_checks(&mut self, id: AdtId) {
+        self.check_linear_fields(id);
         let adt = &self.adts[id];
         let name = adt.name.clone();
         let mut diags = Vec::new();

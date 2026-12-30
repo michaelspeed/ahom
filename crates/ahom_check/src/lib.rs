@@ -9,6 +9,7 @@ mod defs;
 mod exhaust;
 mod finish;
 mod flow;
+mod linear;
 mod mono;
 mod moves;
 mod pattern;

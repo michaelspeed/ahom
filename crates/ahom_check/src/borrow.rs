@@ -50,7 +50,7 @@ impl Act {
             Kind::Copy | Kind::Move(_) | Kind::Look | Kind::Borrow(_) => true,
             Kind::Hold | Kind::Drop => true,
             Kind::Write => !self.path.is_empty(),
-            Kind::Declare | Kind::End => false,
+            Kind::Declare | Kind::End | Kind::Spent | Kind::Peek => false,
         }
     }
 
@@ -236,7 +236,7 @@ impl Flow<'_, '_> {
             if let Some(&i) = at.get(&a.root).filter(|_| a.path.is_empty()) {
                 match a.kind {
                     Kind::Write => s.set(i),
-                    Kind::Move(_) | Kind::Declare | Kind::End => s.unset(i),
+                    Kind::Move(_) | Kind::Spent | Kind::Declare | Kind::End => s.unset(i),
                     _ => {}
                 }
             }
@@ -350,11 +350,11 @@ impl Flow<'_, '_> {
             Kind::Copy => loan.mutable,
             Kind::Look => loan.mutable && inside,
             Kind::Borrow(other) => loan.mutable || self.loans[other].mutable,
-            Kind::Move(_) => true,
+            Kind::Move(_) | Kind::Spent => true,
             // What a reference leads to stays when the reference is replaced or ends.
             Kind::Write | Kind::End => inside || !loan.path[act.path.len()..].contains(&DEREF),
             // The variable itself ends right after it.
-            Kind::Hold | Kind::Declare | Kind::Drop => false,
+            Kind::Hold | Kind::Declare | Kind::Drop | Kind::Peek => false,
         }
     }
 

@@ -75,7 +75,7 @@
 - `borrow.inside` (now): a struct or enum may hold references, without naming how long they live. A value of the type then counts as one borrow of everything that its references lead to.
 - `borrow.rules` (now): many `&` or one `&mut` at a time, checked at compile time. A borrow lasts until its last use, and fields can be borrowed apart. A value without a name ends with the block around it. A returned reference is borrowed from `self`, or from the only parameter with a reference. `from a` or `from {a, b}` says it where that is not clear.
 - `drop.order` (now): `impl Drop for T` gives a struct or enum a destructor, which runs once when a value ends and was not moved away. Variables end in reverse order of declaration, a value without a name when its statement or block ends, and the old value when a variable is assigned. Fields and items end after their owner, in order. `drop(x)` ends a value early. Nothing can be moved out of a value with a destructor. A panic ends the program without running destructors.
-- `linear.consume` (step 2): a `linear struct` value must be consumed exactly once.
+- `linear.consume` (now): a value of a `linear struct` must be used up exactly once on every way through the program, by moving it into a function or a result, or by taking it apart with a pattern. It can be in a variable, a tuple, an `Option`, a `Result` or another `linear struct`, but not in a list, a closure or a type parameter. It cannot be copied and has no destructor.
 
 ## Effects, failures and panics
 

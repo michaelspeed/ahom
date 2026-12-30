@@ -13,7 +13,7 @@ use crate::tir::{
 use crate::ty::{Cap, Ty};
 use ahom_syntax::ast::UnOp;
 use ahom_syntax::{Diagnostic, Span};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Steps from a place to a part of it. All others are fields.
 pub const UNBOX: usize = usize::MAX;
@@ -46,6 +46,10 @@ pub enum Kind {
     Hold,
     /// Code of the program runs because the value ends, unless it was moved away.
     Drop,
+    /// A pattern took a linear value apart.
+    Spent,
+    /// The variable only looks at a linear value, while a guard decides.
+    Peek,
 }
 
 #[derive(Clone, Debug)]
@@ -74,8 +78,8 @@ pub struct Loan {
 
 #[derive(Clone)]
 pub struct Place {
-    root: LocalId,
-    path: Vec<usize>,
+    pub root: LocalId,
+    pub path: Vec<usize>,
     exact: usize,
     /// The references on the way to it: whether each is a `&mut`, and its region.
     through: Vec<(bool, Region)>,
@@ -111,6 +115,10 @@ pub struct Flow<'c, 'a> {
     pub vars: HashMap<LocalId, Regs>,
     /// Those that hold references, and whose end runs code of the program.
     pub droppers: HashSet<LocalId>,
+    /// Names of patterns whose guards are being looked at.
+    guarded: Vec<LocalId>,
+    /// The ones that hold linear values, and where they are declared.
+    pub linear: BTreeMap<LocalId, Span>,
     /// How variables from outside a closure are reached.
     outer: HashMap<LocalId, Vec<(bool, Region)>>,
     /// Regions that go on after the end of the body, and which may be linked to which.
@@ -177,6 +185,8 @@ impl<'c, 'a> Flow<'c, 'a> {
             loans: Vec::new(),
             vars: HashMap::new(),
             droppers: HashSet::new(),
+            guarded: Vec::new(),
+            linear: BTreeMap::new(),
             outer: HashMap::new(),
             universals: Vec::new(),
             allowed: Vec::new(),
@@ -193,6 +203,7 @@ impl<'c, 'a> Flow<'c, 'a> {
         for (p, regs) in params.iter().zip(regs) {
             let place = self.keep(regs, p.span);
             self.dropper(place.root, &p.ty);
+            self.linear_variable(place.root, &p.ty, p.span);
             self.bind(p, &place, true);
         }
         let v = self.value(e);
@@ -203,6 +214,7 @@ impl<'c, 'a> Flow<'c, 'a> {
     fn finish(mut self, set: BTreeSet<LocalId>, out: &mut Vec<Diagnostic>) {
         let before = self.diags.len();
         self.check_moves(set);
+        self.check_linear();
         if self.diags.len() == before {
             self.check_borrows();
         }
@@ -241,11 +253,17 @@ impl<'c, 'a> Flow<'c, 'a> {
     }
 
     fn act(&mut self, kind: Kind, p: &Place, span: Span) {
+        if matches!(kind, Kind::Move(_)) && self.guarded.contains(&p.root) {
+            let message = "a guard cannot move a value out of what is matched";
+            let d = Diagnostic::error("E0402", span, message)
+                .help("borrow it with `&`: the guard may still decide against this arm");
+            self.diags.push(d);
+        }
         let act = Act { kind, root: p.root, path: p.path.clone(), exact: p.exact, span };
         self.blocks[self.at].acts.push(act);
     }
 
-    fn whole(&mut self, kind: Kind, root: LocalId, span: Span) {
+    pub fn whole(&mut self, kind: Kind, root: LocalId, span: Span) {
         let act = Act { kind, root, path: Vec::new(), exact: 0, span };
         self.blocks[self.at].acts.push(act);
     }
@@ -332,6 +350,7 @@ impl<'c, 'a> Flow<'c, 'a> {
     fn named(&mut self, id: LocalId, ty: &Ty, from: &[Region], span: Span) {
         let p = self.local(id, ty);
         self.dropper(id, ty);
+        self.linear_variable(id, ty, span);
         self.pass(from, &p.regs, ty);
         self.act(Kind::Write, &p, span);
         let scope = self.scopes.last_mut().unwrap();
@@ -431,6 +450,7 @@ impl<'c, 'a> Flow<'c, 'a> {
                 let regs = self.value(e);
                 let p = self.keep(regs, e.span);
                 self.dropper(p.root, &ty);
+                self.linear_variable(p.root, &ty, e.span);
                 p
             }
         }
@@ -468,6 +488,7 @@ impl<'c, 'a> Flow<'c, 'a> {
     fn value_of(&mut self, e: &mut Expr) -> Regs {
         let span = e.span;
         let ty = e.ty.clone();
+        self.linear_type(&ty, span);
         if e.kind.is_place() {
             let moves = e.moves;
             let p = self.place(e);
@@ -537,6 +558,7 @@ impl<'c, 'a> Flow<'c, 'a> {
             ExprKind::Call(id, targs, args) => {
                 let vs = self.all(args.iter_mut(), span);
                 let tys: Vec<Ty> = args.iter().map(|a| a.ty.clone()).collect();
+                self.linear_call(*id, targs, span);
                 let out = self.call(*id, targs, &vs, &tys, &ty);
                 self.returned(&ty, out)
             }
@@ -896,6 +918,7 @@ impl<'c, 'a> Flow<'c, 'a> {
             }
             Stmt::Expr(e) => {
                 self.value(e);
+                self.linear_unused(&e.ty.clone(), e.span);
             }
             Stmt::Declare { local, mutable, span } => {
                 if !*mutable {
@@ -911,6 +934,7 @@ impl<'c, 'a> Flow<'c, 'a> {
                     self.test(pat, &p);
                     let from = self.at;
                     self.step();
+                    self.linear_missed(pat, &p);
                     self.value(els);
                     self.at = from;
                     self.step();
@@ -929,6 +953,7 @@ impl<'c, 'a> Flow<'c, 'a> {
                 self.test(pat, &p);
                 let from = self.at;
                 let no = self.step();
+                self.linear_missed(pat, &p);
                 self.at = from;
                 self.step();
                 self.bind(pat, &p, true);
@@ -976,13 +1001,20 @@ impl<'c, 'a> Flow<'c, 'a> {
     /// Follows one arm. Afterwards, `at` is where the value did not fit.
     fn arm(&mut self, arm: &mut Arm, p: &Place, out: &Regs, ty: &Ty, after: usize) {
         self.test(&arm.pat, p);
-        let mut no = vec![self.at];
+        let from = self.at;
+        let mut no = vec![self.step()];
+        self.linear_missed(&arm.pat, p);
+        self.at = from;
         self.step();
         self.scoped(end(arm.body.span), |s| {
             if let Some(g) = &mut arm.guard {
                 // Names are only borrowed until the guard has decided.
                 s.bind(&arm.pat, p, false);
+                s.linear_peek(&arm.pat);
+                let outer = s.guarded.len();
+                names(&arm.pat, &mut s.guarded);
                 let (yes, failed) = s.condition(g);
+                s.guarded.truncate(outer);
                 no.push(failed);
                 s.at = yes;
             }
@@ -1067,8 +1099,15 @@ impl<'c, 'a> Flow<'c, 'a> {
             }
             PatKind::Deref(sub) => self.bind(sub, &self.target(p, &pat.ty), moves),
             PatKind::Tuple(_) | PatKind::Variant(..) | PatKind::Slice(..) => {
+                let whole = moves && p.exact == p.path.len() && self.ck.is_linear(&pat.ty);
                 for (sub, p) in self.parts(pat, p) {
                     self.bind(sub, &p, moves);
+                    if whole {
+                        self.linear_skipped(sub);
+                    }
+                }
+                if whole {
+                    self.act(Kind::Spent, p, pat.span);
                 }
             }
             PatKind::Or(ps) => {
@@ -1083,6 +1122,23 @@ impl<'c, 'a> Flow<'c, 'a> {
                 self.at = end;
             }
         }
+    }
+}
+
+fn names(p: &Pat, out: &mut Vec<LocalId>) {
+    match &p.kind {
+        PatKind::Bind(id, _, sub) => {
+            out.push(*id);
+            sub.iter().for_each(|p| names(p, out));
+        }
+        PatKind::Deref(p) => names(p, out),
+        PatKind::Tuple(ps) | PatKind::Variant(_, _, ps) | PatKind::Or(ps) => {
+            ps.iter().for_each(|p| names(p, out))
+        }
+        PatKind::Slice(a, b) => {
+            a.iter().chain(b.iter().flat_map(|(_, b)| b)).for_each(|p| names(p, out))
+        }
+        _ => {}
     }
 }
 
