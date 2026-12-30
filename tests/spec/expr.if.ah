@@ -1,0 +1,41 @@
+//# value: run
+fn size(n: i32) -> &str {
+    if n < 10 {
+        "small"
+    } else if n < 100 {
+        "medium"
+    } else {
+        "large"
+    }
+}
+
+fn main() {
+    println("{size(1)} {size(50)} {size(500)}");
+}
+//= small medium large
+
+//# branches_differ: error E0201
+fn main() {
+    let a = if true { 1 } else { "b" };
+}
+
+//# no_else: error E0201
+fn main() {
+    let a: i32 = if true { 1 };
+}
+
+//# number_condition: error E0201
+fn main() {
+    if 1 {}
+}
+
+//# if_let: run
+fn main() {
+    let a = Some(3);
+    if let Some(n) = a && n > 2 && let Some(m) = Some(n + 1) {
+        println("{n} {m}");
+    } else {
+        println("no");
+    }
+}
+//= 3 4

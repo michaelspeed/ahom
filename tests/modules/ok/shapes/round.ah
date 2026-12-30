@@ -1,0 +1,3 @@
+pub fn area(radius: i32) -> i32 {
+    super::area(radius) * 3
+}

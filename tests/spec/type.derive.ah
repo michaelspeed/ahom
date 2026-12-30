@@ -1,0 +1,50 @@
+//# compare: run
+#[derive(Copy, Clone, Eq, Ord, Debug)]
+enum Level {
+    Low,
+    High(i32),
+}
+
+fn main() {
+    let a = Level::High(1);
+    let b = a;
+    println("{a == b} {a < Level::High(2)} {Level::Low < a} {a >= b}");
+}
+//= true true true true
+
+//# field_lacks_it: error E0205
+struct Inner;
+
+#[derive(Debug)]
+struct Outer {
+    inner: Inner,
+}
+
+fn main() {}
+
+//# copy_of_string: error E0205
+#[derive(Copy, Clone)]
+struct Name {
+    text: String,
+}
+
+fn main() {}
+
+//# copy_without_clone: error E0205
+#[derive(Copy)]
+struct A;
+
+fn main() {}
+
+//# not_derived: error E0205
+struct A;
+
+fn main() {
+    println("{A:?}");
+}
+
+//# unknown: error E0101
+#[derive(Magic)]
+struct A;
+
+fn main() {}

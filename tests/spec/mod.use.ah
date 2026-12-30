@@ -1,0 +1,101 @@
+//# rename: run
+mod a {
+    pub fn f() -> i32 {
+        1
+    }
+}
+
+use a::f as first;
+
+fn main() {
+    println("{first()}");
+}
+//= 1
+
+//# glob: run
+mod a {
+    pub fn f() -> i32 {
+        1
+    }
+
+    pub fn g() -> i32 {
+        2
+    }
+}
+
+mod b {
+    pub fn f() -> i32 {
+        10
+    }
+}
+
+use a::*;
+use b::f;
+
+fn main() {
+    println("{f()} {g()}");
+}
+//= 10 2
+
+//# variants: run
+#[derive(Debug)]
+enum Color {
+    Red,
+    Green,
+}
+
+use Color::{Green, Red};
+
+fn main() {
+    println("{Red:?} {Green:?}");
+}
+//= Red Green
+
+//# reexport: run
+mod a {
+    mod inner {
+        pub fn f() -> i32 {
+            5
+        }
+    }
+
+    pub use inner::f;
+}
+
+fn main() {
+    println("{a::f()}");
+}
+//= 5
+
+//# missing: error E0101
+use nothing::here;
+
+fn main() {}
+
+//# private: error E0103
+mod a {
+    fn f() {}
+}
+
+use a::f;
+
+fn main() {}
+
+//# cycle: error E0101
+use crate::x;
+
+fn main() {}
+
+//# twice: error E0102
+mod a {
+    pub fn f() {}
+}
+
+mod b {
+    pub fn f() {}
+}
+
+use a::f;
+use b::f;
+
+fn main() {}

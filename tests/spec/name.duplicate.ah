@@ -1,0 +1,40 @@
+//# fns: error E0102
+fn a() {}
+fn a() {}
+
+fn main() {}
+
+//# type_and_value: run
+struct a {}
+
+fn a() -> i32 {
+    3
+}
+
+fn main() {
+    println("{a()}");
+}
+//= 3
+
+//# fields: error E0102
+struct A {
+    x: i32,
+    x: i32,
+}
+
+fn main() {}
+
+//# methods: error E0102
+struct A;
+
+impl A {
+    fn f() {}
+    fn f() {}
+}
+
+fn main() {}
+
+//# pattern: error E0102
+fn main() {
+    let (a, a) = (1, 2);
+}

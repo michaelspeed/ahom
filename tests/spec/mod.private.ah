@@ -1,0 +1,86 @@
+//# function: error E0103
+mod a {
+    fn hidden() {}
+}
+
+fn main() {
+    a::hidden();
+}
+
+//# field: error E0103
+mod a {
+    pub struct P {
+        x: i32,
+    }
+
+    impl P {
+        pub fn new() -> P {
+            P { x: 1 }
+        }
+    }
+}
+
+fn main() {
+    let p = a::P::new();
+    println("{p.x}");
+}
+
+//# method: error E0103
+mod a {
+    pub struct P;
+
+    impl P {
+        fn f(&self) {}
+    }
+}
+
+fn main() {
+    a::P.f();
+}
+
+//# inner_sees_outer: run
+const SECRET: i32 = 7;
+
+mod a {
+    pub fn get() -> i32 {
+        super::SECRET + crate::SECRET
+    }
+}
+
+fn main() {
+    println("{a::get()}");
+}
+//= 14
+
+//# crate_visible: run
+mod a {
+    pub mod b {
+        pub(crate) fn f() -> i32 {
+            1
+        }
+
+        pub(super) fn g() -> i32 {
+            2
+        }
+    }
+
+    pub fn h() -> i32 {
+        b::g()
+    }
+}
+
+fn main() {
+    println("{a::b::f()} {a::h()}");
+}
+//= 1 2
+
+//# super_only: error E0103
+mod a {
+    pub mod b {
+        pub(super) fn g() {}
+    }
+}
+
+fn main() {
+    a::b::g();
+}

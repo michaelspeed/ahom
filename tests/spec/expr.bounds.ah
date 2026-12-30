@@ -1,0 +1,44 @@
+//# index: panic index 3 is out of bounds; the length is 3
+fn main() {
+    let v = Vec::from([1, 2, 3]);
+    let i = 3;
+    println("{v[i]}");
+}
+
+//# slice: panic range 2..5 is out of bounds; the length is 3
+fn main() {
+    let a = [1, 2, 3];
+    let b = &a[2..5];
+}
+
+//# backwards: panic range 2..1 is out of bounds
+fn main() {
+    let a = [1, 2, 3];
+    let b = &a[2..1];
+}
+
+//# inside_view: panic index 1 is out of bounds; the length is 1
+fn main() {
+    let a = [1, 2, 3];
+    let b = &a[1..2];
+    println("{b[1]}");
+}
+
+//# character: panic byte 1 is inside a character
+fn main() {
+    let s = "\u{e9}a";
+    println(&s[1..]);
+}
+
+//# text: run
+fn main() {
+    let s = "h\u{e9}llo";
+    println("{&s[1..3]} {s.len()}");
+}
+//= é 6
+
+//# string_index: error E0207
+fn main() {
+    let s = "abc";
+    let c = s[0];
+}

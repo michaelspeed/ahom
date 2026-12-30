@@ -1,0 +1,43 @@
+//# numbers: error E0201
+fn main() {
+    let a: i32 = 1;
+    let b: i64 = a;
+}
+
+//# float: error E0201
+fn main() {
+    let a: f64 = 1;
+}
+
+//# argument: error E0201
+fn f(x: bool) {}
+
+fn main() {
+    f(1);
+}
+
+//# result: error E0201
+fn f() -> i32 {
+    "a"
+}
+
+fn main() {}
+
+//# dropped_value: error E0201
+fn f() -> i32 {
+    1;
+}
+
+fn main() {}
+
+//# mixed_operands: error E0201
+fn main() {
+    let a = 1u8 + 1u16;
+}
+
+//# argument_count: error E0204
+fn f(x: i32) {}
+
+fn main() {
+    f();
+}

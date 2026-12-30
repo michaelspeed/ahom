@@ -1,0 +1,49 @@
+//# slices: run
+const N: usize = 2;
+
+fn sum(xs: &[i32]) -> i32 {
+    let mut total = 0;
+    for x in xs {
+        total += x;
+    }
+    total
+}
+
+fn main() {
+    let a = [1, 2, 3, 4];
+    let b = [7; N * 2];
+    let v = Vec::from([10, 20]);
+    println("{sum(&a)} {sum(&b)} {sum(&v)} {sum(&a[1..3])} {sum(&a[..=1])} {sum(&a[3..])}");
+    println("{a[2]} {b:?} {a.len()}");
+}
+//= 10 28 30 5 3 4
+//= 3 [7, 7, 7, 7] 4
+
+//# write_through: run
+fn clear(xs: &mut [i32]) {
+    for x in xs {
+        *x = 0;
+    }
+}
+
+fn main() {
+    let mut a = [1, 2, 3, 4];
+    clear(&mut a[1..3]);
+    println("{a:?}");
+}
+//= [1, 0, 0, 4]
+
+//# wrong_length: error E0201
+fn main() {
+    let a: [i32; 2] = [1, 2, 3];
+}
+
+//# unsized: error E0201
+fn f(x: [i32]) {}
+
+fn main() {}
+
+//# repeat_needs_copy: error E0205
+fn main() {
+    let a = [String::new(); 2];
+}

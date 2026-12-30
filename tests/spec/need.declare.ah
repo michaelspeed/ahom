@@ -1,0 +1,34 @@
+//# missing: error E0501
+fn hello() {
+    println("hi");
+}
+
+fn main() {
+    hello();
+}
+
+//# through_a_call: error E0501
+fn hello() needs { Stdio } {
+    println("hi");
+}
+
+fn twice() {
+    hello();
+}
+
+fn main() {}
+
+//# listed: run
+fn hello() needs { Stdio } {
+    println("hi");
+}
+
+fn main() {
+    hello();
+}
+//= hi
+
+//# unknown: error E0101
+fn f() needs { Moon } {}
+
+fn main() {}

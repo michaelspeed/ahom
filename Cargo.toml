@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+ahom_syntax = { path = "crates/ahom_syntax" }
+ahom_fmt = { path = "crates/ahom_fmt" }
+ahom_check = { path = "crates/ahom_check" }
+ahom_interp = { path = "crates/ahom_interp" }
+
+[profile.dev]
+debug = "line-tables-only"

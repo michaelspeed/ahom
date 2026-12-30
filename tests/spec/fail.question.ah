@@ -1,0 +1,53 @@
+//# option: run
+fn first_word(text: &str) -> Option<String> {
+    let mut words = Vec::new();
+    for w in text.split_whitespace() {
+        words.push(w.to_string());
+    }
+    let first = words.first()?;
+    Some("<{first}>")
+}
+
+fn main() {
+    println("{first_word("a b"):?} {first_word(" "):?}");
+}
+//= Some("<a>") None
+
+//# result: run
+#[derive(Debug)]
+enum E {
+    Zero,
+}
+
+fn half(n: i32) -> Result<i32, E> {
+    if n == 0 { Err(E::Zero) } else { Ok(n / 2) }
+}
+
+fn quarter(n: i32) -> Result<String, E> {
+    Ok("{half(half(n)?)?}")
+}
+
+fn main() {
+    println("{quarter(8):?} {quarter(1):?}");
+}
+//= Ok("2") Err(Zero)
+
+//# other_error: error E0201
+fn f() -> Result<i32, String> {
+    let r: Result<i32, bool> = Ok(1);
+    Ok(r?)
+}
+
+fn main() {}
+
+//# plain_function: error E0201
+fn main() {
+    let x = Some(1)?;
+}
+
+//# not_an_option: error E0201
+fn f() -> Option<i32> {
+    Some(1?)
+}
+
+fn main() {}

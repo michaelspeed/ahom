@@ -1,0 +1,47 @@
+//# context: run
+fn main() {
+    let a: u8 = 200;
+    let b = 0xff_u16;
+    let c = 0b1010 + 0o17;
+    let d: f32 = 0.1;
+    let e = 1e3;
+    println("{a} {b} {c} {d} {e} {1_000_000}");
+}
+//= 200 255 25 0.10000000149011612 1000.0 1000000
+
+//# inferred_later: run
+fn main() {
+    let mut v = Vec::new();
+    v.push(1);
+    let last: u64 = v[0];
+    println("{last}");
+}
+//= 1
+
+//# too_big: error E0203
+fn main() {
+    let a: u8 = 256;
+}
+
+//# default_too_big: error E0203
+fn main() {
+    let a = 3_000_000_000;
+}
+
+//# smallest: run
+fn main() {
+    let a: i8 = -128;
+    let b = -9223372036854775808i64;
+    println("{a} {b}");
+}
+//= -128 -9223372036854775808
+
+//# too_small: error E0203
+fn main() {
+    let a: i8 = -129;
+}
+
+//# negative_unsigned: error E0205
+fn main() {
+    let a: u8 = -1;
+}

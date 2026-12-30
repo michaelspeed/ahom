@@ -1,0 +1,47 @@
+//# local_hides_item: run
+fn x() -> i32 {
+    1
+}
+
+fn main() {
+    let x = 2;
+    println("{x}");
+}
+//= 2
+
+//# item_hides_prelude: run
+fn panic(n: i32) -> i32 {
+    n + 1
+}
+
+fn main() {
+    println("{panic(1)}");
+}
+//= 2
+
+//# missing: error E0101
+fn main() {
+    let a = b;
+}
+
+//# missing_type: error E0101
+fn f(x: Missing) {}
+
+fn main() {}
+
+//# block_items: run
+fn main() {
+    println("{twice(4)}");
+    fn twice(n: i32) -> i32 {
+        n * 2
+    }
+}
+//= 8
+
+//# scope_ends: error E0101
+fn main() {
+    {
+        let a = 1;
+    }
+    println("{a}");
+}

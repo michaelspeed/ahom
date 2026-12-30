@@ -1,0 +1,27 @@
+//# let: error E0302 `None`
+fn main() {
+    let Some(x) = Some(1);
+}
+
+//# let_else: run
+fn f(o: Option<i32>) -> i32 {
+    let Some(x) = o else {
+        return -1;
+    };
+    x * 2
+}
+
+fn main() {
+    println("{f(Some(4))} {f(None)}");
+}
+//= 8 -1
+
+//# else_stays: error E0302
+fn main() {
+    let Some(x) = Some(1) else {};
+}
+
+//# parameter: error E0302
+fn f(Some(x): Option<i32>) {}
+
+fn main() {}

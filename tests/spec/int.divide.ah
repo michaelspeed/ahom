@@ -1,0 +1,17 @@
+//# truncates: run
+fn main() {
+    println("{7 / 2} {-7 / 2} {-7 % 2} {7 % -2} {1.0 / 4.0}");
+}
+//= 3 -3 -1 1 0.25
+
+//# by_zero: panic division by zero
+fn main() {
+    let z = 0;
+    println("{1 / z}");
+}
+
+//# remainder_by_zero: panic division by zero
+fn main() {
+    let z = 0u8;
+    println("{1 % z}");
+}

@@ -1,0 +1,56 @@
+//# operands: run
+fn say(n: i32) -> i32 needs { Stdio } {
+    print("{n} ");
+    n
+}
+
+fn main() {
+    let a = say(1) + say(2) * say(3);
+    let b = [say(4), say(5)];
+    println("{a}");
+}
+//= 1 2 3 4 5 7
+
+//# short_circuit: run
+fn say(b: bool) -> bool needs { Stdio } {
+    print("{b} ");
+    b
+}
+
+fn main() {
+    let a = say(false) && say(true);
+    let b = say(true) || say(false);
+    println("{a} {b}");
+}
+//= false true false true
+
+//# receiver_then_argument: run
+fn main() {
+    let mut v = Vec::from([1, 2]);
+    v.push(v.len() as i32);
+    println("{v:?}");
+}
+//= [1, 2, 2]
+
+//# value_before_place: run
+fn at(i: usize) -> usize needs { Stdio } {
+    print("place ");
+    i
+}
+
+fn value() -> i32 needs { Stdio } {
+    print("value ");
+    9
+}
+
+fn main() {
+    let mut a = [0, 0];
+    a[at(1)] = value();
+    println("{a:?}");
+}
+//= value place [0, 9]
+
+//# chained_comparison: error E0002
+fn main() {
+    let a = 1 < 2 < 3;
+}

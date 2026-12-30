@@ -1,0 +1,7 @@
+//# shadow: run
+fn main() {
+    let x = 1;
+    let x = "{x} and more";
+    println(&x);
+}
+//= 1 and more

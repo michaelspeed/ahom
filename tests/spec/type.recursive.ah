@@ -1,0 +1,36 @@
+//# direct: error E0206
+struct Node {
+    next: Option<Node>,
+}
+
+fn main() {}
+
+//# mutual: error E0206
+struct A {
+    b: (i32, B),
+}
+
+struct B {
+    a: [A; 1],
+}
+
+fn main() {}
+
+//# boxed: run
+enum List {
+    End,
+    Item(i32, Box<List>),
+}
+
+fn sum(l: &List) -> i32 {
+    match l {
+        List::End => 0,
+        List::Item(n, rest) => n + sum(rest),
+    }
+}
+
+fn main() {
+    let l = List::Item(1, Box::new(List::Item(2, Box::new(List::End))));
+    println("{sum(&l)}");
+}
+//= 3

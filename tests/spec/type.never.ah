@@ -1,0 +1,32 @@
+//# fits: run
+fn pick(n: i32) -> i32 {
+    let m: i32 = if n > 0 { n } else { return -1 };
+    match m {
+        1 => 10,
+        2 => panic("two"),
+        _ => loop {
+            break 5;
+        },
+    }
+}
+
+fn main() {
+    println("{pick(1)} {pick(0)} {pick(3)}");
+}
+//= 10 -1 5
+
+//# declared: run
+fn stop() -> ! {
+    panic("stopped")
+}
+
+fn main() {
+    if false {
+        stop();
+    }
+}
+
+//# does_finish: error E0201
+fn stop() -> ! {}
+
+fn main() {}

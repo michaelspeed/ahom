@@ -1,0 +1,44 @@
+//# forms: run
+#[derive(Debug)]
+enum Shape {
+    Empty,
+    Circle(f64),
+    Rect { w: f64, h: f64 },
+}
+
+impl Shape {
+    fn area(&self) -> f64 {
+        match self {
+            Shape::Empty => 0.0,
+            Shape::Circle(r) => 3.0 * r * r,
+            Shape::Rect { w, h } => w * h,
+        }
+    }
+}
+
+fn main() {
+    for s in [Shape::Empty, Shape::Circle(2.0), Shape::Rect { w: 2.0, h: 3.5 }] {
+        println("{s:?} {s.area()}");
+    }
+}
+//= Empty 0.0
+//= Circle(2.0) 12.0
+//= Rect { w: 2.0, h: 3.5 } 7.0
+
+//# unknown_variant: error E0207
+enum E {
+    A,
+}
+
+fn main() {
+    let e = E::B;
+}
+
+//# needs_values: error E0204
+enum E {
+    A { x: i32 },
+}
+
+fn main() {
+    let e = E::A;
+}

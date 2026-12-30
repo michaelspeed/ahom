@@ -1,0 +1,80 @@
+# Rules
+
+## Names and modules
+
+- `name.resolve` (now): a path must name something in scope. Local names hide items, and items hide the prelude.
+- `name.duplicate` (now): two items in one module cannot share a name in the same namespace. Types and values are separate namespaces.
+- `mod.file` (now): `mod a;` loads `a.ah` or `a/mod.ah` next to the root file, or inside the parent module's folder. Having both is an error.
+- `mod.private` (now): an item or field without `pub` is visible only in its own module and the modules inside it.
+- `mod.use` (now): `use` brings an item into scope, optionally renamed with `as`. `use a::*` brings in every visible item, and named items win over those.
+- `name.shadow` (now): a `let` may reuse a name. The new variable hides the old one.
+
+## Types
+
+- `type.int` (now): `i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize`. `isize` and `usize` have 64 bits on every current target.
+- `type.literal` (now): an integer literal takes the type its context needs, or `i32`. A float literal takes `f32` or `f64`, or else `f64`. A literal that does not fit its type is an error.
+- `type.mismatch` (now): every expression has one type, and it must be the one its context needs. There are no implicit numeric conversions.
+- `type.annotate` (now): a type that cannot be inferred is an error.
+- `type.tuple` (now): `(A, B)` groups values, read with `.0` and `.1`. `()` is the empty tuple.
+- `type.array` (now): `[T; N]` holds exactly `N` values. `&[T]` is a view of any number of them.
+- `type.struct` (now): a struct literal gives every field exactly once, or takes the rest from `..base`.
+- `type.enum` (now): an enum value is one of its variants.
+- `type.recursive` (now): a type cannot contain itself directly. Use `Box` or `Vec`.
+- `type.generic` (now): types and functions can take type parameters. Nothing is assumed about a parameter without a bound, except that it can be moved.
+- `type.never` (now): `!` is the type of an expression that never finishes. It fits any other type.
+- `type.alias` (now): `type A = B;` gives `B` another name.
+- `type.derive` (now): `#[derive(..)]` accepts `Copy`, `Clone`, `Eq`, `Ord` and `Debug`. Each field must support it too. `Copy` needs `Clone`, and `Ord` needs `Eq`.
+- `type.const` (now): `const` names a value that is computed when used. It has no fixed address.
+- `type.refined` (step 3): `type Percent = u8 where self <= 100` checks each value converted to it.
+- `type.trait` (step 2): traits, bounds, `dyn`, `impl Trait` and user-written operators.
+- `type.comptime` (step 2): `const fn`, constant generic arguments and typed derives.
+
+## Expressions
+
+- `int.overflow` (now): `+ - * / %`, unary `-` and shifts panic when the exact result does not fit. `wrapping_*` and `checked_*` methods say otherwise.
+- `int.divide` (now): integer division truncates toward zero. Dividing by zero panics.
+- `num.cast` (now): `as` converts between numbers. It panics if an integer does not fit, and a float to integer cast drops the fraction first. It never wraps.
+- `expr.bounds` (now): indexing outside an array, slice, `Vec` or string panics. A string slice must fall on character boundaries.
+- `expr.order` (now): operands and arguments are evaluated left to right. `&&` and `||` skip the right side when the left decides.
+- `expr.block` (now): a block's value is its last expression without `;`, or `()`.
+- `expr.if` (now): both branches have the same type. Without `else` the type is `()`. A condition is `bool`; numbers do not convert.
+- `expr.loop` (now): `loop` gives the value passed to `break`. `while` and `for` give `()`. Labels pick an outer loop.
+- `expr.for` (now): `for` walks integer ranges, arrays, `Vec`, and references to them. User-written iterators come in step 2.
+- `expr.text` (now): `"{x}"` puts the text of a number, `bool`, `char` or string into a `String`. `"{x:?}"` does so for any type with `Debug`. `{{` and `}}` are plain braces. A string literal without insertions is a `&str`.
+- `expr.eq` (now): `==` and `<` compare values of one type, which needs `Eq` or `Ord`. Operators look through references. Floats follow IEEE 754, so NaN equals nothing.
+- `expr.assign` (now): only a `mut` variable, or what a `&mut` points to, can be changed. The new value is computed before the place that receives it.
+- `expr.method` (now): `x.f()` finds `f` on the type of `x`, then on what `x` refers to, and borrows `x` as `f` needs.
+- `expr.closure` (step 2): closures, and functions used as values.
+- `expr.unsafe` (step 2): raw pointers, `unsafe` and `extern`.
+
+## Patterns
+
+- `match.exhaustive` (now): a `match` must cover every value. The error names one that is missing.
+- `match.unreachable` (now): an arm that can never run is a warning.
+- `match.bind` (now): alternatives joined by `|` bind the same names with the same types.
+- `match.reference` (now): matching through a reference binds references to the parts.
+- `match.refutable` (now): a pattern in `let` or a parameter must always match, unless the `let` has an `else` that leaves.
+
+## Memory
+
+- `move.value` (now): using a value whose type is not `Copy` moves it. Until step 2 finds this at compile time, using it again panics. `replace(&mut place, new)` puts in a new value and returns the old one.
+- `borrow.rules` (step 2): many `&` or one `&mut` at a time, checked at compile time with inferred lifetimes. `from` names the source of a returned reference when it is ambiguous.
+- `drop.order` (step 2): destructors run in reverse order of declaration.
+- `linear.consume` (step 2): a `linear struct` value must be consumed exactly once.
+
+## Effects, failures and panics
+
+- `panic.abort` (now): a panic prints its message and position to standard error and ends the process with status 101. Nothing is unwound.
+- `need.declare` (now): a function that uses a service, directly or through a call, lists it in `needs`. `main` has the host's services without listing them. The only service so far is `Stdio`.
+- `need.provide` (step 3): `service`, `layer` and `provide`.
+- `fail.question` (now): `x?` gives the value inside `Some` or `Ok`. For `None` or `Err` it returns that from the function, whose result must have the same kind and the same error type.
+- `fail.row` (step 3): `fails`, `fail`, `try` and `catch`, and `?` on calls that fail.
+- `defer.run` (step 3): `defer` and `errdefer`.
+- `test.item` (step 3): `test "name" { .. }`.
+- `contract.runtime` (step 3): `requires`, `ensures`, `invariant` and `decreases` are checked while running.
+- `task.scope` (step 3): `scope` and `race`.
+- `contract.proof` (step 6): `ahom verify` and `#[verified]`.
+
+## Programs
+
+- `main.shape` (now): a program starts at `fn main()` in its root file. It returns `()` or a `u8` exit status.

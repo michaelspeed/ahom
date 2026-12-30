@@ -1,0 +1,52 @@
+//# not_mut: error E0401
+fn main() {
+    let a = 1;
+    a = 2;
+}
+
+//# through_shared: error E0401
+fn f(a: &i32) {
+    *a = 1;
+}
+
+fn main() {}
+
+//# field_not_mut: error E0401
+fn main() {
+    let t = (1, 2);
+    t.0 = 5;
+}
+
+//# borrow_not_mut: error E0401
+fn main() {
+    let v = Vec::from([1]);
+    v.push(2);
+}
+
+//# places: run
+struct P {
+    xs: [i32; 2],
+}
+
+fn bump(n: &mut i32) {
+    *n += 1;
+}
+
+fn main() {
+    let mut p = P { xs: [1, 2] };
+    p.xs[0] = 5;
+    bump(&mut p.xs[1]);
+    let r = &mut p;
+    r.xs[0] += 1;
+    bump(&mut r.xs[0]);
+    let mut b = Box::new(1);
+    *b = 8;
+    _ = 5;
+    println("{p.xs:?} {b}");
+}
+//= [7, 3] 8
+
+//# not_a_place: error E0401
+fn main() {
+    1 = 2;
+}

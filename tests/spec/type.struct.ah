@@ -1,0 +1,81 @@
+//# forms: run
+#[derive(Debug)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+#[derive(Debug)]
+struct Pair(i32, bool);
+
+#[derive(Debug)]
+struct Unit;
+
+fn main() {
+    let x = 1;
+    let p = Point { x, y: 2 };
+    let q = Point { y: 5, ..p };
+    println("{p:?} {q:?} {Pair(1, true):?} {Unit:?} {q.y}");
+}
+//= Point { x: 1, y: 2 } Point { x: 1, y: 5 } Pair(1, true) Unit 5
+
+//# missing_field: error E0204
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+fn main() {
+    let p = Point { x: 1 };
+}
+
+//# twice: error E0204
+struct Point {
+    x: i32,
+}
+
+fn main() {
+    let p = Point { x: 1, x: 2 };
+}
+
+//# unknown_field: error E0207
+struct Point {
+    x: i32,
+}
+
+fn main() {
+    let p = Point { x: 1, z: 2 };
+}
+
+//# methods: run
+struct Counter {
+    n: u32,
+}
+
+impl Counter {
+    const STEP: u32 = 2;
+
+    fn new() -> Self {
+        Self { n: 0 }
+    }
+
+    fn add(&mut self) {
+        self.n += Self::STEP;
+    }
+
+    fn get(&self) -> u32 {
+        self.n
+    }
+
+    fn finish(self) -> u32 {
+        self.n * 100
+    }
+}
+
+fn main() {
+    let mut c = Counter::new();
+    c.add();
+    Counter::add(&mut c);
+    println("{c.get()} {c.finish()}");
+}
+//= 4 400

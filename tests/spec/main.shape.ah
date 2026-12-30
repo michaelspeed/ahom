@@ -1,0 +1,15 @@
+//# none: error E0601
+fn other() {}
+
+//# parameters: error E0601
+fn main(x: i32) {}
+
+//# result: error E0601
+fn main() -> String {
+    String::new()
+}
+
+//# status: status 3
+fn main() -> u8 {
+    3
+}

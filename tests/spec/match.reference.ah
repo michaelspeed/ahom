@@ -1,0 +1,52 @@
+//# borrows_parts: run
+struct P {
+    name: String,
+    n: i32,
+}
+
+fn main() {
+    let mut p = P { name: "a".to_string(), n: 1 };
+    match &p {
+        P { name, n } => println("{name} {n}"),
+    }
+    match &mut p {
+        P { name, n } => {
+            name.push('b');
+            *n += 1;
+        }
+    }
+    let P { name, .. } = &p;
+    println("{name} {p.n}");
+    let mut o = Some(1);
+    if let Some(x) = &mut o {
+        *x = 5;
+    }
+    println("{o:?}");
+    let &(a, b) = &(1, 2);
+    println("{a}{b}");
+}
+//= a 1
+//= ab 2
+//= Some(5)
+//= 12
+
+//# rest_of_a_list: run
+fn sum(xs: &[i32]) -> i32 {
+    match xs {
+        [] => 0,
+        [first, rest @ ..] => first + sum(rest),
+    }
+}
+
+fn main() {
+    println("{sum(&[1, 2, 3])}");
+}
+//= 6
+
+//# moves_out: error E0402
+fn main() {
+    let s = ("a".to_string(), 1);
+    match &s {
+        &(t, _) => {}
+    }
+}

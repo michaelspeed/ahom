@@ -1,0 +1,68 @@
+//# borrows_as_needed: run
+struct N(i32);
+
+impl N {
+    fn get(&self) -> i32 {
+        self.0
+    }
+
+    fn set(&mut self, n: i32) {
+        self.0 = n;
+    }
+}
+
+fn change(n: &mut N) {
+    n.set(n.get() + 1);
+    n.set(n.get() + 1);
+}
+
+fn main() {
+    let mut b = Box::new(N(1));
+    b.set(5);
+    change(&mut b);
+    let r = &&b;
+    println("{r.get()}");
+}
+//= 7
+
+//# unknown: error E0207
+fn main() {
+    1.fly();
+}
+
+//# not_a_method: error E0207
+struct A;
+
+impl A {
+    fn make() -> A {
+        A
+    }
+}
+
+fn main() {
+    A.make();
+}
+
+//# library: run
+fn main() {
+    let mut v = Vec::from([3, 1, 2]);
+    v.sort();
+    v.insert(0, 9);
+    v.swap(1, 2);
+    println("{v:?} {v.contains(&9)} {v.first():?} {v.last():?} {v.get(10):?} {v.remove(0)}");
+    v.reverse();
+    v.truncate(2);
+    println("{v:?} {v.is_empty()} {v[..1].to_vec():?}");
+    let mut s = String::new();
+    s.push_str("  a b ");
+    s.push('c');
+    println("{s.trim()}|{s.find("b"):?}|{s.starts_with(" ")}|{s.contains("z")}");
+    for w in s.split_whitespace() {
+        print("{w},");
+    }
+    println("{Some(1).unwrap_or(2)} {None.unwrap_or(2)} {2.0.sqrt() > 1.41} {5.min(3)} {1.5.max(2.5)}");
+}
+//= [9, 2, 1, 3] true Some(9) Some(3) None 9
+//= [3, 1] false [3]
+//= a b c|Some(4)|true|false
+//= a,b,c,1 2 true 3 2.5

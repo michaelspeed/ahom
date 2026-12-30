@@ -1,0 +1,6 @@
+mod shapes;
+mod util;
+
+fn main() {
+    println("{shapes::area(3)} {shapes::round::area(2)} {util::twice(4)}");
+}

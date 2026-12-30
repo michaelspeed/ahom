@@ -1,0 +1,64 @@
+//# add: panic `+` overflows `u8`
+fn main() {
+    let a: u8 = 255;
+    let b = a + 1;
+}
+
+//# sub: panic `-` overflows `u32`
+fn main() {
+    let a: u32 = 0;
+    let b = a - 1;
+}
+
+//# mul: panic `*` overflows `i64`
+fn main() {
+    let a = i64::MAX * 2;
+}
+
+//# neg: panic `-` overflows `i8`
+fn main() {
+    let a = i8::MIN;
+    let b = -a;
+}
+
+//# div: panic `/` overflows `i32`
+fn main() {
+    let a = -1;
+    let b = i32::MIN / a;
+}
+
+//# shift: panic `<<` overflows `i32`
+fn main() {
+    let a = 1 << 32;
+}
+
+//# shift_out: panic `<<` overflows `u8`
+fn main() {
+    let a = 128u8 << 1;
+}
+
+//# u128: panic `+` overflows `u128`
+fn main() {
+    let a = u128::MAX + 1;
+}
+
+//# assign: panic `+` overflows `i32`
+fn main() {
+    let mut a = i32::MAX;
+    a += 1;
+}
+
+//# say_otherwise: run
+fn main() {
+    println("{255u8.wrapping_add(2)} {0u8.wrapping_sub(1)} {i32::MAX.wrapping_mul(2)}");
+    println("{255u8.checked_add(1):?} {250u8.checked_add(1):?} {1.checked_div(0):?}");
+    println("{2.pow(10)} {3u64.pow(40)} {(-3).abs()} {-8 >> 1} {1u128 << 127}");
+}
+//= 1 255 -2
+//= None Some(251) None
+//= 1024 12157665459056928801 3 -4 170141183460469231731687303715884105728
+
+//# pow: panic `pow` overflows `i32`
+fn main() {
+    2.pow(31);
+}

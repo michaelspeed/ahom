@@ -1,0 +1,82 @@
+//# missing_variant: error E0301 `None`
+fn main() {
+    match Some(1) {
+        Some(_) => {}
+    }
+}
+
+//# missing_nested: error E0301 `(Some(_), false)`
+fn main() {
+    match (Some(1), true) {
+        (None, _) => {}
+        (_, true) => {}
+    }
+}
+
+//# missing_number: error E0301 `10..=255`
+fn main() {
+    match 5u8 {
+        0..=9 => {}
+    }
+}
+
+//# gap: error E0301 `5`
+fn main() {
+    match 5u8 {
+        0..5 => {}
+        6..=255 => {}
+    }
+}
+
+//# missing_text: error E0301 `_`
+fn main() {
+    match "a" {
+        "a" => {}
+    }
+}
+
+//# missing_length: error E0301 `[]`
+fn main() {
+    let v = Vec::from([1]);
+    match &v[..] {
+        [first, ..] => {}
+    }
+}
+
+//# guard_does_not_count: error E0301
+fn main() {
+    match true {
+        true => {}
+        false if 1 < 2 => {}
+    }
+}
+
+//# covered: run
+enum E {
+    A(bool),
+    B { x: u8 },
+}
+
+fn f(e: E) -> i32 {
+    match e {
+        E::A(true) => 1,
+        E::A(false) => 2,
+        E::B { x: 0..=127 } => 3,
+        E::B { x: 128..=255 } => 4,
+    }
+}
+
+fn g(xs: &[i32]) -> i32 {
+    match xs {
+        [] => 0,
+        [x] => *x,
+        [first, .., last] => first * 10 + last,
+    }
+}
+
+fn main() {
+    println("{f(E::A(true))} {f(E::A(false))} {f(E::B { x: 5 })} {f(E::B { x: 200 })}");
+    println("{g(&[])} {g(&[4])} {g(&[1, 2, 3])}");
+}
+//= 1 2 3 4
+//= 0 4 13

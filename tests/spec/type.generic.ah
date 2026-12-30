@@ -1,0 +1,64 @@
+//# types_and_functions: run
+#[derive(Debug, Clone)]
+struct Stack<T> {
+    items: Vec<T>,
+}
+
+impl<T> Stack<T> {
+    fn new() -> Stack<T> {
+        Stack { items: Vec::new() }
+    }
+
+    fn push(&mut self, item: T) {
+        self.items.push(item);
+    }
+
+    fn pop(&mut self) -> Option<T> {
+        self.items.pop()
+    }
+}
+
+impl Stack<i32> {
+    fn sum(&self) -> i32 {
+        let mut n = 0;
+        for i in &self.items {
+            n += i;
+        }
+        n
+    }
+}
+
+fn pair<A, B>(a: A, b: B) -> (B, A) {
+    (b, a)
+}
+
+fn main() {
+    let mut s = Stack::new();
+    s.push(1);
+    s.push(2);
+    println("{s.sum()} {s.pop():?} {s:?}");
+    println("{pair(1, "a"):?} {pair::<bool, i32>(true, 2):?}");
+}
+//= 3 Some(2) Stack { items: [1] }
+//= ("a", 1) (2, true)
+
+//# nothing_assumed: error E0205
+fn same<T>(a: T, b: T) -> bool {
+    a == b
+}
+
+fn main() {}
+
+//# not_copied: panic already moved
+fn two<T>(a: T) -> (T, T) {
+    (a, a)
+}
+
+fn main() {
+    two(1);
+}
+
+//# wrong_count: error E0204
+fn main() {
+    let a: Option<i32, i32> = None;
+}

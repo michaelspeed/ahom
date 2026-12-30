@@ -1,0 +1,40 @@
+//# alternatives: run
+enum E {
+    A(i32),
+    B(i32, bool),
+    C,
+}
+
+fn f(e: E) -> i32 {
+    match e {
+        E::A(n) | E::B(n, true) => n,
+        E::B(n, _) if n > 5 => 100,
+        E::B(..) | E::C => 0,
+    }
+}
+
+fn main() {
+    println("{f(E::A(1))} {f(E::B(2, true))} {f(E::B(9, false))} {f(E::B(1, false))} {f(E::C)}");
+    match 7 {
+        n @ (1 | 7) => println("got {n}"),
+        _ => {}
+    }
+}
+//= 1 2 100 0 0
+//= got 7
+
+//# different_names: error E0304
+fn main() {
+    match (1, 2) {
+        (a, 1) | (1, b) => {}
+        _ => {}
+    }
+}
+
+//# different_types: error E0201
+fn main() {
+    match (1, 'a') {
+        (x, 'a') | (1, x) => {}
+        _ => {}
+    }
+}

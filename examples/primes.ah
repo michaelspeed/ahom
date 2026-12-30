@@ -1,0 +1,20 @@
+//! The sieve of Eratosthenes.
+
+const LIMIT: usize = 100;
+
+fn main() {
+    let mut composite = [false; LIMIT + 1];
+    let mut primes = Vec::new();
+    for n in 2..=LIMIT {
+        if composite[n] {
+            continue;
+        }
+        primes.push(n);
+        let mut m = n * n;
+        while m <= LIMIT {
+            composite[m] = true;
+            m += n;
+        }
+    }
+    println("{primes.len()} primes up to {LIMIT}: {primes:?}");
+}

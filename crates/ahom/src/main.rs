@@ -1,0 +1,192 @@
+use ahom_syntax::{Diagnostic, FileId, SourceMap, loader};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+const HELP: &str = "\
+Usage: ahom <command> [path]
+
+Commands:
+  run [PATH]              check a program and run it
+  check [PATH]            check a program
+  fmt [--check] PATH...   rewrite files in the standard layout; --check only lists them
+
+PATH is a source file, or a folder that holds `src/main.ah` or `main.ah`. It defaults to the
+current folder. `fmt` also takes folders, and formats every `.ah` file inside.
+";
+
+/// The interpreter and checker recurse, so they get a large stack. It only uses what it touches.
+const STACK: usize = 1 << 30;
+
+fn main() -> ExitCode {
+    let run = || {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        ExitCode::from(command(&args))
+    };
+    let thread = std::thread::Builder::new().stack_size(STACK).spawn(run);
+    thread.expect("a thread can start").join().unwrap_or(ExitCode::from(70))
+}
+
+fn command(args: &[String]) -> u8 {
+    let rest = args.get(1..).unwrap_or(&[]);
+    match args.first().map(String::as_str) {
+        Some("run") => one_path(rest, |p| match check(p) {
+            Some((program, map)) => run(&program, &map),
+            None => 1,
+        }),
+        Some("check") => one_path(rest, |p| if check(p).is_some() { 0 } else { 1 }),
+        Some("fmt") => fmt(rest),
+        Some("--version" | "-V") => {
+            println!("ahom {}", env!("CARGO_PKG_VERSION"));
+            0
+        }
+        Some("help" | "--help" | "-h") => {
+            print!("{HELP}");
+            0
+        }
+        Some(other) => usage(&format!("unknown command `{other}`")),
+        None => usage("a command is missing"),
+    }
+}
+
+fn usage(message: &str) -> u8 {
+    eprint!("error: {message}\n\n{HELP}");
+    2
+}
+
+fn one_path(args: &[String], f: impl FnOnce(&Path) -> u8) -> u8 {
+    match args {
+        [] => f(Path::new(".")),
+        [flag] if flag.starts_with('-') => usage(&format!("unknown option `{flag}`")),
+        [path] => f(Path::new(path)),
+        _ => usage("expected one path"),
+    }
+}
+
+fn root_file(path: &Path) -> Result<PathBuf, String> {
+    if !path.is_dir() {
+        return Ok(path.to_path_buf());
+    }
+    let choices = [path.join("src/main.ah"), path.join("main.ah")];
+    choices
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| format!("{} holds neither src/main.ah nor main.ah", path.display()))
+}
+
+fn report(diags: &[Diagnostic], map: &SourceMap) {
+    for d in diags {
+        eprintln!("{}", d.render(map));
+    }
+    let errors = diags.iter().filter(|d| d.is_error()).count();
+    if errors > 0 {
+        eprintln!("{errors} error{}", if errors == 1 { "" } else { "s" });
+    }
+}
+
+fn check(path: &Path) -> Option<(ahom_check::tir::Program, SourceMap)> {
+    let loaded = root_file(path)
+        .and_then(|p| loader::load(&p).map_err(|e| format!("cannot read {}: {e}", p.display())));
+    let mut loaded = match loaded {
+        Ok(l) => l,
+        Err(message) => {
+            eprintln!("error: {message}");
+            return None;
+        }
+    };
+    // Types of a program that does not parse would only add noise.
+    if loaded.diags.iter().any(Diagnostic::is_error) {
+        report(&loaded.diags, &loaded.map);
+        return None;
+    }
+    let checked = ahom_check::check(&mut loaded.map, &loaded.root);
+    report(&checked.diags, &loaded.map);
+    Some((checked.program?, loaded.map))
+}
+
+fn run(program: &ahom_check::tir::Program, map: &SourceMap) -> u8 {
+    let mut out = BufWriter::new(std::io::stdout().lock());
+    match ahom_interp::run(program, &mut out, STACK) {
+        Ok(status) => status,
+        Err(p) => {
+            let _ = out.flush();
+            let at = map.position(p.span.file, p.span.lo);
+            eprintln!("panic at {}:{}:{}: {}", at.file, at.line, at.column, p.message);
+            101
+        }
+    }
+}
+
+fn collect(path: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    if !path.is_dir() {
+        out.push(path.to_path_buf());
+        return Ok(());
+    }
+    let mut entries: Vec<PathBuf> =
+        std::fs::read_dir(path)?.map(|e| e.map(|e| e.path())).collect::<Result<_, _>>()?;
+    entries.sort();
+    for p in entries {
+        let hidden = p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'));
+        if !hidden && (p.is_dir() && !p.is_symlink() || p.extension().is_some_and(|e| e == "ah")) {
+            collect(&p, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn fmt(args: &[String]) -> u8 {
+    let only_check = args.iter().any(|a| a == "--check");
+    let paths: Vec<&String> = args.iter().filter(|a| *a != "--check").collect();
+    if paths.is_empty() {
+        return usage("`fmt` needs a file or a folder");
+    }
+    let mut files = Vec::new();
+    for p in paths {
+        if p.starts_with('-') {
+            return usage(&format!("unknown option `{p}`"));
+        }
+        if let Err(e) = collect(Path::new(p), &mut files) {
+            eprintln!("error: cannot read {p}: {e}");
+            return 1;
+        }
+    }
+    let mut status = 0;
+    for file in files {
+        let text = match std::fs::read_to_string(&file) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("error: cannot read {}: {e}", file.display());
+                status = 1;
+                continue;
+            }
+        };
+        let mut map = SourceMap::default();
+        let id: FileId = map.add(file.display().to_string(), text.clone());
+        match ahom_fmt::format(id, &text) {
+            Ok(new) if new == text => {}
+            Ok(_) if only_check => {
+                println!("{}", file.display());
+                status = 1;
+            }
+            Ok(new) => {
+                if let Err(e) = std::fs::write(&file, new) {
+                    eprintln!("error: cannot write {}: {e}", file.display());
+                    status = 1;
+                }
+            }
+            Err(ahom_fmt::Error::Syntax(diags)) => {
+                report(&diags, &map);
+                status = 1;
+            }
+            Err(ahom_fmt::Error::Internal) => {
+                eprintln!(
+                    "error: {} was left alone, because formatting it would have changed it; \
+                     this is a bug in `ahom fmt`",
+                    file.display()
+                );
+                status = 1;
+            }
+        }
+    }
+    status
+}

@@ -1,0 +1,219 @@
+//! Types of the operations that are built into the compiler. Most of these move into `std`, written
+//! in Ahom, once traits exist.
+
+use crate::body::{Body, Later, mk};
+use crate::tir::{Builtin, Expr, ExprKind};
+use crate::ty::{Cap, IntTy, Ty};
+use ahom_syntax::Span;
+use ahom_syntax::ast::{self, BinOp, Ident};
+
+pub fn associated(ty: &Ty, name: &str) -> Option<Builtin> {
+    Some(match (ty, name) {
+        (Ty::Int(t), "MAX") => Builtin::IntMax(*t),
+        (Ty::Int(t), "MIN") => Builtin::IntMin(*t),
+        (Ty::String, "new") => Builtin::StringNew,
+        (Ty::Vec(_), "new") => Builtin::VecNew,
+        (Ty::Vec(_), "from") => Builtin::VecFrom,
+        (Ty::Box(_), "new") => Builtin::BoxNew,
+        _ => return None,
+    })
+}
+
+pub const OPTION: usize = 0;
+pub const RESULT: usize = 1;
+
+fn option(t: Ty) -> Ty {
+    Ty::Adt(OPTION, vec![t])
+}
+
+impl<'a> Body<'_, 'a> {
+    pub fn builtin_call(
+        &mut self,
+        b: Builtin,
+        ty: &Ty,
+        args: &'a [ast::Expr],
+        wanted: Option<&Ty>,
+        span: Span,
+    ) -> Expr {
+        let (params, ret) = match (b, ty) {
+            (Builtin::Print | Builtin::Println, _) => (vec![Ty::str_ref()], Ty::unit()),
+            (Builtin::Panic, _) => (vec![Ty::str_ref()], Ty::Never),
+            (Builtin::Assert, _) => (vec![Ty::Bool], Ty::unit()),
+            (Builtin::Replace, _) => {
+                let t = wanted.cloned().unwrap_or_else(|| self.any(span));
+                (vec![Ty::Ref(true, Box::new(t.clone())), t.clone()], t)
+            }
+            (Builtin::StringNew | Builtin::VecNew, _) => (vec![], ty.clone()),
+            (Builtin::VecFrom, Ty::Vec(t)) => {
+                // The length is whatever the array has.
+                let n = match args {
+                    [ast::Expr { kind: ast::ExprKind::Array(es), .. }] => es.len() as u64,
+                    [one] => {
+                        let e = self.expr(one, None);
+                        let Ty::Array(u, _) = self.at(&e.ty) else {
+                            let message = format!("expected an array, found {}", self.quote(&e.ty));
+                            if self.at(&e.ty) != Ty::Error {
+                                self.error("E0201", one.span, message);
+                            }
+                            return self.err(span);
+                        };
+                        if !self.unify(t, &u) {
+                            self.mismatch(one.span, t, &u);
+                        }
+                        return mk(ExprKind::Builtin(b, vec![e]), ty.clone(), span);
+                    }
+                    _ => 0,
+                };
+                (vec![Ty::Array(t.clone(), n)], ty.clone())
+            }
+            (Builtin::BoxNew, Ty::Box(t)) => (vec![(**t).clone()], ty.clone()),
+            (Builtin::IntMax(_) | Builtin::IntMin(_), _) => {
+                self.error("E0201", span, "this is a constant, not a function");
+                return self.err(span);
+            }
+            _ => unreachable!("not called by path"),
+        };
+        let mut out = self.arguments(args, &params, span);
+        if b == Builtin::Assert
+            && let Some(a) = args.first()
+        {
+            // The message shows the condition as it was written.
+            let text = &self.ck.map.file(a.span.file).text[a.span.lo as usize..a.span.hi as usize];
+            out.push(mk(ExprKind::Str(text.to_string()), Ty::str_ref(), a.span));
+        }
+        mk(ExprKind::Builtin(b, out), ret, span)
+    }
+
+    /// `None` if the type of `place` has no such method.
+    pub fn builtin_method(
+        &mut self,
+        place: &Expr,
+        name: &Ident,
+        args: &'a [ast::Expr],
+        span: Span,
+    ) -> Option<Expr> {
+        use Builtin as B;
+        let ty = place.ty.clone();
+        let n = name.name.as_str();
+        let usize = Ty::Int(IntTy::Usize);
+        // How the method takes `self`.
+        enum By {
+            Value,
+            Ref,
+            Mut,
+        }
+        use By::*;
+        let text = matches!(ty, Ty::Str | Ty::String);
+        let items = match &ty {
+            Ty::Vec(t) | Ty::Array(t, _) | Ty::Slice(t) => Some((**t).clone()),
+            _ => None,
+        };
+        let one = |t: &Ty| vec![t.clone().shared()];
+        let (b, by, params, ret, cap) = match (&ty, n) {
+            (Ty::Ref(..) | Ty::Infer(_) | Ty::Error | Ty::Never, _) => return None,
+            (Ty::Box(_), n) if n != "clone" => return None,
+            (Ty::Str | Ty::Slice(_), "clone") => return None,
+            (_, "clone") => (B::Clone, Ref, vec![], ty.clone(), Some((ty.clone(), Cap::Clone))),
+            (
+                Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str | Ty::String,
+                "to_string",
+            ) => (B::ToString, Ref, vec![], Ty::String, None),
+            (Ty::Int(_), "wrapping_add" | "wrapping_sub" | "wrapping_mul") => {
+                (B::Wrapping(op(n)), Value, vec![ty.clone()], ty.clone(), None)
+            }
+            (
+                Ty::Int(_),
+                "checked_add" | "checked_sub" | "checked_mul" | "checked_div" | "checked_rem",
+            ) => (B::Checked(op(n)), Value, vec![ty.clone()], option(ty.clone()), None),
+            (Ty::Int(_), "pow") => (B::Pow, Value, vec![Ty::Int(IntTy::U32)], ty.clone(), None),
+            (Ty::Int(t), "abs") if t.signed() => (B::Abs, Value, vec![], ty.clone(), None),
+            (Ty::Float(_), "abs") => (B::Abs, Value, vec![], ty.clone(), None),
+            (Ty::Int(_) | Ty::Float(_), "min") => {
+                (B::Min, Value, vec![ty.clone()], ty.clone(), None)
+            }
+            (Ty::Int(_) | Ty::Float(_), "max") => {
+                (B::Max, Value, vec![ty.clone()], ty.clone(), None)
+            }
+            (Ty::Float(_), "sqrt") => (B::Sqrt, Value, vec![], ty.clone(), None),
+            (Ty::Float(_), "floor") => (B::Floor, Value, vec![], ty.clone(), None),
+            (Ty::Float(_), "ceil") => (B::Ceil, Value, vec![], ty.clone(), None),
+            (Ty::Float(_), "round") => (B::Round, Value, vec![], ty.clone(), None),
+            (Ty::Float(_), "is_nan") => (B::IsNan, Value, vec![], Ty::Bool, None),
+            (Ty::Char, "is_alphabetic") => (B::IsAlphabetic, Value, vec![], Ty::Bool, None),
+            (Ty::Char, "is_numeric") => (B::IsNumeric, Value, vec![], Ty::Bool, None),
+            (Ty::Char, "is_whitespace") => (B::IsWhitespace, Value, vec![], Ty::Bool, None),
+            (Ty::String, "push") => (B::Push, Mut, vec![Ty::Char], Ty::unit(), None),
+            (Ty::String, "push_str") => (B::PushStr, Mut, vec![Ty::str_ref()], Ty::unit(), None),
+            (Ty::String | Ty::Vec(_), "clear") => (B::Clear, Mut, vec![], Ty::unit(), None),
+            (Ty::String, "as_str") => (B::AsStr, Ref, vec![], Ty::str_ref(), None),
+            (_, "len") if text || items.is_some() => (B::Len, Ref, vec![], usize, None),
+            (_, "is_empty") if text || items.is_some() => (B::IsEmpty, Ref, vec![], Ty::Bool, None),
+            (_, "chars") if text => (B::Chars, Ref, vec![], Ty::Iter(Box::new(Ty::Char)), None),
+            (_, "bytes") if text => {
+                (B::Bytes, Ref, vec![], Ty::Iter(Box::new(Ty::Int(IntTy::U8))), None)
+            }
+            (_, "lines") if text => {
+                (B::Lines, Ref, vec![], Ty::Iter(Box::new(Ty::str_ref())), None)
+            }
+            (_, "split_whitespace") if text => {
+                (B::Words, Ref, vec![], Ty::Iter(Box::new(Ty::str_ref())), None)
+            }
+            (_, "contains") if text => (B::Contains, Ref, vec![Ty::str_ref()], Ty::Bool, None),
+            (_, "starts_with") if text => (B::StartsWith, Ref, vec![Ty::str_ref()], Ty::Bool, None),
+            (_, "ends_with") if text => (B::EndsWith, Ref, vec![Ty::str_ref()], Ty::Bool, None),
+            (_, "trim") if text => (B::Trim, Ref, vec![], Ty::str_ref(), None),
+            (_, "find") if text => (B::Find, Ref, vec![Ty::str_ref()], option(usize), None),
+            (Ty::Vec(t), "push") => (B::VecPush, Mut, vec![(**t).clone()], Ty::unit(), None),
+            (Ty::Vec(t), "pop") => (B::Pop, Mut, vec![], option((**t).clone()), None),
+            (Ty::Vec(t), "insert") => {
+                (B::Insert, Mut, vec![usize, (**t).clone()], Ty::unit(), None)
+            }
+            (Ty::Vec(t), "remove") => (B::Remove, Mut, vec![usize], (**t).clone(), None),
+            (Ty::Vec(_), "truncate") => (B::Truncate, Mut, vec![usize], Ty::unit(), None),
+            (Ty::Iter(t), "enumerate") => {
+                let pair = Ty::Tuple(vec![usize, (**t).clone()]);
+                (B::Enumerate, Value, vec![], Ty::Iter(Box::new(pair)), None)
+            }
+            (Ty::Iter(_), "rev") => (B::Rev, Value, vec![], ty.clone(), None),
+            _ => {
+                let t = items?;
+                match n {
+                    "iter" => (B::Items, Ref, vec![], Ty::Iter(Box::new(t.shared())), None),
+                    "contains" => (B::Has, Ref, one(&t), Ty::Bool, Some((t, Cap::Eq))),
+                    "first" => (B::First, Ref, vec![], option(t.shared()), None),
+                    "last" => (B::Last, Ref, vec![], option(t.shared()), None),
+                    "get" => (B::Get, Ref, vec![usize], option(t.shared()), None),
+                    "swap" => (B::Swap, Mut, vec![usize.clone(), usize], Ty::unit(), None),
+                    "sort" => (B::Sort, Mut, vec![], Ty::unit(), Some((t, Cap::Ord))),
+                    "reverse" => (B::Reverse, Mut, vec![], Ty::unit(), None),
+                    "to_vec" => {
+                        let ret = Ty::Vec(Box::new(t.clone()));
+                        (B::ToVec, Ref, vec![], ret, Some((t, Cap::Clone)))
+                    }
+                    _ => return None,
+                }
+            }
+        };
+        if let Some((t, cap)) = cap {
+            self.later.push(Later::Has(t, cap, span, "method"));
+        }
+        let recv = match by {
+            Value => place.clone(),
+            Ref => self.borrow(place.clone(), false),
+            Mut => self.borrow(place.clone(), true),
+        };
+        let mut out = vec![recv];
+        out.extend(self.arguments(args, &params, span));
+        Some(mk(ExprKind::Builtin(b, out), ret, span))
+    }
+}
+
+fn op(name: &str) -> BinOp {
+    match name.rsplit('_').next().unwrap() {
+        "add" => BinOp::Add,
+        "sub" => BinOp::Sub,
+        "mul" => BinOp::Mul,
+        "div" => BinOp::Div,
+        _ => BinOp::Rem,
+    }
+}

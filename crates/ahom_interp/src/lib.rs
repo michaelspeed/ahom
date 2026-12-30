@@ -1,0 +1,715 @@
+//! Runs a checked program directly. This is the reference for what programs mean: the native
+//! backends are tested against it.
+
+mod builtins;
+mod ops;
+mod value;
+
+use ahom_check::tir::{
+    Arm, Bind, Builtin, Expr, ExprKind, FnId, LoopId, Pat, PatKind, Program, Stmt, TextPart, UnOp,
+};
+use ahom_check::ty::{IntTy, Ty};
+use ahom_syntax::Span;
+use ahom_syntax::ast::BinOp;
+use std::cell::RefCell;
+use std::io::Write;
+use std::rc::Rc;
+use value::{Place, Proj, Value};
+
+pub struct Panic {
+    pub message: String,
+    pub span: Span,
+}
+
+/// Returns the exit status.
+pub fn run(program: &Program, out: &mut dyn Write, stack: usize) -> Result<u8, Panic> {
+    let marker = 0u8;
+    // Some room is kept for what runs between two checks.
+    let floor = (&raw const marker as usize).saturating_sub(stack - (1 << 20));
+    let mut vm = Vm { program, out, floor };
+    let result = vm.call(program.main, Vec::new(), Span::default());
+    let _ = vm.out.flush();
+    match result {
+        Ok(Value::Int(v, _)) => Ok(v as u8),
+        Ok(_) => Ok(0),
+        Err(Flow::Panic(p)) => Err(p),
+        Err(_) => unreachable!("loops and calls catch their own jumps"),
+    }
+}
+
+enum Flow {
+    Break(LoopId, Value),
+    Continue(LoopId),
+    Return(Value),
+    Panic(Panic),
+}
+
+type Res<T = Value> = Result<T, Flow>;
+
+struct Vm<'p, 'o> {
+    program: &'p Program,
+    out: &'o mut dyn Write,
+    /// The lowest address that the stack may reach.
+    floor: usize,
+}
+
+type Frame = Vec<Option<Rc<RefCell<Value>>>>;
+
+fn panic<T>(message: impl Into<String>, span: Span) -> Res<T> {
+    Err(Flow::Panic(Panic { message: message.into(), span }))
+}
+
+impl Vm<'_, '_> {
+    fn call(&mut self, f: FnId, args: Vec<Value>, span: Span) -> Res {
+        let marker = 0u8;
+        if (&raw const marker as usize) < self.floor {
+            return panic("the stack is full; this recursion is too deep", span);
+        }
+        let f = &self.program.fns[f];
+        let mut frame: Frame = vec![None; f.body.locals];
+        for (p, v) in f.params.iter().zip(args) {
+            let place = Place::new(v);
+            self.bind(p, &place, &mut frame, true)?;
+        }
+        match self.eval(&f.body.expr, &mut frame) {
+            Err(Flow::Return(v)) => Ok(v),
+            r => r,
+        }
+    }
+
+    fn read(&self, p: &Place, moves: bool, span: Span) -> Res {
+        let v = p.with(|v| if moves { std::mem::replace(v, Value::Moved) } else { v.clone() });
+        match v {
+            Some(Value::Moved) => panic("this value was already moved", span),
+            Some(v) => Ok(v),
+            None => panic("this reference points to a value that is gone", span),
+        }
+    }
+
+    fn eval(&mut self, e: &Expr, f: &mut Frame) -> Res {
+        let span = e.span;
+        Ok(match &e.kind {
+            ExprKind::Int(v) => {
+                let Ty::Int(t) = e.ty else { unreachable!() };
+                Value::Int(*v, t)
+            }
+            ExprKind::Float(v) => ops::float(*v, &e.ty),
+            ExprKind::Bool(b) => Value::Bool(*b),
+            ExprKind::Char(c) => Value::Char(*c),
+            ExprKind::Str(s) => Value::Str(s.as_str().into()),
+            ExprKind::Text(parts) => {
+                let mut out = String::new();
+                for p in parts {
+                    match p {
+                        TextPart::Text(s) => out.push_str(s),
+                        TextPart::Value { expr, debug } => {
+                            let v = self.eval(expr, f)?;
+                            if value::text(&v, self.program, *debug, &mut out).is_none() {
+                                return panic("this value was already moved", expr.span);
+                            }
+                        }
+                    }
+                }
+                Value::String(out)
+            }
+            ExprKind::Const(id) => {
+                let body = &self.program.consts[*id];
+                self.eval(&body.expr, &mut vec![None; body.locals])?
+            }
+            ExprKind::Tuple(es) => Value::Tuple(self.all(es, f)?),
+            ExprKind::Array(es) => Value::Array(self.all(es, f)?),
+            ExprKind::Repeat(e, n) => {
+                let v = self.eval(e, f)?;
+                Value::Array(vec![v; *n as usize])
+            }
+            ExprKind::Adt { adt, variant, fields, base } => {
+                let n = self.program.adts[*adt].variants[*variant].fields.len();
+                let mut out = vec![Value::Moved; n];
+                for (i, e) in fields {
+                    out[*i] = self.eval(e, f)?;
+                }
+                if let Some(b) = base {
+                    let p = self.place(&b.expr, f)?;
+                    for (i, _, moves) in &b.fields {
+                        out[*i] = self.read(&p.then(Proj::Field(*i)), *moves, span)?;
+                    }
+                }
+                Value::Adt(*adt as u32, *variant as u32, out)
+            }
+            ExprKind::Unary(op, e) => {
+                let v = self.eval(e, f)?;
+                match (op, v) {
+                    (UnOp::Not, Value::Bool(b)) => Value::Bool(!b),
+                    (UnOp::Not, Value::Int(v, t)) => Value::Int(ops::wrap(!v, t), t),
+                    (UnOp::Neg, Value::Float(v)) => Value::Float(-v),
+                    (UnOp::Neg, Value::Int(v, t)) => match ops::int(BinOp::Sub, 0, v, t) {
+                        Some(v) => Value::Int(v, t),
+                        None => {
+                            return panic(format!("`-` overflows `{}`", t.name()), span);
+                        }
+                    },
+                    _ => unreachable!(),
+                }
+            }
+            ExprKind::Binary(op @ (BinOp::And | BinOp::Or), a, b) => {
+                match (op, self.eval(a, f)?.bool()) {
+                    (BinOp::And, false) => Value::Bool(false),
+                    (BinOp::Or, true) => Value::Bool(true),
+                    _ => self.eval(b, f)?,
+                }
+            }
+            ExprKind::Binary(op, a, b) => {
+                let a = self.eval(a, f)?;
+                let b = self.eval(b, f)?;
+                if op.is_comparison() {
+                    let Some(r) = ops::compare(*op, &a, &b) else {
+                        return panic("this value was already moved", span);
+                    };
+                    return Ok(Value::Bool(r));
+                }
+                self.arith(*op, a, b, &e.ty, span)?
+            }
+            ExprKind::Assign(op, place, value) => {
+                let mut v = self.eval(value, f)?;
+                let p = self.place(place, f)?;
+                if let Some(op) = op {
+                    let old = self.read(&p, false, span)?;
+                    v = self.arith(*op, old, v, &place.ty, span)?;
+                }
+                match p.set(v) {
+                    Some(_) => Value::unit(),
+                    None => return panic("this reference points to a value that is gone", span),
+                }
+            }
+            ExprKind::Range { lo, hi, inclusive } => {
+                let mut end = |e: &Option<Box<Expr>>| -> Res<Option<(i128, IntTy)>> {
+                    Ok(match e {
+                        Some(e) => match self.eval(e, f)? {
+                            Value::Int(v, t) => Some((v, t)),
+                            _ => unreachable!(),
+                        },
+                        None => None,
+                    })
+                };
+                let lo = end(lo)?;
+                let hi = end(hi)?;
+                Value::Range(Rc::new((lo, hi, *inclusive)))
+            }
+            ExprKind::Cast(inner) => {
+                let v = self.eval(inner, f)?;
+                match ops::cast(&v, &e.ty) {
+                    Some(v) => v,
+                    None => {
+                        let mut s = String::new();
+                        value::text(&v, self.program, false, &mut s);
+                        let ty = match &e.ty {
+                            Ty::Int(t) => t.name(),
+                            _ => "char",
+                        };
+                        return panic(format!("`{s}` does not fit in `{ty}`"), span);
+                    }
+                }
+            }
+            ExprKind::Call(id, args) => {
+                let args = self.all(args, f)?;
+                self.call(*id, args, span)?
+            }
+            ExprKind::Builtin(b, args) => {
+                let args = self.all(args, f)?;
+                self.builtin(*b, args, span)?
+            }
+            ExprKind::Local(_)
+            | ExprKind::Field(..)
+            | ExprKind::Index(..)
+            | ExprKind::Slice(..)
+            | ExprKind::Deref(_) => {
+                let p = self.place(e, f)?;
+                self.read(&p, e.moves, span)?
+            }
+            ExprKind::Ref(_, inner) => {
+                let p = self.place(inner, f)?;
+                // Text is handed around by value.
+                if inner.ty == Ty::Str {
+                    return self.read(&p, false, span);
+                }
+                match p.with(|v| matches!(v, Value::Moved)) {
+                    Some(false) => Value::Ref(p),
+                    Some(true) => return panic("this value was already moved", span),
+                    None if p.view.is_some() => Value::Ref(p),
+                    None => return panic("this reference points to a value that is gone", span),
+                }
+            }
+            ExprKind::Unsize(e) => match self.eval(e, f)? {
+                Value::Ref(p) => {
+                    let text = p.with(|v| match v {
+                        Value::String(s) => Some(Value::Str(s.as_str().into())),
+                        _ => None,
+                    });
+                    match text.flatten() {
+                        Some(s) => s,
+                        None => Value::Ref(p),
+                    }
+                }
+                v => v,
+            },
+            ExprKind::Block(stmts, tail) => {
+                for s in stmts {
+                    self.stmt(s, f)?;
+                }
+                match tail {
+                    Some(e) => self.eval(e, f)?,
+                    None => Value::unit(),
+                }
+            }
+            ExprKind::Let(pat, e) => {
+                let p = self.place(e, f)?;
+                let hit = self.matches(pat, &p, span)?;
+                if hit {
+                    self.bind(pat, &p, f, true)?;
+                }
+                Value::Bool(hit)
+            }
+            ExprKind::If(c, a, b) => {
+                if self.eval(c, f)?.bool() {
+                    let v = self.eval(a, f)?;
+                    if b.is_some() { v } else { Value::unit() }
+                } else if let Some(b) = b {
+                    self.eval(b, f)?
+                } else {
+                    Value::unit()
+                }
+            }
+            ExprKind::Match(subject, arms) => {
+                let p = self.place(subject, f)?;
+                match self.arm(arms, &p, f, span)? {
+                    Some(body) => self.eval(body, f)?,
+                    None => return panic("no arm matches", span),
+                }
+            }
+            ExprKind::Loop(id, body) => loop {
+                if let Some(v) = self.turn(*id, body, f)? {
+                    break v;
+                }
+            },
+            ExprKind::While(id, cond, body) => {
+                while self.eval(cond, f)?.bool() {
+                    if self.turn(*id, body, f)?.is_some() {
+                        break;
+                    }
+                }
+                Value::unit()
+            }
+            ExprKind::For { id, pat, iter, body } => {
+                self.for_loop(*id, pat, iter, body, f)?;
+                Value::unit()
+            }
+            ExprKind::Break(id, v) => {
+                let v = match v {
+                    Some(v) => self.eval(v, f)?,
+                    None => Value::unit(),
+                };
+                return Err(Flow::Break(*id, v));
+            }
+            ExprKind::Continue(id) => return Err(Flow::Continue(*id)),
+            ExprKind::Return(v) => {
+                let v = match v {
+                    Some(v) => self.eval(v, f)?,
+                    None => Value::unit(),
+                };
+                return Err(Flow::Return(v));
+            }
+            ExprKind::Error => unreachable!("programs with errors do not run"),
+        })
+    }
+
+    fn all(&mut self, es: &[Expr], f: &mut Frame) -> Res<Vec<Value>> {
+        es.iter().map(|e| self.eval(e, f)).collect()
+    }
+
+    fn arith(&self, op: BinOp, a: Value, b: Value, ty: &Ty, span: Span) -> Res {
+        Ok(match (a, b) {
+            (Value::Bool(a), Value::Bool(b)) => Value::Bool(match op {
+                BinOp::BitAnd => a & b,
+                BinOp::BitOr => a | b,
+                _ => a ^ b,
+            }),
+            (Value::Float(a), Value::Float(b)) => ops::float(
+                match op {
+                    BinOp::Add => a + b,
+                    BinOp::Sub => a - b,
+                    BinOp::Mul => a * b,
+                    BinOp::Div => a / b,
+                    _ => a % b,
+                },
+                ty,
+            ),
+            (Value::Int(a, t), Value::Int(b, bt)) => {
+                // A huge shift by a `u128` must not look negative.
+                let b = if bt == IntTy::U128 && b < 0 && t != bt { i128::MAX } else { b };
+                match ops::int(op, a, b, t) {
+                    Some(v) => Value::Int(v, t),
+                    None if matches!(op, BinOp::Div | BinOp::Rem) && b == 0 => {
+                        return panic("division by zero", span);
+                    }
+                    None => {
+                        return panic(format!("`{}` overflows `{}`", op.text(), t.name()), span);
+                    }
+                }
+            }
+            _ => unreachable!(),
+        })
+    }
+
+    fn stmt(&mut self, s: &Stmt, f: &mut Frame) -> Res<()> {
+        match s {
+            Stmt::Expr(e) if e.kind.is_place() && !e.moves => {
+                self.place(e, f)?;
+            }
+            Stmt::Expr(e) => {
+                self.eval(e, f)?;
+            }
+            Stmt::Let { pat, init, els } => {
+                let p = self.place(init, f)?;
+                if let Some(els) = els
+                    && !self.matches(pat, &p, init.span)?
+                {
+                    self.eval(els, f)?;
+                    return Ok(());
+                }
+                self.bind(pat, &p, f, true)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs a loop's body once. A value means that the loop is over.
+    fn turn(&mut self, id: LoopId, body: &Expr, f: &mut Frame) -> Res<Option<Value>> {
+        match self.eval(body, f) {
+            Ok(_) => Ok(None),
+            Err(Flow::Continue(at)) if at == id => Ok(None),
+            Err(Flow::Break(at, v)) if at == id => Ok(Some(v)),
+            Err(other) => Err(other),
+        }
+    }
+
+    fn for_loop(
+        &mut self,
+        id: LoopId,
+        pat: &Pat,
+        iter: &Expr,
+        body: &Expr,
+        f: &mut Frame,
+    ) -> Res<()> {
+        let source = self.eval(iter, f)?;
+        let mut turn = |s: &mut Self, v: Value| -> Res<bool> {
+            s.bind(pat, &Place::new(v), f, true)?;
+            Ok(s.turn(id, body, f)?.is_some())
+        };
+        match source {
+            Value::Range(r) => {
+                let (lo, t) = r.0.expect("checked to have a start");
+                let mut at = lo;
+                loop {
+                    if let Some((hi, _)) = r.1 {
+                        let order = ops::order(at, hi, t);
+                        if order.is_gt() || order.is_eq() && !r.2 {
+                            return Ok(());
+                        }
+                    }
+                    if turn(self, Value::Int(at, t))? {
+                        return Ok(());
+                    }
+                    match ops::int(BinOp::Add, at, 1, t) {
+                        Some(next) => at = next,
+                        // `0..=u8::MAX` ends after its last value.
+                        None if r.1.is_some() => return Ok(()),
+                        None => {
+                            return panic(format!("this range overflows `{}`", t.name()), iter.span);
+                        }
+                    }
+                }
+            }
+            Value::Array(vs) | Value::Vec(vs) | Value::Iter(vs) => {
+                for v in vs {
+                    if turn(self, v)? {
+                        break;
+                    }
+                }
+            }
+            Value::Ref(p) => {
+                let (start, len) = p.items().unwrap_or((0, 0));
+                let whole = Place { view: None, ..p };
+                for i in start..start + len {
+                    if turn(self, Value::Ref(whole.then(Proj::Index(i))))? {
+                        break;
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    /// The place that an expression names, or a new one that holds its value.
+    fn place(&mut self, e: &Expr, f: &mut Frame) -> Res<Place> {
+        let span = e.span;
+        Ok(match &e.kind {
+            ExprKind::Local(id) => match &f[*id] {
+                Some(slot) => Place { root: slot.clone(), path: Vec::new(), view: None },
+                None => return panic("this value was already moved", span),
+            },
+            ExprKind::Field(inner, i) => self.place(inner, f)?.then(Proj::Field(*i)),
+            ExprKind::Deref(inner) => {
+                let p = self.place(inner, f)?;
+                if matches!(inner.ty, Ty::Box(_)) {
+                    return Ok(p.then(Proj::Unbox));
+                }
+                match self.read(&p, false, span)? {
+                    Value::Ref(target) => target,
+                    text @ Value::Str(_) => Place::new(text),
+                    _ => unreachable!(),
+                }
+            }
+            ExprKind::Index(base, i) => {
+                let p = self.place(base, f)?;
+                let Value::Int(i, _) = self.eval(i, f)? else { unreachable!() };
+                let Some((start, len)) = p.items() else {
+                    return panic("this value was already moved", span);
+                };
+                if i as u64 >= len as u64 {
+                    return panic(format!("index {i} is out of bounds; the length is {len}"), span);
+                }
+                Place { view: None, ..p }.then(Proj::Index(start + i as usize))
+            }
+            ExprKind::Slice(base, range) => {
+                let p = self.place(base, f)?;
+                let Value::Range(r) = self.eval(range, f)? else { unreachable!() };
+                let text = p.with(|v| match v {
+                    Value::String(s) => Some(Rc::from(s.as_str())),
+                    Value::Str(s) => Some(s.clone()),
+                    _ => None,
+                });
+                let text: Option<Rc<str>> = text.flatten();
+                let (start, len) = match &text {
+                    Some(s) => (0, s.len()),
+                    None => match p.items() {
+                        Some(x) => x,
+                        None => return panic("this value was already moved", span),
+                    },
+                };
+                let lo = r.0.map_or(0, |v| v.0) as u64 as usize;
+                let hi = match r.1 {
+                    Some((v, _)) if r.2 => (v as u64 as usize).saturating_add(1),
+                    Some((v, _)) => v as u64 as usize,
+                    None => len,
+                };
+                if lo > hi || hi > len {
+                    let message = format!("range {lo}..{hi} is out of bounds; the length is {len}");
+                    return panic(message, span);
+                }
+                match text {
+                    Some(s) => match s.get(lo..hi) {
+                        Some(part) => Place::new(Value::Str(part.into())),
+                        None => {
+                            let at = if s.is_char_boundary(lo) { hi } else { lo };
+                            return panic(format!("byte {at} is inside a character"), span);
+                        }
+                    },
+                    None => Place { view: Some((start + lo, hi - lo)), ..p },
+                }
+            }
+            _ => Place::new(self.eval(e, f)?),
+        })
+    }
+
+    // Patterns
+
+    fn arm<'e>(
+        &mut self,
+        arms: &'e [Arm],
+        p: &Place,
+        f: &mut Frame,
+        span: Span,
+    ) -> Res<Option<&'e Expr>> {
+        for a in arms {
+            if !self.matches(&a.pat, p, span)? {
+                continue;
+            }
+            if let Some(g) = &a.guard {
+                // Nothing is moved until the guard agrees.
+                self.bind(&a.pat, p, f, false)?;
+                if !self.eval(g, f)?.bool() {
+                    continue;
+                }
+            }
+            self.bind(&a.pat, p, f, true)?;
+            return Ok(Some(&a.body));
+        }
+        Ok(None)
+    }
+
+    /// Where a reference that is stored in `p` leads.
+    fn target(&self, p: &Place, span: Span) -> Res<Place> {
+        match self.read(p, false, span)? {
+            Value::Ref(t) => Ok(t),
+            v => Ok(Place::new(v)),
+        }
+    }
+
+    fn matches(&mut self, pat: &Pat, p: &Place, span: Span) -> Res<bool> {
+        let gone = "this value was already moved";
+        Ok(match &pat.kind {
+            PatKind::Wild | PatKind::Bind(_, _, None) => true,
+            PatKind::Bind(_, _, Some(sub)) => self.matches(sub, p, span)?,
+            PatKind::Lit(l) => {
+                let l = ops::lit(l, &pat.ty);
+                match p.with(|v| ops::compare(BinOp::Eq, v, &l)).flatten() {
+                    Some(b) => b,
+                    None => return panic(gone, span),
+                }
+            }
+            PatKind::Range(a, b, inclusive) => {
+                let (a, b) = (ops::lit(a, &pat.ty), ops::lit(b, &pat.ty));
+                let last = if *inclusive { BinOp::Le } else { BinOp::Lt };
+                let r =
+                    p.with(|v| Some(ops::compare(BinOp::Ge, v, &a)? && ops::compare(last, v, &b)?));
+                match r.flatten() {
+                    Some(b) => b,
+                    None => return panic(gone, span),
+                }
+            }
+            PatKind::Deref(sub) => {
+                let t = self.target(p, span)?;
+                self.matches(sub, &t, span)?
+            }
+            PatKind::Tuple(ps) => {
+                for (i, sub) in ps.iter().enumerate() {
+                    if !self.matches(sub, &p.then(Proj::Field(i)), span)? {
+                        return Ok(false);
+                    }
+                }
+                true
+            }
+            PatKind::Variant(_, variant, ps) => {
+                let found = p.with(|v| match v {
+                    Value::Adt(_, v, _) => Some(*v as usize),
+                    _ => None,
+                });
+                match found.flatten() {
+                    None => return panic(gone, span),
+                    Some(v) if v != *variant => return Ok(false),
+                    _ => {}
+                }
+                for (i, sub) in ps.iter().enumerate() {
+                    if !self.matches(sub, &p.then(Proj::Field(i)), span)? {
+                        return Ok(false);
+                    }
+                }
+                true
+            }
+            PatKind::Slice(front, back) => {
+                let Some((start, len)) = p.items() else { return panic(gone, span) };
+                let after = back.as_ref().map_or(0, |(_, b)| b.len());
+                if len < front.len() + after || back.is_none() && len != front.len() {
+                    return Ok(false);
+                }
+                for (i, sub) in slice_parts(front, back, len) {
+                    let item = Place { view: None, ..p.clone() }.then(Proj::Index(start + i));
+                    if !self.matches(sub, &item, span)? {
+                        return Ok(false);
+                    }
+                }
+                true
+            }
+            PatKind::Or(ps) => {
+                for sub in ps {
+                    if self.matches(sub, p, span)? {
+                        return Ok(true);
+                    }
+                }
+                false
+            }
+        })
+    }
+
+    /// Binds the names of a pattern that matches. Without `take`, moved values are only copied.
+    fn bind(&mut self, pat: &Pat, p: &Place, f: &mut Frame, take: bool) -> Res<()> {
+        match &pat.kind {
+            PatKind::Wild | PatKind::Lit(_) | PatKind::Range(..) => {}
+            PatKind::Bind(id, how, sub) => {
+                if let Some(sub) = sub {
+                    self.bind(sub, p, f, take)?;
+                }
+                let v = match how {
+                    Bind::Copy => self.read(p, false, pat.span)?,
+                    Bind::Move => self.read(p, take, pat.span)?,
+                    Bind::Ref(_) if pat.ty == Ty::Str => self.read(p, false, pat.span)?,
+                    Bind::Ref(_) => Value::Ref(p.clone()),
+                };
+                f[*id] = Some(Rc::new(RefCell::new(v)));
+            }
+            PatKind::Deref(sub) => {
+                let t = self.target(p, pat.span)?;
+                self.bind(sub, &t, f, take)?;
+            }
+            PatKind::Tuple(ps) | PatKind::Variant(_, _, ps) => {
+                for (i, sub) in ps.iter().enumerate() {
+                    self.bind(sub, &p.then(Proj::Field(i)), f, take)?;
+                }
+            }
+            PatKind::Slice(front, back) => {
+                let Some((start, len)) = p.items() else {
+                    return panic("this value was already moved", pat.span);
+                };
+                for (i, sub) in slice_parts(front, back, len) {
+                    let item = Place { view: None, ..p.clone() }.then(Proj::Index(start + i));
+                    self.bind(sub, &item, f, take)?;
+                }
+                if let Some((Some(middle), b)) = back {
+                    let view = Some((start + front.len(), len - front.len() - b.len()));
+                    self.bind(middle, &Place { view, ..p.clone() }, f, take)?;
+                }
+            }
+            PatKind::Or(ps) => {
+                for sub in ps {
+                    if self.matches(sub, p, pat.span)? {
+                        return self.bind(sub, p, f, take);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn builtin(&mut self, b: Builtin, args: Vec<Value>, span: Span) -> Res {
+        match b {
+            Builtin::Print | Builtin::Println => {
+                let end = if b == Builtin::Println { "\n" } else { "" };
+                // Like a closed pipe in other languages, a failed write ends the program.
+                if write!(self.out, "{}{end}", args[0].str()).is_err() {
+                    return panic("cannot write to standard output", span);
+                }
+                Ok(Value::unit())
+            }
+            Builtin::Panic => panic(args[0].str(), span),
+            Builtin::Assert => match args[0].bool() {
+                true => Ok(Value::unit()),
+                false => panic(format!("assertion failed: {}", args[1].str()), span),
+            },
+            _ => builtins::call(b, args, self.program)
+                .map_err(|message| Flow::Panic(Panic { message, span })),
+        }
+    }
+}
+
+type Back = Option<(Option<Box<Pat>>, Vec<Pat>)>;
+
+/// The patterns for single items, each with the item's position.
+fn slice_parts<'p>(
+    front: &'p [Pat],
+    back: &'p Back,
+    len: usize,
+) -> impl Iterator<Item = (usize, &'p Pat)> {
+    let b: &[Pat] = back.as_ref().map_or(&[], |(_, b)| b);
+    front.iter().enumerate().chain(b.iter().enumerate().map(move |(i, p)| (len - b.len() + i, p)))
+}

@@ -1,0 +1,57 @@
+//# used_again: panic already moved
+fn take(s: String) {}
+
+fn main() {
+    let s = "a".to_string();
+    take(s);
+    println("{s}");
+}
+
+//# copies: run
+fn main() {
+    let a = (1, 'c');
+    let b = a;
+    let r = &a;
+    let q = r;
+    println("{a:?} {b:?} {r:?} {q:?}");
+}
+//= (1, 'c') (1, 'c') (1, 'c') (1, 'c')
+
+//# out_of_reference: error E0402
+fn f(s: &String) -> String {
+    *s
+}
+
+fn main() {}
+
+//# out_of_vec: error E0402
+fn main() {
+    let v = Vec::from(["a".to_string()]);
+    let s = v[0];
+}
+
+//# part: run
+fn main() {
+    let t = ("a".to_string(), "b".to_string());
+    let a = t.0;
+    println("{a}{t.1}");
+}
+//= ab
+
+//# reassign: run
+fn main() {
+    let mut s = "a".to_string();
+    let t = s;
+    s = "b".to_string();
+    println("{s}{t}");
+}
+//= ba
+
+//# replace: run
+fn main() {
+    let mut v = Vec::from([1]);
+    let old = replace(&mut v, Vec::new());
+    let mut o = Some(old);
+    println("{v:?} {o.take():?} {o:?}");
+}
+//= [] Some([1]) None

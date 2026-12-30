@@ -1,0 +1,12 @@
+//# value: run
+fn main() {
+    let a = {
+        let b = 2;
+        b * 3
+    };
+    let u = {
+        a;
+    };
+    println("{a} {u:?}");
+}
+//= 6 ()

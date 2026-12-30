@@ -1,0 +1,44 @@
+//# insertions: run
+struct P {
+    name: String,
+}
+
+fn main() {
+    let p = P { name: "Ada".to_string() };
+    let n = 3;
+    println("{p.name} has {n + 1} {if n > 1 { "items" } else { "item" }} {{ok}}");
+    println("{"quoted":?} {'c'} {'c':?} {Some("x"):?} {1.5}");
+    println(r"raw {n} \n");
+    println(r#"a "quote""#);
+    println("tab\tend \x41 \u{1F600}");
+}
+//= Ada has 4 items {ok}
+//= "quoted" c 'c' Some("x") 1.5
+//= raw {n} \n
+//= a "quote"
+//= tab	end A 😀
+
+//# no_text_form: error E0205
+fn main() {
+    println("{[1, 2]}");
+}
+
+//# is_a_string: error E0201
+fn main() {
+    let s: String = "plain";
+}
+
+//# lone_brace: error E0001
+fn main() {
+    println("a } b");
+}
+
+//# empty: error E0001
+fn main() {
+    println("{}");
+}
+
+//# bad_inside: error E0002
+fn main() {
+    println("{1 +}");
+}

@@ -1,0 +1,34 @@
+//! Enums, pattern matching and methods.
+
+#[derive(Clone, Debug)]
+enum Shape {
+    Circle { radius: f64 },
+    Rect { width: f64, height: f64 },
+    Group(Vec<Shape>),
+}
+
+const PI: f64 = 3.141592653589793;
+
+impl Shape {
+    fn area(&self) -> f64 {
+        match self {
+            Shape::Circle { radius } => PI * radius * radius,
+            Shape::Rect { width, height } => width * height,
+            Shape::Group(shapes) => {
+                let mut total = 0.0;
+                for s in shapes {
+                    total += s.area();
+                }
+                total
+            }
+        }
+    }
+}
+
+fn main() {
+    let door = Shape::Rect { width: 0.5, height: 2.0 };
+    let wheel = Shape::Circle { radius: 1.0 };
+    let all = Shape::Group(Vec::from([door.clone(), wheel, door]));
+    println("{all:?}");
+    println("area: {all.area()}");
+}

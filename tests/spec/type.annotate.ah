@@ -1,0 +1,17 @@
+//# vec: error E0202
+fn main() {
+    let v = Vec::new();
+}
+
+//# written: run
+fn main() {
+    let v: Vec<u8> = Vec::new();
+    let w = Vec::<u8>::new();
+    println("{v:?} {w.len()}");
+}
+//= [] 0
+
+//# none: error E0202
+fn main() {
+    let x = None;
+}

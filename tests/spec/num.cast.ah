@@ -1,0 +1,36 @@
+//# fits: run
+fn main() {
+    println("{300 as u16} {2.9 as i32} {-2.9 as i32} {7 as f64} {true as u8} {'a' as u32} {98u8 as char}");
+    println("{u64::MAX as f64} {u128::MAX as f64 > 1e38} {16777217 as f32}");
+}
+//= 300 2 -2 7.0 1 97 b
+//= 1.8446744073709552e19 true 16777216.0
+
+//# too_big: panic `300` does not fit in `u8`
+fn main() {
+    let a = 300;
+    let b = a as u8;
+}
+
+//# negative: panic `-1` does not fit in `u64`
+fn main() {
+    let a = -1;
+    let b = a as u64;
+}
+
+//# nan: panic does not fit in `i32`
+fn main() {
+    let a = 0.0 / 0.0;
+    let b = a as i32;
+}
+
+//# edge: panic does not fit in `i32`
+fn main() {
+    let a = 2147483648.0;
+    let b = a as i32;
+}
+
+//# not_numbers: error E0201
+fn main() {
+    let a = "1" as i32;
+}

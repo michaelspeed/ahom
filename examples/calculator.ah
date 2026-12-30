@@ -1,0 +1,130 @@
+//! A tokenizer, a parser and an evaluator for sums such as `2 * (3 + 4)`.
+
+#[derive(Clone, Copy, Eq, Debug)]
+enum Token {
+    Number(i64),
+    Op(char),
+}
+
+#[derive(Eq, Debug)]
+enum CalcError {
+    BadCharacter(char),
+    UnexpectedEnd,
+    Unexpected(Token),
+    DivisionByZero,
+}
+
+enum Expr {
+    Number(i64),
+    Binary { op: char, left: Box<Expr>, right: Box<Expr> },
+}
+
+fn tokenize(text: &str) -> Result<Vec<Token>, CalcError> {
+    let mut tokens = Vec::new();
+    let mut number: Option<i64> = None;
+    for c in text.chars() {
+        if c >= '0' && c <= '9' {
+            let digit = c as i64 - '0' as i64;
+            number = Some(number.unwrap_or(0) * 10 + digit);
+            continue;
+        }
+        if let Some(n) = number.take() {
+            tokens.push(Token::Number(n));
+        }
+        match c {
+            ' ' => {}
+            '+' | '-' | '*' | '/' | '(' | ')' => tokens.push(Token::Op(c)),
+            _ => return Err(CalcError::BadCharacter(c)),
+        }
+    }
+    if let Some(n) = number {
+        tokens.push(Token::Number(n));
+    }
+    Ok(tokens)
+}
+
+struct Parser {
+    tokens: Vec<Token>,
+    at: usize,
+}
+
+impl Parser {
+    fn peek(&self) -> Option<Token> {
+        if self.at < self.tokens.len() { Some(self.tokens[self.at]) } else { None }
+    }
+
+    fn next(&mut self) -> Result<Token, CalcError> {
+        let Some(token) = self.peek() else {
+            return Err(CalcError::UnexpectedEnd);
+        };
+        self.at += 1;
+        Ok(token)
+    }
+
+    fn sum(&mut self) -> Result<Expr, CalcError> {
+        let mut left = self.product()?;
+        while let Some(Token::Op(op @ ('+' | '-'))) = self.peek() {
+            self.at += 1;
+            left = Expr::Binary { op, left: Box::new(left), right: Box::new(self.product()?) };
+        }
+        Ok(left)
+    }
+
+    fn product(&mut self) -> Result<Expr, CalcError> {
+        let mut left = self.atom()?;
+        while let Some(Token::Op(op @ ('*' | '/'))) = self.peek() {
+            self.at += 1;
+            left = Expr::Binary { op, left: Box::new(left), right: Box::new(self.atom()?) };
+        }
+        Ok(left)
+    }
+
+    fn atom(&mut self) -> Result<Expr, CalcError> {
+        match self.next()? {
+            Token::Number(n) => Ok(Expr::Number(n)),
+            Token::Op('(') => {
+                let inner = self.sum()?;
+                match self.next()? {
+                    Token::Op(')') => Ok(inner),
+                    other => Err(CalcError::Unexpected(other)),
+                }
+            }
+            other => Err(CalcError::Unexpected(other)),
+        }
+    }
+}
+
+fn eval(e: &Expr) -> Result<i64, CalcError> {
+    match e {
+        Expr::Number(n) => Ok(*n),
+        Expr::Binary { op, left, right } => {
+            let a = eval(left)?;
+            let b = eval(right)?;
+            match op {
+                '+' => Ok(a + b),
+                '-' => Ok(a - b),
+                '*' => Ok(a * b),
+                _ if b == 0 => Err(CalcError::DivisionByZero),
+                _ => Ok(a / b),
+            }
+        }
+    }
+}
+
+fn calculate(text: &str) -> Result<i64, CalcError> {
+    let mut parser = Parser { tokens: tokenize(text)?, at: 0 };
+    let tree = parser.sum()?;
+    match parser.peek() {
+        None => eval(&tree),
+        Some(extra) => Err(CalcError::Unexpected(extra)),
+    }
+}
+
+fn main() {
+    for text in ["1 + 2 * 3", "2 * (3 + 4) - 10 / 5", "7 / (2 - 2)", "2 +", "4 $ 4", "1 2"] {
+        match calculate(text) {
+            Ok(n) => println("{text} = {n}"),
+            Err(e) => println("{text}: {e:?}"),
+        }
+    }
+}

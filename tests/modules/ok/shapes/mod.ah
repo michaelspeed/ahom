@@ -1,0 +1,5 @@
+pub mod round;
+
+pub fn area(side: i32) -> i32 {
+    side * side
+}
