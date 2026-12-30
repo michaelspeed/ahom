@@ -1,0 +1,102 @@
+//# own_method_first: run
+trait T {
+    fn f(&self) -> i32;
+}
+
+struct A;
+
+impl A {
+    fn f(&self) -> i32 {
+        1
+    }
+}
+
+impl T for A {
+    fn f(&self) -> i32 {
+        2
+    }
+}
+
+fn main() {
+    println("{A.f()} {T::f(&A)}");
+}
+//= 1 2
+
+//# ambiguous: error E0207 `A` or `B`
+trait A {
+    fn f(&self) {}
+}
+
+trait B {
+    fn f(&self) {}
+}
+
+impl A for i32 {}
+impl B for i32 {}
+
+fn main() {
+    1.f();
+}
+
+//# no_import: run
+mod shapes {
+    pub trait Sides {
+        fn sides(&self) -> u32;
+    }
+
+    impl Sides for bool {
+        fn sides(&self) -> u32 {
+            3
+        }
+    }
+}
+
+fn main() {
+    println("{true.sides()} {shapes::Sides::sides(&false)}");
+}
+//= 3 3
+
+//# static: run
+trait Zero {
+    fn zero() -> Self;
+}
+
+impl Zero for i32 {
+    fn zero() -> i32 {
+        0
+    }
+}
+
+impl Zero for String {
+    fn zero() -> String {
+        "-".to_string()
+    }
+}
+
+fn make<T: Zero>() -> T {
+    T::zero()
+}
+
+fn main() {
+    let a: i32 = make();
+    let b = make::<String>();
+    let c: i32 = Zero::zero();
+    println("{a} {b} {c} {i32::zero()}");
+}
+//= 0 - 0 0
+
+//# generic_method: run
+trait Visit {
+    fn visit<T: Debug>(&self, x: T) -> String;
+}
+
+impl Visit for i32 {
+    fn visit<T: Debug>(&self, x: T) -> String {
+        "{self}{x:?}"
+    }
+}
+
+fn main() {
+    println("{1.visit('a')} {2.visit(Some(3))}");
+}
+//= 1'a' 2Some(3)

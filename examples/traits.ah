@@ -1,0 +1,64 @@
+//! A trait, generic code and operators.
+
+trait Shape {
+    fn area(&self) -> f64;
+
+    fn describe(&self) -> String {
+        "area {self.area()}"
+    }
+}
+
+struct Circle {
+    radius: f64,
+}
+
+struct Square {
+    side: f64,
+}
+
+impl Shape for Circle {
+    fn area(&self) -> f64 {
+        3.14159 * self.radius * self.radius
+    }
+}
+
+impl Shape for Square {
+    fn area(&self) -> f64 {
+        self.side * self.side
+    }
+
+    fn describe(&self) -> String {
+        "a square with sides of {self.side}"
+    }
+}
+
+fn print_both<A: Shape, B: Shape>(a: &A, b: &B) needs { Stdio } {
+    println("{a.describe()}, then {b.describe()}");
+}
+
+#[derive(Clone, Copy, Eq)]
+struct Money {
+    cents: i64,
+}
+
+impl Add for Money {
+    type Output = Money;
+
+    fn add(self, other: Money) -> Money {
+        Money { cents: self.cents + other.cents }
+    }
+}
+
+impl Display for Money {
+    fn to_string(&self) -> String {
+        let cents = self.cents % 100;
+        let zero = if cents < 10 { "0" } else { "" };
+        "${self.cents / 100}.{zero}{cents}"
+    }
+}
+
+fn main() {
+    print_both(&Circle { radius: 2.0 }, &Square { side: 3.0 });
+    let price = Money { cents: 1995 };
+    println("{price} + {price} = {price + price}");
+}

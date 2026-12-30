@@ -1,0 +1,88 @@
+//# collection: run
+trait Bag {
+    type Item: Debug;
+
+    fn get(&self) -> Self::Item;
+}
+
+struct Numbers;
+struct Words;
+
+impl Bag for Numbers {
+    type Item = u8;
+
+    fn get(&self) -> u8 {
+        7
+    }
+}
+
+impl Bag for Words {
+    type Item = String;
+
+    fn get(&self) -> Self::Item {
+        "w".to_string()
+    }
+}
+
+fn show<B: Bag>(b: &B) -> String {
+    let item: B::Item = b.get();
+    "{item:?}"
+}
+
+fn add<B: Bag<Item = u8>>(b: &B) -> u8 {
+    b.get() + 1
+}
+
+fn pair<B: Bag, C>(b: B, c: C) -> (B::Item, B::Item)
+where
+    C: Bag<Item = B::Item>,
+{
+    (b.get(), c.get())
+}
+
+fn main() {
+    println("{show(&Numbers)} {show(&Words)} {add(&Numbers)} {pair(Words, Words):?}");
+}
+//= 7 "w" 8 ("w", "w")
+
+//# wrong_type: error E0201
+trait Bag {
+    type Item;
+}
+
+impl Bag for i32 {
+    type Item = bool;
+}
+
+fn f<B: Bag<Item = u8>>(b: B) {}
+
+fn main() {
+    f(1);
+}
+
+//# unknown: error E0207
+fn f<T>(x: T::Item) {}
+
+fn main() {}
+
+//# bound_on_it: error E0205
+trait Bag {
+    type Item: Clone;
+}
+
+struct S;
+
+impl Bag for i32 {
+    type Item = S;
+}
+
+fn main() {}
+
+//# missing: error E0208 `type Item`
+trait Bag {
+    type Item;
+}
+
+impl Bag for i32 {}
+
+fn main() {}

@@ -1,3 +1,5 @@
+use ahom_syntax::ast::BinOp;
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum IntTy {
     I8,
@@ -68,8 +70,40 @@ impl IntTy {
 }
 
 pub type AdtId = usize;
+pub type TraitId = usize;
 
+/// A trait with its arguments, leaving out the type that implements it.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct TraitRef {
+    pub id: TraitId,
+    pub args: Vec<Ty>,
+}
+
+/// `ty: Trait<args, Name = Type>`.
 #[derive(Clone, PartialEq, Debug)]
+pub struct Pred {
+    pub ty: Ty,
+    pub tr: TraitRef,
+    pub assoc: Vec<(String, Ty)>,
+}
+
+impl Pred {
+    pub fn subst(&self, args: &[Ty]) -> Pred {
+        Pred {
+            ty: self.ty.subst(args),
+            tr: self.tr.subst(args),
+            assoc: self.assoc.iter().map(|(n, t)| (n.clone(), t.subst(args))).collect(),
+        }
+    }
+}
+
+impl TraitRef {
+    pub fn subst(&self, args: &[Ty]) -> TraitRef {
+        TraitRef { id: self.id, args: self.args.iter().map(|t| t.subst(args)).collect() }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Ty {
     Int(IntTy),
     /// `f32` if set to 32, else `f64`.
@@ -91,6 +125,8 @@ pub enum Ty {
     /// A struct or an enum.
     Adt(AdtId, Vec<Ty>),
     Param(usize, String),
+    /// `<T as Trait>::Name`, where `T` is not known well enough to say more.
+    Assoc(Box<Ty>, TraitRef, String),
     /// A type that inference has not found yet.
     Infer(usize),
     /// Follows a reported error, and fits everywhere so that it causes no more of them.
@@ -129,8 +165,27 @@ impl Ty {
             Ty::Ref(m, t) => Ty::Ref(*m, one(t)),
             Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| t.map(f)).collect()),
             Ty::Adt(id, ts) => Ty::Adt(*id, ts.iter().map(|t| t.map(f)).collect()),
+            Ty::Assoc(t, tr, name) => {
+                let t = Box::new(t.map(f));
+                let args = tr.args.iter().map(|t| t.map(f)).collect();
+                Ty::Assoc(t, TraitRef { id: tr.id, args }, name.clone())
+            }
             _ => self.clone(),
         }
+    }
+
+    /// Whether `f` holds for some part.
+    pub fn any(&self, f: impl Fn(&Ty) -> bool) -> bool {
+        let mut found = false;
+        self.map(&mut |t| {
+            found |= f(t);
+            None
+        });
+        found
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.any(|t| matches!(t, Ty::Infer(_)))
     }
 
     /// Replaces type parameters by position.
@@ -142,7 +197,8 @@ impl Ty {
     }
 }
 
-/// What a type can do.
+/// The traits that the compiler knows, at the positions where the prelude declares them. Types get
+/// these by `derive`, by an `impl`, or because they are built in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Cap {
     Copy,
@@ -155,15 +211,52 @@ pub enum Cap {
 }
 
 impl Cap {
-    pub const DERIVES: [(&'static str, Cap); 5] = [
+    pub const ALL: [(&'static str, Cap); 6] = [
         ("Copy", Cap::Copy),
         ("Clone", Cap::Clone),
         ("Eq", Cap::Eq),
         ("Ord", Cap::Ord),
         ("Debug", Cap::Debug),
+        ("Display", Cap::Display),
     ];
 
+    /// The ones that `derive` accepts.
+    pub const DERIVES: &'static [(&'static str, Cap)] = &Self::ALL.split_at(5).0;
+
     pub fn name(self) -> &'static str {
-        Self::DERIVES.iter().find(|(_, c)| *c == self).map_or("Display", |(n, _)| n)
+        Self::ALL[self as usize].0
     }
+
+    pub fn of(id: TraitId) -> Option<Cap> {
+        Self::ALL.get(id).map(|c| c.1)
+    }
+
+    pub fn tr(self) -> TraitRef {
+        TraitRef { id: self as usize, args: Vec::new() }
+    }
+}
+
+/// The operator traits, which the prelude declares right after the ones in `Cap`.
+pub const OPS: [(BinOp, &str); 10] = [
+    (BinOp::Add, "Add"),
+    (BinOp::Sub, "Sub"),
+    (BinOp::Mul, "Mul"),
+    (BinOp::Div, "Div"),
+    (BinOp::Rem, "Rem"),
+    (BinOp::BitAnd, "BitAnd"),
+    (BinOp::BitOr, "BitOr"),
+    (BinOp::BitXor, "BitXor"),
+    (BinOp::Shl, "Shl"),
+    (BinOp::Shr, "Shr"),
+];
+pub const NEG: TraitId = Cap::ALL.len() + OPS.len();
+pub const NOT: TraitId = NEG + 1;
+
+/// The trait behind an arithmetic operator.
+pub fn op_trait(op: BinOp) -> TraitId {
+    Cap::ALL.len() + OPS.iter().position(|(o, _)| *o == op).expect("an arithmetic operator")
+}
+
+pub fn trait_op(id: TraitId) -> Option<BinOp> {
+    OPS.get(id.checked_sub(Cap::ALL.len())?).map(|o| o.0)
 }

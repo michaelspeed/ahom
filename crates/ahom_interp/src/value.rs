@@ -1,7 +1,5 @@
-use ahom_check::tir::{Program, Shape};
 use ahom_check::ty::IntTy;
 use std::cell::RefCell;
-use std::fmt::Write;
 use std::rc::Rc;
 
 type End = Option<(i128, IntTy)>;
@@ -119,96 +117,4 @@ impl Place {
             _ => None,
         })?
     }
-}
-
-/// Appends a value's text. `None` means that part of it was moved away.
-pub fn text(v: &Value, program: &Program, debug: bool, out: &mut String) -> Option<()> {
-    let list = |vs: &[Value], out: &mut String| {
-        for (i, v) in vs.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            text(v, program, true, out)?;
-        }
-        Some(())
-    };
-    match v {
-        Value::Int(v, IntTy::U128) => {
-            let _ = write!(out, "{}", *v as u128);
-        }
-        Value::Int(v, _) => {
-            let _ = write!(out, "{v}");
-        }
-        Value::Float(v) => {
-            let _ = write!(out, "{v:?}");
-        }
-        Value::Bool(b) => {
-            let _ = write!(out, "{b}");
-        }
-        Value::Char(c) if debug => {
-            let _ = write!(out, "{c:?}");
-        }
-        Value::Char(c) => out.push(*c),
-        Value::Str(_) | Value::String(_) if debug => {
-            let _ = write!(out, "{:?}", v.str());
-        }
-        Value::Str(_) | Value::String(_) => out.push_str(v.str()),
-        Value::Tuple(vs) => {
-            out.push('(');
-            list(vs, out)?;
-            out.push_str(if vs.len() == 1 { ",)" } else { ")" });
-        }
-        Value::Array(vs) | Value::Vec(vs) | Value::Iter(vs) => {
-            out.push('[');
-            list(vs, out)?;
-            out.push(']');
-        }
-        Value::Adt(adt, variant, vs) => {
-            let v = &program.adts[*adt as usize].variants[*variant as usize];
-            out.push_str(&v.name);
-            match v.shape {
-                Shape::Unit => {}
-                Shape::Tuple => {
-                    out.push('(');
-                    list(vs, out)?;
-                    out.push(')');
-                }
-                Shape::Named if vs.is_empty() => out.push_str(" {}"),
-                Shape::Named => {
-                    out.push_str(" { ");
-                    for (i, ((name, _), v)) in v.fields.iter().zip(vs).enumerate() {
-                        if i > 0 {
-                            out.push_str(", ");
-                        }
-                        out.push_str(name);
-                        out.push_str(": ");
-                        text(v, program, true, out)?;
-                    }
-                    out.push_str(" }");
-                }
-            }
-        }
-        Value::Box(v) => text(v, program, debug, out)?,
-        Value::Ref(p) if p.view.is_some() => {
-            let items = p.list(|vs| vs.to_vec())?;
-            out.push('[');
-            list(&items, out)?;
-            out.push(']');
-        }
-        Value::Ref(p) => {
-            let v = p.with(|v| v.clone())?;
-            text(&v, program, debug, out)?;
-        }
-        Value::Range(r) => {
-            if let Some((v, t)) = r.0 {
-                text(&Value::Int(v, t), program, debug, out)?;
-            }
-            out.push_str(if r.2 { "..=" } else { ".." });
-            if let Some((v, t)) = r.1 {
-                text(&Value::Int(v, t), program, debug, out)?;
-            }
-        }
-        Value::Moved => return None,
-    }
-    Some(())
 }

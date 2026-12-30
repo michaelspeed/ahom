@@ -1,0 +1,142 @@
+//# simple_ok: run
+trait Speak {
+    const LOUD: bool = false;
+
+    fn name(&self) -> String;
+
+    fn hello(&self) -> String {
+        if Self::LOUD { "HI, {self.name()}" } else { "hi, {self.name()}" }
+    }
+}
+
+struct Dog;
+
+struct Cat {
+    name: String,
+}
+
+impl Speak for Dog {
+    const LOUD: bool = true;
+
+    fn name(&self) -> String {
+        "dog".to_string()
+    }
+}
+
+impl Speak for Cat {
+    fn name(&self) -> String {
+        self.name.clone()
+    }
+}
+
+impl Speak for i32 {
+    fn name(&self) -> String {
+        "number {self}"
+    }
+
+    fn hello(&self) -> String {
+        "{self.name()}!"
+    }
+}
+
+fn main() {
+    println("{Dog.hello()} {Cat { name: "Tom".to_string() }.hello()} {5.hello()} {i32::LOUD}");
+}
+//= HI, dog hi, Tom number 5! false
+
+//# missing: error E0208 `const B`, `fn a`
+trait T {
+    const B: i32;
+
+    fn a(&self);
+}
+
+impl T for bool {}
+
+fn main() {}
+
+//# unknown_function: error E0208
+trait T {}
+
+impl T for bool {
+    fn a(&self) {}
+}
+
+fn main() {}
+
+//# other_type: error E0208 `i32` here, not `i64`
+trait T {
+    fn a(&self, x: i32);
+}
+
+impl T for bool {
+    fn a(&self, x: i64) {}
+}
+
+fn main() {}
+
+//# other_self: error E0208
+trait T {
+    fn a(&self);
+}
+
+impl T for bool {
+    fn a(self) {}
+}
+
+fn main() {}
+
+//# twice: error E0102
+trait T {}
+
+impl T for Vec<i32> {}
+impl<A> T for Vec<A> {}
+
+fn main() {}
+
+//# by_argument: run
+trait From2<A> {
+    fn make(a: A) -> Self;
+}
+
+#[derive(Debug)]
+struct P(i64);
+
+impl From2<i32> for P {
+    fn make(a: i32) -> P {
+        P(a as i64)
+    }
+}
+
+impl From2<bool> for P {
+    fn make(a: bool) -> P {
+        P(if a { 1 } else { 0 })
+    }
+}
+
+fn main() {
+    let n: i32 = 7;
+    println("{P::make(n):?} {P::make(true):?}");
+}
+//= P(7) P(1)
+
+//# supertrait_missing: error E0205
+trait A {}
+trait B: A {}
+
+impl B for i32 {}
+
+fn main() {}
+
+//# extra_need: error E0501
+trait T {
+    fn a(&self);
+}
+
+impl T for bool {
+    fn a(&self) needs { Stdio } {
+        println("a");
+    }
+}
+
+fn main() {}

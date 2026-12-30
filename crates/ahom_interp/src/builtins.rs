@@ -1,7 +1,7 @@
 use crate::ops;
-use crate::value::{Place, Proj, Value, text};
-use ahom_check::tir::{Builtin as B, Program};
-use ahom_check::ty::IntTy;
+use crate::value::{Place, Proj, Value};
+use ahom_check::tir::Builtin as B;
+use ahom_check::ty::{IntTy, Ty};
 use ahom_syntax::ast::BinOp;
 
 /// An error is the message of a panic.
@@ -45,17 +45,11 @@ fn index(v: &Value) -> usize {
     *i as u64 as usize
 }
 
-fn clone(v: &Value) -> Result<Value, String> {
-    // Only the outer reference is looked through; the ones inside stay shared.
-    match v {
-        Value::Ref(p) => p.with(|v| v.clone()).ok_or(GONE.into()),
-        v => Ok(v.clone()),
-    }
-}
-
-pub fn call(b: B, mut args: Vec<Value>, program: &Program) -> Res {
+/// `ty` is the type of the result.
+pub fn call(b: B, mut args: Vec<Value>, ty: &Ty) -> Res {
     let option = |v: Option<Value>| {
-        let adt = program.option as u32;
+        let Ty::Adt(adt, _) = ty else { unreachable!() };
+        let adt = *adt as u32;
         match v {
             None => Value::Adt(adt, 0, Vec::new()),
             Some(v) => Value::Adt(adt, 1, vec![v]),
@@ -63,13 +57,16 @@ pub fn call(b: B, mut args: Vec<Value>, program: &Program) -> Res {
     };
     let words = |vs: Vec<&str>| Value::Iter(vs.into_iter().map(|s| Value::Str(s.into())).collect());
     Ok(match b {
-        B::Print | B::Println | B::Panic | B::Assert => unreachable!("handled by the caller"),
-        B::Clone => clone(&args[0])?,
-        B::ToString => {
-            let mut s = String::new();
-            text(&args[0], program, false, &mut s).ok_or(GONE)?;
-            Value::String(s)
-        }
+        B::Print
+        | B::Println
+        | B::Panic
+        | B::Assert
+        | B::Clone
+        | B::ToString
+        | B::Cmp
+        | B::Has
+        | B::ToVec
+        | B::Sort => unreachable!("handled by the caller"),
         B::Wrapping(op) => {
             let (Value::Int(a, t), Value::Int(b, _)) = (&args[0], &args[1]) else { unreachable!() };
             Value::Int(ops::wrapping(op, *a, *b, *t), *t)
@@ -106,10 +103,11 @@ pub fn call(b: B, mut args: Vec<Value>, program: &Program) -> Res {
             (Value::Float(x), Value::Float(y)) => {
                 Value::Float(if b == B::Min { x.min(*y) } else { x.max(*y) })
             }
-            (x, y) => {
-                let less = ops::sort_order(x, y).is_le();
+            (x @ Value::Int(a, t), y @ Value::Int(c, _)) => {
+                let less = ops::order(*a, *c, *t).is_le();
                 if less == matches!(b, B::Min) { x.clone() } else { y.clone() }
             }
+            _ => unreachable!(),
         },
         B::Sqrt | B::Floor | B::Ceil | B::Round => {
             let Value::Float(v) = args[0] else { unreachable!() };
@@ -218,13 +216,6 @@ pub fn call(b: B, mut args: Vec<Value>, program: &Program) -> Res {
             let refs = (start..start + len).map(|i| Value::Ref(whole.then(Proj::Index(i))));
             Value::Iter(refs.collect())
         }
-        B::Has => {
-            let wanted = clone(&args[1])?;
-            let found = list(&args[0], |vs| {
-                vs.iter().any(|v| ops::compare(BinOp::Eq, v, &wanted) == Some(true))
-            })?;
-            Value::Bool(found)
-        }
         B::First => option(item(&args[0], |n| (n > 0).then_some(0))?),
         B::Last => option(item(&args[0], |n| n.checked_sub(1))?),
         B::Get => {
@@ -245,18 +236,10 @@ pub fn call(b: B, mut args: Vec<Value>, program: &Program) -> Res {
             }
             Value::unit()
         }
-        B::Sort => {
-            // Items may refer to each other's list, so nothing stays borrowed while comparing.
-            let mut vs = list(&args[0], |vs| vs.to_vec())?;
-            vs.sort_by(ops::sort_order);
-            list(&args[0], |old| old.clone_from_slice(&vs))?;
-            Value::unit()
-        }
         B::Reverse => {
             list(&args[0], |vs| vs.reverse())?;
             Value::unit()
         }
-        B::ToVec => Value::Vec(list(&args[0], |vs| vs.to_vec())?),
         B::BoxNew => Value::Box(Box::new(args.remove(0))),
         B::Replace => {
             let v = args.pop().unwrap();

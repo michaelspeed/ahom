@@ -1,0 +1,88 @@
+//# written_by_hand: run
+struct Card {
+    rank: i32,
+    note: String,
+}
+
+impl Eq for Card {
+    fn eq(&self, other: &Card) -> bool {
+        self.rank == other.rank
+    }
+}
+
+impl Ord for Card {
+    // The highest rank comes first.
+    fn cmp(&self, other: &Card) -> Ordering {
+        other.rank.cmp(&self.rank)
+    }
+}
+
+impl Clone for Card {
+    fn clone(&self) -> Card {
+        Card { rank: self.rank, note: "copy of {self.note}" }
+    }
+}
+
+impl Debug for Card {
+    fn debug(&self) -> String {
+        "#{self.rank}"
+    }
+}
+
+impl Display for Card {
+    fn to_string(&self) -> String {
+        "{self.rank} ({self.note})"
+    }
+}
+
+fn card(rank: i32, note: &str) -> Card {
+    Card { rank, note: note.to_string() }
+}
+
+fn main() {
+    let mut cards = Vec::from([card(2, "a"), card(9, "b"), card(5, "c")]);
+    cards.sort();
+    println("{cards:?} {cards[0]}");
+    println("{cards[1] == card(5, "z")} {cards.contains(&card(2, "q"))} {card(1, "") < card(0, "")}");
+    println("{Some(card(1, "x")).clone().unwrap()}");
+    println("{(card(3, ""), 1) == (card(3, "?"), 1)}");
+}
+//= [#9, #5, #2] 9 (b)
+//= true true true
+//= 1 (copy of x)
+//= true
+
+//# derived_and_written: error E0102
+#[derive(Clone)]
+struct A;
+
+impl Clone for A {
+    fn clone(&self) -> A {
+        A
+    }
+}
+
+fn main() {}
+
+//# built_in: error E0102
+impl Clone for i32 {
+    fn clone(&self) -> i32 {
+        0
+    }
+}
+
+fn main() {}
+
+//# in_generic_code: run
+fn describe<T: Display + Ord>(a: T, b: T) -> String {
+    match a.cmp(&b) {
+        Ordering::Less => "{a} < {b}",
+        Ordering::Equal => "{a} = {b}",
+        Ordering::Greater => "{a} > {b}",
+    }
+}
+
+fn main() {
+    println("{describe(1, 2)}, {describe("b", "a")}, {describe('x', 'x')}");
+}
+//= 1 < 2, b > a, x = x

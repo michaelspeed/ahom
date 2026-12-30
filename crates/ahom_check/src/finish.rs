@@ -9,15 +9,11 @@ use ahom_syntax::{Diagnostic, Span};
 
 impl Body<'_, '_> {
     pub fn finish(&mut self, params: &mut [Pat], body: &mut tir::Body) {
-        for v in 0..self.vars.len() {
-            if self.vars[v].value.is_none() {
-                self.vars[v].value = match self.vars[v].kind {
-                    VarKind::Int => Some(Ty::Int(IntTy::I32)),
-                    VarKind::Float => Some(Ty::Float(64)),
-                    VarKind::Any => None,
-                };
-            }
-        }
+        self.progress();
+        self.default_numbers();
+        self.progress();
+        self.default_numbers();
+        // What is left depends on types that nothing else says anything about.
         // Report each unknown type once, and only if nothing else went wrong in this body.
         let errors = self.ck.diags.iter().any(|d| d.is_error());
         let mut reported: Vec<Span> = Vec::new();
@@ -42,6 +38,18 @@ impl Body<'_, '_> {
         }
         self.value(&mut body.expr);
         body.locals = self.locals.len();
+    }
+
+    fn default_numbers(&mut self) {
+        for v in 0..self.vars.len() {
+            if self.vars[v].value.is_none() {
+                self.vars[v].value = match self.vars[v].kind {
+                    VarKind::Int => Some(Ty::Int(IntTy::I32)),
+                    VarKind::Float => Some(Ty::Float(64)),
+                    VarKind::Any => None,
+                };
+            }
+        }
     }
 
     fn settle(&mut self, l: Later) {
@@ -226,10 +234,14 @@ impl Body<'_, '_> {
                     }
                 }
             }
-            ExprKind::Tuple(es)
-            | ExprKind::Array(es)
-            | ExprKind::Call(_, es)
-            | ExprKind::Builtin(_, es) => es.iter_mut().for_each(|e| self.value(e)),
+            ExprKind::Tuple(es) | ExprKind::Array(es) | ExprKind::Builtin(_, es) => {
+                es.iter_mut().for_each(|e| self.value(e))
+            }
+            ExprKind::Call(_, targs, es) => {
+                targs.iter_mut().for_each(|t| *t = self.full(t));
+                es.iter_mut().for_each(|e| self.value(e));
+            }
+            ExprKind::Const(_, targs) => targs.iter_mut().for_each(|t| *t = self.full(t)),
             ExprKind::Adt { fields, base, .. } => {
                 fields.iter_mut().for_each(|(_, e)| self.value(e));
                 if let Some(b) = base {
@@ -329,7 +341,6 @@ impl Body<'_, '_> {
             | ExprKind::Bool(_)
             | ExprKind::Char(_)
             | ExprKind::Str(_)
-            | ExprKind::Const(_)
             | ExprKind::Local(_)
             | ExprKind::Continue(_)
             | ExprKind::Error => {}

@@ -5,8 +5,10 @@ mod builtins;
 mod defs;
 mod exhaust;
 mod finish;
+mod mono;
 mod pattern;
 pub mod tir;
+mod traits;
 pub mod ty;
 
 use ahom_syntax::ast::File;

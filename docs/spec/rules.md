@@ -20,13 +20,19 @@
 - `type.struct` (now): a struct literal gives every field exactly once, or takes the rest from `..base`.
 - `type.enum` (now): an enum value is one of its variants.
 - `type.recursive` (now): a type cannot contain itself directly. Use `Box` or `Vec`.
-- `type.generic` (now): types and functions can take type parameters. Nothing is assumed about a parameter without a bound, except that it can be moved.
+- `type.generic` (now): types and functions can take type parameters. Nothing is assumed about a parameter without a bound, except that it can be moved. A bound on a type's own parameter holds for every value of the type, so an `impl` need not repeat it.
 - `type.never` (now): `!` is the type of an expression that never finishes. It fits any other type.
 - `type.alias` (now): `type A = B;` gives `B` another name.
 - `type.derive` (now): `#[derive(..)]` accepts `Copy`, `Clone`, `Eq`, `Ord` and `Debug`. Each field must support it too. `Copy` needs `Clone`, and `Ord` needs `Eq`.
 - `type.const` (now): `const` names a value that is computed when used. It has no fixed address.
 - `type.refined` (step 3): `type Percent = u8 where self <= 100` checks each value converted to it.
-- `type.trait` (step 2): traits, bounds, `dyn`, `impl Trait` and user-written operators.
+- `trait.impl` (now): `impl Trait for Type` gives every function, constant and type that the trait has no default for, with the same signatures. A type implements a trait at most once.
+- `trait.bound` (now): inside generic code, a type parameter can do what its bounds say, and nothing else. A caller's types must meet the bounds.
+- `trait.method` (now): a method is looked up on the type itself first, then among the traits it implements, which need no import. If two traits fit, name one: `Trait::method(x)`.
+- `trait.assoc` (now): `type Output;` in a trait is chosen by each `impl`. `T::Output` names it, and `T: Add<Output = T>` fixes it.
+- `trait.operator` (now): `+ - * / % & | ^ << >>` and unary `-` and `!` call `Add`, `Sub`, `Mul`, `Div`, `Rem`, `BitAnd`, `BitOr`, `BitXor`, `Shl`, `Shr`, `Neg` and `Not`. `a += b` means `a = a + b`.
+- `trait.core` (now): `==`, `<`, `.clone()`, `"{x}"` and `"{x:?}"` use `Eq`, `Ord`, `Clone`, `Display` and `Debug`. Derive them, or write an `impl`, which also applies when the value is inside another one.
+- `trait.dyn` (step 2): `dyn Trait` and `impl Trait`.
 - `type.comptime` (step 2): `const fn`, constant generic arguments and typed derives.
 
 ## Expressions

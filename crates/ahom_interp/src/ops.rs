@@ -72,7 +72,7 @@ pub fn int(op: BinOp, a: i128, b: i128, t: IntTy) -> Option<i128> {
         BinOp::Mul => a.checked_mul(b),
         BinOp::Div => a.checked_div(b),
         // `MIN % -1` overflows along with the division that it belongs to.
-        BinOp::Rem if b == -1 && a == t.min() => None,
+        BinOp::Rem if t.signed() && b == -1 && a == t.min() => None,
         BinOp::Rem => a.checked_rem(b),
         BinOp::BitAnd => Some(a & b),
         BinOp::BitOr => Some(a | b),
@@ -93,73 +93,6 @@ pub fn wrapping(op: BinOp, a: i128, b: i128, t: IntTy) -> i128 {
 
 pub fn order(a: i128, b: i128, t: IntTy) -> Ordering {
     if t == IntTy::U128 { (a as u128).cmp(&(b as u128)) } else { a.cmp(&b) }
-}
-
-/// `None` means that part of a value was moved away. Floats that have no order give `Some(None)`.
-fn cmp(a: &Value, b: &Value) -> Option<Option<Ordering>> {
-    let list = |xs: &[Value], ys: &[Value]| {
-        for (x, y) in xs.iter().zip(ys) {
-            match cmp(x, y)? {
-                Some(Ordering::Equal) => {}
-                other => return Some(other),
-            }
-        }
-        Some(Some(xs.len().cmp(&ys.len())))
-    };
-    Some(Some(match (a, b) {
-        (Value::Ref(p), b) => {
-            let a = if p.view.is_some() {
-                Value::Array(p.list(|vs| vs.to_vec())?)
-            } else {
-                p.with(|v| v.clone())?
-            };
-            return cmp(&a, b);
-        }
-        (a, b @ Value::Ref(_)) => return cmp(b, a).map(|o| o.map(Ordering::reverse)),
-        (Value::Int(a, t), Value::Int(b, _)) => order(*a, *b, *t),
-        (Value::Float(a), Value::Float(b)) => return Some(a.partial_cmp(b)),
-        (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
-        (Value::Char(a), Value::Char(b)) => a.cmp(b),
-        (Value::Str(_) | Value::String(_), Value::Str(_) | Value::String(_)) => {
-            a.str().cmp(b.str())
-        }
-        (Value::Box(a), Value::Box(b)) => return cmp(a, b),
-        (Value::Adt(_, v, xs), Value::Adt(_, w, ys)) => {
-            if v != w {
-                return Some(Some(v.cmp(w)));
-            }
-            return list(xs, ys);
-        }
-        (Value::Range(a), Value::Range(b)) => {
-            if a == b {
-                Ordering::Equal
-            } else {
-                Ordering::Less
-            }
-        }
-        (
-            Value::Tuple(xs) | Value::Array(xs) | Value::Vec(xs),
-            Value::Tuple(ys) | Value::Array(ys) | Value::Vec(ys),
-        ) => return list(xs, ys),
-        _ => return None,
-    }))
-}
-
-pub fn compare(op: BinOp, a: &Value, b: &Value) -> Option<bool> {
-    let o = cmp(a, b)?;
-    Some(match op {
-        BinOp::Eq => o == Some(Ordering::Equal),
-        BinOp::Ne => o != Some(Ordering::Equal),
-        BinOp::Lt => o == Some(Ordering::Less),
-        BinOp::Gt => o == Some(Ordering::Greater),
-        BinOp::Le => matches!(o, Some(Ordering::Less | Ordering::Equal)),
-        _ => matches!(o, Some(Ordering::Greater | Ordering::Equal)),
-    })
-}
-
-/// The order that sorting uses. Values without an order count as equal.
-pub fn sort_order(a: &Value, b: &Value) -> Ordering {
-    cmp(a, b).flatten().unwrap_or(Ordering::Equal)
 }
 
 /// `None` if the number does not fit.

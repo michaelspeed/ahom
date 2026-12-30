@@ -1,0 +1,661 @@
+//! Finds out which types implement which traits.
+
+use crate::defs::{Checker, Def, FnDef, ImplDef, ModId, Ns, PathError, TyScope};
+use crate::tir::{ConstId, FnId};
+use crate::ty::{Cap, OPS, Pred, TraitId, TraitRef, Ty, trait_op};
+use ahom_syntax::ast::*;
+use ahom_syntax::{Diagnostic, Span};
+use std::collections::HashMap;
+
+pub struct TraitDef<'a> {
+    pub name: String,
+    pub module: ModId,
+    pub ast: &'a TraitItem,
+    /// `Self` comes first.
+    pub generics: Vec<String>,
+    /// The bounds on `Self` that come from other traits.
+    pub supers: Vec<Pred>,
+    /// Associated types, with the bounds on each.
+    pub assoc: Vec<(String, Vec<Pred>)>,
+    pub fns: HashMap<String, FnId>,
+    pub consts: HashMap<String, ConstId>,
+}
+
+/// Why a type implements a trait.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Source {
+    /// A bound that is in force.
+    Env(usize),
+    /// An `impl`, with its type arguments.
+    Impl(usize, Vec<Ty>),
+    Builtin,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Answer {
+    Yes(Source),
+    /// It depends on types that are not known yet. These could apply.
+    Maybe(Vec<Source>),
+    No,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Fit {
+    No,
+    Maybe,
+    Yes,
+}
+
+/// Compares types, where the first `binds.len()` parameters of `pat` stand for any type.
+fn fit(pat: &Ty, ty: &Ty, binds: &mut [Option<Ty>]) -> Fit {
+    match (pat, ty) {
+        (Ty::Param(i, _), _) if *i < binds.len() => match binds[*i].clone() {
+            None => {
+                binds[*i] = Some(ty.clone());
+                Fit::Yes
+            }
+            Some(t) => fit(&t, ty, &mut []),
+        },
+        (Ty::Infer(a), Ty::Infer(b)) if a == b => Fit::Yes,
+        (Ty::Infer(_), _) | (_, Ty::Infer(_)) => Fit::Maybe,
+        (Ty::Error, _) | (_, Ty::Error) => Fit::Yes,
+        (Ty::Adt(x, xs), Ty::Adt(y, ys)) if x == y => {
+            all(binds, &xs.iter().collect::<Vec<_>>(), &ys.iter().collect::<Vec<_>>())
+        }
+        (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => {
+            all(binds, &xs.iter().collect::<Vec<_>>(), &ys.iter().collect::<Vec<_>>())
+        }
+        (Ty::Array(a, n), Ty::Array(b, m)) if n == m => all(binds, &[a], &[b]),
+        (Ty::Ref(m, a), Ty::Ref(n, b)) if m == n => all(binds, &[a], &[b]),
+        (Ty::Vec(a), Ty::Vec(b))
+        | (Ty::Box(a), Ty::Box(b))
+        | (Ty::Slice(a), Ty::Slice(b))
+        | (Ty::Range(a), Ty::Range(b))
+        | (Ty::Iter(a), Ty::Iter(b)) => all(binds, &[a], &[b]),
+        (Ty::Assoc(a, x, n), Ty::Assoc(b, y, m)) if n == m && x.id == y.id => {
+            let xs: Vec<&Ty> = x.args.iter().chain([&**a]).collect();
+            let ys: Vec<&Ty> = y.args.iter().chain([&**b]).collect();
+            all(binds, &xs, &ys)
+        }
+        _ if pat == ty => Fit::Yes,
+        _ => Fit::No,
+    }
+}
+
+/// Compares lists. Every part is visited, so that every parameter is bound.
+fn all(binds: &mut [Option<Ty>], xs: &[&Ty], ys: &[&Ty]) -> Fit {
+    xs.iter().zip(ys).map(|(x, y)| fit(x, y, binds)).fold(Fit::Yes, Fit::min)
+}
+
+impl<'a> Checker<'a> {
+    /// Adds what the given bounds imply: the traits behind each trait, and the bounds on their
+    /// associated types.
+    pub fn elaborate(&self, preds: Vec<Pred>) -> Vec<Pred> {
+        let mut out: Vec<Pred> = Vec::new();
+        let mut todo: Vec<(Pred, usize)> = preds.into_iter().rev().map(|p| (p, 0)).collect();
+        while let Some((p, depth)) = todo.pop() {
+            if out.contains(&p) {
+                continue;
+            }
+            let t = &self.traits[p.tr.id];
+            let args: Vec<Ty> = std::iter::once(p.ty.clone()).chain(p.tr.args.clone()).collect();
+            if depth < 4 {
+                for s in t.supers.iter().chain(t.assoc.iter().flat_map(|(_, bounds)| bounds)) {
+                    let mut s = s.subst(&args);
+                    // `T: Iterator<Item = u8>` makes a bound on `T::Item` one on `u8`.
+                    if let Ty::Assoc(on, tr, name) = &s.ty
+                        && **on == p.ty
+                        && *tr == p.tr
+                        && let Some((_, t)) = p.assoc.iter().find(|(n, _)| n == name)
+                    {
+                        s.ty = t.clone();
+                    }
+                    todo.push((s, depth + 1));
+                }
+            }
+            out.push(p);
+        }
+        out
+    }
+
+    /// Makes other bounds apply, and returns the ones that did.
+    pub fn enter(&mut self, preds: &[Pred]) -> Vec<Pred> {
+        let env = self.elaborate(preds.to_vec());
+        std::mem::replace(&mut self.env, env)
+    }
+
+    pub fn solve(&self, ty: &Ty, tr: &TraitRef) -> Answer {
+        self.solve_at(ty, tr, 0)
+    }
+
+    fn solve_at(&self, ty: &Ty, tr: &TraitRef, depth: usize) -> Answer {
+        if matches!(ty, Ty::Error | Ty::Never) {
+            return Answer::Yes(Source::Builtin);
+        }
+        if depth > 32 {
+            return Answer::No;
+        }
+        let mut maybe = Vec::new();
+        for (i, p) in self.env.iter().enumerate().filter(|(_, p)| p.tr.id == tr.id) {
+            let args = p.tr.args.iter().zip(&tr.args).map(|(a, b)| fit(a, b, &mut []));
+            match args.fold(fit(&p.ty, ty, &mut []), Fit::min) {
+                Fit::Yes => return Answer::Yes(Source::Env(i)),
+                Fit::Maybe => maybe.push(Source::Env(i)),
+                Fit::No => {}
+            }
+        }
+        if let Ty::Infer(_) = ty {
+            // Almost anything could still fit.
+            return Answer::Maybe(Vec::new());
+        }
+        match self.built_in(ty, tr) {
+            Fit::Yes => return Answer::Yes(Source::Builtin),
+            Fit::Maybe => maybe.push(Source::Builtin),
+            Fit::No => {}
+        }
+        match self.impls_at(ty, tr, depth) {
+            Answer::Yes(s) => return Answer::Yes(s),
+            Answer::Maybe(more) => maybe.extend(more),
+            Answer::No => {}
+        }
+        if maybe.is_empty() { Answer::No } else { Answer::Maybe(maybe) }
+    }
+
+    /// Like `solve`, but only looks at `impl`s.
+    pub fn solve_impls(&self, ty: &Ty, tr: &TraitRef) -> Answer {
+        self.impls_at(ty, tr, 0)
+    }
+
+    fn impls_at(&self, ty: &Ty, tr: &TraitRef, depth: usize) -> Answer {
+        let mut maybe = Vec::new();
+        for (i, def) in self.trait_impls.iter().enumerate() {
+            if def.of_trait.as_ref().is_none_or(|t| t.id != tr.id) {
+                continue;
+            }
+            match self.try_impl(def, ty, tr, depth) {
+                (Fit::Yes, args) => return Answer::Yes(Source::Impl(i, args)),
+                (Fit::Maybe, args) => maybe.push(Source::Impl(i, args)),
+                (Fit::No, _) => {}
+            }
+        }
+        if maybe.is_empty() { Answer::No } else { Answer::Maybe(maybe) }
+    }
+
+    fn try_impl(&self, def: &ImplDef, ty: &Ty, tr: &TraitRef, depth: usize) -> (Fit, Vec<Ty>) {
+        let mut binds = vec![None; def.generics];
+        let of = def.of_trait.as_ref().unwrap();
+        let mut best = fit(&def.ty, ty, &mut binds);
+        for (a, b) in of.args.iter().zip(&tr.args) {
+            best = best.min(fit(a, b, &mut binds));
+        }
+        let open = binds.iter().any(Option::is_none);
+        let args: Vec<Ty> = binds.into_iter().map(|b| b.unwrap_or(Ty::Error)).collect();
+        if best == Fit::No || open {
+            return (best, args);
+        }
+        for p in &def.preds {
+            let p = p.subst(&args);
+            let on = self.normalize(&p.ty);
+            match self.solve_at(&on, &p.tr, depth + 1) {
+                Answer::Yes(_) => {}
+                Answer::Maybe(_) => best = Fit::Maybe,
+                Answer::No => return (Fit::No, args),
+            }
+        }
+        (best, args)
+    }
+
+    fn built_in(&self, ty: &Ty, tr: &TraitRef) -> Fit {
+        if let Some(cap) = Cap::of(tr.id) {
+            return match (self.has(ty, cap, false), ty.is_open()) {
+                (true, false) => Fit::Yes,
+                (true, true) => Fit::Maybe,
+                (false, _) => Fit::No,
+            };
+        }
+        let shift = trait_op(tr.id).is_some_and(|o| matches!(o, BinOp::Shl | BinOp::Shr));
+        if tr.id < Cap::ALL.len() + OPS.len() + 2 && builtin_op(ty, tr.id) {
+            return match tr.args.first() {
+                Some(Ty::Int(_)) if shift => Fit::Yes,
+                Some(rhs) => fit(ty, rhs, &mut []),
+                None => Fit::Yes,
+            };
+        }
+        Fit::No
+    }
+
+    /// An associated type of `ty`. It stays open if only a bound is known.
+    pub fn project(&self, ty: &Ty, tr: &TraitRef, name: &str) -> Ty {
+        let given = self.env.iter().filter(|p| p.ty == *ty && p.tr == *tr);
+        if let Some((_, t)) = given.flat_map(|p| &p.assoc).find(|(n, _)| n == name) {
+            return t.clone();
+        }
+        match self.solve(ty, tr) {
+            Answer::Yes(Source::Impl(i, args)) => match self.trait_impls[i].assoc.get(name) {
+                Some(t) => self.normalize(&t.subst(&args)),
+                None => Ty::Error,
+            },
+            // The only one is the `Output` of an operator.
+            Answer::Yes(Source::Builtin) => ty.clone(),
+            _ => Ty::Assoc(Box::new(ty.clone()), tr.clone(), name.into()),
+        }
+    }
+
+    /// Replaces associated types by what they stand for.
+    pub fn normalize(&self, ty: &Ty) -> Ty {
+        ty.map(&mut |t| match t {
+            Ty::Assoc(on, tr, name) => {
+                let args = tr.args.iter().map(|t| self.normalize(t)).collect();
+                Some(self.project(&self.normalize(on), &TraitRef { id: tr.id, args }, name))
+            }
+            _ => None,
+        })
+    }
+
+    pub fn normalize_pred(&self, p: &Pred) -> Pred {
+        Pred {
+            ty: self.normalize(&p.ty),
+            tr: TraitRef {
+                id: p.tr.id,
+                args: p.tr.args.iter().map(|t| self.normalize(t)).collect(),
+            },
+            assoc: p.assoc.iter().map(|(n, t)| (n.clone(), self.normalize(t))).collect(),
+        }
+    }
+
+    pub fn show_trait(&self, tr: &TraitRef) -> String {
+        let name = &self.traits[tr.id].name;
+        match &tr.args[..] {
+            [] => name.clone(),
+            args => {
+                let args: Vec<String> = args.iter().map(|t| self.show(t)).collect();
+                format!("{name}<{}>", args.join(", "))
+            }
+        }
+    }
+
+    // Declarations
+
+    /// Reads a list of bounds on `on`, as in `T: Eq + Iterator<Item = u8>`.
+    pub fn bounds(&mut self, on: &Ty, bounds: &[Type], scope: &mut TyScope, out: &mut Vec<Pred>) {
+        for b in bounds {
+            if let Some(p) = self.bound(on, b, scope) {
+                out.push(p);
+            }
+        }
+    }
+
+    pub fn bound(&mut self, on: &Ty, b: &Type, scope: &mut TyScope) -> Option<Pred> {
+        let TypeKind::Path(p) = &b.kind else {
+            match b.kind {
+                TypeKind::FnTrait(..) => self.later(b.span, "function bounds are", 2),
+                _ => self.error("E0101", b.span, "this is not a trait"),
+            }
+            return None;
+        };
+        let names: Vec<&Ident> = p.segments.iter().map(|s| &s.ident).collect();
+        let id = match self.resolve(scope.module, p, Ns::Type) {
+            Ok((Def::Trait(id), n)) if n == names.len() => id,
+            Ok((Def::Error, _)) => return None,
+            Ok((_, n)) if n < names.len() => {
+                self.path_error(&PathError::Missing(n), &names);
+                return None;
+            }
+            Ok(_) => {
+                let message = format!("`{}` is not a trait", names[names.len() - 1].name);
+                self.error("E0101", b.span, message);
+                return None;
+            }
+            Err(e) => {
+                self.path_error(&e, &names);
+                return None;
+            }
+        };
+        let mut args = Vec::new();
+        let mut assoc = Vec::new();
+        for a in &p.segments[names.len() - 1].args {
+            match a {
+                GenericArg::Type(t) => args.push(self.ty(t, scope)),
+                GenericArg::Assoc(name, t) => {
+                    let known = self.assoc_names(id).any(|n| n == name.name);
+                    if !known {
+                        let message =
+                            format!("`{}` has no type `{}`", self.traits[id].name, name.name);
+                        self.error("E0207", name.span, message);
+                        continue;
+                    }
+                    assoc.push((name.name.clone(), self.ty(t, scope)));
+                }
+            }
+        }
+        // Arguments that are left out take their defaults, as in `Add` for `Add<Self>`.
+        let ast = self.traits[id].ast;
+        let module = self.traits[id].module;
+        let params = &ast.generics.params;
+        let given = args.len();
+        while args.len() < params.len() {
+            let Some(d) = &params[args.len()].default else { break };
+            let generics = self.traits[id].generics.clone();
+            let this = Ty::Param(0, "Self".into());
+            let mut inner = TyScope::new(module, &generics);
+            inner.self_ty = Some(&this);
+            let all: Vec<Ty> = std::iter::once(on.clone()).chain(args.iter().cloned()).collect();
+            args.push(self.ty(d, &mut inner).subst(&all));
+        }
+        if args.len() != params.len() {
+            let s = if params.len() == 1 { "" } else { "s" };
+            let message = format!("expected {} type argument{s}, found {given}", params.len());
+            self.error("E0204", b.span, message);
+            return None;
+        }
+        Some(Pred { ty: on.clone(), tr: TraitRef { id, args }, assoc })
+    }
+
+    fn assoc_names(&self, id: TraitId) -> impl Iterator<Item = &'a str> + use<'a> {
+        let ast = self.traits[id].ast;
+        ast.members.iter().filter_map(|m| match &m.kind {
+            ItemKind::TypeAlias(t) => Some(t.name.name.as_str()),
+            _ => None,
+        })
+    }
+
+    /// The bounds that generics state, after the ones that are in force around them.
+    pub fn preds(&mut self, g: &Generics, first: usize, scope: &mut TyScope) {
+        for (i, p) in g.params.iter().enumerate() {
+            let on = Ty::Param(first + i, p.name.name.clone());
+            for b in &p.bounds {
+                if let Some(p) = self.bound(&on, b, scope) {
+                    scope.preds.push(p);
+                }
+            }
+        }
+        for (t, bounds) in &g.wheres {
+            let on = self.ty(t, scope);
+            for b in bounds {
+                if let Some(p) = self.bound(&on, b, scope) {
+                    scope.preds.push(p);
+                }
+            }
+        }
+    }
+
+    /// `base::name` as a type, such as `T::Item`.
+    pub fn assoc_ty(&mut self, base: Ty, name: &Ident, scope: &TyScope) -> Ty {
+        if scope.self_ty == Some(&base)
+            && let Some(t) = scope.assoc.and_then(|a| a.get(&name.name))
+        {
+            return t.clone();
+        }
+        let env = self.elaborate(scope.preds.clone());
+        for p in env.iter().filter(|p| p.ty == base) {
+            if self.assoc_names(p.tr.id).any(|n| n == name.name) {
+                return Ty::Assoc(Box::new(base), p.tr.clone(), name.name.clone());
+            }
+        }
+        if base != Ty::Error {
+            let message = format!("`{}` has no type `{}`", self.show(&base), name.name);
+            let mut d = Diagnostic::error("E0207", name.span, message);
+            if let Ty::Param(_, n) = &base {
+                d = d.help(format!("a trait that has it must be a bound on `{n}`"));
+            }
+            self.diags.push(d);
+        }
+        Ty::Error
+    }
+
+    pub fn trait_supers(&mut self, id: TraitId) {
+        let (ast, module) = (self.traits[id].ast, self.traits[id].module);
+        let generics = self.traits[id].generics.clone();
+        let this = Ty::Param(0, "Self".into());
+        let mut scope = TyScope::new(module, &generics);
+        scope.self_ty = Some(&this);
+        let mut supers = Vec::new();
+        self.bounds(&this, &ast.supers, &mut scope, &mut supers);
+        self.traits[id].supers = supers;
+    }
+
+    pub fn trait_header(&mut self, id: TraitId) {
+        let (ast, module) = (self.traits[id].ast, self.traits[id].module);
+        let generics = self.traits[id].generics.clone();
+        let this = Ty::Param(0, "Self".into());
+        let args = generics[1..].iter().enumerate();
+        let tr = TraitRef { id, args: args.map(|(i, n)| Ty::Param(i + 1, n.clone())).collect() };
+        let own = Pred { ty: this.clone(), tr: tr.clone(), assoc: Vec::new() };
+        let mut scope = TyScope::new(module, &generics);
+        scope.self_ty = Some(&this);
+        scope.preds.push(own.clone());
+        if ast.generics.params.iter().any(|p| !p.bounds.is_empty())
+            || !ast.generics.wheres.is_empty()
+        {
+            self.later(ast.name.span, "bounds on a trait's parameters are", 2);
+        }
+        for m in &ast.members {
+            self.attrs(m);
+            let name = match &m.kind {
+                ItemKind::Fn(f) => &f.name,
+                ItemKind::Const(c) => &c.name,
+                ItemKind::TypeAlias(t) => {
+                    if self.traits[id].assoc.iter().any(|(n, _)| *n == t.name.name) {
+                        self.twice(&t.name);
+                    }
+                    if t.ty.is_some() {
+                        self.later(t.name.span, "defaults for associated types are", 2);
+                    }
+                    let on = Ty::Assoc(Box::new(this.clone()), tr.clone(), t.name.name.clone());
+                    let mut bounds = Vec::new();
+                    self.bounds(&on, &t.bounds, &mut scope, &mut bounds);
+                    self.traits[id].assoc.push((t.name.name.clone(), bounds));
+                    continue;
+                }
+                _ => {
+                    self.error("E0002", m.span, "a trait holds functions, constants and types");
+                    continue;
+                }
+            };
+            if self.traits[id].fns.contains_key(&name.name)
+                || self.traits[id].consts.contains_key(&name.name)
+            {
+                self.twice(name);
+            }
+            // Whoever can name the trait can use what is in it.
+            match &m.kind {
+                ItemKind::Fn(f) => {
+                    let preds = vec![own.clone()];
+                    let f_id = self.add_fn(module, f, Vis::Public, &generics, Some(this.clone()));
+                    self.fns[f_id].outer_preds = preds;
+                    self.fns[f_id].in_trait = Some(id);
+                    self.traits[id].fns.insert(name.name.clone(), f_id);
+                }
+                ItemKind::Const(c) => {
+                    let c_id = self.add_const(module, c, Vis::Public, Some(this.clone()));
+                    let def = &mut self.consts[c_id];
+                    def.generics = generics.clone();
+                    def.preds = vec![own.clone()];
+                    def.in_trait = Some(id);
+                    self.traits[id].consts.insert(name.name.clone(), c_id);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn twice(&mut self, name: &Ident) {
+        self.error("E0102", name.span, format!("`{}` is defined twice", name.name));
+    }
+
+    /// Checks an `impl` of a trait once every header is known.
+    pub fn check_impl(&mut self, at: usize) {
+        let def = &self.trait_impls[at];
+        let (tr, ty, span) = (def.of_trait.clone().unwrap(), def.ty.clone(), def.span);
+        let (preds, generics) = (def.preds.clone(), def.generics);
+        let name = self.show_trait(&tr);
+        for other in &self.trait_impls[..at] {
+            let o = other.of_trait.as_ref().unwrap();
+            // The parameters of the two are unrelated.
+            let same = o.id == tr.id
+                && crate::defs::overlaps(&other.ty, &ty)
+                && o.args.iter().zip(&tr.args).all(|(a, b)| crate::defs::overlaps(a, b));
+            if same {
+                let message = format!("`{name}` is implemented twice for `{}`", self.show(&ty));
+                let d = Diagnostic::error("E0102", span, message).see(other.span, "also here");
+                self.diags.push(d);
+                break;
+            }
+        }
+        if let Some(cap) = Cap::of(tr.id) {
+            let known = match &ty {
+                Ty::Adt(id, _) => self.adts[*id].caps.contains(&cap),
+                Ty::Param(..) => false,
+                _ => self.has(&ty, cap, true),
+            };
+            if known {
+                let message = format!("`{}` already has `{name}`", self.show(&ty));
+                self.error("E0102", span, message);
+            }
+        }
+        let outer = self.enter(&preds);
+        let full: Vec<Ty> = std::iter::once(ty.clone()).chain(tr.args.clone()).collect();
+        let supers = self.traits[tr.id].supers.clone();
+        let bounds = self.traits[tr.id].assoc.iter().flat_map(|a| a.1.clone()).collect::<Vec<_>>();
+        for p in supers.iter().chain(&bounds) {
+            let p = self.normalize_pred(&p.subst(&full));
+            if self.solve(&p.ty, &p.tr) == Answer::No {
+                let message =
+                    format!("`{name}` needs `{}: {}`", self.show(&p.ty), self.show_trait(&p.tr));
+                self.error("E0205", span, message);
+            }
+        }
+        // Everything without a default must be there.
+        let ast = self.traits[tr.id].ast;
+        let mut missing = Vec::new();
+        for m in &ast.members {
+            let def = &self.trait_impls[at];
+            match &m.kind {
+                ItemKind::Fn(f) if f.body.is_none() && !def.fns.contains_key(&f.name.name) => {
+                    missing.push(format!("`fn {}`", f.name.name));
+                }
+                ItemKind::Const(c)
+                    if c.value.is_none() && !def.consts.contains_key(&c.name.name) =>
+                {
+                    missing.push(format!("`const {}`", c.name.name));
+                }
+                ItemKind::TypeAlias(t) if !def.assoc.contains_key(&t.name.name) => {
+                    missing.push(format!("`type {}`", t.name.name));
+                }
+                _ => {}
+            }
+        }
+        if !missing.is_empty() {
+            let message = format!("this `impl` of `{name}` is missing {}", missing.join(", "));
+            self.error("E0208", span, message);
+        }
+        let mut fns: Vec<(String, FnId)> =
+            self.trait_impls[at].fns.iter().map(|(n, f)| (n.clone(), *f)).collect();
+        fns.sort_by_key(|f| f.1);
+        for (fn_name, id) in fns {
+            if let Some(&wanted) = self.traits[tr.id].fns.get(&fn_name) {
+                self.same_signature(id, wanted, generics, &full);
+            } else {
+                let span = self.fns[id].span;
+                self.error("E0208", span, format!("`{name}` has no function `{fn_name}`"));
+            }
+        }
+        let consts: Vec<(String, ConstId)> =
+            self.trait_impls[at].consts.iter().map(|(n, c)| (n.clone(), *c)).collect();
+        for (const_name, id) in consts {
+            let span = self.consts[id].ast.name.span;
+            let Some(&wanted) = self.traits[tr.id].consts.get(&const_name) else {
+                self.error("E0208", span, format!("`{name}` has no constant `{const_name}`"));
+                continue;
+            };
+            let wanted = self.normalize(&self.consts[wanted].ty.subst(&full));
+            let found = self.normalize(&self.consts[id].ty);
+            if fit(&wanted, &found, &mut []) == Fit::No {
+                let message = format!("the trait has `{}` here", self.show(&wanted));
+                self.error("E0208", span, message);
+            }
+        }
+        self.env = outer;
+    }
+
+    fn same_signature(&mut self, id: FnId, wanted: FnId, outer: usize, full: &[Ty]) {
+        let (f, w): (&FnDef, &FnDef) = (&self.fns[id], &self.fns[wanted]);
+        let span = f.span;
+        let own = f.generics.len() - outer;
+        if own != w.generics.len() - full.len() {
+            self.error("E0208", span, "the trait has a different number of type parameters here");
+            return;
+        }
+        if f.self_kind != w.self_kind || f.params.len() != w.params.len() {
+            let message = "the trait has other parameters here";
+            let d = Diagnostic::error("E0208", span, message).see(w.span, "declared here");
+            self.diags.push(d);
+            return;
+        }
+        let mut args = full.to_vec();
+        args.extend((0..own).map(|i| Ty::Param(outer + i, f.generics[outer + i].clone())));
+        let tys = f.params.iter().chain([&f.ret]).zip(w.params.iter().chain([&w.ret]));
+        let mut diags = Vec::new();
+        for (i, (found, wanted)) in tys.enumerate() {
+            let found = self.normalize(found);
+            let wanted = self.normalize(&wanted.subst(&args));
+            if fit(&wanted, &found, &mut []) == Fit::No {
+                let at = match f.ast.params.get(i) {
+                    Some(p) => p.span,
+                    None => f.ast.ret.as_ref().map_or(span, |t| t.span),
+                };
+                let message = format!(
+                    "the trait has `{}` here, not `{}`",
+                    self.show(&wanted),
+                    self.show(&found)
+                );
+                diags.push(Diagnostic::error("E0208", at, message));
+            }
+        }
+        for n in f.needs.iter().filter(|n| !w.needs.contains(n)) {
+            let service = crate::defs::SERVICES[*n];
+            let message = format!("the trait's function does not need `{service}`");
+            diags.push(Diagnostic::error("E0501", span, message));
+        }
+        // Whoever calls through the trait only knows the bounds that it states.
+        let given: Vec<Pred> = w.preds.iter().map(|p| p.subst(&args)).collect();
+        let asked = f.preds.clone();
+        let mut all = self.env.clone();
+        all.extend(given);
+        let before = self.enter(&all);
+        for p in asked {
+            let p = self.normalize_pred(&p);
+            if self.solve(&p.ty, &p.tr) == Answer::No {
+                let bound = format!("{}: {}", self.show(&p.ty), self.show_trait(&p.tr));
+                let message = format!("the trait does not ask for `{bound}` here");
+                diags.push(Diagnostic::error("E0208", span, message));
+            }
+        }
+        self.env = before;
+        self.diags.extend(diags);
+    }
+}
+
+/// Whether an operator works on `ty` without an `impl`.
+fn builtin_op(ty: &Ty, id: TraitId) -> bool {
+    use crate::ty::{NEG, NOT};
+    match (ty, trait_op(id)) {
+        (Ty::Int(_), Some(_)) => true,
+        (Ty::Int(t), None) => id == NOT || id == NEG && t.signed(),
+        (Ty::Float(_), Some(op)) => {
+            matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem)
+        }
+        (Ty::Float(_), None) => id == NEG,
+        (Ty::Bool, Some(op)) => matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor),
+        (Ty::Bool, None) => id == NOT,
+        _ => false,
+    }
+}
+
+/// Where a trait or an `impl` starts, for messages.
+pub fn header_span(i: &ImplItem) -> Span {
+    match &i.of_trait {
+        Some(t) => t.span.to(i.ty.span),
+        None => i.ty.span,
+    }
+}

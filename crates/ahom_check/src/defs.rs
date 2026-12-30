@@ -3,7 +3,8 @@
 use crate::Checked;
 use crate::body;
 use crate::tir::{self, Builtin, ConstId, FnId, Shape};
-use crate::ty::{AdtId, Cap, IntTy, Ty};
+use crate::traits::{Answer, Source, TraitDef, header_span};
+use crate::ty::{AdtId, Cap, IntTy, Pred, TraitId, TraitRef, Ty};
 use ahom_syntax::ast::*;
 use ahom_syntax::{Diagnostic, SourceMap, Span};
 use std::collections::HashMap;
@@ -23,6 +24,7 @@ pub enum Def {
     Mod(ModId),
     Adt(AdtId),
     Alias(usize),
+    Trait(TraitId),
     Int(IntTy),
     Float(u8),
     Bool,
@@ -80,6 +82,8 @@ pub struct AdtDef<'a> {
     pub name: String,
     pub is_enum: bool,
     pub generics: Vec<String>,
+    /// Bounds that hold for the arguments of every value of the type.
+    pub preds: Vec<Pred>,
     pub caps: Vec<Cap>,
     pub variants: Vec<VariantDef>,
     pub module: ModId,
@@ -97,6 +101,13 @@ pub struct FnDef<'a> {
     pub module: ModId,
     pub ast: &'a FnItem,
     pub generics: Vec<String>,
+    /// Bounds of the `impl` or trait around it, and later its own as well.
+    pub outer_preds: Vec<Pred>,
+    pub preds: Vec<Pred>,
+    /// Associated types that the `impl` around it sets.
+    pub assoc: HashMap<String, Ty>,
+    /// The trait that declares it.
+    pub in_trait: Option<TraitId>,
     pub self_ty: Option<Ty>,
     pub self_kind: Option<SelfKind>,
     pub params: Vec<Ty>,
@@ -104,18 +115,22 @@ pub struct FnDef<'a> {
     pub needs: Vec<usize>,
     pub visible: Visible,
     pub span: Span,
-    out: Option<tir::Fn>,
+    pub out: Option<tir::Fn>,
 }
 
 pub struct ConstDef<'a> {
     pub ast: &'a ConstItem,
     pub module: ModId,
+    pub generics: Vec<String>,
+    pub preds: Vec<Pred>,
+    pub assoc: HashMap<String, Ty>,
+    pub in_trait: Option<TraitId>,
     pub self_ty: Option<Ty>,
     pub ty: Ty,
     pub visible: Visible,
     /// Constants that its value uses.
     pub uses: Vec<ConstId>,
-    out: Option<tir::Body>,
+    pub out: Option<tir::Body>,
 }
 
 struct AliasDef<'a> {
@@ -126,7 +141,11 @@ struct AliasDef<'a> {
 
 pub struct ImplDef {
     pub ty: Ty,
+    pub of_trait: Option<TraitRef>,
     pub generics: usize,
+    pub preds: Vec<Pred>,
+    pub assoc: HashMap<String, Ty>,
+    pub span: Span,
     pub fns: HashMap<String, FnId>,
     pub consts: HashMap<String, ConstId>,
 }
@@ -136,6 +155,7 @@ enum Header<'a> {
     Fn(FnId),
     Const(ConstId),
     Impl(&'a ImplItem, ModId),
+    Trait(TraitId),
 }
 
 pub struct Checker<'a> {
@@ -147,6 +167,10 @@ pub struct Checker<'a> {
     pub consts: Vec<ConstDef<'a>>,
     aliases: Vec<AliasDef<'a>>,
     pub impls: HashMap<AdtId, Vec<ImplDef>>,
+    pub traits: Vec<TraitDef<'a>>,
+    pub trait_impls: Vec<ImplDef>,
+    /// The bounds that are in force.
+    pub env: Vec<Pred>,
     headers: Vec<Header<'a>>,
 }
 
@@ -155,8 +179,17 @@ pub struct TyScope<'s> {
     pub module: ModId,
     pub generics: &'s [String],
     pub self_ty: Option<&'s Ty>,
+    pub preds: Vec<Pred>,
+    /// Associated types that the `impl` around it sets.
+    pub assoc: Option<&'s HashMap<String, Ty>>,
     /// `_` and left out arguments become unknown types here, if they are allowed.
     pub infer: Option<&'s mut dyn FnMut(Span) -> Ty>,
+}
+
+impl<'s> TyScope<'s> {
+    pub fn new(module: ModId, generics: &'s [String]) -> TyScope<'s> {
+        TyScope { module, generics, self_ty: None, preds: Vec::new(), assoc: None, infer: None }
+    }
 }
 
 pub enum PathError {
@@ -181,6 +214,9 @@ impl<'a> Checker<'a> {
             consts: Vec::new(),
             aliases: Vec::new(),
             impls: HashMap::new(),
+            traits: Vec::new(),
+            trait_impls: Vec::new(),
+            env: Vec::new(),
             headers: Vec::new(),
         }
     }
@@ -219,14 +255,15 @@ impl<'a> Checker<'a> {
         let main = self.find_main(root);
         self.diags.sort_by_key(|d| (d.span.file.0, d.span.lo));
         let failed = self.diags.iter().any(Diagnostic::is_error);
+        self.env.clear();
         let program = match main {
-            Some(main) if !failed => Some(tir::Program {
-                adts: self.tir_adts(),
-                fns: self.fns.into_iter().map(|f| f.out.unwrap()).collect(),
-                consts: self.consts.into_iter().map(|c| c.out.unwrap()).collect(),
-                main,
-                option: 0,
-            }),
+            Some(main) if !failed => match crate::mono::build(&self, main) {
+                Ok(p) => Some(p),
+                Err(d) => {
+                    self.diags.push(d);
+                    None
+                }
+            },
             _ => None,
         };
         Checked { program, diags: self.diags }
@@ -240,6 +277,7 @@ impl<'a> Checker<'a> {
                 is_enum: a.is_enum,
                 generics: a.generics.len(),
                 caps: a.caps.clone(),
+                glue: [None; 6],
                 variants: a
                     .variants
                     .iter()
@@ -361,7 +399,7 @@ impl<'a> Checker<'a> {
         self.mods[module].items.insert(key, (def, visible, name.span));
     }
 
-    fn attrs(&mut self, item: &Item) -> Vec<(Cap, Span)> {
+    pub fn attrs(&mut self, item: &Item) -> Vec<(Cap, Span)> {
         let mut caps = Vec::new();
         for a in &item.attrs {
             let name = match &a.path.segments[..] {
@@ -400,17 +438,12 @@ impl<'a> Checker<'a> {
         caps
     }
 
+    /// Adds the names of type parameters to those around them.
     fn generics(&mut self, g: &Generics, outer: &[String]) -> Vec<String> {
         let mut names = outer.to_vec();
         for p in &g.params {
             if p.const_ty.is_some() {
                 self.later(p.name.span, "constant parameters are", 2);
-            }
-            if let Some(b) = p.bounds.first() {
-                self.later(b.span, "bounds on type parameters are", 2);
-            }
-            if let Some(d) = &p.default {
-                self.later(d.span, "defaults for type parameters are", 2);
             }
             if names.contains(&p.name.name) {
                 let message = format!("the type parameter `{}` is declared twice", p.name.name);
@@ -418,10 +451,13 @@ impl<'a> Checker<'a> {
             }
             names.push(p.name.name.clone());
         }
-        if let Some((t, _)) = g.wheres.first() {
-            self.later(t.span, "`where` bounds are", 2);
-        }
         names
+    }
+
+    fn no_defaults(&mut self, g: &Generics) {
+        if let Some(d) = g.params.iter().find_map(|p| p.default.as_ref()) {
+            self.error("E0002", d.span, "only the parameters of a trait can have defaults");
+        }
     }
 
     fn declare_item(&mut self, module: ModId, item: &'a Item) {
@@ -444,6 +480,7 @@ impl<'a> Checker<'a> {
                     name: s.name.name.clone(),
                     is_enum: false,
                     generics: self.names_only(&s.generics),
+                    preds: Vec::new(),
                     caps: caps.iter().map(|c| c.0).collect(),
                     variants: Vec::new(),
                     module,
@@ -471,6 +508,7 @@ impl<'a> Checker<'a> {
                     name: e.name.name.clone(),
                     is_enum: true,
                     generics: self.names_only(&e.generics),
+                    preds: Vec::new(),
                     caps: caps.iter().map(|c| c.0).collect(),
                     variants,
                     module,
@@ -484,6 +522,10 @@ impl<'a> Checker<'a> {
                     self.later(e.span, "refined types are", 3);
                 }
                 self.generics(&t.generics, &[]);
+                self.no_defaults(&t.generics);
+                if let Some(b) = t.generics.params.iter().flat_map(|p| &p.bounds).next() {
+                    self.error("E0002", b.span, "an alias cannot have bounds");
+                }
                 self.aliases.push(AliasDef { ast: t, module, busy: false });
                 self.add(module, Ns::Type, &t.name, vis, Def::Alias(self.aliases.len() - 1));
                 if t.ty.is_none() {
@@ -504,19 +546,27 @@ impl<'a> Checker<'a> {
                 self.add_use(module, tree, &Vec::new(), tree.path.global, visible);
             }
             ItemKind::Impl(i) => {
-                if let Some(t) = &i.of_trait {
-                    self.later(t.span, "implementing traits is", 2);
-                } else {
-                    self.headers.push(Header::Impl(i, module));
-                }
+                self.headers.push(Header::Impl(i, module));
             }
             ItemKind::Static(c) => {
                 self.later(c.name.span, "statics are", 2);
                 self.add(module, Ns::Value, &c.name, vis, Def::Error);
             }
             ItemKind::Trait(t) => {
-                self.later(t.name.span, "traits are", 2);
-                self.add(module, Ns::Type, &t.name, vis, Def::Error);
+                let id = self.traits.len();
+                let generics = self.generics(&t.generics, &["Self".to_string()]);
+                self.traits.push(TraitDef {
+                    name: t.name.name.clone(),
+                    module,
+                    ast: t,
+                    generics,
+                    supers: Vec::new(),
+                    assoc: Vec::new(),
+                    fns: HashMap::new(),
+                    consts: HashMap::new(),
+                });
+                self.headers.push(Header::Trait(id));
+                self.add(module, Ns::Type, &t.name, vis, Def::Trait(id));
             }
             ItemKind::Extern(e) => {
                 self.later(e.abi.span, "foreign functions are", 2);
@@ -815,7 +865,7 @@ impl<'a> Checker<'a> {
 
     // Headers
 
-    fn add_fn(
+    pub fn add_fn(
         &mut self,
         module: ModId,
         ast: &'a FnItem,
@@ -830,6 +880,10 @@ impl<'a> Checker<'a> {
             module,
             ast,
             generics,
+            outer_preds: Vec::new(),
+            preds: Vec::new(),
+            assoc: HashMap::new(),
+            in_trait: None,
             self_ty,
             self_kind: None,
             params: Vec::new(),
@@ -843,7 +897,7 @@ impl<'a> Checker<'a> {
         self.fns.len() - 1
     }
 
-    fn add_const(
+    pub fn add_const(
         &mut self,
         module: ModId,
         ast: &'a ConstItem,
@@ -851,12 +905,13 @@ impl<'a> Checker<'a> {
         self_ty: Option<Ty>,
     ) -> ConstId {
         let visible = self.visible(vis, module);
-        if ast.value.is_none() {
-            self.error("E0002", ast.name.span, "a constant needs `= value`");
-        }
         self.consts.push(ConstDef {
             ast,
             module,
+            generics: Vec::new(),
+            preds: Vec::new(),
+            assoc: HashMap::new(),
+            in_trait: None,
             self_ty,
             ty: Ty::Error,
             visible,
@@ -869,31 +924,49 @@ impl<'a> Checker<'a> {
 
     fn headers(&mut self) {
         let mut adts = Vec::new();
-        while !self.headers.is_empty() {
-            for h in std::mem::take(&mut self.headers) {
+        let first_impl = self.trait_impls.len();
+        // Bounds on one trait can come from another, so all of those are read before the rest.
+        let mut todo = std::mem::take(&mut self.headers);
+        todo.sort_by_key(|h| !matches!(h, Header::Trait(_)));
+        for h in &todo {
+            if let Header::Trait(id) = h {
+                self.trait_supers(*id);
+            }
+        }
+        while !todo.is_empty() {
+            for h in todo {
                 match h {
                     Header::Adt(id) => {
                         self.adt_header(id);
                         adts.push(id);
                     }
+                    Header::Trait(id) => self.trait_header(id),
                     Header::Fn(id) => self.fn_header(id),
                     Header::Const(id) => {
-                        let (ast, module) = (self.consts[id].ast, self.consts[id].module);
-                        let self_ty = self.consts[id].self_ty.clone();
-                        let mut scope = TyScope {
-                            module,
-                            generics: &[],
-                            self_ty: self_ty.as_ref(),
-                            infer: None,
-                        };
+                        let def = &self.consts[id];
+                        let (ast, module) = (def.ast, def.module);
+                        if ast.value.is_none() && def.in_trait.is_none() {
+                            self.error("E0002", ast.name.span, "a constant needs `= value`");
+                        }
+                        let def = &self.consts[id];
+                        let (generics, assoc) = (def.generics.clone(), def.assoc.clone());
+                        let self_ty = def.self_ty.clone();
+                        let mut scope = TyScope::new(module, &generics);
+                        scope.self_ty = self_ty.as_ref();
+                        scope.preds = def.preds.clone();
+                        scope.assoc = Some(&assoc);
                         self.consts[id].ty = self.ty(&ast.ty, &mut scope);
                     }
                     Header::Impl(i, module) => self.impl_header(i, module),
                 }
             }
+            todo = std::mem::take(&mut self.headers);
         }
         for id in adts {
             self.adt_checks(id);
+        }
+        for i in first_impl..self.trait_impls.len() {
+            self.check_impl(i);
         }
     }
 
@@ -918,6 +991,15 @@ impl<'a> Checker<'a> {
         };
         let generics = self.adts[id].generics.clone();
         let self_ty = self.self_type(id);
+        let g = match &item.kind {
+            ItemKind::Struct(s) => &s.generics,
+            ItemKind::Enum(e) => &e.generics,
+            _ => unreachable!(),
+        };
+        self.no_defaults(g);
+        let mut scope = TyScope::new(module, &generics);
+        self.preds(g, 0, &mut scope);
+        let preds = scope.preds;
         let mut out: Vec<VariantDef> = Vec::new();
         for (name, fields) in variants {
             if out.iter().any(|v| v.name == name.name) {
@@ -933,8 +1015,9 @@ impl<'a> Checker<'a> {
                     let message = format!("the field `{}` is defined twice", f.name.name);
                     self.error("E0102", f.name.span, message);
                 }
-                let mut scope =
-                    TyScope { module, generics: &generics, self_ty: Some(&self_ty), infer: None };
+                let mut scope = TyScope::new(module, &generics);
+                scope.self_ty = Some(&self_ty);
+                scope.preds = preds.clone();
                 let ty = self.ty(&f.ty, &mut scope);
                 if has_ref(&ty) {
                     self.later(f.ty.span, "references inside a type are", 2);
@@ -946,6 +1029,7 @@ impl<'a> Checker<'a> {
             out.push(VariantDef { name: name.name.clone(), shape: shape(fields), fields: defs });
         }
         self.adts[id].variants = out;
+        self.adts[id].preds = preds;
     }
 
     fn self_type(&self, id: AdtId) -> Ty {
@@ -1030,6 +1114,8 @@ impl<'a> Checker<'a> {
             Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Never | Ty::Error => true,
             Ty::Infer(_) => true,
             Ty::Str => !matches!(cap, Cap::Copy | Cap::Clone),
+            Ty::Assoc(..) if params => true,
+            Ty::Assoc(..) => self.env.iter().any(|p| p.ty == *ty && p.tr.id == cap as usize),
             Ty::String => cap != Cap::Copy,
             Ty::Tuple(ts) => cap != Cap::Display && ts.iter().all(|t| self.has(t, cap, params)),
             Ty::Array(t, _) => cap != Cap::Display && self.has(t, cap, params),
@@ -1044,10 +1130,23 @@ impl<'a> Checker<'a> {
             Ty::Ref(true, _) if matches!(cap, Cap::Copy | Cap::Clone) => false,
             Ty::Ref(_, t) => self.has(t, cap, params),
             Ty::Adt(id, args) => {
-                self.adts[*id].caps.contains(&cap) && args.iter().all(|t| self.has(t, cap, params))
+                let derived = self.adts[*id].caps.contains(&cap)
+                    && args.iter().all(|t| self.has(t, cap, params));
+                derived || self.has_impl(ty, cap)
             }
-            Ty::Param(..) => params,
+            Ty::Param(..) => {
+                params || self.env.iter().any(|p| p.ty == *ty && p.tr.id == cap as usize)
+            }
         }
+    }
+
+    /// Whether a struct or enum gets a trait by an `impl` instead of by `derive`.
+    fn has_impl(&self, ty: &Ty, cap: Cap) -> bool {
+        self.trait_impls.iter().any(|i| {
+            i.of_trait.as_ref().is_some_and(|t| t.id == cap as usize)
+                && overlaps(&i.ty, ty)
+                && matches!(self.solve_impls(ty, &cap.tr()), Answer::Yes(Source::Impl(..)))
+        })
     }
 
     fn fn_header(&mut self, id: FnId) {
@@ -1063,11 +1162,18 @@ impl<'a> Checker<'a> {
         if let Some(o) = ast.origin.first() {
             self.later(o.span, "`from` is", 2);
         }
-        if ast.body.is_none() {
+        if ast.body.is_none() && self.fns[id].in_trait.is_none() {
             self.error("E0002", ast.name.span, "this function needs a body");
         }
-        let mut scope =
-            TyScope { module, generics: &generics, self_ty: self_ty.as_ref(), infer: None };
+        self.no_defaults(&ast.generics);
+        let assoc = self.fns[id].assoc.clone();
+        let mut scope = TyScope::new(module, &generics);
+        scope.self_ty = self_ty.as_ref();
+        scope.preds = self.fns[id].outer_preds.clone();
+        scope.assoc = Some(&assoc);
+        let outer = scope.preds.len();
+        self.preds(&ast.generics, generics.len() - ast.generics.params.len(), &mut scope);
+        self.fns[id].preds = scope.preds[outer..].to_vec();
         let mut params = Vec::new();
         let mut kind = None;
         for (i, p) in ast.params.iter().enumerate() {
@@ -1131,35 +1237,82 @@ impl<'a> Checker<'a> {
             self.later(i.ty.span, "`unsafe impl` is", 2);
         }
         let generics = self.generics(&i.generics, &[]);
-        let mut scope = TyScope { module, generics: &generics, self_ty: None, infer: None };
+        self.no_defaults(&i.generics);
+        let mut scope = TyScope::new(module, &generics);
         let ty = self.ty(&i.ty, &mut scope);
-        let Ty::Adt(adt, _) = ty else {
-            if ty != Ty::Error {
+        self.preds(&i.generics, 0, &mut scope);
+        if let Ty::Adt(id, args) = &ty {
+            // What the type asks of its arguments holds for every value of it.
+            scope.preds.extend(self.adts[*id].preds.iter().map(|p| p.subst(args)));
+        }
+        let of_trait = match &i.of_trait {
+            Some(t) => match self.bound(&ty, t, &mut scope) {
+                Some(p) => {
+                    if let Some((n, _)) = p.assoc.first() {
+                        let message = format!("set `{n}` inside the `impl`, as `type {n} = ..;`");
+                        self.error("E0002", t.span, message);
+                    }
+                    Some(p.tr)
+                }
+                None => return,
+            },
+            None => None,
+        };
+        let adt = match ty {
+            Ty::Adt(adt, _) => adt,
+            Ty::Error => return,
+            _ if of_trait.is_some() => 0,
+            _ => {
                 let d = Diagnostic::error(
                     "E0207",
                     i.ty.span,
                     format!("methods cannot be added to `{}`", self.show(&ty)),
                 )
-                .help("only structs and enums can have an `impl`");
+                .help("write a trait, and implement it for this type");
                 self.diags.push(d);
+                return;
             }
-            return;
         };
         for (n, g) in generics.iter().enumerate() {
-            let mut used = false;
-            ty.map(&mut |t| {
-                used |= matches!(t, Ty::Param(i, _) if *i == n);
-                None
-            });
-            if !used {
+            let is_it = |t: &Ty| matches!(t, Ty::Param(i, _) if *i == n);
+            let in_trait = of_trait.iter().flat_map(|t| &t.args).any(|t| t.any(is_it));
+            if !ty.any(is_it) && !in_trait {
                 let span = i.generics.params[n].name.span;
                 let message = format!("`{g}` does not appear in `{}`", self.show(&ty));
                 self.error("E0202", span, message);
             }
         }
+        // Later members can use these, so they come first.
+        let mut assoc = HashMap::new();
+        for m in &i.members {
+            let ItemKind::TypeAlias(t) = &m.kind else { continue };
+            scope.self_ty = Some(&ty);
+            let known = of_trait.as_ref().is_some_and(|tr| {
+                self.traits[tr.id].ast.members.iter().any(
+                    |m| matches!(&m.kind, ItemKind::TypeAlias(a) if a.name.name == t.name.name),
+                )
+            });
+            if !known {
+                let message = format!("the trait has no type `{}`", t.name.name);
+                self.error("E0208", t.name.span, message);
+                continue;
+            }
+            let out = match &t.ty {
+                Some(t) => self.ty(t, &mut scope),
+                None => Ty::Error,
+            };
+            if assoc.insert(t.name.name.clone(), out).is_some() {
+                self.error("E0102", t.name.span, format!("`{}` is defined twice", t.name.name));
+            }
+        }
+        let preds = scope.preds;
         let mut def = ImplDef {
             ty: ty.clone(),
+            of_trait,
             generics: generics.len(),
+            preds: preds.clone(),
+            assoc: assoc.clone(),
+            span: header_span(i),
             fns: HashMap::new(),
             consts: HashMap::new(),
         };
@@ -1168,12 +1321,15 @@ impl<'a> Checker<'a> {
             let name = match &m.kind {
                 ItemKind::Fn(f) => &f.name,
                 ItemKind::Const(c) => &c.name,
+                ItemKind::TypeAlias(_) if def.of_trait.is_some() => continue,
                 _ => {
                     self.error("E0002", m.span, "an `impl` holds functions and constants");
                     continue;
                 }
             };
-            let taken = self.impls.get(&adt).into_iter().flatten().chain([&def]).any(|d| {
+            let near =
+                self.impls.get(&adt).into_iter().flatten().filter(|_| def.of_trait.is_none());
+            let taken = near.chain([&def]).any(|d| {
                 let has = d.fns.contains_key(&name.name) || d.consts.contains_key(&name.name);
                 has && overlaps(&d.ty, &ty)
             });
@@ -1182,20 +1338,28 @@ impl<'a> Checker<'a> {
             }
             match &m.kind {
                 ItemKind::Fn(f) => {
-                    let id = self.add_fn(module, f, m.vis, &generics, Some(ty.clone()));
+                    let vis = if def.of_trait.is_some() { Vis::Public } else { m.vis };
+                    let id = self.add_fn(module, f, vis, &generics, Some(ty.clone()));
+                    self.fns[id].outer_preds = preds.clone();
+                    self.fns[id].assoc = assoc.clone();
                     def.fns.insert(name.name.clone(), id);
                 }
                 ItemKind::Const(c) => {
-                    if !generics.is_empty() {
-                        self.later(c.name.span, "constants in a generic `impl` are", 2);
-                    }
-                    let id = self.add_const(module, c, m.vis, Some(ty.clone()));
+                    let vis = if def.of_trait.is_some() { Vis::Public } else { m.vis };
+                    let id = self.add_const(module, c, vis, Some(ty.clone()));
+                    self.consts[id].generics = generics.clone();
+                    self.consts[id].preds = preds.clone();
+                    self.consts[id].assoc = assoc.clone();
                     def.consts.insert(name.name.clone(), id);
                 }
                 _ => {}
             }
         }
-        self.impls.entry(adt).or_default().push(def);
+        if def.of_trait.is_some() {
+            self.trait_impls.push(def);
+        } else {
+            self.impls.entry(adt).or_default().push(def);
+        }
     }
 
     fn const_cycles(&mut self) {
@@ -1323,6 +1487,19 @@ impl<'a> Checker<'a> {
     }
 
     fn path_ty(&mut self, p: &Path, scope: &mut TyScope) -> Ty {
+        if let [on, name] = &p.segments[..]
+            && !p.global
+        {
+            let generic = scope.generics.iter().rposition(|g| *g == on.ident.name);
+            let base = match generic {
+                _ if on.ident.name == "Self" => scope.self_ty.cloned(),
+                Some(i) => Some(Ty::Param(i, on.ident.name.clone())),
+                None => None,
+            };
+            if let Some(base) = base {
+                return self.assoc_ty(base, &name.ident, scope);
+            }
+        }
         if let [one] = &p.segments[..]
             && !p.global
         {
@@ -1376,7 +1553,9 @@ impl<'a> Checker<'a> {
         for a in args {
             match a {
                 GenericArg::Type(t) => tys.push(self.sized_ty(t, scope)),
-                GenericArg::Assoc(n, _) => self.later(n.span, "associated types are", 2),
+                GenericArg::Assoc(n, _) => {
+                    self.error("E0204", n.span, "only a trait takes named types");
+                }
             }
         }
         let wanted = match def {
@@ -1414,7 +1593,7 @@ impl<'a> Checker<'a> {
                 }
                 let (ast, module) = (alias.ast, alias.module);
                 let generics = self.names_only(&ast.generics);
-                let mut inner = TyScope { module, generics: &generics, self_ty: None, infer: None };
+                let mut inner = TyScope::new(module, &generics);
                 let ty = ast.ty.as_ref().map_or(Ty::Error, |t| self.ty(t, &mut inner));
                 self.aliases[id].busy = false;
                 ty.subst(&tys)
@@ -1446,6 +1625,7 @@ impl<'a> Checker<'a> {
             Ty::Adt(id, ts) if ts.is_empty() => self.adts[*id].name.clone(),
             Ty::Adt(id, ts) => format!("{}<{}>", self.adts[*id].name, list(ts)),
             Ty::Param(_, n) => n.clone(),
+            Ty::Assoc(t, _, n) => format!("{}::{n}", self.show(t)),
             Ty::Infer(_) | Ty::Error => "_".into(),
         }
     }
@@ -1469,7 +1649,7 @@ fn has_ref(ty: &Ty) -> bool {
 }
 
 /// Whether some type matches both `impl` headers.
-fn overlaps(a: &Ty, b: &Ty) -> bool {
+pub fn overlaps(a: &Ty, b: &Ty) -> bool {
     match (a, b) {
         (Ty::Param(..), _) | (_, Ty::Param(..)) => true,
         (Ty::Adt(x, xs), Ty::Adt(y, ys)) => {
@@ -1478,7 +1658,11 @@ fn overlaps(a: &Ty, b: &Ty) -> bool {
         (Ty::Tuple(xs), Ty::Tuple(ys)) => {
             xs.len() == ys.len() && xs.iter().zip(ys).all(|(a, b)| overlaps(a, b))
         }
-        (Ty::Vec(a), Ty::Vec(b)) | (Ty::Box(a), Ty::Box(b)) => overlaps(a, b),
+        (Ty::Vec(a), Ty::Vec(b)) | (Ty::Box(a), Ty::Box(b)) | (Ty::Slice(a), Ty::Slice(b)) => {
+            overlaps(a, b)
+        }
+        (Ty::Ref(m, a), Ty::Ref(n, b)) => m == n && overlaps(a, b),
+        (Ty::Array(a, n), Ty::Array(b, m)) => n == m && overlaps(a, b),
         _ => a == b,
     }
 }

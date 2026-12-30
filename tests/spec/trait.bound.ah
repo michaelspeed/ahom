@@ -1,0 +1,160 @@
+//# use: run
+trait Area {
+    fn area(&self) -> f64;
+}
+
+struct Square(f64);
+
+impl Area for Square {
+    fn area(&self) -> f64 {
+        self.0 * self.0
+    }
+}
+
+impl<T: Area> Area for Vec<T> {
+    fn area(&self) -> f64 {
+        let mut sum = 0.0;
+        for x in self {
+            sum += x.area();
+        }
+        sum
+    }
+}
+
+fn double<T: Area>(x: &T) -> f64 {
+    x.area() * 2.0
+}
+
+fn largest<T>(xs: &[T]) -> Option<T>
+where
+    T: Ord + Clone,
+{
+    let mut best = xs.first()?;
+    for x in xs {
+        if x > best {
+            best = x;
+        }
+    }
+    Some(best.clone())
+}
+
+fn main() {
+    let v = Vec::from([Vec::from([Square(1.0), Square(2.0)]), Vec::from([Square(3.0)])]);
+    println("{double(&v)} {largest(&[3, 9, 2]):?} {largest(&["b", "a"]):?}");
+}
+//= 28.0 Some(9) Some("b")
+
+//# not_met: error E0205 `bool` does not have `Area`
+trait Area {}
+
+fn f<T: Area>(x: T) {}
+
+fn main() {
+    f(true);
+}
+
+//# not_met_inside: error E0205
+trait Area {}
+
+impl<T: Area> Area for Vec<T> {}
+
+fn f<T: Area>(x: T) {}
+
+fn main() {
+    f(Vec::from([1]));
+}
+
+//# not_promised: error E0205
+fn f<T>(x: T) -> T {
+    x.clone()
+}
+
+fn main() {}
+
+//# not_passed_on: error E0205
+fn f<T: Clone>(x: T) {}
+
+fn g<T>(x: T) {
+    f(x);
+}
+
+fn main() {}
+
+//# from_supertrait: run
+trait Named {
+    fn name(&self) -> String;
+}
+
+trait Loud: Named + Clone {
+    fn shout(&self) -> String {
+        "{self.name()}!"
+    }
+}
+
+impl Named for i32 {
+    fn name(&self) -> String {
+        "n{self}"
+    }
+}
+
+impl Loud for i32 {}
+
+fn f<T: Loud>(x: T) -> String {
+    "{x.clone().name()} {x.shout()}"
+}
+
+fn main() {
+    println(&f(4));
+}
+//= n4 n4!
+
+//# copy: run
+fn twice<T: Copy>(x: T) -> (T, T) {
+    (x, x)
+}
+
+fn main() {
+    println("{twice('a'):?}");
+}
+//= ('a', 'a')
+
+//# on_a_type: run
+struct Best<T: Ord> {
+    value: Option<T>,
+}
+
+impl<T> Best<T> {
+    fn new() -> Best<T> {
+        Best { value: None }
+    }
+
+    fn add(&mut self, x: T) {
+        let better = match &self.value {
+            Some(v) => x > *v,
+            None => true,
+        };
+        if better {
+            self.value = Some(x);
+        }
+    }
+}
+
+fn main() {
+    let mut b = Best::new();
+    for x in [2, 5, 3] {
+        b.add(x);
+    }
+    println("{b.value:?}");
+}
+//= Some(5)
+
+//# endless: error E0206
+fn f<T>(n: i32, x: T) {
+    if n > 0 {
+        f(n - 1, Some(x));
+    }
+}
+
+fn main() {
+    f(3, 1);
+}

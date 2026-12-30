@@ -199,13 +199,14 @@ impl<'a> Body<'_, 'a> {
                     self.error("E0204", span, message);
                     return wild;
                 }
-                let tys: Vec<Ty> = variant.fields.iter().map(|f| f.ty.subst(&args)).collect();
+                let tys: Vec<Ty> = variant.fields.iter().map(|f| f.ty.clone()).collect();
                 let hidden: Vec<_> = variant.fields.iter().map(|f| f.visible).collect();
                 for (p, visible) in ps.iter().zip(hidden) {
                     if !self.ck.can_see(visible, self.module) && !is_rest(p) {
                         self.error("E0103", p.span, "this field is private");
                     }
                 }
+                let tys: Vec<Ty> = tys.iter().map(|t| self.inst(t, &args, span)).collect();
                 PatKind::Variant(adt, v, self.parts(ps, &tys, mode, names, span))
             }
             ast::PatKind::Struct { path, fields, rest } => {
@@ -228,9 +229,10 @@ impl<'a> Body<'_, 'a> {
                     self.mismatch(span, &ty, &whole);
                 }
                 let defs = &self.ck.adts[adt].variants[v].fields;
-                let mut out: Vec<Pat> = defs
+                let tys: Vec<Ty> = defs.iter().map(|f| f.ty.clone()).collect();
+                let mut out: Vec<Pat> = tys
                     .iter()
-                    .map(|f| Pat { kind: PatKind::Wild, ty: f.ty.subst(&args), span })
+                    .map(|t| Pat { kind: PatKind::Wild, ty: self.inst(t, &args, span), span })
                     .collect();
                 let mut given = vec![false; out.len()];
                 for (name, p) in fields {

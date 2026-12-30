@@ -114,10 +114,7 @@ impl<'a> Body<'_, 'a> {
             (Ty::Box(_), n) if n != "clone" => return None,
             (Ty::Str | Ty::Slice(_), "clone") => return None,
             (_, "clone") => (B::Clone, Ref, vec![], ty.clone(), Some((ty.clone(), Cap::Clone))),
-            (
-                Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Str | Ty::String,
-                "to_string",
-            ) => (B::ToString, Ref, vec![], Ty::String, None),
+            (Ty::Str, "to_string") => (B::ToString, Ref, vec![], Ty::String, None),
             (Ty::Int(_), "wrapping_add" | "wrapping_sub" | "wrapping_mul") => {
                 (B::Wrapping(op(n)), Value, vec![ty.clone()], ty.clone(), None)
             }

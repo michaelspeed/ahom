@@ -1,5 +1,106 @@
 //! Names that every module can use without importing them.
 
+// The compiler knows the traits up to `Not` by their position. `derive` covers the first five.
+
+/// Values that are copied instead of moved.
+pub trait Copy: Clone {}
+
+pub trait Clone {
+    fn clone(&self) -> Self;
+}
+
+/// `==` and `!=`.
+pub trait Eq {
+    fn eq(&self, other: &Self) -> bool;
+}
+
+/// `<`, `>`, `<=` and `>=`.
+pub trait Ord: Eq {
+    fn cmp(&self, other: &Self) -> Ordering;
+}
+
+/// `"{x:?}"`.
+pub trait Debug {
+    fn debug(&self) -> String;
+}
+
+/// `"{x}"`.
+pub trait Display {
+    fn to_string(&self) -> String;
+}
+
+pub trait Add<Rhs = Self> {
+    type Output;
+
+    fn add(self, rhs: Rhs) -> Self::Output;
+}
+
+pub trait Sub<Rhs = Self> {
+    type Output;
+
+    fn sub(self, rhs: Rhs) -> Self::Output;
+}
+
+pub trait Mul<Rhs = Self> {
+    type Output;
+
+    fn mul(self, rhs: Rhs) -> Self::Output;
+}
+
+pub trait Div<Rhs = Self> {
+    type Output;
+
+    fn div(self, rhs: Rhs) -> Self::Output;
+}
+
+pub trait Rem<Rhs = Self> {
+    type Output;
+
+    fn rem(self, rhs: Rhs) -> Self::Output;
+}
+
+pub trait BitAnd<Rhs = Self> {
+    type Output;
+
+    fn bitand(self, rhs: Rhs) -> Self::Output;
+}
+
+pub trait BitOr<Rhs = Self> {
+    type Output;
+
+    fn bitor(self, rhs: Rhs) -> Self::Output;
+}
+
+pub trait BitXor<Rhs = Self> {
+    type Output;
+
+    fn bitxor(self, rhs: Rhs) -> Self::Output;
+}
+
+pub trait Shl<Rhs = Self> {
+    type Output;
+
+    fn shl(self, rhs: Rhs) -> Self::Output;
+}
+
+pub trait Shr<Rhs = Self> {
+    type Output;
+
+    fn shr(self, rhs: Rhs) -> Self::Output;
+}
+
+pub trait Neg {
+    type Output;
+
+    fn neg(self) -> Self::Output;
+}
+
+pub trait Not {
+    type Output;
+
+    fn not(self) -> Self::Output;
+}
+
 #[derive(Copy, Clone, Eq, Ord, Debug)]
 pub enum Option<T> {
     None,
@@ -103,4 +204,11 @@ impl<T, E> Result<T, E> {
             Err(_) => other,
         }
     }
+}
+
+#[derive(Copy, Clone, Eq, Ord, Debug)]
+pub enum Ordering {
+    Less,
+    Equal,
+    Greater,
 }

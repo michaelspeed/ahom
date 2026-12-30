@@ -15,8 +15,6 @@ pub struct Program {
     pub fns: Vec<Fn>,
     pub consts: Vec<Body>,
     pub main: FnId,
-    /// Built-in operations return these.
-    pub option: AdtId,
 }
 
 pub struct Adt {
@@ -24,6 +22,8 @@ pub struct Adt {
     pub is_enum: bool,
     pub generics: usize,
     pub caps: Vec<Cap>,
+    /// Functions from an `impl` of the traits in `Cap`, by their position there.
+    pub glue: [Option<FnId>; 6],
     pub variants: Vec<Variant>,
 }
 
@@ -40,12 +40,14 @@ pub enum Shape {
     Named,
 }
 
+#[derive(Clone)]
 pub struct Fn {
     pub name: String,
     pub params: Vec<Pat>,
     pub body: Body,
 }
 
+#[derive(Clone)]
 pub struct Body {
     pub locals: usize,
     pub expr: Expr,
@@ -82,7 +84,7 @@ pub enum ExprKind {
     Char(char),
     Str(String),
     Text(Vec<TextPart>),
-    Const(ConstId),
+    Const(ConstId, Vec<Ty>),
     Tuple(Vec<Expr>),
     Array(Vec<Expr>),
     Repeat(Box<Expr>, u64),
@@ -103,7 +105,8 @@ pub enum ExprKind {
         inclusive: bool,
     },
     Cast(Box<Expr>),
-    Call(FnId, Vec<Expr>),
+    /// The type arguments are gone once `mono` has run, and so are calls of trait functions.
+    Call(FnId, Vec<Ty>, Vec<Expr>),
     Builtin(Builtin, Vec<Expr>),
     // Places
     Local(LocalId),
@@ -211,6 +214,8 @@ pub enum Builtin {
     Checked(BinOp),
     Pow,
     Abs,
+    /// Compares two references, and gives an `Ordering`.
+    Cmp,
     Min,
     Max,
     Sqrt,
@@ -261,4 +266,105 @@ pub enum Builtin {
     /// The largest or smallest value of an integer type.
     IntMax(IntTy),
     IntMin(IntTy),
+}
+
+impl Expr {
+    /// The expressions directly inside this one, in the order they are evaluated.
+    pub fn children(&mut self) -> Vec<&mut Expr> {
+        use ExprKind::*;
+        match &mut self.kind {
+            Int(_) | Float(_) | Bool(_) | Char(_) | Str(_) | Const(..) | Local(_) | Continue(_)
+            | Error => Vec::new(),
+            Text(parts) => parts
+                .iter_mut()
+                .filter_map(|p| match p {
+                    TextPart::Value { expr, .. } => Some(expr),
+                    TextPart::Text(_) => None,
+                })
+                .collect(),
+            Tuple(es) | Array(es) | Call(_, _, es) | Builtin(_, es) => es.iter_mut().collect(),
+            Adt { fields, base, .. } => {
+                let base = base.iter_mut().map(|b| &mut *b.expr);
+                fields.iter_mut().map(|f| &mut f.1).chain(base).collect()
+            }
+            Repeat(e, _)
+            | Unary(_, e)
+            | Cast(e)
+            | Field(e, _)
+            | Deref(e)
+            | Ref(_, e)
+            | Unsize(e)
+            | Let(_, e)
+            | Loop(_, e) => vec![e],
+            Assign(_, place, value) => vec![value, place],
+            Binary(_, a, b) | Index(a, b) | Slice(a, b) | While(_, a, b) => vec![a, b],
+            For { iter, body, .. } => vec![iter, body],
+            Range { lo, hi, .. } => lo.iter_mut().chain(hi).map(|e| &mut **e).collect(),
+            Break(_, e) | Return(e) => e.iter_mut().map(|e| &mut **e).collect(),
+            If(c, a, b) => {
+                let mut out = vec![&mut **c, &mut **a];
+                out.extend(b.iter_mut().map(|e| &mut **e));
+                out
+            }
+            Match(e, arms) => {
+                let mut out = vec![&mut **e];
+                for a in arms {
+                    out.extend(a.guard.iter_mut());
+                    out.push(&mut a.body);
+                }
+                out
+            }
+            Block(stmts, tail) => {
+                let mut out = Vec::new();
+                for s in stmts {
+                    match s {
+                        Stmt::Expr(e) => out.push(e),
+                        Stmt::Let { init, els, .. } => {
+                            out.push(init);
+                            out.extend(els.iter_mut());
+                        }
+                    }
+                }
+                out.extend(tail.iter_mut().map(|e| &mut **e));
+                out
+            }
+        }
+    }
+
+    /// The patterns directly inside this expression.
+    pub fn pats(&mut self) -> Vec<&mut Pat> {
+        match &mut self.kind {
+            ExprKind::Let(p, _) | ExprKind::For { pat: p, .. } => vec![p],
+            ExprKind::Match(_, arms) => arms.iter_mut().map(|a| &mut a.pat).collect(),
+            ExprKind::Block(stmts, _) => stmts
+                .iter_mut()
+                .filter_map(|s| match s {
+                    Stmt::Let { pat, .. } => Some(pat),
+                    Stmt::Expr(_) => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+impl Pat {
+    pub fn children(&mut self) -> Vec<&mut Pat> {
+        match &mut self.kind {
+            PatKind::Wild | PatKind::Lit(_) | PatKind::Range(..) => Vec::new(),
+            PatKind::Bind(_, _, sub) => sub.iter_mut().map(|p| &mut **p).collect(),
+            PatKind::Deref(p) => vec![p],
+            PatKind::Tuple(ps) | PatKind::Variant(_, _, ps) | PatKind::Or(ps) => {
+                ps.iter_mut().collect()
+            }
+            PatKind::Slice(front, back) => {
+                let mut out: Vec<&mut Pat> = front.iter_mut().collect();
+                if let Some((middle, back)) = back {
+                    out.extend(middle.iter_mut().map(|p| &mut **p));
+                    out.extend(back.iter_mut());
+                }
+                out
+            }
+        }
+    }
 }

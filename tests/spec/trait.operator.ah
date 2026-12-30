@@ -1,0 +1,92 @@
+//# vector: run
+#[derive(Clone, Copy, Eq, Debug)]
+struct V {
+    x: i32,
+    y: i32,
+}
+
+impl Add for V {
+    type Output = V;
+
+    fn add(self, o: V) -> V {
+        V { x: self.x + o.x, y: self.y + o.y }
+    }
+}
+
+impl Mul<i32> for V {
+    type Output = V;
+
+    fn mul(self, k: i32) -> V {
+        V { x: self.x * k, y: self.y * k }
+    }
+}
+
+impl Mul<V> for i32 {
+    type Output = V;
+
+    fn mul(self, v: V) -> V {
+        v * self
+    }
+}
+
+impl Neg for V {
+    type Output = V;
+
+    fn neg(self) -> V {
+        self * -1
+    }
+}
+
+fn main() {
+    let a = V { x: 1, y: 2 };
+    let mut b = a + a * 3;
+    b += 2 * a;
+    let mut list = [a, a];
+    list[1] += b;
+    println("{b:?} {-a:?} {list[1].x}");
+}
+//= V { x: 6, y: 12 } V { x: -1, y: -2 } 7
+
+//# generic: run
+fn sum<T: Copy + Add<Output = T>>(xs: &[T], zero: T) -> T {
+    let mut total = zero;
+    for x in xs {
+        total = total + *x;
+        total += zero;
+    }
+    total
+}
+
+fn main() {
+    println("{sum(&[1, 2, 3], 0)} {sum(&[0.5, 1.5], 0.0)}");
+}
+//= 6 2.0
+
+//# missing: error E0205 `+` does not work on `A`
+struct A;
+
+fn main() {
+    let a = A + A;
+}
+
+//# no_bound: error E0205
+fn f<T: Copy>(a: T) -> T {
+    a + a
+}
+
+fn main() {}
+
+//# wrong_side: error E0205
+struct A;
+
+impl Add for A {
+    type Output = i32;
+
+    fn add(self, o: A) -> i32 {
+        1
+    }
+}
+
+fn main() {
+    let a = A + 1;
+}

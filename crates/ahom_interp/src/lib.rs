@@ -2,6 +2,7 @@
 //! backends are tested against it.
 
 mod builtins;
+mod glue;
 mod ops;
 mod value;
 
@@ -104,15 +105,13 @@ impl Vm<'_, '_> {
                         TextPart::Text(s) => out.push_str(s),
                         TextPart::Value { expr, debug } => {
                             let v = self.eval(expr, f)?;
-                            if value::text(&v, self.program, *debug, &mut out).is_none() {
-                                return panic("this value was already moved", expr.span);
-                            }
+                            self.text(&v, *debug, &mut out, expr.span)?;
                         }
                     }
                 }
                 Value::String(out)
             }
-            ExprKind::Const(id) => {
+            ExprKind::Const(id, _) => {
                 let body = &self.program.consts[*id];
                 self.eval(&body.expr, &mut vec![None; body.locals])?
             }
@@ -162,10 +161,7 @@ impl Vm<'_, '_> {
                 let a = self.eval(a, f)?;
                 let b = self.eval(b, f)?;
                 if op.is_comparison() {
-                    let Some(r) = ops::compare(*op, &a, &b) else {
-                        return panic("this value was already moved", span);
-                    };
-                    return Ok(Value::Bool(r));
+                    return Ok(Value::Bool(self.compare(*op, &a, &b, span)?));
                 }
                 self.arith(*op, a, b, &e.ty, span)?
             }
@@ -201,7 +197,7 @@ impl Vm<'_, '_> {
                     Some(v) => v,
                     None => {
                         let mut s = String::new();
-                        value::text(&v, self.program, false, &mut s);
+                        self.text(&v, false, &mut s, span)?;
                         let ty = match &e.ty {
                             Ty::Int(t) => t.name(),
                             _ => "char",
@@ -210,13 +206,13 @@ impl Vm<'_, '_> {
                     }
                 }
             }
-            ExprKind::Call(id, args) => {
+            ExprKind::Call(id, _, args) => {
                 let args = self.all(args, f)?;
                 self.call(*id, args, span)?
             }
             ExprKind::Builtin(b, args) => {
                 let args = self.all(args, f)?;
-                self.builtin(*b, args, span)?
+                self.builtin(*b, args, &e.ty, span)?
             }
             ExprKind::Local(_)
             | ExprKind::Field(..)
@@ -326,6 +322,14 @@ impl Vm<'_, '_> {
         es.iter().map(|e| self.eval(e, f)).collect()
     }
 
+    /// The items of the list that a reference points to.
+    fn whole(&self, v: &Value, span: Span) -> Res<Vec<Value>> {
+        match self.look(v, span)? {
+            Value::Vec(vs) | Value::Array(vs) => Ok(vs),
+            _ => panic("this value was already moved", span),
+        }
+    }
+
     fn arith(&self, op: BinOp, a: Value, b: Value, ty: &Ty, span: Span) -> Res {
         Ok(match (a, b) {
             (Value::Bool(a), Value::Bool(b)) => Value::Bool(match op {
@@ -424,7 +428,10 @@ impl Vm<'_, '_> {
                         // `0..=u8::MAX` ends after its last value.
                         None if r.1.is_some() => return Ok(()),
                         None => {
-                            return panic(format!("this range overflows `{}`", t.name()), iter.span);
+                            return panic(
+                                format!("this range overflows `{}`", t.name()),
+                                iter.span,
+                            );
                         }
                     }
                 }
@@ -563,20 +570,14 @@ impl Vm<'_, '_> {
             PatKind::Bind(_, _, Some(sub)) => self.matches(sub, p, span)?,
             PatKind::Lit(l) => {
                 let l = ops::lit(l, &pat.ty);
-                match p.with(|v| ops::compare(BinOp::Eq, v, &l)).flatten() {
-                    Some(b) => b,
-                    None => return panic(gone, span),
-                }
+                let v = self.read(p, false, span)?;
+                self.compare(BinOp::Eq, &v, &l, span)?
             }
             PatKind::Range(a, b, inclusive) => {
                 let (a, b) = (ops::lit(a, &pat.ty), ops::lit(b, &pat.ty));
                 let last = if *inclusive { BinOp::Le } else { BinOp::Lt };
-                let r =
-                    p.with(|v| Some(ops::compare(BinOp::Ge, v, &a)? && ops::compare(last, v, &b)?));
-                match r.flatten() {
-                    Some(b) => b,
-                    None => return panic(gone, span),
-                }
+                let v = self.read(p, false, span)?;
+                self.compare(BinOp::Ge, &v, &a, span)? && self.compare(last, &v, &b, span)?
             }
             PatKind::Deref(sub) => {
                 let t = self.target(p, span)?;
@@ -681,7 +682,7 @@ impl Vm<'_, '_> {
         Ok(())
     }
 
-    fn builtin(&mut self, b: Builtin, args: Vec<Value>, span: Span) -> Res {
+    fn builtin(&mut self, b: Builtin, mut args: Vec<Value>, ty: &Ty, span: Span) -> Res {
         match b {
             Builtin::Print | Builtin::Println => {
                 let end = if b == Builtin::Println { "\n" } else { "" };
@@ -696,8 +697,45 @@ impl Vm<'_, '_> {
                 true => Ok(Value::unit()),
                 false => panic(format!("assertion failed: {}", args[1].str()), span),
             },
-            _ => builtins::call(b, args, self.program)
-                .map_err(|message| Flow::Panic(Panic { message, span })),
+            Builtin::Clone => {
+                let v = self.look(&args[0], span)?;
+                self.clone_value(&v, span)
+            }
+            Builtin::ToString => {
+                let mut out = String::new();
+                self.text(&args[0], false, &mut out, span)?;
+                Ok(Value::String(out))
+            }
+            Builtin::Cmp => {
+                let Ty::Adt(ordering, _) = ty else { unreachable!() };
+                // Floats without an order count as equal, as they do when sorting.
+                let o = self.order(&args[0], &args[1], false, span)?;
+                let variant = o.map_or(1, |o| o as i32 + 1);
+                Ok(Value::Adt(*ordering as u32, variant as u32, Vec::new()))
+            }
+            Builtin::Has => {
+                for v in &self.whole(&args[0], span)? {
+                    if self.compare(BinOp::Eq, v, &args[1], span)? {
+                        return Ok(Value::Bool(true));
+                    }
+                }
+                Ok(Value::Bool(false))
+            }
+            Builtin::ToVec => {
+                let vs = self.whole(&args[0], span)?;
+                let vs = vs.iter().map(|v| self.clone_value(v, span)).collect::<Res<_>>()?;
+                Ok(Value::Vec(vs))
+            }
+            Builtin::Sort => {
+                let vs = self.whole(&args[0], span)?;
+                let vs = self.sort(vs, span)?;
+                let Value::Ref(p) = args.remove(0) else { unreachable!() };
+                p.list(|old| old.clone_from_slice(&vs));
+                Ok(Value::unit())
+            }
+            _ => {
+                builtins::call(b, args, ty).map_err(|message| Flow::Panic(Panic { message, span }))
+            }
         }
     }
 }
