@@ -196,6 +196,14 @@ pub struct TraitItem {
     pub generics: Generics,
     pub supers: Vec<Type>,
     pub members: Vec<Item>,
+    /// How a type gets an `impl` by `#[derive(..)]`.
+    pub derive: Option<Derive>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Derive {
+    pub members: Vec<Item>,
+    pub span: Span,
 }
 
 #[derive(Clone, Debug)]
@@ -295,6 +303,8 @@ pub enum TypeKind {
     Impl(Vec<Type>),
     Never,
     Infer,
+    /// A struct or an enum by its number. No source has this; derives use it.
+    Known(usize),
 }
 
 #[derive(Clone, Debug)]

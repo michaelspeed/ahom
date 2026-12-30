@@ -525,6 +525,9 @@ impl<'a> Checker<'a> {
         scope.self_ty = Some(&this);
         let mut supers = Vec::new();
         self.bounds(&this, &ast.supers, &mut scope, &mut supers);
+        // Each `impl` makes sure of these too, so whoever has the trait can rely on them.
+        self.preds(&ast.generics, 1, &mut scope);
+        supers.append(&mut scope.preds);
         self.traits[id].supers = supers;
     }
 
@@ -538,11 +541,6 @@ impl<'a> Checker<'a> {
         let mut scope = TyScope::new(module, &generics);
         scope.self_ty = Some(&this);
         scope.preds.push(own.clone());
-        if ast.generics.params.iter().any(|p| !p.bounds.is_empty())
-            || !ast.generics.wheres.is_empty()
-        {
-            self.later(ast.name.span, "bounds on a trait's parameters are", 2);
-        }
         for m in &ast.members {
             self.attrs(m);
             let name = match &m.kind {
@@ -552,8 +550,9 @@ impl<'a> Checker<'a> {
                     if self.traits[id].assoc.iter().any(|(n, _)| *n == t.name.name) {
                         self.twice(&t.name);
                     }
-                    if t.ty.is_some() {
-                        self.later(t.name.span, "defaults for associated types are", 2);
+                    if let Some(default) = &t.ty {
+                        let ty = self.ty(default, &mut scope);
+                        self.sized(&ty, default.span);
                     }
                     let on = Ty::Assoc(Box::new(this.clone()), tr.clone(), t.name.name.clone());
                     let mut bounds = Vec::new();

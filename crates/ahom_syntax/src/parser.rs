@@ -328,6 +328,10 @@ impl Parser {
             if matches!(self.tok(), Tok::Eof) || (!top && self.at("}")) {
                 return out;
             }
+            // The last part of a trait.
+            if !top && self.at_word("derive") && self.nth_at(1, "{") {
+                return out;
+            }
             let start = self.pos;
             match self.item() {
                 Ok(item) => out.push(item),
@@ -358,7 +362,7 @@ impl Parser {
             let path = self.path(false)?;
             let args = if self.eat("(") {
                 AttrArgs::List(self.list(")", |p| {
-                    if p.name_at(0) {
+                    if p.name_at(0) || ["crate", "self", "super"].iter().any(|w| p.at_word(w)) {
                         let path = Some(p.path(false)?);
                         let value = if p.eat("=") { Some(p.lit()?) } else { None };
                         Ok(AttrArg { path, value })
@@ -421,8 +425,17 @@ impl Parser {
                 let mut generics = self.generics()?;
                 let supers = if self.eat(":") { self.bounds()? } else { Vec::new() };
                 self.wheres(&mut generics)?;
-                let members = self.braced_items()?;
-                Ok(ItemKind::Trait(TraitItem { name, generics, supers, members }))
+                self.expect("{")?;
+                let members = self.nested(|p| Ok(p.items(false)))?;
+                let derive = if self.at_word("derive") && self.nth_at(1, "{") {
+                    let lo = self.bump().span;
+                    let members = self.braced_items()?;
+                    Some(Derive { members, span: self.from(lo) })
+                } else {
+                    None
+                };
+                self.expect("}")?;
+                Ok(ItemKind::Trait(TraitItem { name, generics, supers, members, derive }))
             }
             "impl" => Ok(ItemKind::Impl(self.impl_item()?)),
             "type" => {

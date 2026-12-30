@@ -42,6 +42,7 @@ fn main() {
     let v = Vec::from([Vec::from([Square(1.0), Square(2.0)]), Vec::from([Square(3.0)])]);
     println("{double(&v)} {largest(&[3, 9, 2]):?} {largest(&["b", "a"]):?}");
 }
+
 //= 28.0 Some(9) Some("b")
 
 //# not_met: error E0205 `bool` does not have `Area`
@@ -106,6 +107,7 @@ fn f<T: Loud>(x: T) -> String {
 fn main() {
     println(&f(4));
 }
+
 //= n4 n4!
 
 //# copy: run
@@ -116,6 +118,7 @@ fn twice<T: Copy>(x: T) -> (T, T) {
 fn main() {
     println("{twice('a'):?}");
 }
+
 //= ('a', 'a')
 
 //# on_a_type: run
@@ -146,6 +149,7 @@ fn main() {
     }
     println("{b.value:?}");
 }
+
 //= Some(5)
 
 //# endless: error E0206
@@ -158,3 +162,54 @@ fn f<T>(n: i32, x: T) {
 fn main() {
     f(3, 1);
 }
+
+//# on_trait_parameters: run
+trait Name {
+    fn name(&self) -> String;
+}
+
+impl Name for i32 {
+    fn name(&self) -> String {
+        "number {self}"
+    }
+}
+
+trait Holds<T: Name> {
+    fn held(&self) -> T;
+
+    fn held_name(&self) -> String {
+        self.held().name()
+    }
+}
+
+struct A;
+
+impl Holds<i32> for A {
+    fn held(&self) -> i32 {
+        4
+    }
+}
+
+fn twice<T, H: Holds<T>>(h: &H) -> String {
+    "{h.held().name()}, {h.held_name()}"
+}
+
+fn main() {
+    println(&twice(&A));
+}
+
+//= number 4, number 4
+
+//# trait_parameter_lacks_it: error E0205
+trait Name {}
+
+trait Holds<T>
+where
+    T: Name,
+{}
+
+struct A;
+
+impl Holds<i32> for A {}
+
+fn main() {}

@@ -203,7 +203,7 @@ impl<'a> Body<'_, 'a> {
                 let tys: Vec<Ty> = variant.fields.iter().map(|f| f.ty.clone()).collect();
                 let hidden: Vec<_> = variant.fields.iter().map(|f| f.visible).collect();
                 for (p, visible) in ps.iter().zip(hidden) {
-                    if !self.ck.can_see(visible, self.module) && !is_rest(p) {
+                    if !self.derived && !self.ck.can_see(visible, self.module) && !is_rest(p) {
                         self.error("E0103", p.span, "this field is private");
                     }
                 }

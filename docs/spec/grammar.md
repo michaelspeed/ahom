@@ -49,7 +49,8 @@ struct   = 'linear'? 'struct' ident generics? where? ('{' (attr* vis? ident ':' 
 ghost    = 'invariant' expr ','
 enum     = 'enum' ident generics? where? '{' variant,* '}'
 variant  = attr* ident ('(' type,* ')' | '{' (ident ':' type),* '}')? ('=' expr)?
-trait    = 'trait' ident generics? (':' bounds)? where? '{' member* '}'
+trait    = 'trait' ident generics? (':' bounds)? where? '{' member* derive? '}'
+derive   = 'derive' '{' member* '}'
 impl     = 'unsafe'? 'impl' generics? (type 'for')? type where? '{' member* '}'
 member   = attr* vis? (function | const | 'type' ident (':' bounds)? ('=' type)? ';')
 type     = 'type' ident generics? '=' type ('where' expr)? ';'

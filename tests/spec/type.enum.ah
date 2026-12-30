@@ -21,6 +21,7 @@ fn main() {
         println("{s:?} {s.area()}");
     }
 }
+
 //= Empty 0.0
 //= Circle(2.0) 12.0
 //= Rect { w: 2.0, h: 3.5 } 7.0
@@ -41,4 +42,71 @@ enum E {
 
 fn main() {
     let e = E::A;
+}
+
+//# numbers: run
+const FIRST: i32 = 10;
+
+#[derive(Copy, Clone)]
+enum Status {
+    Ok = 200,
+    Moved = 301,
+    Found,
+    Low = -FIRST,
+}
+
+enum Plain {
+    A,
+    B,
+}
+
+fn main() {
+    println("{Status::Ok as i32} {Status::Moved as u16} {Status::Found as i64}");
+    let s = Status::Low;
+    let r = &s;
+    println("{s as i8} {*r as i32 + 1} {Plain::A as u8} {Plain::B as usize}");
+}
+
+//= 200 301 302
+//= -10 -9 0 1
+
+//# number_too_big: panic `300` does not fit in `u8`
+enum E {
+    A = 300,
+}
+
+fn main() {
+    println("{E::A as u8}");
+}
+
+//# same_number: error E0102 `B` has the same number as `A`: 1
+enum E {
+    A = 1,
+    B = 1,
+}
+
+fn main() {}
+
+//# number_and_fields: error E0204 only an enum without fields can have numbers
+enum E {
+    A(i32),
+    B = 1,
+}
+
+fn main() {}
+
+//# not_a_number: error E0201 a whole number belongs here
+enum E {
+    A = true,
+}
+
+fn main() {}
+
+//# fields_to_number: error E0201
+enum E {
+    A(i32),
+}
+
+fn main() {
+    let x = E::A(1) as i32;
 }

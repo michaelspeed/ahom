@@ -7,6 +7,7 @@ mod capture;
 mod consteval;
 mod contract;
 mod defs;
+mod derive;
 mod exhaust;
 mod finish;
 mod flow;
@@ -48,7 +49,8 @@ fn start(map: &mut SourceMap, root: &File, notes: bool) -> Checked {
     let id = map.add("<prelude>".into(), text.into());
     let prelude = ahom_syntax::parser::parse(id, text);
     assert!(prelude.diags.is_empty(), "the prelude parses");
-    let mut checker = defs::Checker::new(map);
+    let arena = derive::Arena::default();
+    let mut checker = defs::Checker::new(map, &arena);
     checker.notes = notes.then(Default::default);
     checker.run(&prelude.file, root)
 }

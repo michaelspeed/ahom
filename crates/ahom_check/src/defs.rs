@@ -4,6 +4,7 @@ use crate::Checked;
 use crate::body;
 use crate::consteval::Val;
 use crate::contract;
+use crate::derive::{self, Arena};
 use crate::tir::{self, Builtin, ConstId, FnId, Shape};
 use crate::traits::{Answer, Source, TraitDef, header_span};
 use crate::ty::{AdtId, Cap, IntTy, Pred, TraitId, TraitRef, Ty};
@@ -122,6 +123,8 @@ pub struct AdtDef<'a> {
     pub preds: Vec<Pred>,
     pub caps: Vec<Cap>,
     pub variants: Vec<VariantDef>,
+    /// The numbers that `as` gives, for an enum.
+    pub values: Vec<i128>,
     pub module: ModId,
     /// Whether each value has to be used up.
     pub linear: bool,
@@ -165,6 +168,8 @@ pub struct FnDef<'a> {
     pub needs: Vec<usize>,
     pub visible: Visible,
     pub span: Span,
+    /// The name of the type that it was derived for.
+    pub derived: Option<Span>,
     pub out: Option<tir::Fn>,
     pub uses: Vec<Dep>,
     pub contract: Option<tir::Contract>,
@@ -258,6 +263,9 @@ pub struct Checker<'a> {
     pub env: Vec<Pred>,
     headers: Vec<Header<'a>>,
     pub notes: crate::notes::Collector,
+    arena: &'a Arena,
+    /// Types that asked for a trait of the program.
+    derives: Vec<(AdtId, Path)>,
 }
 
 /// Where a type is written.
@@ -307,7 +315,7 @@ impl AdtDef<'_> {
 }
 
 impl<'a> Checker<'a> {
-    pub fn new(map: &'a SourceMap) -> Checker<'a> {
+    pub fn new(map: &'a SourceMap, arena: &'a Arena) -> Checker<'a> {
         let module =
             || Module { parent: None, block: false, items: HashMap::new(), uses: Vec::new() };
         Checker {
@@ -330,6 +338,8 @@ impl<'a> Checker<'a> {
             dyn_checks: Vec::new(),
             env: Vec::new(),
             notes: None,
+            arena,
+            derives: Vec::new(),
             headers: Vec::new(),
         }
     }
@@ -359,7 +369,10 @@ impl<'a> Checker<'a> {
             || next.3 < self.tests.len()
         {
             if next.0 < self.fns.len() {
+                let before = self.diags.len();
                 let out = body::check_fn(&mut self, next.0);
+                let derived = self.fns[next.0].derived;
+                Self::explain(&mut self.diags[before..], derived);
                 self.fns[next.0].out = Some(out);
                 self.fns[next.0].contract = contract::check_contract(&mut self, next.0);
                 let examples = contract::check_examples(&mut self, next.0);
@@ -416,7 +429,9 @@ impl<'a> Checker<'a> {
             let preds: Vec<_> =
                 self.fns[id].outer_preds.iter().chain(&self.fns[id].preds).cloned().collect();
             self.enter(&preds);
+            let before = found.len();
             crate::flow::check_fn(self, &shared, id, &mut f, &mut found);
+            Self::explain(&mut found[before..], self.fns[id].derived);
             self.fns[id].out = Some(f);
         }
         self.enter(&[]);
@@ -599,15 +614,8 @@ impl<'a> Checker<'a> {
                         let name = &p.segments[p.segments.len() - 1].ident.name;
                         match Cap::DERIVES.iter().find(|(n, _)| n == name) {
                             Some((_, cap)) => caps.push((*cap, p.span)),
-                            None => {
-                                let d = Diagnostic::error(
-                                    "E0101",
-                                    p.span,
-                                    format!("nothing named `{name}` can be derived"),
-                                )
-                                .help("`Copy`, `Clone`, `Eq`, `Ord` and `Debug` can");
-                                self.diags.push(d);
-                            }
+                            // The type is about to be added.
+                            None => self.derives.push((self.adts.len(), p.clone())),
                         }
                     }
                 }
@@ -739,6 +747,7 @@ impl<'a> Checker<'a> {
                     preds: Vec::new(),
                     caps: caps.iter().map(|c| c.0).collect(),
                     variants: Vec::new(),
+                    values: Vec::new(),
                     module,
                     linear: s.linear,
                     invariants: &s.invariants,
@@ -772,6 +781,7 @@ impl<'a> Checker<'a> {
                     preds: Vec::new(),
                     caps: caps.iter().map(|c| c.0).collect(),
                     variants,
+                    values: Vec::new(),
                     module,
                     linear: false,
                     invariants: &[],
@@ -1190,6 +1200,7 @@ impl<'a> Checker<'a> {
             needs: Vec::new(),
             visible,
             span: ast.name.span,
+            derived: None,
             out: None,
             uses: Vec::new(),
             contract: None,
@@ -1225,7 +1236,51 @@ impl<'a> Checker<'a> {
         self.consts.len() - 1
     }
 
+    /// Finds the traits that types asked for, and writes out their code.
+    fn derive(&mut self) {
+        for (id, path) in std::mem::take(&mut self.derives) {
+            let names: Vec<&Ident> = path.segments.iter().map(|s| &s.ident).collect();
+            let name = &names[names.len() - 1].name;
+            let of = match self.resolve(self.adts[id].module, &path, Ns::Type) {
+                Ok((Def::Trait(t), n)) if n == names.len() => t,
+                Ok((Def::Error, _)) => continue,
+                _ => {
+                    let message = format!("nothing named `{name}` can be derived");
+                    let d = Diagnostic::error("E0101", path.span, message).help(
+                        "`Copy`, `Clone`, `Eq`, `Ord` and `Debug` can, and traits with a `derive` block",
+                    );
+                    self.diags.push(d);
+                    continue;
+                }
+            };
+            let (ast, module) = (self.traits[of].ast, self.traits[of].module);
+            let Some(code) = &ast.derive else {
+                let message = format!("`{name}` does not say how it can be derived");
+                let d = Diagnostic::error("E0101", path.span, message)
+                    .help("add a `derive { .. }` block to the trait, or write the `impl`");
+                self.diags.push(d);
+                continue;
+            };
+            let made = derive::expand(self.adts[id].item, id, ast, &code.members, path.span);
+            if !made.diags.is_empty() {
+                let span = self.adts[id].span;
+                let diags = made.diags.into_iter().map(|d| d.see(span, "derived for this type"));
+                self.diags.extend(diags);
+                continue;
+            }
+            self.headers.push(Header::Impl(self.arena.add(made.made), module));
+        }
+    }
+
+    /// Says for which type the code was written that new messages are about.
+    fn explain(diags: &mut [Diagnostic], derived: Option<Span>) {
+        for d in diags.iter_mut().filter(|_| derived.is_some()) {
+            d.notes.push((derived, "derived for this type".into()));
+        }
+    }
+
     fn headers(&mut self) {
+        self.derive();
         let mut adts = Vec::new();
         let first_impl = self.trait_impls.len();
         // Bounds on one trait can come from another, so all of those are read before the rest.
@@ -1274,6 +1329,34 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The numbers of the variants. Those without one follow the variant before.
+    fn variant_values(&mut self, e: &EnumItem, module: ModId) -> Vec<i128> {
+        let mut out: Vec<i128> = Vec::new();
+        for v in &e.variants {
+            let mut value = out.last().map_or(0, |v| v.saturating_add(1));
+            if let Some(given) = &v.value {
+                if e.variants.iter().any(|v| !matches!(v.fields, Fields::Unit)) {
+                    let message = "only an enum without fields can have numbers";
+                    self.error("E0204", given.span, message);
+                    return Vec::new();
+                }
+                match self.const_value(given, None, module, &[]) {
+                    Some(Val::Int(v, _)) => value = v,
+                    Some(_) => self.error("E0201", given.span, "a whole number belongs here"),
+                    None => {}
+                }
+            }
+            if let Some(same) = out.iter().position(|x| *x == value) {
+                let (name, other) = (&v.name.name, &e.variants[same].name);
+                let message = format!("`{name}` has the same number as `{}`: {value}", other.name);
+                let d = Diagnostic::error("E0102", v.name.span, message).see(other.span, "here");
+                self.diags.push(d);
+            }
+            out.push(value);
+        }
+        out
+    }
+
     fn adt_header(&mut self, id: AdtId) {
         let item = self.adts[id].item;
         let module = self.adts[id].module;
@@ -1284,11 +1367,7 @@ impl<'a> Checker<'a> {
             }
             ItemKind::Enum(e) => {
                 self.generics(&e.generics, &[]);
-                for v in &e.variants {
-                    if let Some(value) = &v.value {
-                        self.later(value.span, "values for variants are", 2);
-                    }
-                }
+                self.adts[id].values = self.variant_values(e, module);
                 e.variants.iter().map(|v| (&v.name, &v.fields)).collect()
             }
             _ => unreachable!(),
@@ -1656,6 +1735,25 @@ impl<'a> Checker<'a> {
                 self.error("E0102", t.name.span, format!("`{}` is defined twice", t.name.name));
             }
         }
+        if let Some(tr) = &of_trait {
+            let full: Vec<Ty> = std::iter::once(ty.clone()).chain(tr.args.clone()).collect();
+            let (ast, module) = (self.traits[tr.id].ast, self.traits[tr.id].module);
+            let generics = self.traits[tr.id].generics.clone();
+            let this = Ty::Param(0, "Self".into());
+            for m in &ast.members {
+                if let ItemKind::TypeAlias(TypeItem { name, ty: Some(default), .. }) = &m.kind
+                    && !assoc.contains_key(&name.name)
+                {
+                    let mut scope = TyScope::new(module, &generics);
+                    scope.self_ty = Some(&this);
+                    let args = generics[1..].iter().enumerate().map(|(i, g)| g.param(i + 1));
+                    let own = TraitRef { id: tr.id, args: args.collect() };
+                    scope.preds.push(Pred { ty: this.clone(), tr: own, assoc: Vec::new() });
+                    let t = self.ty(default, &mut scope).subst(&full);
+                    assoc.insert(name.name.clone(), t);
+                }
+            }
+        }
         let preds = scope.preds;
         let mut def = ImplDef {
             ty: ty.clone(),
@@ -1693,6 +1791,9 @@ impl<'a> Checker<'a> {
                     let id = self.add_fn(module, f, vis, &generics, Some(ty.clone()));
                     self.fns[id].outer_preds = preds.clone();
                     self.fns[id].assoc = assoc.clone();
+                    if let TypeKind::Known(adt) = i.ty.kind {
+                        self.fns[id].derived = Some(self.adts[adt].span);
+                    }
                     def.fns.insert(name.name.clone(), id);
                 }
                 ItemKind::Const(c) => {
@@ -1771,6 +1872,10 @@ impl<'a> Checker<'a> {
             }
             TypeKind::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| self.sized_ty(t, scope)).collect()),
             TypeKind::Never => Ty::Never,
+            TypeKind::Known(id) => {
+                let args = scope.generics.iter().enumerate().map(|(i, g)| g.param(i));
+                Ty::Adt(*id, args.collect())
+            }
             TypeKind::Infer => match &mut scope.infer {
                 Some(f) => f(t.span),
                 None => {

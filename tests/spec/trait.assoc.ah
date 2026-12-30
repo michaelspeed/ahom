@@ -6,6 +6,7 @@ trait Bag {
 }
 
 struct Numbers;
+
 struct Words;
 
 impl Bag for Numbers {
@@ -43,6 +44,7 @@ where
 fn main() {
     println("{show(&Numbers)} {show(&Words)} {add(&Numbers)} {pair(Words, Words):?}");
 }
+
 //= 7 "w" 8 ("w", "w")
 
 //# wrong_type: error E0201
@@ -103,4 +105,36 @@ fn size<T: Size>(x: &T) -> usize {
 fn main() {
     println("{size(&1)}");
 }
+
 //= 4
+
+//# default: run
+trait Shop<T> {
+    type Item = T;
+    type Many = Vec<Self::Item>;
+
+    fn all(&self) -> Self::Many;
+}
+
+struct A;
+
+struct B;
+
+impl Shop<i32> for A {
+    fn all(&self) -> Vec<i32> {
+        Vec::from([1, 2])
+    }
+}
+
+impl Shop<i32> for B {
+    type Item = String;
+
+    fn all(&self) -> Vec<String> {
+        Vec::from(["x".to_string()])
+    }
+}
+
+fn main() {
+    println("{A.all():?} {B.all():?}");
+}
+//= [1, 2] ["x"]

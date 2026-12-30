@@ -5,6 +5,7 @@ pub mod diag;
 pub mod lexer;
 pub mod parser;
 pub mod source;
+pub mod walk;
 
 pub use diag::{Diagnostic, Severity};
 pub use source::{FileId, SourceMap, Span};

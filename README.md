@@ -25,31 +25,12 @@ fn main() {
 }
 ```
 
-## In an editor
-
-`ahom lsp` is a language server. It shows errors while you type, formats files, shows types and
-comments, finds declarations and uses, and lists what a file holds. For Helix, put this into
-`languages.toml`:
-
-```toml
-[language-server.ahom]
-command = "ahom"
-args = ["lsp"]
-
-[[language]]
-name = "ahom"
-scope = "source.ahom"
-file-types = ["ah"]
-comment-token = "//"
-language-servers = ["ahom"]
-```
-
 ## Status
 
-Ahom is at an early stage, and nothing is stable yet. `ahom run` interprets a program, and `ahom build` turns it into a native one. The [plan](docs/plan.md) has eight steps, and the first one is done:
+Ahom is at an early stage, and nothing is stable yet. `ahom run` interprets a program, and `ahom build` turns it into a native one. The [plan](docs/plan.md) has eight steps, and the first two are done:
 
 1. **Core (done):** the specification, parser, formatter, type checker and interpreter.
-2. **Native and safe (in progress):** traits, operators, closures, `dyn`, `impl Trait`, iterators, move and borrow checking, native code, `unsafe` and C calls, `const fn`, destructors, linear structs and constant type parameters work, along with a language server; next are derives that programs define themselves.
+2. **Native and safe (done):** traits, closures, iterators, move and borrow checking, destructors, linear structs, `const fn`, constant type parameters, derives, native code, `unsafe`, C calls and a language server.
 3. **Effects and tests (contracts and `ahom test` work already):** providing services, typed failures, tasks.
 4. **Backend:** the application layer, HTTP, JSON, PostgreSQL.
 5. **UI:** one GPU-drawn interface for macOS, Windows and Linux.
@@ -77,6 +58,7 @@ target/release/ahom build examples/hello.ah && ./hello
 | `ahom test [PATH]` | runs its examples and tests, and searches for inputs that break a contract |
 | `ahom fmt PATH...` | rewrites files in the standard layout |
 | `ahom fmt --check PATH...` | lists the files that need it |
+| `ahom lsp` | talks to an editor |
 
 `PATH` is a source file, or a folder that holds `src/main.ah` or `main.ah`. The default is the current folder.
 
@@ -129,6 +111,30 @@ This gives a programmer or an AI a precise answer after each change, without tes
 - **Numbers never wrap silently:** overflow panics in every build, and so does an `as` between integers when the value does not fit. `wrapping_add` and `checked_add` say otherwise.
 - **Services are visible:** a function that prints, or calls one that does, says so with `needs { Stdio }`. Files, time and network will work the same way.
 
+- **Derives are ordinary code:** a trait says itself how a type gets it by `#[derive(..)]`, and the compiler checks the result like any other code.
+
+```rust
+trait ToJson {
+    fn to_json(&self) -> String;
+
+    derive {
+        fn to_json(&self) -> String {
+            let mut out = "{{".to_string();
+            for f in fields(self) {
+                if f.index > 0 {
+                    out.push(',');
+                }
+                out.push_str("\"{f.name}\":{f.value.to_json()}");
+            }
+            out.push('}');
+            out
+        }
+    }
+}
+```
+
+- **Values that must be used:** a `linear struct`, such as a database transaction, has to be committed or cancelled on every way through the program.
+
 Moves and borrows are checked at compile time, without lifetime names. A returned reference is borrowed from `self` or from the only parameter with a reference; where that is not clear, the header says it:
 
 ```rust
@@ -157,6 +163,25 @@ fn main() {
 
 [`examples/counter.ah`](examples/counter.ah) opens a window on macOS this way.
 
+## In an editor
+
+`ahom lsp` is a language server. It shows errors while you type, formats files, shows types and
+comments, finds declarations and uses, and lists what a file holds. For Helix, put this into
+`languages.toml`:
+
+```toml
+[language-server.ahom]
+command = "ahom"
+args = ["lsp"]
+
+[[language]]
+name = "ahom"
+scope = "source.ahom"
+file-types = ["ah"]
+comment-token = "//"
+language-servers = ["ahom"]
+```
+
 ## The code
 
 | Path | Contents |
@@ -167,6 +192,7 @@ fn main() {
 | `crates/ahom_check` | names, types, exhaustive matching |
 | `crates/ahom_interp` | interpreter, which says what programs mean |
 | `crates/ahom_native` | native code, and the runtime that is linked to it |
+| `crates/ahom_lsp` | language server |
 | `crates/ahom` | the `ahom` command |
 | `tests/spec/` | programs that test each rule of the specification |
 

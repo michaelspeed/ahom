@@ -19,7 +19,7 @@
 - `type.tuple` (now): `(A, B)` groups values, read with `.0` and `.1`. `()` is the empty tuple.
 - `type.array` (now): `[T; N]` holds exactly `N` values. `&[T]` is a view of any number of them.
 - `type.struct` (now): a struct literal gives every field exactly once, or takes the rest from `..base`.
-- `type.enum` (now): an enum value is one of its variants.
+- `type.enum` (now): an enum value is one of its variants. `as` gives the number of a variant without fields: the one written after `=`, or else one more than that of the variant before, starting with 0.
 - `type.recursive` (now): a type cannot contain itself directly. Use `Box` or `Vec`.
 - `type.generic` (now): types and functions can take type parameters. Nothing is assumed about a parameter without a bound, except that it can be moved. A bound on a type's own parameter holds for every value of the type, so an `impl` need not repeat it.
 - `type.never` (now): `!` is the type of an expression that never finishes. It fits any other type.
@@ -28,9 +28,9 @@
 - `type.const` (now): `const` names a value that is computed when used. It has no fixed address.
 - `type.refined` (now): `type Percent = u8 where self <= 100` is `u8` with a condition. It can be the whole type of a parameter, a result, a field of a struct or a `let`, or follow `as`. Values are checked when they arrive there: a parameter works like `requires`, a result like `ensures`, and a field like `invariant`. A variable is checked again after each assignment, and cannot be borrowed as `&mut`. Everywhere else the value is an ordinary `u8`.
 - `trait.impl` (now): `impl Trait for Type` gives every function, constant and type that the trait has no default for, with the same signatures. A type implements a trait at most once.
-- `trait.bound` (now): inside generic code, a type parameter can do what its bounds say, and nothing else. A caller's types must meet the bounds.
+- `trait.bound` (now): inside generic code, a type parameter can do what its bounds say, and nothing else. A caller's types must meet the bounds. Bounds on a trait's own parameters are met by each `impl`.
 - `trait.method` (now): a method is looked up on the type itself first, then among the traits it implements, which need no import. If two traits fit, name one: `Trait::method(x)`.
-- `trait.assoc` (now): `type Output;` in a trait is chosen by each `impl`. `T::Output` names it, and `T: Add<Output = T>` fixes it.
+- `trait.assoc` (now): `type Output;` in a trait is chosen by each `impl`, and `type Output = T;` can be left out there. `T::Output` names it, and `T: Add<Output = T>` fixes it.
 - `trait.operator` (now): `+ - * / % & | ^ << >>` and unary `-` and `!` call `Add`, `Sub`, `Mul`, `Div`, `Rem`, `BitAnd`, `BitOr`, `BitXor`, `Shl`, `Shr`, `Neg` and `Not`. `a += b` means `a = a + b`.
 - `trait.core` (now): `==`, `<`, `.clone()`, `"{x}"` and `"{x:?}"` use `Eq`, `Ord`, `Clone`, `Display` and `Debug`. Derive them, or write an `impl`, which also applies when the value is inside another one.
 - `trait.dyn` (now): `&dyn Trait` and `Box<dyn Trait>` hold a value of any type with the trait, and pick its functions while running. Each function of the trait must take `&self` or `&mut self`, have no type parameters, and not mention `Self`.
@@ -39,7 +39,7 @@
 - `const.static` (now): `static` names a value that has one address and never ends. It is computed when it is first used, and cannot be changed.
 - `const.generic` (now): a type parameter can be a whole number, as in `struct Block<const N: usize>`. Its argument is a number, a constant, or anything between braces that can be computed. A type can use such a parameter only on its own, not in `N + 1`. In code it is a value like any other, and calls find it from array lengths.
 - `const.length` (now): array lengths and constant arguments are computed before anything is checked. They can use whole numbers, `bool`, constants, and `const fn` with simple code. Overflow, a broken `requires` or `ensures`, and code that runs too long are errors.
-- `type.comptime` (step 2): typed derives.
+- `derive.own` (now): a trait can end with a `derive { .. }` block, which holds the functions that a struct or enum gets by `#[derive(Trait)]`. In it, `for f in fields(self)` repeats its body for each field, with `f.name`, `f.index` and `f.value`; for an enum these are the fields of the variant that `self` is. `build(|f| x)` makes a struct from a value for each field, and `build(name, |f| x)` gives `Some` of the variant with that name, or `None`. `type_name()`, `variant_name(self)` and `variant_names()` give names. The code is written out for each type and then checked like any other, and it may use private fields. Each type parameter needs the trait as well.
 
 ## Expressions
 

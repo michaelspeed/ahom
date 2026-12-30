@@ -65,6 +65,8 @@ pub struct Body<'c, 'a> {
     pub module: ModId,
     pub generics: Vec<Generic>,
     pub self_ty: Option<Ty>,
+    /// Derived code can use every field of the type.
+    pub derived: bool,
     pub ret: Option<Ty>,
     pub loops: Vec<LoopCx>,
     next_loop: LoopId,
@@ -135,6 +137,7 @@ pub fn check_fn<'a>(ck: &mut Checker<'a>, id: FnId) -> tir::Fn {
     let ret = ck.normalize(&ck.fns[id].ret);
     let mut b = Body::new(ck, module, generics, self_ty, Some(ret.clone()), needs);
     b.assoc = assoc;
+    b.derived = b.ck.fns[id].derived.is_some();
     // Inside the function, `impl Trait` is a type to be found out.
     let opaque = b.ck.fns[id].opaque.clone();
     let hidden = b.any(ast.name.span);
@@ -270,6 +273,7 @@ impl<'c, 'a> Body<'c, 'a> {
             closures: Vec::new(),
             kinds: Vec::new(),
             pure: false,
+            derived: false,
             can_old: false,
             olds: Vec::new(),
             entry: 0,
@@ -1332,7 +1336,7 @@ impl<'c, 'a> Body<'c, 'a> {
     }
 
     fn seen(&mut self, visible: Option<ModId>, name: &Ident) {
-        if !self.ck.can_see(visible, self.module) {
+        if !self.derived && !self.ck.can_see(visible, self.module) {
             let d = Diagnostic::error("E0103", name.span, format!("`{}` is private", name.name))
                 .help("mark it `pub` to use it from here");
             self.ck.diags.push(d);
@@ -1451,6 +1455,13 @@ impl<'c, 'a> Body<'c, 'a> {
                 {
                     let number = if pointer { Ty::Int(IntTy::Usize) } else { to.clone() };
                     self.unify(&e.ty, &number);
+                }
+                if let (Ty::Adt(id, _), Ty::Int(_)) = (self.at(&e.ty), &to)
+                    && !self.ck.adts[id].values.is_empty()
+                    && self.ck.adts[id].variants.iter().all(|v| v.shape == Shape::Unit)
+                {
+                    let e = self.number_of(e, id, to, span);
+                    return self.refine(e, &refined);
                 }
                 self.later.push(Later::Cast(e.ty.clone(), to.clone(), span));
                 let e = mk(ExprKind::Cast(Box::new(e)), to, span);
@@ -2524,6 +2535,26 @@ impl<'c, 'a> Body<'c, 'a> {
         };
         let index = self.coerce(index, &usize);
         mk(ExprKind::Index(Box::new(base), Box::new(index)), ty, span)
+    }
+
+    /// `Level::High as i32`
+    fn number_of(&mut self, e: Expr, id: AdtId, to: Ty, span: Span) -> Expr {
+        // The cast after it panics if the number does not fit.
+        let wide = Ty::Int(IntTy::I128);
+        let values = self.ck.adts[id].values.clone();
+        let arms = values.into_iter().enumerate().map(|(i, v)| {
+            let kind = tir::PatKind::Variant(id, i, Vec::new());
+            let pat = tir::Pat { kind, ty: e.ty.clone(), span };
+            let size = v.checked_abs().unwrap_or(i128::MAX);
+            let mut body = mk(ExprKind::Int(size), wide.clone(), span);
+            if v < 0 {
+                body = mk(ExprKind::Unary(UnOp::Neg, Box::new(body)), wide.clone(), span);
+            }
+            tir::Arm { pat, guard: None, body }
+        });
+        let arms = arms.collect();
+        let number = mk(ExprKind::Match(Box::new(e), arms), wide, span);
+        mk(ExprKind::Cast(Box::new(number)), to, span)
     }
 
     fn no_index(&mut self, ty: &Ty, span: Span) -> Expr {

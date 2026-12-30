@@ -1,0 +1,302 @@
+//# through_fields: run
+trait ToJson {
+    fn to_json(&self) -> String;
+
+    // Comments stay.
+
+    derive {
+        /// One object, with the variant's name around it.
+        fn to_json(&self) -> String {
+            let mut out = '{'.to_string();
+            for f in fields(self) {
+                if f.index > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str("\"{f.name}\": {f.value.to_json()}");
+            }
+            out.push('}');
+            if variant_names().len() > 1 { "[\"{variant_name(self)}\", {out}]" } else { out }
+        }
+    }
+}
+
+impl ToJson for i32 {
+    fn to_json(&self) -> String {
+        "{self}"
+    }
+}
+
+impl ToJson for String {
+    fn to_json(&self) -> String {
+        "{self:?}"
+    }
+}
+
+impl<T: ToJson> ToJson for Vec<T> {
+    fn to_json(&self) -> String {
+        let mut out = "[".to_string();
+        for (i, x) in self.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&x.to_json());
+        }
+        out.push(']');
+        out
+    }
+}
+
+#[derive(ToJson)]
+struct User<T> {
+    name: String,
+    tags: Vec<T>,
+}
+
+#[derive(ToJson)]
+struct Pair(i32, i32);
+
+#[derive(ToJson)]
+struct Nothing;
+
+#[derive(ToJson, Debug)]
+enum Shape {
+    Dot,
+    Circle(i32),
+    Box { w: i32, h: i32 },
+}
+
+fn main() {
+    let u = User { name: "Ada".to_string(), tags: Vec::from([1, 2]) };
+    println(&u.to_json());
+    println("{Pair(3, 4).to_json()} {Nothing.to_json()}");
+    for s in [Shape::Dot, Shape::Circle(2), Shape::Box { w: 1, h: 5 }] {
+        println(&s.to_json());
+    }
+}
+
+//= {"name": "Ada", "tags": [1, 2]}
+//= {"0": 3, "1": 4} {}
+//= ["Dot", {}]
+//= ["Circle", {"0": 2}]
+//= ["Box", {"w": 1, "h": 5}]
+
+//# builds_values: run
+mod read {
+    pub trait Read {
+        fn read(from: &mut Vec<String>) -> Option<Self>;
+        fn names() -> String;
+
+        derive {
+            fn read(from: &mut Vec<String>) -> Option<Self> {
+                if variant_names().len() == 1 && variant_names()[0] == type_name() {
+                    let name = type_name();
+                    return build(name, |f| Read::read(from)?);
+                }
+                let name = from.pop()?;
+                build(name.as_str(), |f| Read::read(from)?)
+            }
+
+            fn names() -> String {
+                "{type_name()}: {variant_names().len()}"
+            }
+        }
+    }
+
+    impl Read for i32 {
+        fn read(from: &mut Vec<String>) -> Option<i32> {
+            Some(from.pop()?.len() as i32)
+        }
+
+        fn names() -> String {
+            "i32".to_string()
+        }
+    }
+}
+
+mod data {
+    #[derive(crate::read::Read, Debug)]
+    pub struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[derive(crate::read::Read, Debug)]
+    pub enum Move {
+        Stay,
+        To(Point),
+    }
+}
+
+use data::{Move, Point};
+use read::Read;
+
+fn words(all: &[&str]) -> Vec<String> {
+    all.iter().rev().map(|w| w.to_string()).collect()
+}
+
+fn main() {
+    println("{Point::read(&mut words(&["a", "bbb"])):?}");
+    println("{Move::read(&mut words(&["To", "aa", "b"])):?}");
+    println("{Move::read(&mut words(&["Stay"])):?} {Move::read(&mut words(&["Go"])):?}");
+    println("{Point::read(&mut words(&["a"])):?} {Point::names()} {Move::names()}");
+}
+
+//= Some(Point { x: 1, y: 3 })
+//= Some(To(Point { x: 2, y: 1 }))
+//= Some(Stay) None
+//= None Point: 1 Move: 2
+
+//# changes_fields: run
+trait Clear {
+    fn clear(&mut self);
+
+    derive {
+        fn clear(&mut self) {
+            for f in fields(self) {
+                f.value.clear();
+            }
+        }
+    }
+}
+
+impl Clear for i32 {
+    fn clear(&mut self) {
+        *self = 0;
+    }
+}
+
+trait Zero {
+    fn zero() -> Self;
+
+    derive {
+        fn zero() -> Self {
+            build(|f| Zero::zero())
+        }
+    }
+}
+
+impl Zero for i32 {
+    fn zero() -> i32 {
+        0
+    }
+}
+
+#[derive(Clear, Zero, Eq, Debug)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+#[derive(Clear, Debug)]
+enum Two {
+    A(i32, Point),
+    B,
+}
+
+fn main() {
+    let mut t = Two::A(1, Point { x: 2, y: 3 });
+    t.clear();
+    println("{t:?} {Point::zero():?}");
+    let mut b = Two::B;
+    b.clear();
+}
+
+//= A(0, Point { x: 0, y: 0 }) Point { x: 0, y: 0 }
+
+//# field_lacks_it: error E0207
+trait Name {
+    fn name(&self) -> String;
+
+    derive {
+        fn name(&self) -> String {
+            for f in fields(self) {
+                return f.value.name();
+            }
+            String::new()
+        }
+    }
+}
+
+#[derive(Name)]
+struct A {
+    x: i32,
+}
+
+fn main() {}
+
+//# no_block: error E0101 `Name` does not say how it can be derived
+trait Name {
+    fn name(&self) -> String;
+}
+
+#[derive(Name)]
+struct A;
+
+fn main() {}
+
+//# unknown: error E0101 nothing named `Name` can be derived
+#[derive(Name)]
+struct A;
+
+fn main() {}
+
+//# left_early: error E0413 a loop over fields cannot be left early
+trait First {
+    fn first(&self) -> i32;
+
+    derive {
+        fn first(&self) -> i32 {
+            let mut n = 0;
+            for f in fields(self) {
+                n = f.value;
+                break;
+            }
+            n
+        }
+    }
+}
+
+#[derive(First)]
+struct A {
+    x: i32,
+}
+
+fn main() {}
+
+//# field_itself: error E0413 a field is not a value itself
+trait Show {
+    fn show(&self);
+
+    derive {
+        fn show(&self) {
+            for f in fields(self) {
+                let x = f;
+            }
+        }
+    }
+}
+
+#[derive(Show)]
+struct A {
+    x: i32,
+}
+
+fn main() {}
+
+//# enum_without_name: error E0413 an enum needs the name of a variant
+trait Zero {
+    fn zero() -> Self;
+
+    derive {
+        fn zero() -> Self {
+            build(|f| Zero::zero())
+        }
+    }
+}
+
+#[derive(Zero)]
+enum A {
+    X,
+}
+
+fn main() {}

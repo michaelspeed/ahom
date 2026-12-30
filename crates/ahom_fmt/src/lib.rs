@@ -353,7 +353,7 @@ impl<'a> Formatter<'a> {
                 }
                 let wide = self.wheres(&t.generics, &mut d);
                 d.push(if wide { Doc::Hard } else { text(" ") });
-                d.push(self.members(&t.members, end));
+                d.push(self.trait_members(t, end));
                 cat(d)
             }
             ItemKind::Impl(i) => {
@@ -437,6 +437,25 @@ impl<'a> Formatter<'a> {
             }
         });
         cat(d)
+    }
+
+    /// The `derive` block comes last.
+    fn trait_members(&mut self, t: &TraitItem, end: u32) -> Doc {
+        let Some(d) = &t.derive else { return self.members(&t.members, end) };
+        let mut inner = self.items(&t.members, d.span.lo);
+        let last = std::slice::from_ref(d);
+        let rest = self.lines(
+            last,
+            end,
+            |d| d.span,
+            |_, _| false,
+            |f, d| cat(vec![text("derive "), f.members(&d.members, d.span.hi)]),
+        );
+        if !inner.is_empty() {
+            inner.push(Doc::Blank);
+        }
+        inner.extend(rest);
+        self.braces(inner)
     }
 
     fn members(&mut self, items: &[Item], end: u32) -> Doc {
@@ -705,6 +724,7 @@ impl<'a> Formatter<'a> {
             TypeKind::Impl(ts) => cat(vec![text("impl "), self.bounds(ts)]),
             TypeKind::Never => text("!"),
             TypeKind::Infer => text("_"),
+            TypeKind::Known(_) => unreachable!("no source has this"),
         }
     }
 
