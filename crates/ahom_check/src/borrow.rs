@@ -47,7 +47,8 @@ impl Act {
     /// Whether the act needs what the variable holds.
     fn uses(&self) -> bool {
         match self.kind {
-            Kind::Copy | Kind::Move(_) | Kind::Look | Kind::Borrow(_) | Kind::Hold => true,
+            Kind::Copy | Kind::Move(_) | Kind::Look | Kind::Borrow(_) => true,
+            Kind::Hold | Kind::Drop => true,
             Kind::Write => !self.path.is_empty(),
             Kind::Declare | Kind::End => false,
         }
@@ -227,7 +228,44 @@ impl Flow<'_, '_> {
         out
     }
 
+    /// Leaves out the ends of variables that have no value there, whichever way the program went.
+    fn skip_moved(&mut self) {
+        let vars: Vec<usize> = self.droppers.iter().copied().collect();
+        let at: HashMap<usize, usize> = vars.iter().enumerate().map(|(i, v)| (*v, i)).collect();
+        let step = |s: &mut Bits, a: &Act| {
+            if let Some(&i) = at.get(&a.root).filter(|_| a.path.is_empty()) {
+                match a.kind {
+                    Kind::Write => s.set(i),
+                    Kind::Move(_) | Kind::Declare | Kind::End => s.unset(i),
+                    _ => {}
+                }
+            }
+        };
+        // The variables that may have a value at the start of each block.
+        let mut states = vec![Bits::new(vars.len()); self.blocks.len()];
+        let mut todo: Vec<usize> = (0..self.blocks.len()).collect();
+        while let Some(b) = todo.pop() {
+            let mut s = states[b].clone();
+            self.blocks[b].acts.iter().for_each(|a| step(&mut s, a));
+            for &n in &self.blocks[b].next {
+                if states[n].join(&s) {
+                    todo.push(n);
+                }
+            }
+        }
+        for (b, s) in self.blocks.iter_mut().zip(&mut states) {
+            b.acts.retain(|a| {
+                let keep = a.kind != Kind::Drop || s.has(at[&a.root]);
+                step(s, a);
+                keep
+            });
+        }
+    }
+
     fn check_loans(&mut self) {
+        if !self.droppers.is_empty() {
+            self.skip_moved();
+        }
         let mut first = Vec::new();
         let mut count = 0;
         for b in &self.blocks {
@@ -315,7 +353,8 @@ impl Flow<'_, '_> {
             Kind::Move(_) => true,
             // What a reference leads to stays when the reference is replaced or ends.
             Kind::Write | Kind::End => inside || !loan.path[act.path.len()..].contains(&DEREF),
-            Kind::Hold | Kind::Declare => false,
+            // The variable itself ends right after it.
+            Kind::Hold | Kind::Declare | Kind::Drop => false,
         }
     }
 

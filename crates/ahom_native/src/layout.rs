@@ -17,6 +17,8 @@ pub struct Layout {
     pub plain: bool,
     /// Where the fields of each variant are.
     pub fields: Vec<Vec<u64>>,
+    /// Where a value with a destructor says that it is there. After a move this is zero.
+    pub alive: Option<u64>,
 }
 
 pub struct Layouts<'p> {
@@ -93,7 +95,13 @@ impl<'p> Layouts<'p> {
             Ty::Array(of, n) => {
                 let of = self.of(of);
                 let size = of.size.saturating_mul(*n);
-                Layout { size, align: of.align, drops: of.drops, plain: of.plain, fields: vec![] }
+                Layout {
+                    size,
+                    align: of.align,
+                    drops: of.drops,
+                    plain: of.plain,
+                    ..Layout::default()
+                }
             }
             Ty::Tuple(tys) => self.variants(std::slice::from_ref(tys), false),
             Ty::Adt(id, _) => {
@@ -105,6 +113,11 @@ impl<'p> Layouts<'p> {
                     .collect();
                 let mut l = self.variants(&variants, adt.is_enum);
                 l.plain &= adt.glue[Cap::Clone as usize].is_none();
+                if adt.destructor.is_some() {
+                    l.alive = Some(l.size);
+                    l.size = up(l.size + 1, l.align);
+                    (l.drops, l.plain) = (true, false);
+                }
                 l
             }
             Ty::Closure(id, _) => {

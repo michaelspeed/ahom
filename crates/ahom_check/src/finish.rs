@@ -221,11 +221,39 @@ impl Body<'_, '_> {
         }
     }
 
+    /// Whether a value has to stay in one piece, because its destructor needs all of it.
+    fn whole(&self, ty: &Ty) -> bool {
+        matches!(ty, Ty::Adt(id, _) if self.ck.has_destructor(*id))
+    }
+
+    /// The first name that would move a part out of such a value.
+    fn torn(&self, p: &Pat) -> Option<(Span, Ty)> {
+        if self.whole(&p.ty)
+            && let PatKind::Variant(_, _, ps) = &p.kind
+        {
+            let found = ps.iter().find_map(|p| moving(p, false)).filter(|m| !m.2);
+            return found.map(|m| (m.0, m.1));
+        }
+        match &p.kind {
+            PatKind::Bind(_, _, Some(p)) => self.torn(p),
+            PatKind::Tuple(ps) | PatKind::Variant(_, _, ps) | PatKind::Or(ps) => {
+                ps.iter().find_map(|p| self.torn(p))
+            }
+            PatKind::Slice(a, b) => {
+                a.iter().chain(b.iter().flat_map(|(_, b)| b)).find_map(|p| self.torn(p))
+            }
+            _ => None,
+        }
+    }
+
     /// Reports moving out of something that is only borrowed or indexed.
     fn can_move(&mut self, e: &Expr, span: Span) {
         let mut at = e;
         loop {
             let from = match &at.kind {
+                ExprKind::Field(inner, _) if self.whole(&inner.ty) => {
+                    "in a value with a destructor"
+                }
                 ExprKind::Field(inner, _) => {
                     at = inner;
                     continue;
@@ -235,6 +263,9 @@ impl Body<'_, '_> {
                     continue;
                 }
                 ExprKind::Deref(inner) if matches!(inner.ty, Ty::Ptr(..)) => "behind a pointer",
+                ExprKind::Deref(inner) if matches!(inner.kind, ExprKind::Static(_)) => {
+                    "in a `static`"
+                }
                 ExprKind::Deref(_) => "behind a reference",
                 ExprKind::Index(..) | ExprKind::Slice(..) => "inside a list",
                 _ => return,
@@ -465,6 +496,7 @@ impl Body<'_, '_> {
             | ExprKind::Bool(_)
             | ExprKind::Char(_)
             | ExprKind::Str(_)
+            | ExprKind::Static(_)
             | ExprKind::Local(_)
             | ExprKind::LoopStart(_)
             | ExprKind::Continue(_)
@@ -536,7 +568,13 @@ impl Body<'_, '_> {
         if self.pure {
             return;
         }
-        if let Some((span, ty, borrowed)) = moving(p, false) {
+        if let Some((span, ty)) = self.torn(p) {
+            let ty = self.ck.show(&ty);
+            let message = format!("this would move a `{ty}` that is in a value with a destructor");
+            let d = Diagnostic::error("E0402", span, message)
+                .help("match on a reference to the value, with `&`");
+            self.ck.diags.push(d);
+        } else if let Some((span, ty, borrowed)) = moving(p, false) {
             if borrowed {
                 let message =
                     format!("this would move a `{}` that is behind a reference", self.ck.show(&ty));

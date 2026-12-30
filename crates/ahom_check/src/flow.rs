@@ -13,7 +13,7 @@ use crate::tir::{
 use crate::ty::{Cap, Ty};
 use ahom_syntax::ast::UnOp;
 use ahom_syntax::{Diagnostic, Span};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Steps from a place to a part of it. All others are fields.
 pub const UNBOX: usize = usize::MAX;
@@ -44,6 +44,8 @@ pub enum Kind {
     End,
     /// Something computed before is still needed.
     Hold,
+    /// Code of the program runs because the value ends, unless it was moved away.
+    Drop,
 }
 
 #[derive(Clone, Debug)]
@@ -107,6 +109,8 @@ pub struct Flow<'c, 'a> {
     pub links: Vec<(Region, Region, Span)>,
     pub loans: Vec<Loan>,
     pub vars: HashMap<LocalId, Regs>,
+    /// Those that hold references, and whose end runs code of the program.
+    pub droppers: HashSet<LocalId>,
     /// How variables from outside a closure are reached.
     outer: HashMap<LocalId, Vec<(bool, Region)>>,
     /// Regions that go on after the end of the body, and which may be linked to which.
@@ -172,6 +176,7 @@ impl<'c, 'a> Flow<'c, 'a> {
             links: Vec::new(),
             loans: Vec::new(),
             vars: HashMap::new(),
+            droppers: HashSet::new(),
             outer: HashMap::new(),
             universals: Vec::new(),
             allowed: Vec::new(),
@@ -187,6 +192,7 @@ impl<'c, 'a> Flow<'c, 'a> {
     fn body(&mut self, params: &mut [Pat], regs: Vec<Regs>, e: &mut Expr) {
         for (p, regs) in params.iter().zip(regs) {
             let place = self.keep(regs, p.span);
+            self.dropper(place.root, &p.ty);
             self.bind(p, &place, true);
         }
         let v = self.value(e);
@@ -248,8 +254,11 @@ impl<'c, 'a> Flow<'c, 'a> {
     /// scopes stay, since other ways may lead through them.
     fn end_scopes(&mut self, depth: usize, regs: &[Region], span: Span) {
         let held = self.hold(regs, span);
-        let ended: Vec<LocalId> = self.scopes[depth..].iter().rev().flatten().copied().collect();
+        let ended: Vec<LocalId> = self.scopes[depth..].iter().flatten().rev().copied().collect();
         for id in ended {
+            if self.droppers.contains(&id) {
+                self.whole(Kind::Drop, id, span);
+            }
             self.whole(Kind::End, id, span);
         }
         self.needed(held, span);
@@ -302,6 +311,13 @@ impl<'c, 'a> Flow<'c, 'a> {
         Place { root, path: Vec::new(), exact: 0, through: Vec::new(), regs }
     }
 
+    fn dropper(&mut self, id: LocalId, ty: &Ty) {
+        let held = self.vars.get(&id).is_some_and(|r| !r.is_empty());
+        if held && self.ck.ends_with_code(ty, &mut Vec::new()) {
+            self.droppers.insert(id);
+        }
+    }
+
     fn local(&mut self, id: LocalId, ty: &Ty) -> Place {
         if !self.vars.contains_key(&id) {
             let regs = self.fresh(ty);
@@ -315,6 +331,7 @@ impl<'c, 'a> Flow<'c, 'a> {
     /// Gives a new variable its value.
     fn named(&mut self, id: LocalId, ty: &Ty, from: &[Region], span: Span) {
         let p = self.local(id, ty);
+        self.dropper(id, ty);
         self.pass(from, &p.regs, ty);
         self.act(Kind::Write, &p, span);
         let scope = self.scopes.last_mut().unwrap();
@@ -382,7 +399,11 @@ impl<'c, 'a> Flow<'c, 'a> {
     fn place(&mut self, e: &mut Expr) -> Place {
         let ty = e.ty.clone();
         match &mut e.kind {
-            ExprKind::Local(id) => self.local(*id, &ty),
+            ExprKind::Local(id) => {
+                let p = self.local(*id, &ty);
+                self.dropper(*id, &ty);
+                p
+            }
             ExprKind::Field(inner, i) => {
                 let p = self.place(inner);
                 self.field(&p, &inner.ty, 0, *i, &ty)
@@ -408,7 +429,9 @@ impl<'c, 'a> Flow<'c, 'a> {
             }
             _ => {
                 let regs = self.value(e);
-                self.keep(regs, e.span)
+                let p = self.keep(regs, e.span);
+                self.dropper(p.root, &ty);
+                p
             }
         }
     }
@@ -463,6 +486,10 @@ impl<'c, 'a> Flow<'c, 'a> {
                 if op.is_some() {
                     self.act(Kind::Copy, &p, place.span);
                 } else {
+                    // The old value ends here.
+                    if self.droppers.contains(&p.root) {
+                        self.act(Kind::Drop, &p, place.span);
+                    }
                     self.pass(&v, &p.regs, &place.ty);
                 }
                 self.act(Kind::Write, &p, place.span);

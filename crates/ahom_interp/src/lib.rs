@@ -18,12 +18,14 @@ use ahom_check::ty::{IntTy, Ty};
 use ahom_syntax::Span;
 use ahom_syntax::ast::BinOp;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io::Write;
 use std::rc::Rc;
 use value::{Place, Proj, Slot, Value, View};
 
 /// What a program is told when it does something that only native code can.
-pub const NATIVE: &str = "raw pointers and functions of C only work in native programs";
+pub const NATIVE: &str =
+    "raw pointers, destructors and functions of C only work in native programs";
 
 pub struct Panic {
     pub message: String,
@@ -98,6 +100,8 @@ struct Vm<'p, 'o> {
     watch: contract::Watch,
     /// How many more calls and turns of loops may run, when that is limited.
     fuel: Option<u64>,
+    /// The values of statics that were used already.
+    statics: HashMap<usize, Slot>,
 }
 
 type Frame = Vec<Option<Slot>>;
@@ -111,7 +115,7 @@ impl<'p, 'o> Vm<'p, 'o> {
         let marker = 0u8;
         // Some room is kept for what runs between two checks.
         let floor = (&raw const marker as usize).saturating_sub(stack - (1 << 20));
-        Vm { program, out, floor, watch: Default::default(), fuel: None }
+        Vm { program, out, floor, watch: Default::default(), fuel: None, statics: HashMap::new() }
     }
 
     fn call(&mut self, f: FnId, args: Vec<Value>, span: Span) -> Res {
@@ -235,11 +239,27 @@ impl<'p, 'o> Vm<'p, 'o> {
                 let body = &self.program.consts[*id];
                 self.eval(&body.expr, &mut vec![None; body.locals])?
             }
+            ExprKind::Static(id) => {
+                let root = match self.statics.get(id) {
+                    Some(slot) => slot.clone(),
+                    None => {
+                        let body = &self.program.consts[*id];
+                        let v = self.eval(&body.expr, &mut vec![None; body.locals])?;
+                        let slot = Rc::new(RefCell::new(v));
+                        self.statics.insert(*id, slot.clone());
+                        slot
+                    }
+                };
+                Value::Ref(Place { root, path: Vec::new(), view: None })
+            }
             ExprKind::Tuple(es) => Value::Tuple(self.all(es, f)?),
             ExprKind::Array(es) => Value::Array(self.all(es, f)?),
             ExprKind::Repeat(e, n) => {
                 let v = self.eval(e, f)?;
                 Value::Array(vec![v; *n as usize])
+            }
+            ExprKind::Adt { adt, .. } if self.program.adts[*adt].destructor.is_some() => {
+                return panic(NATIVE, span);
             }
             ExprKind::Adt { adt, variant, fields, base } => {
                 let n = self.program.adts[*adt].variants[*variant].fields.len();

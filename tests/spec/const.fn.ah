@@ -1,0 +1,96 @@
+//# values: run
+const LIMIT: i32 = square(4) + 1;
+const WORDS: [&str; 2] = ["a", "b"];
+
+const fn square(x: i32) -> i32 {
+    x * x
+}
+
+fn main() {
+    println("{LIMIT} {WORDS[1]} {square(3)}");
+}
+
+//= 17 b 9
+
+//# patterns: run
+const STOP: i32 = 7;
+const LOW: i32 = -STOP * 2;
+const WORD: &str = "go";
+
+fn kind(n: &i32) -> &str {
+    match n {
+        STOP => "stop",
+        LOW => "low",
+        0..=5 => "small",
+        _ => "other",
+    }
+}
+
+fn main() {
+    println("{kind(&7)} {kind(&-14)} {kind(&3)} {kind(&9)}");
+    for w in ["go", "x"] {
+        match w {
+            WORD => println("yes"),
+            _ => println("no"),
+        }
+    }
+    if let Some(STOP) = Some(7) {
+        println("found");
+    }
+}
+
+//= stop low small other
+//= yes
+//= no
+//= found
+
+//# not_const: error E0411 `f` is not a `const fn`, so constants cannot call it
+fn f() -> i32 {
+    1
+}
+
+const A: i32 = f();
+
+fn main() {}
+
+//# calls_other: error E0411 `f` is not a `const fn`, so constants cannot call it
+fn f() -> i32 {
+    1
+}
+
+const fn g() -> i32 {
+    f()
+}
+
+fn main() {}
+
+//# circle: error E0206 this constant's value depends on itself
+const A: i32 = f();
+
+const fn f() -> i32 {
+    A
+}
+
+fn main() {}
+
+//# prints: error E0501
+const fn f() {
+    println("x");
+}
+
+fn main() {}
+
+//# struct_pattern: error E0411 only constants with a plain number, text, `char` or `bool`
+#[derive(Clone, Eq)]
+struct P {
+    x: i32,
+}
+
+const A: P = P { x: 1 };
+
+fn main() {
+    match (P { x: 1 }) {
+        A => {}
+        _ => {}
+    }
+}

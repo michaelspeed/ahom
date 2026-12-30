@@ -279,6 +279,7 @@ pub const FN: TraitId = NOT + 1;
 pub const FN_MUT: TraitId = FN + 1;
 pub const FN_ONCE: TraitId = FN + 2;
 pub const ITERATOR: TraitId = FN + 3;
+pub const DROP: TraitId = FN + 4;
 
 /// The trait behind an arithmetic operator.
 pub fn op_trait(op: BinOp) -> TraitId {

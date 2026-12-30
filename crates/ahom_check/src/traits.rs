@@ -1,8 +1,10 @@
 //! Finds out which types implement which traits.
 
 use crate::defs::{Checker, Def, FnDef, ImplDef, ModId, Ns, PathError, TyScope};
-use crate::tir::{ConstId, FnId};
-use crate::ty::{Cap, FN, FN_MUT, FN_ONCE, ITERATOR, OPS, Pred, TraitId, TraitRef, Ty, trait_op};
+use crate::tir::{Bind, ConstId, FnId};
+use crate::ty::{
+    AdtId, Cap, DROP, FN, FN_MUT, FN_ONCE, ITERATOR, OPS, Pred, TraitId, TraitRef, Ty, trait_op,
+};
 use ahom_syntax::ast::*;
 use ahom_syntax::{Diagnostic, Span};
 use std::collections::HashMap;
@@ -653,6 +655,9 @@ impl<'a> Checker<'a> {
                 _ => {}
             }
         }
+        if tr.id == DROP {
+            self.check_drop(at, span);
+        }
         if !missing.is_empty() {
             let message = format!("this `impl` of `{name}` is missing {}", missing.join(", "));
             self.error("E0208", span, message);
@@ -698,6 +703,66 @@ impl<'a> Checker<'a> {
             }
         }
         self.env = outer;
+    }
+
+    /// A destructor belongs to every value of a struct or enum.
+    fn check_drop(&mut self, at: usize, span: Span) {
+        let def = &self.trait_impls[at];
+        let message = match &def.ty {
+            Ty::Adt(id, _) if self.adts[*id].module == crate::defs::PRELUDE => {
+                "only the types of this program can get a destructor"
+            }
+            Ty::Adt(_, args) => {
+                let apart = args.iter().enumerate();
+                let general = apart
+                    .clone()
+                    .all(|(i, t)| matches!(t, Ty::Param(..)) && !args[..i].contains(t));
+                if !general || !def.preds.is_empty() {
+                    "a destructor must fit every type that the parameters can stand for"
+                } else if self.has(&def.ty, Cap::Copy, true) {
+                    "a type that is `Copy` cannot have a destructor"
+                } else {
+                    return;
+                }
+            }
+            Ty::Error => return,
+            _ => "only structs and enums can have destructors",
+        };
+        self.error("E0208", span, message);
+    }
+
+    /// Whether an `impl` says what happens when such a struct or enum ends.
+    pub fn has_destructor(&self, id: AdtId) -> bool {
+        self.trait_impls.iter().any(|i| {
+            i.of_trait.as_ref().is_some_and(|t| t.id == DROP)
+                && matches!(&i.ty, Ty::Adt(a, _) if *a == id)
+        })
+    }
+
+    /// Whether code of the program may run when a value ends, which can still use what the value
+    /// refers to.
+    pub fn ends_with_code(&self, ty: &Ty, seen: &mut Vec<AdtId>) -> bool {
+        match ty {
+            Ty::Dyn(..) | Ty::Opaque(..) => true,
+            Ty::Tuple(ts) => ts.iter().any(|t| self.ends_with_code(t, seen)),
+            Ty::Array(t, _) | Ty::Vec(t) | Ty::Box(t) | Ty::Iter(t) => self.ends_with_code(t, seen),
+            Ty::Closure(id, args) => self.closures[*id]
+                .captures
+                .iter()
+                .any(|(how, t)| *how == Bind::Move && self.ends_with_code(&t.subst(args), seen)),
+            Ty::Adt(id, args) => {
+                if self.has_destructor(*id) || args.iter().any(|t| self.ends_with_code(t, seen)) {
+                    return true;
+                }
+                if seen.contains(id) {
+                    return false;
+                }
+                seen.push(*id);
+                let fields = self.adts[*id].variants.iter().flat_map(|v| &v.fields);
+                fields.into_iter().any(|f| self.ends_with_code(&f.ty, seen))
+            }
+            _ => false,
+        }
     }
 
     fn same_signature(&mut self, id: FnId, wanted: FnId, outer: usize, full: &[Ty]) {

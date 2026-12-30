@@ -16,6 +16,8 @@ use std::collections::{HashMap, HashSet};
 /// `i` for 32 bits, `b` for 8 bits and `d` for a float.
 const RUNTIME: &[(&str, &str, &str)] = &[
     ("panic", "ppp", ""),
+    ("static_start", "", "p"),
+    ("static_end", "p", ""),
     ("fail", "ppppp", ""),
     ("bounds", "ppp", ""),
     ("alloc", "pp", "p"),
@@ -136,6 +138,8 @@ pub struct Cx<'p> {
     tables: HashMap<(usize, Ty), DataId>,
     thunks: HashMap<Ty, FuncId>,
     new_thunks: Vec<(Ty, FuncId, Vec<Ty>, Ty)>,
+    getters: HashMap<usize, FuncId>,
+    new_getters: Vec<(usize, FuncId)>,
     bares: HashMap<usize, FuncId>,
     new_bares: Vec<(usize, FuncId)>,
 }
@@ -188,7 +192,10 @@ impl<'p> Cx<'p> {
             globals,
             has_invariants: p.adts.iter().any(|a| a.invariant.is_some()),
             has_watched: p.fns.iter().any(|f| !f.contracts.is_empty() || f.own.is_some()),
-            has_glue: p.adts.iter().any(|a| a.glue.iter().any(Option::is_some)),
+            has_glue: p
+                .adts
+                .iter()
+                .any(|a| a.destructor.is_some() || a.glue.iter().any(Option::is_some)),
             texts: HashMap::new(),
             names: HashMap::new(),
             foreign: HashMap::new(),
@@ -198,6 +205,8 @@ impl<'p> Cx<'p> {
             tables: HashMap::new(),
             thunks: HashMap::new(),
             new_thunks: Vec::new(),
+            getters: HashMap::new(),
+            new_getters: Vec::new(),
             bares: HashMap::new(),
             new_bares: Vec::new(),
         }
@@ -311,6 +320,9 @@ impl<'p> Cx<'p> {
             } else if let Some((i, id)) = self.new_bares.pop() {
                 let sig = self.bare_sig(i);
                 self.define(id, sig, &mut |g| g.bare(i))?;
+            } else if let Some((i, id)) = self.new_getters.pop() {
+                let sig = self.getter_sig();
+                self.define(id, sig, &mut |g| g.getter(i))?;
             } else if let Some((ty, id)) = self.new_descs.pop() {
                 self.describe(&ty, id)?;
             } else {
@@ -359,6 +371,33 @@ impl<'p> Cx<'p> {
 
     fn fresh(&mut self) -> DataId {
         self.module.declare_anonymous_data(false, false).expect("has no name to clash")
+    }
+
+    fn getter_sig(&self) -> Signature {
+        let mut sig = self.module.make_signature();
+        sig.returns.push(AbiParam::new(types::I64));
+        sig
+    }
+
+    /// A function that gives the address of a `static`, and computes its value the first time.
+    pub fn getter(&mut self, i: usize) -> Result<FuncId, String> {
+        if let Some(id) = self.getters.get(&i) {
+            return Ok(*id);
+        }
+        let id = self.declare(&format!("static.{i}"), &self.getter_sig())?;
+        self.getters.insert(i, id);
+        self.new_getters.push((i, id));
+        Ok(id)
+    }
+
+    /// Memory that is all zeros at the start.
+    pub fn room(&mut self, size: u64, align: u64) -> Result<DataId, String> {
+        let id = self.module.declare_anonymous_data(true, false).map_err(fail)?;
+        let mut d = DataDescription::new();
+        d.set_align(align.max(1));
+        d.define_zeroinit(size.max(1) as usize);
+        self.module.define_data(id, &d).map_err(fail)?;
+        Ok(id)
     }
 
     /// The address of a function of C. It has no type here, so one name can be declared with
@@ -561,6 +600,8 @@ impl<'p> Cx<'p> {
             b.func(f.map(|f| self.fns[f]));
         }
         b.func(adt.and_then(|a| self.invariants[a]));
+        b.func(adt.and_then(|a| p.adts[a].destructor).map(|f| self.fns[f]));
+        b.word(l.alive.unwrap_or(0));
         self.put(id, b)
     }
 

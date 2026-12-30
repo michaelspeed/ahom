@@ -189,6 +189,13 @@ impl Gen<'_, '_, '_> {
                 let ty = &self.cx.p.consts[*id].ty;
                 return Ok(self.call(self.cx.consts[*id], &[], ty, want));
             }
+            ExprKind::Static(id) => {
+                let f = self.cx.getter(*id)?;
+                let f = self.func(f);
+                let i = self.b.ins().call(f, &[]);
+                let v = self.b.inst_results(i)[0];
+                return Ok(self.give(v, want));
+            }
             ExprKind::Builtin(b, es) => return self.builtin(*b, es, e, want),
             ExprKind::Cast(inner) => return self.cast(inner, &e.ty, span, want),
             ExprKind::LoopStart(last) => {
@@ -307,7 +314,9 @@ impl Gen<'_, '_, '_> {
         } else if let Some(r) = reg(&e.ty) {
             self.scalar(e, r)?;
         } else {
-            self.own(e)?;
+            let at = self.slot_of(&e.ty);
+            self.expr(e, Want::Mem(at))?;
+            self.drop_value(at, &e.ty);
         }
         Ok(())
     }
@@ -333,6 +342,9 @@ impl Gen<'_, '_, '_> {
                     }
                     self.declare(id, &pat.ty, true);
                     return Ok(());
+                }
+                if matches!(pat.kind, PatKind::Wild) && !init.kind.is_place() {
+                    return self.discard(init);
                 }
                 let p = self.place(init)?;
                 if let Some(els) = els {
@@ -659,6 +671,10 @@ impl Gen<'_, '_, '_> {
                 if a.is_enum {
                     let tag = self.b.ins().iconst(types::I32, *variant as i64);
                     self.store(at, tag);
+                }
+                if let Some(alive) = l.alive {
+                    let one = self.b.ins().iconst(types::I8, 1);
+                    self.store(at.add(alive), one);
                 }
                 if let Some(f) = self.cx.invariants[*adt] {
                     let quiet = self.global(self.cx.globals.quiet);

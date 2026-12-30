@@ -35,7 +35,9 @@
 - `trait.core` (now): `==`, `<`, `.clone()`, `"{x}"` and `"{x:?}"` use `Eq`, `Ord`, `Clone`, `Display` and `Debug`. Derive them, or write an `impl`, which also applies when the value is inside another one.
 - `trait.dyn` (now): `&dyn Trait` and `Box<dyn Trait>` hold a value of any type with the trait, and pick its functions while running. Each function of the trait must take `&self` or `&mut self`, have no type parameters, and not mention `Self`.
 - `trait.hidden` (now): `impl Trait` as a parameter accepts any type with the trait. As a result it hides the type, and callers only know the trait.
-- `type.comptime` (step 2): `const fn`, constant generic arguments and typed derives.
+- `const.fn` (now): a constant can only call a `const fn`, whose body in turn uses no other functions of the program, no `static`, and no `unsafe`. Constants with a plain number, text, `char` or `bool` can stand in patterns.
+- `const.static` (now): `static` names a value that has one address and never ends. It is computed when it is first used, and cannot be changed.
+- `type.comptime` (step 2): constant generic arguments, lengths that call functions, and typed derives.
 
 ## Expressions
 
@@ -72,7 +74,7 @@
 - `move.value` (now): using a value whose type is not `Copy` moves it. Using it again is an error if any way through the function may have moved it. A part can be moved on its own, and assigning gives a moved variable or part a value again. `replace(&mut place, new)` puts in a new value and returns the old one.
 - `borrow.inside` (now): a struct or enum may hold references, without naming how long they live. A value of the type then counts as one borrow of everything that its references lead to.
 - `borrow.rules` (now): many `&` or one `&mut` at a time, checked at compile time. A borrow lasts until its last use, and fields can be borrowed apart. A value without a name ends with the block around it. A returned reference is borrowed from `self`, or from the only parameter with a reference. `from a` or `from {a, b}` says it where that is not clear.
-- `drop.order` (step 2): destructors run in reverse order of declaration.
+- `drop.order` (now): `impl Drop for T` gives a struct or enum a destructor, which runs once when a value ends and was not moved away. Variables end in reverse order of declaration, a value without a name when its statement or block ends, and the old value when a variable is assigned. Fields and items end after their owner, in order. `drop(x)` ends a value early. Nothing can be moved out of a value with a destructor. A panic ends the program without running destructors.
 - `linear.consume` (step 2): a `linear struct` value must be consumed exactly once.
 
 ## Effects, failures and panics

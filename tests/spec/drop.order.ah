@@ -1,0 +1,340 @@
+//# order: run
+struct Note {
+    name: String,
+    log: *mut Vec<String>,
+}
+
+impl Drop for Note {
+    fn drop(&mut self) {
+        unsafe {
+            (*self.log).push(self.name.clone());
+        }
+    }
+}
+
+struct Pair {
+    a: Note,
+    b: Note,
+}
+
+fn note(name: &str, log: *mut Vec<String>) -> Note {
+    Note { name: name.to_string(), log }
+}
+
+fn show(what: &str, log: *mut Vec<String>) needs { Stdio } {
+    unsafe {
+        let log = &mut *log;
+        println("{what}: {log:?}");
+        log.clear();
+    }
+}
+
+fn early(log: *mut Vec<String>, n: i32) -> Option<Note> {
+    let a = note("a", log);
+    let b = note("b", log);
+    if n == 0 {
+        return None;
+    }
+    let c = note("c", log);
+    if n == 1 {
+        return Some(b);
+    }
+    Some(c)
+}
+
+fn take(n: Note) {}
+
+fn main() {
+    let mut list = Vec::new();
+    let log = &mut list as *mut Vec<String>;
+    {
+        let a = note("a", log);
+        let b = note("b", log);
+        let c = note("c", log);
+        drop(b);
+    }
+    show("block", log);
+    {
+        let p = Pair { b: note("b", log), a: note("a", log) };
+        let v = Vec::from([note("1", log), note("2", log)]);
+        let t = (note("x", log), note("y", log));
+        let Pair { a, b } = p;
+        drop(b);
+    }
+    show("parts", log);
+    for n in 0..3 {
+        let r = early(log, n);
+        show("return", log);
+        drop(r);
+        show("result", log);
+    }
+    let mut x = note("old", log);
+    x = note("new", log);
+    show("assign", log);
+    take(x);
+    show("given", log);
+    for i in 0..4 {
+        let n = note("n{i}", log);
+        if i == 1 {
+            continue;
+        }
+        if i == 2 {
+            break;
+        }
+    }
+    show("loop", log);
+    let maybe = note("maybe", log);
+    if list.len() == 0 {
+        drop(maybe);
+    }
+    show("maybe", log);
+    note("alone", log);
+    show("alone", log);
+    let _ = note("ignored", log);
+    show("ignored", log);
+    let mut v = Vec::from([note("0", log), note("1", log), note("2", log)]);
+    v.remove(1);
+    show("remove", log);
+    v.truncate(1);
+    show("truncate", log);
+    let f = move || v.len();
+    println("{f()}");
+    drop(f);
+    show("closure", log);
+    let mut b: Box<Note> = Box::new(note("in a box", log));
+    let old = replace(&mut *b, note("put in", log));
+    show("replace", log);
+    drop(old);
+    drop(b);
+    show("box", log);
+}
+
+//= block: ["b", "c", "a"]
+//= parts: ["b", "a", "x", "y", "1", "2"]
+//= return: ["b", "a"]
+//= result: []
+//= return: ["c", "a"]
+//= result: ["b"]
+//= return: ["b", "a"]
+//= result: ["c"]
+//= assign: ["old"]
+//= given: ["new"]
+//= loop: ["n0", "n1", "n2"]
+//= maybe: ["maybe"]
+//= alone: ["alone"]
+//= ignored: ["ignored"]
+//= remove: ["1"]
+//= truncate: ["2"]
+//= 1
+//= closure: ["0"]
+//= replace: []
+//= box: ["in a box", "put in"]
+
+//# generic: run
+struct Counted<T> {
+    value: T,
+    left: *mut i32,
+}
+
+impl<T> Drop for Counted<T> {
+    fn drop(&mut self) {
+        unsafe {
+            *self.left -= 1;
+        }
+    }
+}
+
+trait Say {
+    fn say(&self) -> String;
+}
+
+impl Say for Counted<i32> {
+    fn say(&self) -> String {
+        "i32 {self.value}"
+    }
+}
+
+impl Say for Counted<String> {
+    fn say(&self) -> String {
+        "text {self.value}"
+    }
+}
+
+fn main() {
+    let mut left = 3;
+    let p = &mut left as *mut i32;
+    {
+        let a = Counted { value: 0, left: p };
+        let mut all: Vec<Box<dyn Say>> = Vec::new();
+        all.push(Box::new(Counted { value: "x".to_string(), left: p }));
+        all.push(Box::new(Counted { value: 5, left: p }));
+        for s in &all {
+            println(&s.say());
+        }
+        println("{left}");
+    }
+    println("{left}");
+}
+
+//= text x
+//= i32 5
+//= 3
+//= 0
+
+//# in_contracts: run
+struct Once {
+    n: i32,
+    runs: *mut i32,
+}
+
+impl Drop for Once {
+    fn drop(&mut self) {
+        unsafe {
+            *self.runs += 1;
+        }
+    }
+}
+
+fn same(o: Once) -> Once
+    ensures result.n == old(o.n)
+{
+    o
+}
+
+fn main() {
+    let mut runs = 0;
+    let p = &mut runs as *mut i32;
+    drop(same(Once { n: 0, runs: p }));
+    println("{runs}");
+}
+
+//= 1
+
+//# still_borrowed: error E0408 `x` does not live long enough
+struct Last {
+    r: &String,
+}
+
+impl Drop for Last {
+    fn drop(&mut self) {
+        assert(self.r.len() > 0);
+    }
+}
+
+fn main() {
+    let l;
+    let x = "x".to_string();
+    l = Last { r: &x };
+}
+
+//# borrowed_until_the_end: error E0407 `x` cannot be changed while it is borrowed as `&mut`
+struct Last {
+    r: &mut i32,
+}
+
+impl Drop for Last {
+    fn drop(&mut self) {
+        *self.r = 1;
+    }
+}
+
+fn main() {
+    let mut x = 0;
+    let l = Last { r: &mut x };
+    x = 5;
+}
+
+//# ended_before: run
+struct Last {
+    r: &mut i32,
+}
+
+impl Drop for Last {
+    fn drop(&mut self) {
+        *self.r += 1;
+    }
+}
+
+fn main() {
+    let mut x = 0;
+    let l = Last { r: &mut x };
+    drop(l);
+    x += 5;
+    let mut l = Last { r: &mut x };
+    if *l.r > 3 {
+        drop(l);
+    } else {
+        *l.r = 7;
+        drop(l);
+    }
+    println("{x}");
+}
+
+//= 7
+
+//# part: error E0402 this would move a `String` that is in a value with a destructor
+struct A {
+    s: String,
+}
+
+impl Drop for A {
+    fn drop(&mut self) {}
+}
+
+fn main() {
+    let a = A { s: String::new() };
+    let s = a.s;
+}
+
+//# part_by_pattern: error E0402 this would move a `String` that is in a value with a destructor
+struct A {
+    s: String,
+}
+
+impl Drop for A {
+    fn drop(&mut self) {}
+}
+
+fn main() {
+    let A { s } = A { s: String::new() };
+}
+
+//# called: error E0207 a destructor cannot be called directly
+struct A {}
+
+impl Drop for A {
+    fn drop(&mut self) {}
+}
+
+fn main() {
+    let mut a = A {};
+    a.drop();
+}
+
+//# copy: error E0208 a type that is `Copy` cannot have a destructor
+#[derive(Clone, Copy)]
+struct A {}
+
+impl Drop for A {
+    fn drop(&mut self) {}
+}
+
+fn main() {}
+
+//# special: error E0208 a destructor must fit every type that the parameters can stand for
+struct A<T> {
+    x: T,
+}
+
+impl Drop for A<i32> {
+    fn drop(&mut self) {}
+}
+
+fn main() {}
+
+//# number: error E0208 only structs and enums can have destructors
+impl Drop for i32 {
+    fn drop(&mut self) {}
+}
+
+fn main() {}

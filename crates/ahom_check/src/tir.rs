@@ -40,6 +40,8 @@ pub struct Adt {
     pub caps: Vec<Cap>,
     /// Functions from an `impl` of the traits in `Cap`, by their position there.
     pub glue: [Option<FnId>; 6],
+    /// Runs when a value ends.
+    pub destructor: Option<FnId>,
     pub variants: Vec<Variant>,
     pub invariant: Option<Contract>,
 }
@@ -114,6 +116,8 @@ pub enum ExprKind {
     Str(String),
     Text(Vec<TextPart>),
     Const(ConstId, Vec<Ty>),
+    /// A reference to the one value of a `static`.
+    Static(ConstId),
     Tuple(Vec<Expr>),
     Array(Vec<Expr>),
     Repeat(Box<Expr>, u64),
@@ -472,8 +476,8 @@ impl Expr {
     pub fn children(&mut self) -> Vec<&mut Expr> {
         use ExprKind::*;
         match &mut self.kind {
-            Int(_) | Float(_) | Bool(_) | Char(_) | Str(_) | Const(..) | FnValue(..) | Local(_)
-            | LoopStart(_) | Continue(_) | Error => Vec::new(),
+            Int(_) | Float(_) | Bool(_) | Char(_) | Str(_) | Const(..) | Static(_)
+            | FnValue(..) | Local(_) | LoopStart(_) | Continue(_) | Error => Vec::new(),
             Assert(c) => c.exprs().collect(),
             LoopCheck(c) => {
                 c.invariants.iter_mut().chain(&mut c.decreases).flat_map(|c| c.exprs()).collect()

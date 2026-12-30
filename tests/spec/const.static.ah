@@ -1,0 +1,76 @@
+//# values: run
+static SQUARES: [u64; 5] = squares();
+static WORDS: Vec<String> = words();
+static ZERO: u8 = 0;
+
+const fn squares() -> [u64; 5] {
+    let mut out = [0; 5];
+    for i in 0..5usize {
+        out[i] = (i * i) as u64;
+    }
+    out
+}
+
+const fn words() -> Vec<String> {
+    ["x", "yy"].iter().map(|w| w.to_string()).collect()
+}
+
+fn at(i: usize) -> &u64 {
+    &SQUARES[i]
+}
+
+fn main() {
+    println("{SQUARES[2]} {at(4)} {SQUARES.len()} {WORDS:?} {WORDS[1].len()} {ZERO}");
+    for w in &WORDS {
+        println(w);
+    }
+}
+
+//= 4 16 5 ["x", "yy"] 2 0
+//= x
+//= yy
+
+//# one_address: run
+static WORDS: [i32; 3] = [1, 2, 3];
+
+fn main() {
+    let a: *const [i32; 3] = &WORDS;
+    let b: *const [i32; 3] = &WORDS;
+    println("{a == b} {unsafe { (*a)[1] }}");
+}
+
+//= true 2
+
+//# overflows: panic `+` overflows `u8`
+static BIG: u8 = add(200);
+
+const fn add(x: u8) -> u8 {
+    x + 100
+}
+
+fn main() {
+    println("start");
+    println("{BIG}");
+}
+
+//= start
+
+//# change: error E0401 a `static` cannot be changed
+static A: i32 = 1;
+
+fn main() {
+    A = 2;
+}
+
+//# move: error E0402 this would move a `String` that is in a `static`
+static A: String = String::new();
+
+fn main() {
+    let a = A;
+}
+
+//# in_constant: error E0411 a constant cannot use a `static`
+static A: i32 = 1;
+const B: i32 = A;
+
+fn main() {}

@@ -4,7 +4,7 @@
 use crate::defs::Checker;
 use crate::tir::*;
 use crate::traits::{Answer, Source};
-use crate::ty::{AdtId, Cap, ITERATOR, IntTy, TraitRef, Ty, trait_op};
+use crate::ty::{AdtId, Cap, DROP, ITERATOR, IntTy, TraitRef, Ty, trait_op};
 use ahom_syntax::{Diagnostic, Span};
 use std::collections::HashMap;
 
@@ -178,6 +178,15 @@ impl Mono<'_, '_> {
                 glue[cap as usize] = Some(self.function(f, impl_args));
             }
         }
+        let mut destructor = None;
+        if self.ck.has_destructor(id)
+            && let Answer::Yes(Source::Impl(i, impl_args)) =
+                self.ck.solve_impls(&ty, &TraitRef { id: DROP, args: Vec::new() })
+            && let Some(&f) = self.ck.trait_impls[i].fns.values().next()
+        {
+            destructor = Some(self.function(f, impl_args));
+            self.native = true;
+        }
         let caps = Cap::ALL.iter().map(|c| c.1).filter(|c| self.ck.has(&ty, *c, false)).collect();
         if def.has_invariant() {
             self.todo.push(Todo::Invariant(at, id, args.clone()));
@@ -188,6 +197,7 @@ impl Mono<'_, '_> {
             generics: 0,
             caps,
             glue,
+            destructor,
             variants,
             invariant: None,
         });
@@ -446,6 +456,7 @@ impl Mono<'_, '_> {
                 *id = at;
                 captures.iter_mut().for_each(|c| c.ty = self.ty(&c.ty, args));
             }
+            ExprKind::Static(id) => *id = self.constant(*id, Vec::new()),
             ExprKind::Const(id, targs) => {
                 let targs = targs.iter().map(|t| self.concrete(t, args)).collect();
                 let (c, targs) = self.const_of(*id, targs);

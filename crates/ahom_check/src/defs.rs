@@ -8,7 +8,7 @@ use crate::traits::{Answer, Source, TraitDef, header_span};
 use crate::ty::{AdtId, Cap, IntTy, Pred, TraitId, TraitRef, Ty};
 use ahom_syntax::ast::*;
 use ahom_syntax::{Diagnostic, SourceMap, Span};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub type ModId = usize;
 pub const ROOT: ModId = 0;
@@ -129,9 +129,17 @@ pub struct FnDef<'a> {
     pub visible: Visible,
     pub span: Span,
     pub out: Option<tir::Fn>,
+    pub uses: Vec<Dep>,
     pub contract: Option<tir::Contract>,
     /// Parameters of refined types, and with `None` the result.
     pub refined: Vec<(Option<usize>, usize)>,
+}
+
+/// What the value of a constant can depend on.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Dep {
+    Const(ConstId),
+    Fn(FnId),
 }
 
 pub struct ConstDef<'a> {
@@ -144,8 +152,10 @@ pub struct ConstDef<'a> {
     pub self_ty: Option<Ty>,
     pub ty: Ty,
     pub visible: Visible,
-    /// Constants that its value uses.
-    pub uses: Vec<ConstId>,
+    /// Whether it has one address, where its value stays once it is computed.
+    pub is_static: bool,
+    /// Constants and functions that its value uses.
+    pub uses: Vec<Dep>,
     pub out: Option<tir::Body>,
 }
 
@@ -404,6 +414,7 @@ impl<'a> Checker<'a> {
                 generics: a.generics.len(),
                 caps: a.caps.clone(),
                 glue: [None; 6],
+                destructor: None,
                 invariant: None,
                 variants: a
                     .variants
@@ -761,8 +772,9 @@ impl<'a> Checker<'a> {
                 self.headers.push(Header::Impl(i, module));
             }
             ItemKind::Static(c) => {
-                self.later(c.name.span, "statics are", 2);
-                self.add(module, Ns::Value, &c.name, vis, Def::Error);
+                let id = self.add_const(module, c, vis, None);
+                self.consts[id].is_static = true;
+                self.add(module, Ns::Value, &c.name, vis, Def::Const(id));
             }
             ItemKind::Trait(t) => {
                 let id = self.traits.len();
@@ -1115,6 +1127,7 @@ impl<'a> Checker<'a> {
             visible,
             span: ast.name.span,
             out: None,
+            uses: Vec::new(),
             contract: None,
             refined: Vec::new(),
         });
@@ -1140,6 +1153,7 @@ impl<'a> Checker<'a> {
             self_ty,
             ty: Ty::Error,
             visible,
+            is_static: false,
             uses: Vec::new(),
             out: None,
         });
@@ -1396,8 +1410,8 @@ impl<'a> Checker<'a> {
         let ast = self.fns[id].ast;
         let (module, generics) = (self.fns[id].module, self.fns[id].generics.clone());
         let self_ty = self.fns[id].self_ty.clone();
-        if ast.is_const {
-            self.later(ast.name.span, "`const fn` is", 2);
+        if ast.is_const && ast.is_unsafe {
+            self.error("E0411", ast.name.span, "a `const fn` cannot be unsafe");
         }
         for o in &ast.origin {
             let known = ast.params.iter().any(|p| match &p.kind {
@@ -1629,17 +1643,22 @@ impl<'a> Checker<'a> {
     }
 
     fn const_cycles(&mut self) {
-        let mut reach: Vec<Vec<bool>> = Vec::new();
+        let mut reach: Vec<HashSet<Dep>> = Vec::new();
         for id in 0..self.consts.len() {
-            let mut seen = vec![false; self.consts.len()];
+            let mut seen = HashSet::new();
             let mut todo = self.consts[id].uses.clone();
-            while let Some(c) = todo.pop() {
-                if !std::mem::replace(&mut seen[c], true) {
-                    todo.extend(&self.consts[c].uses);
+            while let Some(d) = todo.pop() {
+                if seen.insert(d) {
+                    todo.extend(match d {
+                        Dep::Const(c) => &self.consts[c].uses,
+                        Dep::Fn(f) => &self.fns[f].uses,
+                    });
                 }
             }
             // A cycle is reported once, at its first constant.
-            if seen[id] && !(0..id).any(|first| seen[first] && reach[first][id]) {
+            let this = Dep::Const(id);
+            let known = |first| seen.contains(&Dep::Const(first)) && reach[first].contains(&this);
+            if seen.contains(&this) && !(0..id).any(known) {
                 let span = self.consts[id].ast.name.span;
                 self.error("E0206", span, "this constant's value depends on itself");
             }
@@ -1761,6 +1780,25 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The value of a constant that can stand in a pattern.
+    pub fn const_lit(&mut self, id: ConstId) -> Option<tir::Lit> {
+        let (ast, module) = (self.consts[id].ast, self.consts[id].module);
+        if self.consts[id].is_static {
+            return None;
+        }
+        let mut e = ast.value.as_ref()?;
+        while let ExprKind::Paren(inner) = &e.kind {
+            e = inner;
+        }
+        Some(match (&e.kind, &self.consts[id].ty) {
+            (ExprKind::Lit(Lit { kind: LitKind::Str(s), .. }), _) => tir::Lit::Str(s.clone()),
+            (ExprKind::Lit(Lit { kind: LitKind::Char(c), .. }), _) => tir::Lit::Char(*c),
+            (ExprKind::Lit(Lit { kind: LitKind::Bool(b), .. }), _) => tir::Lit::Bool(*b),
+            (_, Ty::Int(_)) => tir::Lit::Int(self.const_int(e, module, 0).ok()?),
+            _ => return None,
+        })
+    }
+
     /// `Err(None)` means that the error was reported.
     fn const_int(&mut self, e: &Expr, m: ModId, depth: usize) -> Result<i128, Option<Span>> {
         let bad = Err(Some(e.span));
@@ -1769,6 +1807,9 @@ impl<'a> Checker<'a> {
                 i128::try_from(*v).map_err(|_| Some(e.span))
             }
             ExprKind::Paren(e) => self.const_int(e, m, depth),
+            ExprKind::Unary(UnOp::Neg, e) => {
+                self.const_int(e, m, depth)?.checked_neg().ok_or(Some(e.span))
+            }
             ExprKind::Binary(op, a, b) => {
                 let (a, b) = (self.const_int(a, m, depth)?, self.const_int(b, m, depth)?);
                 let v = match op {

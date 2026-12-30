@@ -251,7 +251,7 @@ fn runnable() -> Vec<Case> {
     let mut all = all_cases();
     all.retain(|c| kinds.contains(&c.kind.split(' ').next().unwrap()) && c.name.contains(&only));
     // The interpreter cannot run these, and a change could make them do anything.
-    all.retain(|c| !c.source.contains("unsafe"));
+    all.retain(|c| !["unsafe", "impl Drop"].iter().any(|w| c.source.contains(w)));
     all
 }
 

@@ -22,6 +22,7 @@ impl<'a> Body<'_, 'a> {
             ast::PatKind::Lit(l) => matches!(l.lit.kind, LitKind::Str(_)) && is_str_ref(self, &ty),
             _ => false,
         };
+        let plain = plain || is_str_ref(self, &ty) && self.names_constant(p);
         // Other patterns look through references, and then bind references to the parts.
         if let (false, Ty::Ref(m, inner)) = (plain, &ty) {
             let mode =
@@ -352,11 +353,36 @@ impl<'a> Body<'_, 'a> {
         )
     }
 
+    fn names_constant(&self, p: &ast::Pat) -> bool {
+        let found = match &p.kind {
+            ast::PatKind::Path(path) => self.ck.resolve(self.module, path, Ns::Value),
+            ast::PatKind::Bind { name, .. } => {
+                let segments = vec![ast::Segment { ident: name.clone(), args: Vec::new() }];
+                let path = ast::Path { global: false, segments, span: p.span };
+                self.ck.resolve(self.module, &path, Ns::Value)
+            }
+            _ => return false,
+        };
+        matches!(found, Ok((Def::Const(_), _)))
+    }
+
     fn path_pat(&mut self, path: &ast::Path, ty: &Ty, span: Span) -> Pat {
         let wild = Pat { kind: PatKind::Wild, ty: ty.clone(), span };
-        if let Ok((Def::Const(_), _)) = self.ck.resolve(self.module, path, Ns::Value) {
-            self.ck.later(span, "matching a constant is", 2);
-            return wild;
+        if let Ok((Def::Const(id), _)) = self.ck.resolve(self.module, path, Ns::Value) {
+            let of = self.ck.consts[id].ty.clone();
+            if !self.unify(ty, &of) {
+                self.mismatch(span, ty, &of);
+                return wild;
+            }
+            return match self.ck.const_lit(id) {
+                Some(l) => Pat { kind: PatKind::Lit(l), ty: ty.clone(), span },
+                None => {
+                    let message = "only constants with a plain number, text, `char` or `bool` \
+                                   can be matched";
+                    self.error("E0411", span, message);
+                    wild
+                }
+            };
         }
         let Some((adt, v, args)) = self.constructor(path) else { return wild };
         let whole = Ty::Adt(adt, args);

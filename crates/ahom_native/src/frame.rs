@@ -9,7 +9,7 @@ use crate::data::{Cx, fail, param_types};
 use crate::layout::{is_nothing, reg};
 use crate::scan::FrameId;
 use ahom_check::tir::{Bind, LocalId, LoopId, Pat, PatKind};
-use ahom_check::ty::Ty;
+use ahom_check::ty::{IntTy, Ty};
 use ahom_syntax::Span;
 use cranelift_codegen::ir::{
     AbiParam, Block, BlockArg, FuncRef, Function, GlobalValue, InstBuilder, MemFlags, SigRef,
@@ -172,7 +172,7 @@ impl<'a, 'f, 'p> Gen<'a, 'f, 'p> {
         self.jump(done, v);
         self.b.switch_to_block(self.exit);
         let v = self.b.block_params(self.exit).first().copied();
-        for (at, ty, end) in std::mem::take(&mut self.all) {
+        for (at, ty, end) in std::mem::take(&mut self.all).into_iter().rev() {
             self.finish_value(at, &ty, end, false);
         }
         self.jump(done, v);
@@ -263,6 +263,30 @@ impl<'a, 'f, 'p> Gen<'a, 'f, 'p> {
         Ok(())
     }
 
+    /// Gives the address of a `static`, after computing its value if that did not happen yet.
+    pub fn getter(&mut self, i: usize) -> Result<(), String> {
+        let ty = &self.cx.p.consts[i].ty;
+        self.frame = FrameId::Const(i);
+        self.returns(&Ty::Int(IntTy::I64));
+        let l = self.cx.layouts.of(ty);
+        let (value, ready) = (self.cx.room(l.size, l.align)?, self.cx.room(8, 8)?);
+        let (make, done) = (self.b.create_block(), self.b.create_block());
+        let known = self.global(ready);
+        self.b.ins().brif(known, done, &[], make, &[]);
+        self.b.switch_to_block(make);
+        let before = self.rt("static_start", &[]);
+        let at = At::Mem(self.data(value), 0);
+        self.call(self.cx.consts[i], &[], ty, Want::Mem(at));
+        self.rt("static_end", &[before]);
+        let one = self.int(1);
+        self.set_global(ready, one);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        let v = self.data(value);
+        self.finish(Some(v));
+        Ok(())
+    }
+
     pub fn closure(&mut self, i: usize) -> Result<(), String> {
         let c = &self.cx.p.closures[i];
         self.frame = FrameId::Closure(i);
@@ -311,7 +335,7 @@ impl<'a, 'f, 'p> Gen<'a, 'f, 'p> {
     pub fn start(&mut self) -> Result<(), String> {
         let main = self.cx.p.main;
         let ty = self.cx.p.fns[main].body.ty.clone();
-        self.returns(&Ty::Int(ahom_check::ty::IntTy::I64));
+        self.returns(&Ty::Int(IntTy::I64));
         let want = match reg(&ty) {
             Some(r) => Want::Reg(r),
             None => Want::Mem(self.slot_of(&ty)),

@@ -108,7 +108,7 @@ impl Flow<'_, '_> {
                 s.gone.insert(p, Gone::Unset(act.span));
             }
             Kind::End => s.gone.retain(|q, _| q.0 != p.0),
-            Kind::Hold => {}
+            Kind::Hold | Kind::Drop => {}
         }
     }
 

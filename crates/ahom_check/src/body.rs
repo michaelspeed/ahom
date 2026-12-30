@@ -1,11 +1,12 @@
 //! Checks one body: infers types, and makes borrows, dereferences and conversions explicit.
 
 use crate::builtins::{OPTION, RESULT};
-use crate::defs::{Checker, ClosureDef, Def, ModId, Ns, PathError, SelfKind, TyScope};
+use crate::defs::{Checker, ClosureDef, Def, Dep, ModId, Ns, PathError, SelfKind, TyScope};
 use crate::tir::{self, Builtin, Expr, ExprKind, FnId, FnKind, LocalId, LoopId, Shape};
 use crate::traits::{Answer, Source};
 use crate::ty::{
-    AdtId, Cap, FN, FN_ONCE, ITERATOR, IntTy, NEG, NOT, Pred, TraitRef, Ty, op_trait, trait_op,
+    AdtId, Cap, DROP, FN, FN_ONCE, ITERATOR, IntTy, NEG, NOT, Pred, TraitRef, Ty, op_trait,
+    trait_op,
 };
 use ahom_syntax::ast::{self, BinOp, Block, Cond, Ident, LitKind, StmtKind, UnOp};
 use ahom_syntax::{Diagnostic, Span};
@@ -68,7 +69,9 @@ pub struct Body<'c, 'a> {
     pub later: Vec<Later>,
     /// `None` allows every service.
     needs: Option<Vec<usize>>,
-    const_uses: Vec<usize>,
+    uses: Vec<Dep>,
+    /// Whether this is the value of a constant, or a `const fn`, which one may call.
+    fixed: bool,
     /// Associated types that the `impl` around the body sets.
     pub assoc: HashMap<String, Ty>,
     goals: Vec<Goal>,
@@ -137,6 +140,7 @@ pub fn check_fn<'a>(ck: &mut Checker<'a>, id: FnId) -> tir::Fn {
         |t: &Ty| t.map(&mut |t| matches!(t, Ty::Opaque(f, _) if *f == id).then(|| hidden.clone()));
     let ret = open(&ret);
     b.ret = Some(ret.clone());
+    b.fixed = ast.is_const;
     if opaque.is_empty() {
         b.unify(&hidden, &Ty::unit());
     }
@@ -184,6 +188,8 @@ pub fn check_fn<'a>(ck: &mut Checker<'a>, id: FnId) -> tir::Fn {
     if hidden.any(|t| matches!(t, Ty::Opaque(f, _) if *f == id)) {
         b.error("E0206", ast.name.span, "the type that this function returns contains itself");
     }
+    let uses = std::mem::take(&mut b.uses);
+    ck.fns[id].uses = uses;
     ck.fns[id].hidden = Some(hidden);
     let name = ast.name.name.clone();
     let foreign = ck.fns[id].foreign.clone();
@@ -199,6 +205,7 @@ pub fn check_const(ck: &mut Checker, id: usize) -> tir::Body {
     let ty = ck.normalize(&ck.consts[id].ty);
     let mut b = Body::new(ck, module, generics, self_ty, None, Some(Vec::new()));
     b.assoc = assoc;
+    b.fixed = true;
     let expr = match &ast.value {
         Some(v) => {
             let e = b.expr(v, Some(&ty));
@@ -208,7 +215,7 @@ pub fn check_const(ck: &mut Checker, id: usize) -> tir::Body {
     };
     let mut body = tir::Body { locals: 0, ty: ty.clone(), expr };
     b.finish(&mut [], &mut body);
-    let uses = std::mem::take(&mut b.const_uses);
+    let uses = std::mem::take(&mut b.uses);
     ck.consts[id].uses = uses;
     body
 }
@@ -253,7 +260,8 @@ impl<'c, 'a> Body<'c, 'a> {
             next_loop: 0,
             later: Vec::new(),
             needs,
-            const_uses: Vec::new(),
+            uses: Vec::new(),
+            fixed: false,
             assoc: HashMap::new(),
             goals: Vec::new(),
             closures: Vec::new(),
@@ -1381,8 +1389,10 @@ impl<'c, 'a> Body<'c, 'a> {
                 let (to, refined) = self.refined_ty(t);
                 let mut e = self.expr(e, None);
                 let pointer = matches!(to, Ty::Ptr(..));
-                if !pointer || !matches!(self.at(&e.ty), Ty::Ref(..)) {
-                    e = self.peel(e);
+                match (self.at(&e.ty), &to) {
+                    (Ty::Ref(m, from), Ty::Ptr(n, t)) if m || !n => drop(self.unify(t, &from)),
+                    (Ty::Ref(..), Ty::Ptr(..)) => {}
+                    _ => e = self.peel(e),
                 }
                 // `300 as u16` is a `u16` literal, but a variable keeps its own type.
                 let literal = match &e.kind {
@@ -1541,6 +1551,9 @@ impl<'c, 'a> Body<'c, 'a> {
                 mk(ExprKind::Return(value), Ty::Never, span)
             }
             A::Unsafe(b) => {
+                if self.fixed {
+                    self.not_fixed(span, "a constant cannot use unsafe code");
+                }
                 self.is_unsafe += 1;
                 let e = self.block(b, wanted);
                 self.is_unsafe -= 1;
@@ -1948,6 +1961,7 @@ impl<'c, 'a> Body<'c, 'a> {
     fn op_call(&mut self, id: usize, args: Vec<Expr>, span: Span) -> Expr {
         let f = *self.ck.traits[id].fns.values().next().unwrap();
         let targs: Vec<Ty> = args.iter().map(|e| e.ty.clone()).collect();
+        self.check_fixed(f, span);
         let (_, ret) = self.signature(f, &targs, span);
         self.progress();
         mk(ExprKind::Call(f, targs, args), ret, span)
@@ -2093,6 +2107,9 @@ impl<'c, 'a> Body<'c, 'a> {
             ExprKind::Index(e, _) | ExprKind::Slice(e, _) => self.need_mut(e),
             ExprKind::Deref(e) => match self.at(&e.ty) {
                 Ty::Box(_) => self.need_mut(e),
+                Ty::Ref(false, _) if matches!(e.kind, ExprKind::Static(_)) => {
+                    self.error("E0401", place.span, "a `static` cannot be changed");
+                }
                 Ty::Ref(false, _) => {
                     let mut d = Diagnostic::error(
                         "E0401",
@@ -2112,6 +2129,38 @@ impl<'c, 'a> Body<'c, 'a> {
                 _ => {}
             },
             _ => {}
+        }
+    }
+
+    /// A destructor runs exactly once.
+    fn no_drop(&mut self, id: FnId, span: Span) {
+        let f = &self.ck.fns[id];
+        let of_trait = |t: &TraitRef| t.id == DROP;
+        let own = f.name == "drop"
+            && self.ck.trait_impls.iter().any(|i| {
+                i.of_trait.as_ref().is_some_and(of_trait) && i.fns.values().any(|f| *f == id)
+            });
+        if own || f.in_trait == Some(DROP) {
+            let d = Diagnostic::error("E0207", span, "a destructor cannot be called directly")
+                .help("end the value with `drop(x)`");
+            self.ck.diags.push(d);
+        }
+    }
+
+    // Constants
+
+    fn not_fixed(&mut self, span: Span, message: &str) {
+        self.error("E0411", span, message);
+    }
+
+    /// A constant may only call functions that promise to give the same result every time.
+    fn check_fixed(&mut self, id: FnId, span: Span) {
+        self.uses.push(Dep::Fn(id));
+        let f = &self.ck.fns[id];
+        if self.fixed && !f.ast.is_const && f.module != crate::defs::PRELUDE {
+            let message = format!("`{}` is not a `const fn`, so constants cannot call it", f.name);
+            let d = Diagnostic::error("E0411", span, message).see(f.span, "declared here");
+            self.ck.diags.push(d);
         }
     }
 
@@ -2157,11 +2206,18 @@ impl<'c, 'a> Body<'c, 'a> {
                 self.constructor_value(adt, variant, args, span)
             }
             Value::Const(id, args) => {
-                self.const_uses.push(id);
+                self.uses.push(Dep::Const(id));
                 let ty = self.ck.consts[id].ty.clone();
                 let preds = self.ck.consts[id].preds.clone();
                 self.require(&preds, &args, span);
                 let ty = self.inst(&ty, &args, span);
+                if self.ck.consts[id].is_static {
+                    if self.fixed {
+                        self.not_fixed(span, "a constant cannot use a `static`");
+                    }
+                    let place = mk(ExprKind::Static(id), ty.clone().shared(), span);
+                    return mk(ExprKind::Deref(Box::new(place)), ty, span);
+                }
                 mk(ExprKind::Const(id, args), ty, span)
             }
             Value::Builtin(b @ (Builtin::IntMax(t) | Builtin::IntMin(t)), _) => {
@@ -2172,6 +2228,7 @@ impl<'c, 'a> Body<'c, 'a> {
                 let f = &self.ck.fns[id];
                 let (needs, name) = (f.needs.clone(), f.name.clone());
                 self.check_needs(&needs, &name, span);
+                self.check_fixed(id, span);
                 if self.must_be_unsafe(id) {
                     let message = format!("`{name}` is unsafe, so it cannot be used as a value");
                     let d = Diagnostic::error("E0410", span, message)
@@ -2504,9 +2561,8 @@ impl<'c, 'a> Body<'c, 'a> {
                 mk(ExprKind::Adt { adt, variant, fields, base: None }, ty, span)
             }
             Value::Fn(id, targs) => {
-                if self.ret.is_none() && !self.pure {
-                    return self.later(span, "calling a function in a constant is", 2);
-                }
+                self.check_fixed(id, span);
+                self.no_drop(id, span);
                 let (params, ret) = self.signature(id, &targs, span);
                 self.check_unsafe(id, span);
                 let f = &self.ck.fns[id];
@@ -2822,6 +2878,8 @@ impl<'c, 'a> Body<'c, 'a> {
         let (params, ret) = self.signature(id, &all, span);
         self.seen(visible, name);
         self.check_unsafe(id, name.span);
+        self.check_fixed(id, name.span);
+        self.no_drop(id, name.span);
         self.check_needs(&needs, &name.name, span);
         let recv = match kind {
             SelfKind::Value => place,

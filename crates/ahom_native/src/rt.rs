@@ -12,6 +12,8 @@ use std::cmp::Ordering;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::ptr::null_mut;
+#[cfg(count)]
+use std::sync::atomic::Ordering::Relaxed;
 
 #[cfg(not(target_os = "macos"))]
 const STACK: usize = 1 << 30;
@@ -56,6 +58,9 @@ pub struct Desc {
     /// In the order of `Cap`.
     glue: [*const u8; 6],
     invariant: *const u8,
+    destructor: *const u8,
+    /// Where a value with a destructor holds 1, or 2 if it is a copy that a contract looks at.
+    alive: usize,
 }
 
 #[repr(C)]
@@ -165,6 +170,8 @@ mod count {
     use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
 
     pub static LIVE: AtomicIsize = AtomicIsize::new(0);
+    /// How much of it belongs to statics, which stay until the end.
+    pub static KEPT: AtomicIsize = AtomicIsize::new(0);
 
     struct Counted;
 
@@ -200,7 +207,7 @@ mod count {
         });
         super::flush();
         super::STATE.with_borrow_mut(|s| s.out = Vec::new());
-        let left = LIVE.load(Relaxed) - before;
+        let left = LIVE.load(Relaxed) - before - KEPT.load(Relaxed);
         if left != 0 && std::env::var_os("AHOM_COUNT").is_some() {
             eprintln!("{left} pieces of memory were never given back");
         }
@@ -246,6 +253,21 @@ fn run(end: usize) -> ! {
             flush();
             std::process::exit(status as u8 as i32)
         }
+}
+
+/// Before and after the value of a `static` is computed.
+#[unsafe(no_mangle)]
+pub extern "C" fn ahom_static_start() -> isize {
+    #[cfg(count)]
+    return count::LIVE.load(Relaxed) - count::KEPT.load(Relaxed);
+    #[cfg(not(count))]
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ahom_static_end(_before: isize) {
+    #[cfg(count)]
+    count::KEPT.store(count::LIVE.load(Relaxed) - _before, Relaxed);
 }
 
 fn flush() -> bool {
@@ -519,6 +541,16 @@ unsafe fn end(d: &Desc, p: P, deep: bool) {
         return;
     }
     unsafe {
+        if !d.destructor.is_null() {
+            match std::mem::take(&mut *p.add(d.alive)) {
+                0 => return,
+                1 if !deep => {
+                    let f: extern "C" fn(P) = std::mem::transmute(d.destructor);
+                    f(p);
+                }
+                _ => {}
+            }
+        }
         match d.kind {
             STRING => {
                 let l = *(p as *const List);
@@ -664,6 +696,9 @@ unsafe fn duplicate(d: &Desc, from: P, to: P, how: How) {
             ADT | TUPLE | CLOSURE => {
                 // The tag, and nothing between the fields.
                 copy(from, to, d.size);
+                if !d.destructor.is_null() && how != How::Clone && *to.add(d.alive) != 0 {
+                    *to.add(d.alive) = 2;
+                }
                 for f in d.parts(from).2 {
                     duplicate(&*f.desc, from.add(f.at), to.add(f.at), how);
                 }
