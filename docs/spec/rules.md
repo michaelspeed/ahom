@@ -25,7 +25,7 @@
 - `type.alias` (now): `type A = B;` gives `B` another name.
 - `type.derive` (now): `#[derive(..)]` accepts `Copy`, `Clone`, `Eq`, `Ord` and `Debug`. Each field must support it too. `Copy` needs `Clone`, and `Ord` needs `Eq`.
 - `type.const` (now): `const` names a value that is computed when used. It has no fixed address.
-- `type.refined` (step 3): `type Percent = u8 where self <= 100` checks each value converted to it.
+- `type.refined` (now): `type Percent = u8 where self <= 100` is `u8` with a condition. It can be the whole type of a parameter, a result, a field of a struct or a `let`, or follow `as`. Values are checked when they arrive there: a parameter works like `requires`, a result like `ensures`, and a field like `invariant`. A variable is checked again after each assignment, and cannot be borrowed as `&mut`. Everywhere else the value is an ordinary `u8`.
 - `trait.impl` (now): `impl Trait for Type` gives every function, constant and type that the trait has no default for, with the same signatures. A type implements a trait at most once.
 - `trait.bound` (now): inside generic code, a type parameter can do what its bounds say, and nothing else. A caller's types must meet the bounds.
 - `trait.method` (now): a method is looked up on the type itself first, then among the traits it implements, which need no import. If two traits fit, name one: `Trait::method(x)`.

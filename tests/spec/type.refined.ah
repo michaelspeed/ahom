@@ -1,0 +1,176 @@
+//# ordinary_value: run
+type Percent = u8 where self <= 100;
+
+fn scale(n: u32, p: Percent) -> u32 {
+    n * p as u32 / 100
+}
+
+fn main() {
+    let half: Percent = 50;
+    println("{scale(80, half)} {scale(80, half + 25)}");
+}
+//= 40 60
+
+//# parameter: panic `f` requires `p: Percent` where `self <= 100`; p = 101
+type Percent = u8 where self <= 100;
+
+fn f(p: Percent) {}
+
+fn main() {
+    f(101);
+}
+
+//# result: panic `f` did not ensure `result: Percent` where `self <= 100`; result = 200
+type Percent = u8 where self <= 100;
+
+fn f(n: u8) -> Percent {
+    n
+}
+
+fn main() {
+    f(200);
+}
+
+//# let: panic this value is not a `Percent`
+type Percent = u8 where self <= 100;
+
+fn main() {
+    let n = 101;
+    let p: Percent = n;
+}
+
+//# assignment: panic this value is not a `Percent`
+type Percent = u8 where self <= 100;
+
+fn main() {
+    let mut p: Percent = 90;
+    p += 5;
+    println("{p}");
+    p += 6;
+}
+//= 95
+
+//# assigned_parameter: panic this value is not a `Percent`
+type Percent = u8 where self <= 100;
+
+fn f(mut p: Percent) {
+    p = 101;
+}
+
+fn main() {
+    f(1);
+}
+
+//# cast: panic this value is not a `Percent`
+type Percent = u8 where self <= 100;
+
+fn main() {
+    println("{100 as Percent}");
+    let n = 101;
+    n as Percent;
+}
+//= 100
+
+//# field: panic this `Disk` breaks `invariant self.used: Percent` where `self <= 100`; self.used = 120
+type Percent = u8 where self <= 100;
+
+struct Disk {
+    used: Percent,
+}
+
+fn main() {
+    Disk { used: 20 };
+    Disk { used: 120 };
+}
+
+//# field_from_outside: error E0404
+type Percent = u8 where self <= 100;
+
+struct Disk {
+    used: Percent,
+}
+
+fn main() {
+    let mut d = Disk { used: 20 };
+    d.used = 120;
+}
+
+//# names_and_functions: run
+type Name = String where !self.is_empty() && is_word(&self);
+
+fn is_word(s: &str) -> bool {
+    !s.contains(" ")
+}
+
+fn greet(n: Name) -> String {
+    "hello {n}"
+}
+
+fn main() {
+    let self_made: Name = "Ada".to_string();
+    println(&greet(self_made));
+}
+//= hello Ada
+
+//# refined_twice: panic this value is not a `Percent`
+type Percent = u8 where self <= 100;
+
+type Tenth = Percent where self % 10 == 0;
+
+fn main() {
+    let a: Tenth = 20;
+    let b: Tenth = 110;
+}
+
+//# borrowed_mutably: error E0404
+type Few = Vec<i32> where self.len() < 3;
+
+fn main() {
+    let mut xs: Few = Vec::new();
+    xs.push(1);
+}
+
+//# inside_another_type: error E0205
+type Percent = u8 where self <= 100;
+
+fn f(p: Option<Percent>) {}
+
+fn main() {}
+
+//# bad_condition: error E0201
+type A = i32 where self;
+
+fn f(a: A, b: A) -> A {
+    a
+}
+
+fn main() {}
+
+//# unused_bad_condition: error E0101
+type A = i32 where other > 1;
+
+fn main() {}
+
+//# impl_asks_for_more: error E0208
+type Percent = u8 where self <= 100;
+
+trait T {
+    fn f(&self, p: u8);
+}
+
+struct S;
+
+impl T for S {
+    fn f(&self, p: Percent) {}
+}
+
+fn main() {}
+
+//# search_keeps_to_it: passes
+type Percent = u8 where self <= 100;
+
+fn rest(p: Percent) -> Percent {
+    100 - p
+}
+
+fn main() {}

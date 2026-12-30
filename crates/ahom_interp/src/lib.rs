@@ -448,7 +448,14 @@ impl<'p, 'o> Vm<'p, 'o> {
             ExprKind::Assert(c) => {
                 if !self.eval(&c.expr, f)?.bool() {
                     let shown = self.shown(c, f);
-                    return panic(format!("assertion failed: {}{shown}", c.text), span);
+                    let message = match &c.refined {
+                        Some((alias, _)) => {
+                            let needed = c.text.rsplit("` where `").next().unwrap();
+                            format!("this value is not a `{alias}`, which needs `{needed}`{shown}")
+                        }
+                        None => format!("assertion failed: {}{shown}", c.text),
+                    };
+                    return panic(message, span);
                 }
                 Value::unit()
             }

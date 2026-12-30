@@ -31,7 +31,7 @@ Ahom is at an early stage, and nothing is stable yet. Programs run in an interpr
 
 1. **Core (done):** the specification, parser, formatter, type checker and interpreter.
 2. **Native and safe (in progress):** traits, operators, closures, `dyn` and `impl Trait` work; next are iterators, borrow checking, native code, C calls.
-3. **Effects and tests (contracts and `ahom test` work already):** providing services, typed failures, refined types, tasks.
+3. **Effects and tests (contracts and `ahom test` work already):** providing services, typed failures, tasks.
 4. **Backend:** the application layer, HTTP, JSON, PostgreSQL.
 5. **UI:** one GPU-drawn interface for macOS, Windows and Linux.
 6. **Proofs:** proving contracts with the Z3 solver, so that they hold for every input.
@@ -80,6 +80,7 @@ fn withdraw(&mut self, amount: i64) -> i64
 | `modifies { places }` | nothing else behind a `&mut` parameter changes |
 | `decreases n` | recursion and loops come to an end |
 | `invariant e` | holds for every value of a struct, or on every turn of a loop |
+| `type Percent = u8 where self <= 100` | a type with a condition, checked where a value arrives |
 | `example f(2) == 4` | a call and its result, checked by `ahom test` |
 
 Conditions can use `a ==> b`, `forall(items, |x| ..)` and `exists(items, |x| ..)`. The contract of a trait's function binds every `impl`.

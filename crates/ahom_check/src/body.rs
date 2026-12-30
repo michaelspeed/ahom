@@ -27,6 +27,8 @@ pub struct Local {
     pub ty: Ty,
     pub mutable: bool,
     pub span: Span,
+    /// The refined types that it was declared with.
+    pub refined: Vec<usize>,
 }
 
 pub struct LoopCx {
@@ -54,7 +56,7 @@ pub struct Body<'c, 'a> {
     pub locals: Vec<Local>,
     pub scopes: Vec<Vec<(String, LocalId)>>,
     pub module: ModId,
-    generics: Vec<String>,
+    pub generics: Vec<String>,
     pub self_ty: Option<Ty>,
     pub ret: Option<Ty>,
     pub loops: Vec<LoopCx>,
@@ -79,6 +81,8 @@ pub struct Body<'c, 'a> {
     pub entry: LocalId,
     /// Statements that were read as part of a loop's contract.
     pub read_clauses: Vec<Span>,
+    /// Inside an assignment, which checks a refined variable afterwards.
+    pub assigning: bool,
 }
 
 pub struct Old {
@@ -148,6 +152,13 @@ pub fn check_fn<'a>(ck: &mut Checker<'a>, id: FnId) -> tir::Fn {
                 tir::Pat { kind, ty: ty.clone(), span: p.span }
             }
         });
+    }
+    for (i, alias) in b.ck.fns[id].refined.clone() {
+        if let Some(i) = i
+            && let tir::PatKind::Bind(local, _, None) = pats[i].kind
+        {
+            b.locals[local].refined.push(alias);
+        }
     }
     b.scopes.push(names);
     b.entry = b.locals.len();
@@ -244,6 +255,7 @@ impl<'c, 'a> Body<'c, 'a> {
             olds: Vec::new(),
             entry: 0,
             read_clauses: Vec::new(),
+            assigning: false,
         }
     }
 
@@ -256,7 +268,7 @@ impl<'c, 'a> Body<'c, 'a> {
     }
 
     pub fn local(&mut self, name: &str, ty: Ty, mutable: bool, span: Span) -> LocalId {
-        self.locals.push(Local { name: name.into(), ty, mutable, span });
+        self.locals.push(Local { name: name.into(), ty, mutable, span, refined: Vec::new() });
         self.locals.len() - 1
     }
 
@@ -806,8 +818,10 @@ impl<'c, 'a> Body<'c, 'a> {
     fn stmt(&mut self, s: &'a ast::Stmt) -> Option<tir::Stmt> {
         match &s.kind {
             StmtKind::Let { pat, ty, init, els } => {
+                let mut refined = Vec::new();
                 let ty = ty.as_ref().map(|t| {
-                    let resolved = self.ty(t);
+                    let (resolved, met) = self.refined_ty(t);
+                    refined = met;
                     self.ck.sized(&resolved, t.span);
                     resolved
                 });
@@ -823,6 +837,7 @@ impl<'c, 'a> Body<'c, 'a> {
                     Some(t) => self.check(init, t),
                     None => self.expr(init, None),
                 };
+                let init = self.refine(init, &refined);
                 let ty = ty.unwrap_or_else(|| init.ty.clone());
                 let els = els.as_ref().map(|b| {
                     let e = self.block(b, Some(&Ty::Never));
@@ -835,6 +850,9 @@ impl<'c, 'a> Body<'c, 'a> {
                 });
                 let mut names = Vec::new();
                 let pat = self.pattern(pat, &ty, &mut names);
+                if let tir::PatKind::Bind(id, _, None) = pat.kind {
+                    self.locals[id].refined = refined;
+                }
                 self.bind_names(names);
                 Some(tir::Stmt::Let { pat, init, els })
             }
@@ -864,6 +882,18 @@ impl<'c, 'a> Body<'c, 'a> {
     // Names
 
     fn ty(&mut self, t: &ast::Type) -> Ty {
+        let (ty, met) = self.refined_ty(t);
+        if let [alias, ..] = met[..] {
+            let name = &self.ck.aliases[alias].ast.name.name;
+            let message = format!("the refined type `{name}` cannot stand here");
+            let d = Diagnostic::error("E0205", t.span, message)
+                .help("it can be the whole type of a parameter, result, struct field or `let`");
+            self.ck.diags.push(d);
+        }
+        ty
+    }
+
+    fn refined_ty(&mut self, t: &ast::Type) -> (Ty, Vec<usize>) {
         let vars = &mut self.vars;
         let mut infer = |span: Span| {
             vars.push(Var { kind: VarKind::Any, value: None, span });
@@ -879,7 +909,7 @@ impl<'c, 'a> Body<'c, 'a> {
             result_of: None,
             infer: Some(&mut infer),
         };
-        self.ck.ty(t, &mut scope)
+        self.ck.refined_ty(t, &mut scope)
     }
 
     fn def_ty(&mut self, def: Def, args: &[ast::GenericArg], span: Span) -> Option<Ty> {
@@ -1281,7 +1311,7 @@ impl<'c, 'a> Body<'c, 'a> {
                 mk(kind, Ty::Range(Box::new(item)), span)
             }
             A::Cast(e, t) => {
-                let to = self.ty(t);
+                let (to, refined) = self.refined_ty(t);
                 let e = self.expr(e, None);
                 let e = self.peel(e);
                 // `300 as u16` is a `u16` literal, but a variable keeps its own type.
@@ -1296,7 +1326,8 @@ impl<'c, 'a> Body<'c, 'a> {
                     self.unify(&e.ty, &to);
                 }
                 self.later.push(Later::Cast(e.ty.clone(), to.clone(), span));
-                mk(ExprKind::Cast(Box::new(e)), to, span)
+                let e = mk(ExprKind::Cast(Box::new(e)), to, span);
+                self.refine(e, &refined)
             }
             A::Call(f, args) => self.call(f, args, wanted, span),
             A::MethodCall { recv, name, targs, args } => self.method(recv, name, targs, args, span),
@@ -1788,6 +1819,40 @@ impl<'c, 'a> Body<'c, 'a> {
         value: &'a ast::Expr,
         span: Span,
     ) -> Expr {
+        let mut root = place;
+        while let ast::ExprKind::Field(e, _) | ast::ExprKind::Paren(e) = &root.kind {
+            root = e;
+        }
+        let refined = match &root.kind {
+            ast::ExprKind::Path(p) => match &p.segments[..] {
+                [one] => self.find_local(&one.ident.name),
+                _ => None,
+            },
+            _ => None,
+        };
+        let refined = refined.filter(|id| !self.locals[*id].refined.is_empty());
+        let outer = std::mem::replace(&mut self.assigning, refined.is_some());
+        let e = self.assign_to(op, place, value, span);
+        self.assigning = outer;
+        let Some(id) = refined else { return e };
+        let l = &self.locals[id];
+        let (ty, name, aliases) = (l.ty.clone(), l.name.clone(), l.refined.clone());
+        let mut stmts = vec![tir::Stmt::Expr(e)];
+        for a in aliases {
+            let c = self.refinement(a, mk(ExprKind::Local(id), ty.clone(), root.span), &name);
+            let check = mk(ExprKind::Assert(Box::new(c)), Ty::unit(), span);
+            stmts.push(tir::Stmt::Expr(check));
+        }
+        mk(ExprKind::Block(stmts, None), Ty::unit(), span)
+    }
+
+    fn assign_to(
+        &mut self,
+        op: Option<BinOp>,
+        place: &'a ast::Expr,
+        value: &'a ast::Expr,
+        span: Span,
+    ) -> Expr {
         if op.is_none()
             && let ast::ExprKind::Path(p) = &place.kind
             && p.segments.len() == 1
@@ -1854,6 +1919,16 @@ impl<'c, 'a> Body<'c, 'a> {
         match &place.kind {
             ExprKind::Local(id) => {
                 let l = &self.locals[*id];
+                if l.mutable && !l.refined.is_empty() && !self.assigning {
+                    let message = format!(
+                        "`{}` has a refined type, so it cannot be borrowed as `&mut`",
+                        l.name
+                    );
+                    let d = Diagnostic::error("E0404", place.span, message)
+                        .help("change a copy, and assign that");
+                    self.ck.diags.push(d);
+                    return;
+                }
                 if !l.mutable {
                     let message = format!("`{}` cannot be changed", l.name);
                     let mut d = Diagnostic::error("E0401", place.span, message);

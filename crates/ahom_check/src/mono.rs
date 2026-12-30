@@ -174,7 +174,7 @@ impl Mono<'_, '_> {
             }
         }
         let caps = Cap::ALL.iter().map(|c| c.1).filter(|c| self.ck.has(&ty, *c, false)).collect();
-        if !def.invariants.is_empty() {
+        if def.has_invariant() {
             self.todo.push(Todo::Invariant(at, id, args.clone()));
         }
         self.adts[at] = Some(Adt {
@@ -256,7 +256,7 @@ impl Mono<'_, '_> {
         let Some(own) = &ck.fns[id].self_ty else { return };
         let own = self.concrete(own, args);
         if let Ty::Adt(adt, adt_args) = &own
-            && !ck.adts[*adt].invariants.is_empty()
+            && ck.adts[*adt].has_invariant()
         {
             f.own = Some(self.adt(*adt, adt_args.clone()));
             for (i, t) in ck.fns[id].params.iter().enumerate() {

@@ -193,6 +193,8 @@ pub struct Clause {
     pub locals: std::ops::Range<LocalId>,
     /// It only looks at values. Reading one copies it, whatever its type is.
     pub pure: bool,
+    /// For a refined type: its name, and what the value is called.
+    pub refined: Option<(String, String)>,
     /// Places whose values help to see why it is false.
     pub shown: Vec<(String, Expr)>,
 }

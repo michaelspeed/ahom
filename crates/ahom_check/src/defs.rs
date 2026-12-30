@@ -90,6 +90,9 @@ pub struct AdtDef<'a> {
     pub module: ModId,
     pub invariants: &'a [Expr],
     pub invariant: Option<tir::Contract>,
+    pub span: Span,
+    /// Fields of refined types.
+    pub refined: Vec<(usize, usize)>,
     item: &'a Item,
 }
 
@@ -125,6 +128,8 @@ pub struct FnDef<'a> {
     pub span: Span,
     pub out: Option<tir::Fn>,
     pub contract: Option<tir::Contract>,
+    /// Parameters of refined types, and with `None` the result.
+    pub refined: Vec<(Option<usize>, usize)>,
 }
 
 pub struct ConstDef<'a> {
@@ -154,9 +159,9 @@ pub struct ClosureDef {
     pub looks: bool,
 }
 
-struct AliasDef<'a> {
-    ast: &'a TypeItem,
-    module: ModId,
+pub struct AliasDef<'a> {
+    pub ast: &'a TypeItem,
+    pub module: ModId,
     busy: bool,
 }
 
@@ -186,11 +191,14 @@ pub struct Checker<'a> {
     pub adts: Vec<AdtDef<'a>>,
     pub fns: Vec<FnDef<'a>>,
     pub consts: Vec<ConstDef<'a>>,
-    aliases: Vec<AliasDef<'a>>,
+    pub aliases: Vec<AliasDef<'a>>,
     pub impls: HashMap<AdtId, Vec<ImplDef>>,
     pub traits: Vec<TraitDef<'a>>,
     pub trait_impls: Vec<ImplDef>,
     pub closures: Vec<ClosureDef>,
+    /// Whether a refined type can stand where the next type is read, and the ones that did.
+    allow: bool,
+    met: Vec<usize>,
     tests: Vec<(ModId, &'a TestItem)>,
     pub examples: Vec<tir::Example>,
     pub dyn_checks: Vec<(TraitId, Vec<String>, Span)>,
@@ -239,6 +247,12 @@ pub enum PathError {
 /// What a path leads to, and how many of its segments that took.
 pub type Resolved = Result<(Def, usize), PathError>;
 
+impl AdtDef<'_> {
+    pub fn has_invariant(&self) -> bool {
+        !self.invariants.is_empty() || !self.refined.is_empty()
+    }
+}
+
 impl<'a> Checker<'a> {
     pub fn new(map: &'a SourceMap) -> Checker<'a> {
         let module =
@@ -255,6 +269,8 @@ impl<'a> Checker<'a> {
             traits: Vec::new(),
             trait_impls: Vec::new(),
             closures: Vec::new(),
+            allow: false,
+            met: Vec::new(),
             tests: Vec::new(),
             examples: Vec::new(),
             dyn_checks: Vec::new(),
@@ -308,9 +324,14 @@ impl<'a> Checker<'a> {
                 next.1 += 1;
             }
         }
+        for id in 0..self.aliases.len() {
+            contract::check_refinement(&mut self, id);
+        }
         self.const_cycles();
         let main = self.find_main(root);
         self.diags.sort_by_key(|d| (d.span.file.0, d.span.lo));
+        // A refined type is checked again wherever it is used.
+        self.diags.dedup_by(|a, b| a.code == b.code && a.span == b.span && a.message == b.message);
         let failed = self.diags.iter().any(Diagnostic::is_error);
         self.env.clear();
         let program = match main {
@@ -540,7 +561,9 @@ impl<'a> Checker<'a> {
                     variants: Vec::new(),
                     module,
                     invariants: &s.invariants,
+                    span: s.name.span,
                     invariant: None,
+                    refined: Vec::new(),
                     item,
                 });
                 self.headers.push(Header::Adt(id));
@@ -570,7 +593,9 @@ impl<'a> Checker<'a> {
                     variants,
                     module,
                     invariants: &[],
+                    span: e.name.span,
                     invariant: None,
+                    refined: Vec::new(),
                     item,
                 });
                 self.headers.push(Header::Adt(id));
@@ -578,7 +603,9 @@ impl<'a> Checker<'a> {
             }
             ItemKind::TypeAlias(t) => {
                 if let Some(e) = &t.refinement {
-                    self.later(e.span, "refined types are", 3);
+                    if !t.generics.params.is_empty() {
+                        self.error("E0002", e.span, "a refined type cannot have type parameters");
+                    }
                 }
                 self.generics(&t.generics, &[]);
                 self.no_defaults(&t.generics);
@@ -957,6 +984,7 @@ impl<'a> Checker<'a> {
             span: ast.name.span,
             out: None,
             contract: None,
+            refined: Vec::new(),
         });
         self.headers.push(Header::Fn(self.fns.len() - 1));
         self.fns.len() - 1
@@ -1084,7 +1112,14 @@ impl<'a> Checker<'a> {
                 let mut scope = TyScope::new(module, &generics);
                 scope.self_ty = Some(&self_ty);
                 scope.preds = preds.clone();
-                let ty = self.ty(&f.ty, &mut scope);
+                let is_struct = matches!(item.kind, ItemKind::Struct(_));
+                let ty = if is_struct {
+                    let (ty, met) = self.refined_ty(&f.ty, &mut scope);
+                    self.adts[id].refined.extend(met.into_iter().map(|a| (defs.len(), a)));
+                    ty
+                } else {
+                    self.ty(&f.ty, &mut scope)
+                };
                 if has_ref(&ty) {
                     self.later(f.ty.span, "references inside a type are", 2);
                 }
@@ -1254,10 +1289,13 @@ impl<'a> Checker<'a> {
         scope.unnamed = Some(Vec::new());
         let mut params = Vec::new();
         let mut kind = None;
+        let mut refined = Vec::new();
         for (i, p) in ast.params.iter().enumerate() {
             let (k, ty) = match &p.kind {
                 ParamKind::Typed(_, t) => {
-                    params.push(self.ty(t, &mut scope));
+                    let (ty, met) = self.refined_ty(t, &mut scope);
+                    params.push(ty);
+                    refined.extend(met.into_iter().map(|a| (Some(i), a)));
                     self.sized(&params[i], t.span);
                     continue;
                 }
@@ -1286,7 +1324,8 @@ impl<'a> Checker<'a> {
         scope.result_of = Some(id);
         let ret = match &ast.ret {
             Some(t) => {
-                let ty = self.ty(t, &mut scope);
+                let (ty, met) = self.refined_ty(t, &mut scope);
+                refined.extend(met.into_iter().map(|a| (None, a)));
                 self.sized(&ty, t.span);
                 ty
             }
@@ -1319,6 +1358,7 @@ impl<'a> Checker<'a> {
         }
         let f = &mut self.fns[id];
         (f.params, f.ret, f.needs, f.self_kind) = (params, ret, needs, kind);
+        f.refined = refined;
     }
 
     fn impl_header(&mut self, i: &'a ImplItem, module: ModId) {
@@ -1480,7 +1520,16 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Reads a type where a refined one can stand, and says which ones it goes through.
+    pub fn refined_ty(&mut self, t: &Type, scope: &mut TyScope) -> (Ty, Vec<usize>) {
+        self.allow = true;
+        let ty = self.ty(t, scope);
+        self.allow = false;
+        (ty, std::mem::take(&mut self.met))
+    }
+
     pub fn ty(&mut self, t: &Type, scope: &mut TyScope) -> Ty {
+        self.allow &= matches!(t.kind, TypeKind::Path(_));
         match &t.kind {
             TypeKind::Path(p) => self.path_ty(p, scope),
             TypeKind::Ref(m, t) => Ty::Ref(*m, Box::new(self.ty(t, scope))),
@@ -1684,6 +1733,7 @@ impl<'a> Checker<'a> {
         span: Span,
         scope: &mut TyScope,
     ) -> Option<Ty> {
+        let allow = std::mem::take(&mut self.allow);
         let mut tys = Vec::new();
         for a in args {
             match a {
@@ -1729,10 +1779,23 @@ impl<'a> Checker<'a> {
                     return Some(Ty::Error);
                 }
                 let (ast, module) = (alias.ast, alias.module);
+                if ast.refinement.is_some() && !allow {
+                    let name = &ast.name.name;
+                    let message =
+                        format!("the refined type `{name}` cannot be a part of another type");
+                    let d = Diagnostic::error("E0205", span, message).help(
+                        "it can be the whole type of a parameter, result, struct field or `let`",
+                    );
+                    self.diags.push(d);
+                }
+                self.allow = allow;
                 let generics = self.names_only(&ast.generics);
                 let mut inner = TyScope::new(module, &generics);
                 let ty = ast.ty.as_ref().map_or(Ty::Error, |t| self.ty(t, &mut inner));
                 self.aliases[id].busy = false;
+                if ast.refinement.is_some() && allow {
+                    self.met.push(id);
+                }
                 ty.subst(&tys)
             }
             _ => return None,

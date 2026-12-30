@@ -17,7 +17,8 @@ pub fn check_contract(ck: &mut Checker, id: FnId) -> Option<Contract> {
     let plain = |c: &ast::Clause| {
         matches!(c.kind, ClauseKind::Needs(_) | ClauseKind::Fails(_) | ClauseKind::Example(_))
     };
-    if ast.clauses.iter().all(plain) {
+    let refined = ck.fns[id].refined.clone();
+    if ast.clauses.iter().all(plain) && refined.is_empty() {
         return None;
     }
     let before = ck.diags.len();
@@ -71,6 +72,17 @@ pub fn check_contract(ck: &mut Checker, id: FnId) -> Option<Contract> {
         modifies: None,
         decreases: None,
     };
+    for (i, alias) in &refined {
+        let Some(i) = i else { continue };
+        let span = ast.params[*i].span;
+        let tir::PatKind::Bind(local, _, None) = pats[*i].kind else {
+            b.error("E0002", span, "a parameter of a refined type needs a name");
+            continue;
+        };
+        let name = b.locals[local].name.clone();
+        let place = mk(ExprKind::Local(local), params[*i].clone(), span);
+        out.requires.push(b.refinement(*alias, place, &name));
+    }
     for c in &ast.clauses {
         match &c.kind {
             ClauseKind::Requires(e) => {
@@ -98,13 +110,18 @@ pub fn check_contract(ck: &mut Checker, id: FnId) -> Option<Contract> {
         }
     }
     b.can_old = true;
-    if ast.clauses.iter().any(|c| matches!(c.kind, ClauseKind::Ensures(_))) {
-        if let Some(old) = b.find_local("result") {
+    let promises = ast.clauses.iter().any(|c| matches!(c.kind, ClauseKind::Ensures(_)));
+    if promises || refined.iter().any(|r| r.0.is_none()) {
+        if promises && let Some(old) = b.find_local("result") {
             let span = b.locals[old].span;
             b.error("E0102", span, "`result` stands for what the function returns in `ensures`");
         }
-        let id = b.local("result", ret, false, ast.name.span);
+        let id = b.local("result", ret.clone(), false, ast.name.span);
         out.result = Some(id);
+        for (_, alias) in refined.iter().filter(|r| r.0.is_none()) {
+            let place = mk(ExprKind::Local(id), ret.clone(), ast.name.span);
+            out.ensures.push(b.refinement(*alias, place, "result"));
+        }
         b.scopes.push(vec![("result".to_string(), id)]);
     }
     for c in &ast.clauses {
@@ -121,12 +138,14 @@ pub fn check_contract(ck: &mut Checker, id: FnId) -> Option<Contract> {
 /// The invariants of a struct.
 pub fn check_invariants(ck: &mut Checker, id: AdtId) -> Option<Contract> {
     let adt = &ck.adts[id];
-    let invariants = adt.invariants;
-    if invariants.is_empty() {
+    let (invariants, refined) = (adt.invariants, adt.refined.clone());
+    if !adt.has_invariant() {
         return None;
     }
     let (module, generics, preds) = (adt.module, adt.generics.clone(), adt.preds.clone());
-    let (name, span) = (adt.name.clone(), invariants[0].span);
+    let (name, span) = (adt.name.clone(), adt.span);
+    let fields: Vec<(String, Ty)> =
+        adt.variants[0].fields.iter().map(|f| (f.name.clone(), f.ty.clone())).collect();
     let args = generics.iter().enumerate().map(|(i, n)| Ty::Param(i, n.clone())).collect();
     let ty = Ty::Adt(id, args);
     ck.enter(&preds);
@@ -135,7 +154,16 @@ pub fn check_invariants(ck: &mut Checker, id: AdtId) -> Option<Contract> {
     let ty = ty.shared();
     let this = b.local("self", ty.clone(), false, span);
     b.scopes.push(vec![("self".to_string(), this)]);
-    let requires = invariants.iter().map(|e| b.clause(e, Some(&Ty::Bool))).collect();
+    let mut requires = Vec::new();
+    for (i, alias) in refined {
+        let (field, field_ty) = &fields[i];
+        let this = mk(ExprKind::Local(this), ty.clone(), span);
+        let Ty::Ref(_, inner) = &ty else { unreachable!() };
+        let this = mk(ExprKind::Deref(Box::new(this)), (**inner).clone(), span);
+        let place = mk(ExprKind::Field(Box::new(this), i), field_ty.clone(), span);
+        requires.push(b.refinement(alias, place, &format!("self.{field}")));
+    }
+    requires.extend(invariants.iter().map(|e| b.clause(e, Some(&Ty::Bool))));
     let mut out = Contract {
         name,
         params: Vec::new(),
@@ -150,6 +178,29 @@ pub fn check_invariants(ck: &mut Checker, id: AdtId) -> Option<Contract> {
     let kind = tir::PatKind::Bind(this, tir::Bind::Move, None);
     b.fin_contract(&mut out, vec![tir::Pat { kind, ty, span }]);
     Some(out)
+}
+
+/// Checks the condition of a refined type by itself, in case nothing uses the type.
+pub fn check_refinement(ck: &mut Checker, id: usize) {
+    let (ast, module) = (ck.aliases[id].ast, ck.aliases[id].module);
+    let (Some(_), Some(t), true) = (&ast.refinement, &ast.ty, ast.generics.params.is_empty())
+    else {
+        return;
+    };
+    let before = ck.diags.len();
+    let ty = ck.refined_ty(t, &mut crate::defs::TyScope::new(module, &[])).0;
+    // The type itself was read before.
+    ck.diags.truncate(before);
+    ck.sized(&ty, t.span);
+    ck.enter(&[]);
+    let mut b = Body::new(ck, module, Vec::new(), None, None, Some(Vec::new()));
+    b.scopes.push(Vec::new());
+    let this = b.local("self", ty.clone(), false, ast.name.span);
+    let place = mk(ExprKind::Local(this), ty, ast.name.span);
+    let mut c = b.refinement(id, place, "self");
+    b.settle_all();
+    b.fin_clause(&mut c);
+    b.check_kinds();
 }
 
 /// The `example` clauses of a function. They stand outside of it, so they cannot use its parameters.
@@ -243,6 +294,53 @@ impl<'a> Body<'_, 'a> {
         clause
     }
 
+    /// The condition that a refined type sets for the value at `place`.
+    pub fn refinement(&mut self, alias: usize, place: Expr, name: &str) -> Clause {
+        let def = &self.ck.aliases[alias];
+        let (ast, module) = (def.ast, def.module);
+        let e = ast.refinement.as_ref().expect("it is refined");
+        // The condition was written elsewhere, and sees none of the names here.
+        let outer = (
+            std::mem::replace(&mut self.module, module),
+            std::mem::take(&mut self.generics),
+            self.self_ty.take(),
+            std::mem::take(&mut self.scopes),
+            std::mem::take(&mut self.can_old),
+        );
+        let first = self.locals.len();
+        let (ty, span) = (place.ty.clone(), place.span);
+        let this = self.local("self", ty.clone(), false, span);
+        self.scopes.push(vec![("self".to_string(), this)]);
+        let mut c = self.clause(e, Some(&Ty::Bool));
+        (self.module, self.generics, self.self_ty, self.scopes, self.can_old) = outer;
+        let kind = tir::PatKind::Bind(this, tir::Bind::Move, None);
+        let bind = tir::Stmt::Let { pat: tir::Pat { kind, ty, span }, init: place, els: None };
+        let at = c.expr.span;
+        c.expr = mk(ExprKind::Block(vec![bind], Some(Box::new(c.expr))), Ty::Bool, at);
+        c.locals.start = first;
+        c.refined = Some((ast.name.name.clone(), name.to_string()));
+        c
+    }
+
+    /// Checks that the value of `e` belongs to refined types.
+    pub fn refine(&mut self, e: Expr, aliases: &[usize]) -> Expr {
+        if aliases.is_empty() {
+            return e;
+        }
+        let (ty, span) = (e.ty.clone(), e.span);
+        let id = self.local("value", ty.clone(), false, span);
+        let kind = tir::PatKind::Bind(id, tir::Bind::Move, None);
+        let pat = tir::Pat { kind, ty: ty.clone(), span };
+        let mut stmts = vec![tir::Stmt::Let { pat, init: e, els: None }];
+        let read = mk(ExprKind::Local(id), ty.clone(), span);
+        for a in aliases {
+            let c = self.refinement(*a, read.clone(), "self");
+            let check = mk(ExprKind::Assert(Box::new(c)), Ty::unit(), span);
+            stmts.push(tir::Stmt::Expr(check));
+        }
+        mk(ExprKind::Block(stmts, Some(Box::new(read))), ty, span)
+    }
+
     /// Like `clause`, for `assert`, which is ordinary code.
     pub fn condition(&mut self, e: &'a ast::Expr, wanted: Option<&Ty>) -> Clause {
         let first = self.locals.len();
@@ -258,6 +356,7 @@ impl<'a> Body<'_, 'a> {
             text: self.text(e.span),
             locals: first..self.locals.len(),
             pure: self.pure,
+            refined: None,
             shown: Vec::new(),
         }
     }
@@ -407,6 +506,13 @@ impl<'a> Body<'_, 'a> {
                 }
             }
         }
+        if let (Some((alias, name)), ExprKind::Block(stmts, _)) = (&c.refined, &c.expr.kind)
+            && let Some(tir::Stmt::Let { init, .. }) = stmts.first()
+        {
+            c.text = format!("{name}: {alias}` where `{}", c.text);
+            c.shown = vec![(name.clone(), init.clone())];
+            return;
+        }
         let mut shown = Vec::new();
         self.seen_places(&mut c.expr.clone(), &c.locals, &olds, &mut shown);
         c.shown = shown;
@@ -446,13 +552,13 @@ impl<'a> Body<'_, 'a> {
     pub fn guard_field(&mut self, on: &Ty, span: Span) {
         let Ty::Adt(id, _) = self.at(on) else { return };
         let inside = matches!(&self.self_ty, Some(Ty::Adt(own, _)) if *own == id);
-        if self.ck.adts[id].invariants.is_empty() || inside {
+        if !self.ck.adts[id].has_invariant() || inside {
             return;
         }
         let name = self.ck.adts[id].name.clone();
         let message = format!("only functions of `{name}` can change its fields");
         let d = Diagnostic::error("E0404", span, message)
-            .see(self.ck.adts[id].invariants[0].span, "it has invariants to keep")
+            .see(self.ck.adts[id].span, "it has invariants or refined types to keep")
             .help(format!("add a method to `{name}` that makes this change"));
         self.ck.diags.push(d);
     }

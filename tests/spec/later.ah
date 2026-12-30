@@ -2,8 +2,3 @@
 fn f() fails { Error } {}
 
 fn main() {}
-
-//# refined: error E0900
-type Percent = u8 where self <= 100;
-
-fn main() {}

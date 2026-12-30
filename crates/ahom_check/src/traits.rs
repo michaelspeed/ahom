@@ -664,6 +664,11 @@ impl<'a> Checker<'a> {
                 }
             }
             if let Some(&wanted) = self.traits[tr.id].fns.get(&fn_name) {
+                let (own, asked) = (&self.fns[id].refined, &self.fns[wanted].refined);
+                if own.iter().any(|r| r.0.is_some() && !asked.contains(r)) {
+                    let message = "an `impl` cannot take a refined type where its trait does not";
+                    self.error("E0208", self.fns[id].span, message);
+                }
                 self.same_signature(id, wanted, generics, &full);
             } else {
                 let span = self.fns[id].span;
