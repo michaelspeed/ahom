@@ -34,9 +34,14 @@ pub fn reg(ty: &Ty) -> Option<Type> {
         Ty::Bool => types::I8,
         Ty::Char => types::I32,
         Ty::Ref(_, to) if !is_unsized(to) => types::I64,
-        Ty::Fn(..) => types::I64,
+        Ty::Fn(..) | Ty::Ptr(..) => types::I64,
         _ => return None,
     })
+}
+
+/// Whether a function that returns this gives nothing back.
+pub fn is_nothing(ty: &Ty) -> bool {
+    ty.is_unit() || *ty == Ty::Never
 }
 
 pub fn is_unsized(ty: &Ty) -> bool {

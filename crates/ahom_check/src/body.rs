@@ -87,6 +87,8 @@ pub struct Body<'c, 'a> {
     pub read_clauses: Vec<Span>,
     /// Inside an assignment, which checks a refined variable afterwards.
     pub assigning: bool,
+    /// How many `unsafe` blocks are around this place.
+    is_unsafe: usize,
 }
 
 pub struct Old {
@@ -184,7 +186,9 @@ pub fn check_fn<'a>(ck: &mut Checker<'a>, id: FnId) -> tir::Fn {
     }
     ck.fns[id].hidden = Some(hidden);
     let name = ast.name.name.clone();
-    tir::Fn { name, params: pats, body, olds, contracts: Vec::new(), own: None, keeps: Vec::new() }
+    let foreign = ck.fns[id].foreign.clone();
+    let (contracts, keeps) = (Vec::new(), Vec::new());
+    tir::Fn { name, params: pats, body, olds, contracts, own: None, keeps, foreign }
 }
 
 pub fn check_const(ck: &mut Checker, id: usize) -> tir::Body {
@@ -259,6 +263,7 @@ impl<'c, 'a> Body<'c, 'a> {
             olds: Vec::new(),
             entry: 0,
             read_clauses: Vec::new(),
+            is_unsafe: 0,
             assigning: false,
         }
     }
@@ -388,7 +393,9 @@ impl<'c, 'a> Body<'c, 'a> {
                     && self.unify(x, y)
                     && a.args.iter().zip(&b.args).all(|(x, y)| self.unify(x, y))
             }
-            (Ty::Ref(m, x), Ty::Ref(n, y)) => m == n && self.unify(x, y),
+            (Ty::Ref(m, x), Ty::Ref(n, y)) | (Ty::Ptr(m, x), Ty::Ptr(n, y)) => {
+                m == n && self.unify(x, y)
+            }
             (Ty::Slice(x), Ty::Slice(y))
             | (Ty::Vec(x), Ty::Vec(y))
             | (Ty::Box(x), Ty::Box(y))
@@ -656,6 +663,19 @@ impl<'c, 'a> Body<'c, 'a> {
             let span = e.span;
             let r = mk(ExprKind::Ref(false, Box::new(e)), Ty::String.shared(), span);
             return mk(ExprKind::Unsize(Box::new(r)), Ty::str_ref(), span);
+        }
+        if let (Ty::Ptr(false, t), Ty::Ptr(true, u)) | (Ty::Ptr(false, t), Ty::Ref(_, u)) =
+            (&to, &from)
+            && self.unify(t, u)
+        {
+            let span = e.span;
+            return mk(ExprKind::Cast(Box::new(e)), to, span);
+        }
+        if let (Ty::Ptr(true, t), Ty::Ref(true, u)) = (&to, &from)
+            && self.unify(t, u)
+        {
+            let span = e.span;
+            return mk(ExprKind::Cast(Box::new(e)), to, span);
         }
         if let (Ty::Fn(params, ret), Ty::Closure(id, _)) = (&to, &from) {
             self.sync_closures();
@@ -1020,6 +1040,18 @@ impl<'c, 'a> Body<'c, 'a> {
                         Value::Fn(f, args)
                     }
                     Def::Const(c) => Value::Const(c, Vec::new()),
+                    Def::Builtin(Builtin::SizeOf) => match &args[..] {
+                        [ast::GenericArg::Type(t)] => {
+                            let ty = self.ty(t);
+                            self.ck.sized(&ty, t.span);
+                            Value::Builtin(Builtin::SizeOf, ty)
+                        }
+                        _ => {
+                            let message = "write the type, as in `size_of::<i32>()`";
+                            self.error("E0204", p.span, message);
+                            Value::Error
+                        }
+                    },
                     Def::Builtin(b) => Value::Builtin(b, Ty::Error),
                     Def::Mod(_) => {
                         let message = match &names(p)[..] {
@@ -1347,18 +1379,22 @@ impl<'c, 'a> Body<'c, 'a> {
             }
             A::Cast(e, t) => {
                 let (to, refined) = self.refined_ty(t);
-                let e = self.expr(e, None);
-                let e = self.peel(e);
+                let mut e = self.expr(e, None);
+                let pointer = matches!(to, Ty::Ptr(..));
+                if !pointer || !matches!(self.at(&e.ty), Ty::Ref(..)) {
+                    e = self.peel(e);
+                }
                 // `300 as u16` is a `u16` literal, but a variable keeps its own type.
                 let literal = match &e.kind {
                     ExprKind::Unary(_, e) => matches!(e.kind, ExprKind::Int(_)),
                     kind => matches!(kind, ExprKind::Int(_)),
                 };
-                if let (Ty::Infer(v), Ty::Int(_)) = (self.at(&e.ty), &to)
+                if let (Ty::Infer(v), Ty::Int(_) | Ty::Ptr(..)) = (self.at(&e.ty), &to)
                     && literal
                     && self.vars[v].kind == VarKind::Int
                 {
-                    self.unify(&e.ty, &to);
+                    let number = if pointer { Ty::Int(IntTy::Usize) } else { to.clone() };
+                    self.unify(&e.ty, &number);
                 }
                 self.later.push(Later::Cast(e.ty.clone(), to.clone(), span));
                 let e = mk(ExprKind::Cast(Box::new(e)), to, span);
@@ -1504,7 +1540,12 @@ impl<'c, 'a> Body<'c, 'a> {
                 };
                 mk(ExprKind::Return(value), Ty::Never, span)
             }
-            A::Unsafe(_) => self.later(span, "`unsafe` is", 2),
+            A::Unsafe(b) => {
+                self.is_unsafe += 1;
+                let e = self.block(b, wanted);
+                self.is_unsafe -= 1;
+                e
+            }
             A::Closure { is_move, params, ret, body } => {
                 self.closure(*is_move, params, ret.as_ref(), body, wanted, span)
             }
@@ -1808,6 +1849,10 @@ impl<'c, 'a> Body<'c, 'a> {
             let e = self.expr(inner, None);
             return match self.at(&e.ty) {
                 Ty::Ref(_, t) | Ty::Box(t) => mk(ExprKind::Deref(Box::new(e)), *t, span),
+                Ty::Ptr(_, t) => {
+                    self.dangerous(span, "following a raw pointer");
+                    mk(ExprKind::Deref(Box::new(e)), *t, span)
+                }
                 Ty::Error => self.err(span),
                 _ => {
                     let message = format!("{} is not a reference", self.quote(&e.ty));
@@ -2060,9 +2105,35 @@ impl<'c, 'a> Body<'c, 'a> {
                     }
                     self.ck.diags.push(d);
                 }
+                Ty::Ptr(false, _) => {
+                    let message = "this is behind a `*const` pointer, so it cannot be changed";
+                    self.error("E0401", place.span, message);
+                }
                 _ => {}
             },
             _ => {}
+        }
+    }
+
+    // Unsafe code
+
+    fn must_be_unsafe(&self, id: FnId) -> bool {
+        self.ck.fns[id].ast.is_unsafe || self.ck.fns[id].foreign.is_some()
+    }
+
+    fn check_unsafe(&mut self, id: FnId, span: Span) {
+        if self.must_be_unsafe(id) {
+            let what = format!("calling `{}`", self.ck.fns[id].name);
+            self.dangerous(span, &what);
+        }
+    }
+
+    /// Something that the compiler cannot check. The program promises that it is right.
+    pub fn dangerous(&mut self, span: Span, what: &str) {
+        if self.is_unsafe == 0 {
+            let d = Diagnostic::error("E0410", span, format!("{what} needs an `unsafe` block"))
+                .help("inside of `unsafe { .. }`, you promise what the compiler cannot check");
+            self.ck.diags.push(d);
         }
     }
 
@@ -2101,6 +2172,12 @@ impl<'c, 'a> Body<'c, 'a> {
                 let f = &self.ck.fns[id];
                 let (needs, name) = (f.needs.clone(), f.name.clone());
                 self.check_needs(&needs, &name, span);
+                if self.must_be_unsafe(id) {
+                    let message = format!("`{name}` is unsafe, so it cannot be used as a value");
+                    let d = Diagnostic::error("E0410", span, message)
+                        .help("write a function or closure that calls it in an `unsafe` block");
+                    self.ck.diags.push(d);
+                }
                 mk(ExprKind::FnValue(id, targs), Ty::Fn(params, Box::new(ret)), span)
             }
             Value::Builtin(..) => {
@@ -2431,6 +2508,7 @@ impl<'c, 'a> Body<'c, 'a> {
                     return self.later(span, "calling a function in a constant is", 2);
                 }
                 let (params, ret) = self.signature(id, &targs, span);
+                self.check_unsafe(id, span);
                 let f = &self.ck.fns[id];
                 let (needs, name) = (f.needs.clone(), f.name.clone());
                 self.check_needs(&needs, &name, span);
@@ -2743,6 +2821,7 @@ impl<'c, 'a> Body<'c, 'a> {
         let (needs, visible) = (f.needs.clone(), f.visible);
         let (params, ret) = self.signature(id, &all, span);
         self.seen(visible, name);
+        self.check_unsafe(id, name.span);
         self.check_needs(&needs, &name.name, span);
         let recv = match kind {
             SelfKind::Value => place,
@@ -2779,7 +2858,9 @@ fn could_match(a: &Ty, b: &Ty) -> bool {
             xs.len() == ys.len() && xs.iter().zip(ys).all(|(a, b)| could_match(a, b))
         }
         (Ty::Array(a, n), Ty::Array(b, m)) => n == m && could_match(a, b),
-        (Ty::Ref(m, a), Ty::Ref(n, b)) => m == n && could_match(a, b),
+        (Ty::Ref(m, a), Ty::Ref(n, b)) | (Ty::Ptr(m, a), Ty::Ptr(n, b)) => {
+            m == n && could_match(a, b)
+        }
         (Ty::Fn(..), Ty::Fn(..)) => true,
         (Ty::Vec(a), Ty::Vec(b)) | (Ty::Box(a), Ty::Box(b)) | (Ty::Slice(a), Ty::Slice(b)) => {
             could_match(a, b)

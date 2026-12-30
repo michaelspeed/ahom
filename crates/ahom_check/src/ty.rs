@@ -122,6 +122,8 @@ pub enum Ty {
     /// What `chars()`, `iter()` and the like return. It gets a real name along with traits.
     Iter(Box<Ty>),
     Ref(bool, Box<Ty>),
+    /// `*mut T` or `*const T`.
+    Ptr(bool, Box<Ty>),
     /// A struct or an enum.
     Adt(AdtId, Vec<Ty>),
     Param(usize, String),
@@ -171,6 +173,7 @@ impl Ty {
             Ty::Range(t) => Ty::Range(one(t)),
             Ty::Iter(t) => Ty::Iter(one(t)),
             Ty::Ref(m, t) => Ty::Ref(*m, one(t)),
+            Ty::Ptr(m, t) => Ty::Ptr(*m, one(t)),
             Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| t.map(f)).collect()),
             Ty::Adt(id, ts) => Ty::Adt(*id, ts.iter().map(|t| t.map(f)).collect()),
             Ty::Closure(id, ts) => Ty::Closure(*id, ts.iter().map(|t| t.map(f)).collect()),

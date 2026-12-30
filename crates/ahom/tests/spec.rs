@@ -76,7 +76,7 @@ fn judge(case: &Case) -> Result<(), String> {
         // One mistake gives one message.
         return expect(errors.len() == 1, format!("more than one error:\n{shown}"));
     }
-    let Some(program) = program else { return Err(format!("does not check:\n{shown}")) };
+    let Some(mut program) = program else { return Err(format!("does not check:\n{shown}")) };
     if kind == "warn" {
         let hit = diags.len() == 1 && diags[0].code == rest;
         return expect(hit, format!("expected one {rest}, got:\n{shown}"));
@@ -105,23 +105,23 @@ fn judge(case: &Case) -> Result<(), String> {
             (_, failed) => Err(format!("ended with {failed:?}")),
         };
     }
-    let result = ahom_interp::run(&program, &mut out, STACK);
-    let out = String::from_utf8(out).unwrap();
+    let (out, status, message) = if program.native {
+        let exe = temp_file();
+        ahom_native::build(&mut program, &map, &exe)?;
+        let out = native(&exe, 0);
+        let _ = std::fs::remove_file(&exe);
+        out
+    } else {
+        interpret(&program, &map, None)
+    };
     // Trailing spaces are easy to lose in the expected text.
     let trim = |s: &str| s.lines().map(str::trim_end).collect::<Vec<_>>().join("\n");
-    match (kind, result) {
-        ("run", Ok(0)) => {}
-        ("status", Ok(n)) if n.to_string() == rest => {}
-        ("panic", Err(p)) if p.message.contains(rest) => {}
-        (_, Ok(n)) => return Err(format!("ended with status {n}; printed:\n{out}")),
-        (_, Err(p)) => {
-            let at = map.position(p.span.file, p.span.lo);
-            return Err(format!(
-                "panic at {}:{}: {}; printed:\n{out}",
-                at.file, at.line, p.message
-            ));
-        }
-    }
+    let ok = match kind {
+        "run" => status == 0 && message.is_empty(),
+        "status" => status.to_string() == rest && message.is_empty(),
+        _ => status == 101 && message.contains(rest),
+    };
+    expect(ok, format!("ended with status {status}: {message}\nprinted:\n{out}"))?;
     let same = trim(&out) == trim(&case.output);
     expect(same, format!("expected:\n{}\nprinted:\n{out}", case.output))
 }
@@ -148,77 +148,101 @@ fn interpret(program: &ahom_check::tir::Program, map: &SourceMap, fuel: Option<u
     (out, 101, message)
 }
 
-fn native(program: &mut ahom_check::tir::Program, map: &SourceMap, exe: &Path) -> Outcome {
-    if let Err(e) = ahom_native::build(program, map, exe) {
-        return (String::new(), -1, e);
-    }
-    // Freed memory is overwritten, and what is never freed is reported.
-    let watch = [("AHOM_COUNT", "1"), ("MallocScribble", "1"), ("MallocNanoZone", "0")];
+fn native(exe: &Path, number: usize) -> Outcome {
     // A wrong program may never end.
     let out = Command::new("sh")
         .args(["-c", "ulimit -t 10; exec \"$0\""])
         .arg(exe)
-        .envs(watch)
+        // Freed memory is overwritten, and what is never freed is reported.
+        .envs([("AHOM_COUNT", "1"), ("MallocScribble", "1"), ("MallocNanoZone", "0")])
+        .env("AHOM_PROGRAM", number.to_string())
         .output()
         .unwrap();
-    let _ = std::fs::remove_file(exe);
     let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
     (text(out.stdout), out.status.code().unwrap_or(-2), text(out.stderr))
 }
 
-/// Runs programs both ways, on all processors, and reports where they differ. `fuel` limits how long
-/// they may take; the ones that need more are left out.
-fn compare(programs: &[(String, String)], fuel: Option<u64>) -> usize {
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+fn temp_file() -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
     let name = format!("ahom-spec-{}-{}", std::process::id(), NEXT.fetch_add(1, Relaxed));
-    let dir = std::env::temp_dir().join(name);
-    std::fs::create_dir_all(&dir).unwrap();
-    let (next, ran) = (AtomicUsize::new(0), AtomicUsize::new(0));
-    let failed = std::sync::Mutex::new(Vec::new());
+    std::env::temp_dir().join(name)
+}
+
+/// Does something for each number below `n`, on all processors.
+fn each<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let next = AtomicUsize::new(0);
     let work = || {
+        let mut out = Vec::new();
         loop {
             let i = next.fetch_add(1, Relaxed);
-            let Some((name, source)) = programs.get(i) else { return };
-            let mut map = SourceMap::default();
-            let id = map.add("case.ah".into(), source.clone());
-            let parsed = parser::parse(id, source);
-            if parsed.diags.iter().any(Diagnostic::is_error) {
-                continue;
+            if i >= n {
+                return out;
             }
-            // Another test reports programs that should check and do not.
-            let Some(mut program) = ahom_check::check(&mut map, &parsed.file).program else {
-                continue;
-            };
-            let wanted = interpret(&program, &map, fuel);
-            if fuel.is_some() && wanted.2.contains("too long") {
-                continue;
-            }
-            ran.fetch_add(1, Relaxed);
-            let exe = dir.join(i.to_string());
-            let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                native(&mut program, &map, &exe)
-            }));
-            let got = made.unwrap_or_else(|_| (String::new(), -3, "the compiler panicked".into()));
-            if got != wanted {
-                let mut text = format!("--- {name}\nwanted {wanted:?}\ngot    {got:?}\n");
-                if fuel.is_some() {
-                    text += source;
-                }
-                failed.lock().unwrap().push(text);
-            }
+            out.push((i, f(i)));
         }
     };
-    std::thread::scope(|s| {
-        for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
+    let mut all: Vec<(usize, T)> = std::thread::scope(|s| {
+        let count = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let start = |_| {
             let thread = std::thread::Builder::new().stack_size(STACK + (16 << 20));
-            thread.spawn_scoped(s, work).unwrap();
-        }
+            thread.spawn_scoped(s, work).unwrap()
+        };
+        let threads: Vec<_> = (0..count).map(start).collect();
+        threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
     });
-    let _ = std::fs::remove_dir_all(&dir);
-    let failed = failed.into_inner().unwrap();
-    let ran = ran.into_inner();
-    assert!(failed.is_empty(), "{} of {ran} differ\n{}", failed.len(), failed.join("\n"));
-    ran
+    all.sort_by_key(|x| x.0);
+    all.into_iter().map(|x| x.1).collect()
+}
+
+/// Runs programs both ways, and reports where they differ. `fuel` limits how long they may take; the
+/// ones that need more are left out.
+fn compare(programs: &[(String, String)], fuel: Option<u64>) -> usize {
+    let made = each(programs.len(), |i| {
+        let mut map = SourceMap::default();
+        let id = map.add("case.ah".into(), programs[i].1.clone());
+        let parsed = parser::parse(id, &programs[i].1);
+        if parsed.diags.iter().any(Diagnostic::is_error) {
+            return None;
+        }
+        // Another test reports programs that should check and do not.
+        let mut program = ahom_check::check(&mut map, &parsed.file).program?;
+        let wanted = interpret(&program, &map, fuel);
+        if fuel.is_some() && wanted.2.contains("too long") {
+            return None;
+        }
+        let start = format!("ahom_start_{i}");
+        let object = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ahom_native::object(&mut program, &map, &start)
+        }));
+        Some((i, wanted, object.unwrap_or(Err("the compiler panicked".into()))))
+    });
+    let mut failed = Vec::new();
+    let mut differs = |i: usize, wanted: &Outcome, got: String| {
+        let (name, source) = &programs[i];
+        let source = if fuel.is_some() { source } else { "" };
+        failed.push(format!("--- {name}\nwanted {wanted:?}\ngot    {got}\n{source}"));
+    };
+    let (mut ready, mut objects) = (Vec::new(), Vec::new());
+    for (i, wanted, object) in made.into_iter().flatten() {
+        match object {
+            Ok(o) => {
+                ready.push((i, wanted));
+                objects.push((i, o));
+            }
+            Err(e) => differs(i, &wanted, e),
+        }
+    }
+    let exe = temp_file();
+    ahom_native::bundle(&objects, &exe).unwrap();
+    let got = each(ready.len(), |n| native(&exe, ready[n].0));
+    let _ = std::fs::remove_file(&exe);
+    for ((i, wanted), got) in ready.iter().zip(got) {
+        if got != *wanted {
+            differs(*i, wanted, format!("{got:?}"));
+        }
+    }
+    assert!(failed.is_empty(), "{} differ\n{}", failed.len(), failed.join("\n"));
+    ready.len()
 }
 
 fn runnable() -> Vec<Case> {
@@ -226,6 +250,8 @@ fn runnable() -> Vec<Case> {
     let kinds = ["run", "status", "panic"];
     let mut all = all_cases();
     all.retain(|c| kinds.contains(&c.kind.split(' ').next().unwrap()) && c.name.contains(&only));
+    // The interpreter cannot run these, and a change could make them do anything.
+    all.retain(|c| !c.source.contains("unsafe"));
     all
 }
 
@@ -244,7 +270,7 @@ fn native_programs_behave_the_same() {
 /// So do programs that were changed, as long as they still make sense.
 #[test]
 fn changed_programs_behave_the_same() {
-    let rounds = std::env::var("AHOM_NATIVE_ROUNDS").map_or(1, |n| n.parse().unwrap());
+    let rounds = std::env::var("AHOM_NATIVE_ROUNDS").map_or(4, |n| n.parse().unwrap());
     let mut random = random(std::env::var("AHOM_SEED").map_or(0, |n| n.parse().unwrap()));
     let mut all = Vec::new();
     for case in runnable() {

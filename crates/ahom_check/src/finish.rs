@@ -186,6 +186,9 @@ impl Body<'_, '_> {
                     (Ty::Int(_) | Ty::Float(_), Ty::Int(_) | Ty::Float(_)) => true,
                     (Ty::Bool | Ty::Char, Ty::Int(_)) => true,
                     (Ty::Int(IntTy::U8), Ty::Char) => true,
+                    (Ty::Ref(m, a), Ty::Ptr(n, b)) => a == b && (*m || !n),
+                    (Ty::Ptr(..), Ty::Ptr(..) | Ty::Int(IntTy::Usize)) => true,
+                    (Ty::Int(IntTy::Usize) | Ty::Fn(..), Ty::Ptr(..)) => true,
                     _ => false,
                 };
                 if !ok {
@@ -231,6 +234,7 @@ impl Body<'_, '_> {
                     at = inner;
                     continue;
                 }
+                ExprKind::Deref(inner) if matches!(inner.ty, Ty::Ptr(..)) => "behind a pointer",
                 ExprKind::Deref(_) => "behind a reference",
                 ExprKind::Index(..) | ExprKind::Slice(..) => "inside a list",
                 _ => return,

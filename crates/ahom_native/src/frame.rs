@@ -5,15 +5,15 @@
 //! when it moves away, so dropping what is left never does harm. That is why every slot for such
 //! values starts as zeros, and why a `return` can simply drop all of them.
 
-use crate::data::{Cx, fail};
-use crate::layout::reg;
+use crate::data::{Cx, fail, param_types};
+use crate::layout::{is_nothing, reg};
 use crate::scan::FrameId;
 use ahom_check::tir::{Bind, LocalId, LoopId, Pat, PatKind};
 use ahom_check::ty::Ty;
 use ahom_syntax::Span;
 use cranelift_codegen::ir::{
-    Block, BlockArg, FuncRef, Function, GlobalValue, InstBuilder, MemFlags, SigRef, StackSlot,
-    StackSlotData, StackSlotKind, Type, Value, condcodes::IntCC, types,
+    AbiParam, Block, BlockArg, FuncRef, Function, GlobalValue, InstBuilder, MemFlags, SigRef,
+    StackSlot, StackSlotData, StackSlotKind, Type, Value, condcodes::IntCC, types,
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{DataId, FuncId, Module};
@@ -158,6 +158,7 @@ impl<'a, 'f, 'p> Gen<'a, 'f, 'p> {
                 self.b.append_block_param(self.done, r);
                 Want::Reg(r)
             }
+            None if is_nothing(ty) => Want::Mem(self.raw_slot(0, 1)),
             None => Want::Mem(At::Mem(self.params.remove(0), 0)),
         };
     }
@@ -217,6 +218,11 @@ impl<'a, 'f, 'p> Gen<'a, 'f, 'p> {
             self.set_global(self.cx.globals.own, none);
         }
         let params = std::mem::take(&mut self.params);
+        if let Some(symbol) = &f.foreign {
+            let v = self.foreign(symbol, &param_types(f), &params, &f.body.ty)?;
+            self.finish(v);
+            return Ok(());
+        }
         self.enter(&f.params, &params);
         if !f.olds.is_empty() {
             let (go, skip) = (self.b.create_block(), self.b.create_block());
@@ -230,6 +236,22 @@ impl<'a, 'f, 'p> Gen<'a, 'f, 'p> {
         let v = self.expr(&f.body.expr, self.ret)?;
         self.finish(v);
         Ok(())
+    }
+
+    fn foreign(
+        &mut self,
+        symbol: &str,
+        params: &[Ty],
+        args: &[Value],
+        ret: &Ty,
+    ) -> Result<Option<Value>, String> {
+        let mut sig = self.cx.module.make_signature();
+        sig.params.extend(params.iter().map(Cx::c_abi));
+        sig.returns.extend(reg(ret).map(AbiParam::new));
+        let sig = self.b.import_signature(sig);
+        let id = self.cx.foreign(symbol)?;
+        let code = self.data(id);
+        Ok(self.call_address(code, sig, args, ret, self.ret))
     }
 
     pub fn constant(&mut self, i: usize) -> Result<(), String> {
@@ -720,7 +742,7 @@ impl<'a, 'f, 'p> Gen<'a, 'f, 'p> {
         call: impl FnOnce(&mut Self, &[Value]) -> cranelift_codegen::ir::Inst,
     ) -> Option<Value> {
         let mut all = Vec::new();
-        if reg(ret).is_none() {
+        if reg(ret).is_none() && !is_nothing(ret) {
             let at = match want {
                 Want::Mem(at) => at,
                 Want::Reg(_) => self.slot_of(ret),

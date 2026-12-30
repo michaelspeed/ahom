@@ -74,6 +74,11 @@ impl<'a> Body<'_, 'a> {
                 (vec![Ty::Ref(true, Box::new(t.clone())), t.clone()], t)
             }
             (Builtin::StringNew | Builtin::VecNew, _) => (vec![], ty.clone()),
+            (Builtin::SizeOf, _) => {
+                self.arguments(args, &[], span);
+                let of = mk(ExprKind::Error, ty.clone(), span);
+                return mk(ExprKind::Builtin(b, vec![of]), Ty::Int(IntTy::Usize), span);
+            }
             (Builtin::VecFrom, Ty::Vec(t)) => {
                 // The length is whatever the array has.
                 let n = match args {
@@ -202,12 +207,27 @@ impl<'a> Body<'_, 'a> {
                 (B::Insert, Mut, vec![usize, (**t).clone()], Ty::unit(), None)
             }
             (Ty::Vec(t), "remove") => (B::Remove, Mut, vec![usize], (**t).clone(), None),
+            (Ty::Ptr(..), "is_null") => (B::IsNull, Value, vec![], Ty::Bool, None),
+            (Ty::Ptr(..), "add") => (B::PtrAdd, Value, vec![usize], ty.clone(), None),
+            (Ty::Ptr(..), "offset") => {
+                (B::PtrAdd, Value, vec![Ty::Int(IntTy::Isize)], ty.clone(), None)
+            }
+            (Ty::Ptr(_, t), "read") => (B::PtrRead, Value, vec![], (**t).clone(), None),
+            (Ty::Ptr(true, t), "write") => {
+                (B::PtrWrite, Value, vec![(**t).clone()], Ty::unit(), None)
+            }
+            (_, "as_ptr") if text => {
+                let to = Ty::Ptr(false, Box::new(Ty::Int(IntTy::U8)));
+                (B::AsPtr, Ref, vec![], to, None)
+            }
             (Ty::Vec(_), "truncate") => (B::Truncate, Mut, vec![usize], Ty::unit(), None),
             (Ty::Vec(t), "into_iter") => (B::IntoItems, Value, vec![], Ty::Iter(t.clone()), None),
             (Ty::Iter(_), "rev") => (B::Rev, Value, vec![], ty.clone(), None),
             _ => {
                 let t = items?;
                 match n {
+                    "as_ptr" => (B::AsPtr, Ref, vec![], Ty::Ptr(false, Box::new(t)), None),
+                    "as_mut_ptr" => (B::AsPtr, Mut, vec![], Ty::Ptr(true, Box::new(t)), None),
                     "iter" => (B::Items, Ref, vec![], Ty::Iter(Box::new(t.shared())), None),
                     "iter_mut" => {
                         let item = Ty::Ref(true, Box::new(t));
@@ -230,6 +250,9 @@ impl<'a> Body<'_, 'a> {
         };
         if let Some((t, cap)) = cap {
             self.later.push(Later::Has(t, cap, span, "method"));
+        }
+        if matches!(b, B::PtrAdd | B::PtrRead | B::PtrWrite) {
+            self.dangerous(name.span, &format!("`{n}` on a raw pointer"));
         }
         let recv = match by {
             Value => place.clone(),

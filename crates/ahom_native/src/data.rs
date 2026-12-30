@@ -1,10 +1,10 @@
 //! The parts of an object file: functions, texts, places in the source, and descriptions of types.
 
 use crate::frame::Gen;
-use crate::layout::{Layouts, captured, is_unsized, reg};
+use crate::layout::{Layouts, captured, is_nothing, is_unsized, reg};
 use crate::scan::{FrameId, Info, Scan, circles};
 use ahom_check::tir::{Expr, Program, Shape};
-use ahom_check::ty::{Cap, FN, FN_MUT, FN_ONCE, Ty};
+use ahom_check::ty::{Cap, FN, FN_MUT, FN_ONCE, IntTy, Ty};
 use ahom_syntax::{SourceMap, Span};
 use cranelift_codegen::ir::{AbiParam, Signature, types};
 use cranelift_frontend::FunctionBuilderContext;
@@ -129,6 +129,7 @@ pub struct Cx<'p> {
     pub has_glue: bool,
     texts: HashMap<Vec<u8>, DataId>,
     names: HashMap<String, DataId>,
+    foreign: HashMap<String, DataId>,
     locs: HashMap<Span, DataId>,
     descs: HashMap<Ty, DataId>,
     new_descs: Vec<(Ty, DataId)>,
@@ -190,6 +191,7 @@ impl<'p> Cx<'p> {
             has_glue: p.adts.iter().any(|a| a.glue.iter().any(Option::is_some)),
             texts: HashMap::new(),
             names: HashMap::new(),
+            foreign: HashMap::new(),
             locs: HashMap::new(),
             descs: HashMap::new(),
             new_descs: Vec::new(),
@@ -212,7 +214,7 @@ impl<'p> Cx<'p> {
         let mut s = self.module.make_signature();
         if let Some(r) = reg(ret) {
             s.returns.push(abi(r));
-        } else {
+        } else if !is_nothing(ret) {
             s.params.push(AbiParam::new(types::I64));
         }
         if env {
@@ -227,7 +229,7 @@ impl<'p> Cx<'p> {
     }
 
     /// Makes everything.
-    pub fn program(&mut self) -> Result<(), String> {
+    pub fn program(&mut self, start: &str) -> Result<(), String> {
         let p = self.p;
         let ty = |c| match c {
             'p' => types::I64,
@@ -298,8 +300,7 @@ impl<'p> Cx<'p> {
         }
         let mut sig = self.module.make_signature();
         sig.returns.push(AbiParam::new(types::I64));
-        let start =
-            self.module.declare_function("ahom_start", Linkage::Export, &sig).map_err(fail)?;
+        let start = self.module.declare_function(start, Linkage::Export, &sig).map_err(fail)?;
         self.define(start, sig, &mut |g| g.start())?;
 
         // Each of these may need more of the others.
@@ -360,6 +361,31 @@ impl<'p> Cx<'p> {
         self.module.declare_anonymous_data(false, false).expect("has no name to clash")
     }
 
+    /// The address of a function of C. It has no type here, so one name can be declared with
+    /// different ones.
+    pub fn foreign(&mut self, symbol: &str) -> Result<DataId, String> {
+        if let Some(id) = self.foreign.get(symbol) {
+            return Ok(*id);
+        }
+        let id = self
+            .module
+            .declare_data(symbol, Linkage::Import, false, false)
+            .map_err(|_| format!("`{symbol}` is a name that only the compiler can use"))?;
+        self.foreign.insert(symbol.to_string(), id);
+        Ok(id)
+    }
+
+    /// How C passes such a value. Small ones fill their registers.
+    pub fn c_abi(ty: &Ty) -> AbiParam {
+        let r = reg(ty).unwrap_or(types::I64);
+        match ty {
+            Ty::Int(t) if t.bits() < 64 && t.signed() => AbiParam::new(r).sext(),
+            Ty::Int(t) if t.bits() < 64 => AbiParam::new(r).uext(),
+            Ty::Bool => AbiParam::new(r).uext(),
+            _ => AbiParam::new(r),
+        }
+    }
+
     pub fn text(&mut self, s: &str) -> DataId {
         if let Some(id) = self.texts.get(s.as_bytes()) {
             return *id;
@@ -411,6 +437,8 @@ impl<'p> Cx<'p> {
         // Both kinds of references look the same.
         let ty = &match ty {
             Ty::Ref(true, to) => Ty::Ref(false, to.clone()),
+            // Pointers are numbers here.
+            Ty::Ptr(..) => Ty::Int(IntTy::Usize),
             _ => ty.clone(),
         };
         if let Some(id) = self.descs.get(ty) {

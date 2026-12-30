@@ -1,0 +1,95 @@
+//# calls: run
+extern "C" {
+    fn abs(n: i32) -> i32;
+    fn strlen(s: *const u8) -> usize;
+    fn sqrt(x: f64) -> f64;
+    fn qsort(first: *mut i64, n: usize, size: usize, order: fn(*const i64, *const i64) -> i32);
+}
+
+#[link(name = "z")]
+extern "C" {
+    fn crc32(start: u64, bytes: *const u8, n: u32) -> u64;
+}
+
+fn down(a: *const i64, b: *const i64) -> i32 {
+    let (a, b) = unsafe { (*a, *b) };
+    if a > b { -1 } else if a < b { 1 } else { 0 }
+}
+
+fn main() {
+    println("{unsafe { abs(-5) }} {unsafe { strlen("hello\0".as_ptr()) }} {unsafe { sqrt(2.25) }}");
+    let mut xs = Vec::from([3i64, 9, 1, 7]);
+    unsafe { qsort(xs.as_mut_ptr(), xs.len(), size_of::<i64>(), down); }
+    println("{xs:?} {unsafe { crc32(0, "abc".as_ptr(), 3) }}");
+}
+//= 5 5 1.5
+//= [9, 7, 3, 1] 891568578
+
+//# contract: panic `size` requires `n > -100`; n = -100
+extern "C" {
+    #[link_name = "labs"]
+    fn size(n: i64) -> i64
+        requires n > -100
+        ensures result >= 0;
+}
+
+fn main() {
+    println("{unsafe { size(-7) }}");
+    unsafe { size(-100); }
+}
+//= 7
+
+//# small_results: run
+extern "C" {
+    fn isdigit(c: i32) -> i32;
+    #[link_name = "abs"]
+    fn small(n: i8) -> i32;
+}
+
+fn main() {
+    println("{unsafe { isdigit('7' as i32) != 0 }} {unsafe { small(-3) }}");
+}
+//= true 3
+
+//# outside: error E0410 calling `abs` needs an `unsafe` block
+extern "C" {
+    fn abs(n: i32) -> i32;
+}
+
+fn main() {
+    abs(1);
+}
+
+//# text: error E0201 a function of C cannot use `String`
+extern "C" {
+    fn f(s: String);
+}
+
+fn main() {}
+
+//# generic: error E0002 a function of C has no type parameters
+extern "C" {
+    fn f<T>(s: *const T);
+}
+
+fn main() {}
+
+//# body: error E0002 so it has no body here
+extern "C" {
+    fn f() {}
+}
+
+fn main() {}
+
+//# other_language: error E0002 only `extern "C"` is known
+extern "Rust" {
+    fn f();
+}
+
+fn main() {}
+
+//# link: error E0002 `link` takes
+#[link(path = "z")]
+extern "C" {}
+
+fn main() {}

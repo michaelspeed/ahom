@@ -107,6 +107,8 @@ pub struct FnDef<'a> {
     pub module: ModId,
     pub ast: &'a FnItem,
     pub generics: Vec<String>,
+    /// The name that C knows it by, if it is written in another language.
+    pub foreign: Option<String>,
     /// Bounds of the `impl` or trait around it, and later its own as well.
     pub outer_preds: Vec<Pred>,
     pub preds: Vec<Pred>,
@@ -203,6 +205,7 @@ pub struct Checker<'a> {
     met: Vec<usize>,
     tests: Vec<(ModId, &'a TestItem)>,
     pub examples: Vec<tir::Example>,
+    pub libraries: Vec<tir::Library>,
     pub dyn_checks: Vec<(TraitId, Vec<String>, Span)>,
     /// The bounds that are in force.
     pub env: Vec<Pred>,
@@ -275,6 +278,7 @@ impl<'a> Checker<'a> {
             met: Vec::new(),
             tests: Vec::new(),
             examples: Vec::new(),
+            libraries: Vec::new(),
             dyn_checks: Vec::new(),
             env: Vec::new(),
             headers: Vec::new(),
@@ -553,12 +557,90 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
+                ("link", AttrArgs::List(args)) if matches!(item.kind, ItemKind::Extern(_)) => {
+                    for arg in args {
+                        let kind = arg.path.as_ref().map(|p| p.segments[0].ident.name.as_str());
+                        let name = arg.value.as_ref().map(|v| &v.kind);
+                        let (Some(kind @ ("name" | "framework")), Some(LitKind::Str(name))) =
+                            (kind, name)
+                        else {
+                            let message = "`link` takes `name = \"..\"` or `framework = \"..\"`";
+                            self.error("E0002", a.span, message);
+                            continue;
+                        };
+                        let library =
+                            tir::Library { name: name.clone(), framework: kind == "framework" };
+                        if name.is_empty() || name.starts_with('-') {
+                            self.error("E0002", a.span, "this is not the name of a library");
+                        } else if !self.libraries.contains(&library) {
+                            self.libraries.push(library);
+                        }
+                    }
+                }
                 ("total", _) => self.later(a.span, "`#[total]` is", 6),
                 ("verified", _) => self.later(a.span, "`#[verified]` is", 6),
                 _ => self.error("E0101", a.span, "this attribute has no meaning here"),
             }
         }
         caps
+    }
+
+    fn foreign_fn(&mut self, module: ModId, item: &'a Item, f: &'a FnItem) {
+        let mut symbol = f.name.name.clone();
+        for a in &item.attrs {
+            match (&a.path.segments[0].ident.name[..], &a.args) {
+                ("link_name", AttrArgs::Value(Lit { kind: LitKind::Str(s), .. }))
+                    if !s.is_empty() && !s.contains('\0') =>
+                {
+                    symbol = s.clone();
+                }
+                _ => self.error("E0101", a.span, "this attribute has no meaning here"),
+            }
+        }
+        if let Some(b) = &f.body {
+            self.error("E0002", b.span, "this function is written in C, so it has no body here");
+        }
+        if let Some(p) = f.generics.params.first() {
+            self.error("E0002", p.name.span, "a function of C has no type parameters");
+        }
+        let id = self.add_fn(module, f, item.vis, &[], None);
+        self.fns[id].foreign = Some(symbol);
+        self.add(module, Ns::Value, &f.name, item.vis, Def::Fn(id));
+    }
+
+    /// Whether a function of C can take or give such a value.
+    fn known_to_c(ty: &Ty) -> bool {
+        match ty {
+            Ty::Int(t) => t.bits() < 128,
+            Ty::Float(_) | Ty::Bool | Ty::Ptr(..) | Ty::Error => true,
+            Ty::Fn(ps, r) => {
+                ps.iter().all(Self::known_to_c) && (r.is_unit() || Self::known_to_c(r))
+            }
+            _ => false,
+        }
+    }
+
+    fn check_foreign(&mut self, id: FnId) {
+        let f = &self.fns[id];
+        let mut wrong = Vec::new();
+        for (p, ty) in f.ast.params.iter().zip(&f.params) {
+            if !Self::known_to_c(ty) {
+                wrong.push((p.span, ty.clone()));
+            }
+        }
+        if let Some(t) = &f.ast.ret
+            && !Self::known_to_c(&f.ret)
+            && !f.ret.is_unit()
+            && f.ret != Ty::Never
+        {
+            wrong.push((t.span, f.ret.clone()));
+        }
+        for (span, ty) in wrong {
+            let message = format!("a function of C cannot use `{}`", self.show(&ty));
+            let d = Diagnostic::error("E0201", span, message)
+                .help("it can use numbers, `bool`, raw pointers and `fn(..)` of those");
+            self.diags.push(d);
+        }
     }
 
     /// Adds the names of type parameters to those around them.
@@ -699,11 +781,15 @@ impl<'a> Checker<'a> {
                 self.add(module, Ns::Type, &t.name, vis, Def::Trait(id));
             }
             ItemKind::Extern(e) => {
-                self.later(e.abi.span, "foreign functions are", 2);
-                for f in &e.fns {
-                    if let ItemKind::Fn(f) = &f.kind {
-                        self.add(module, Ns::Value, &f.name, vis, Def::Error);
-                    }
+                if !matches!(&e.abi.kind, LitKind::Str(s) if s == "C") {
+                    self.error("E0002", e.abi.span, "only `extern \"C\"` is known");
+                }
+                for item in &e.fns {
+                    let ItemKind::Fn(f) = &item.kind else {
+                        self.error("E0002", item.span, "only functions can be declared here");
+                        continue;
+                    };
+                    self.foreign_fn(module, item, f);
                 }
             }
             ItemKind::Service(s) => {
@@ -896,6 +982,7 @@ impl<'a> Checker<'a> {
                 "forall" => Builtin::ForAll,
                 "exists" => Builtin::Exists,
                 "replace" => Builtin::Replace,
+                "size_of" => Builtin::SizeOf,
                 _ => return None,
             }));
         }
@@ -1012,6 +1099,7 @@ impl<'a> Checker<'a> {
             module,
             ast,
             generics,
+            foreign: None,
             outer_preds: Vec::new(),
             preds: Vec::new(),
             assoc: HashMap::new(),
@@ -1257,6 +1345,7 @@ impl<'a> Checker<'a> {
             Ty::Infer(_) => true,
             Ty::Str => !matches!(cap, Cap::Copy | Cap::Clone),
             Ty::Fn(..) => matches!(cap, Cap::Copy | Cap::Clone),
+            Ty::Ptr(..) => cap != Cap::Display,
             Ty::Closure(id, args) => {
                 let c = &self.closures[*id];
                 matches!(cap, Cap::Copy | Cap::Clone)
@@ -1310,9 +1399,6 @@ impl<'a> Checker<'a> {
         if ast.is_const {
             self.later(ast.name.span, "`const fn` is", 2);
         }
-        if ast.is_unsafe {
-            self.later(ast.name.span, "`unsafe fn` is", 2);
-        }
         for o in &ast.origin {
             let known = ast.params.iter().any(|p| match &p.kind {
                 ParamKind::Typed(pat, _) => self.source(pat.span) == o.name,
@@ -1323,7 +1409,7 @@ impl<'a> Checker<'a> {
                 self.error("E0101", o.span, message);
             }
         }
-        if ast.body.is_none() && self.fns[id].in_trait.is_none() {
+        if ast.body.is_none() && self.fns[id].in_trait.is_none() && self.fns[id].foreign.is_none() {
             self.error("E0002", ast.name.span, "this function needs a body");
         }
         self.no_defaults(&ast.generics);
@@ -1407,11 +1493,14 @@ impl<'a> Checker<'a> {
         let f = &mut self.fns[id];
         (f.params, f.ret, f.needs, f.self_kind) = (params, ret, needs, kind);
         f.refined = refined;
+        if f.foreign.is_some() {
+            self.check_foreign(id);
+        }
     }
 
     fn impl_header(&mut self, i: &'a ImplItem, module: ModId) {
         if i.is_unsafe {
-            self.later(i.ty.span, "`unsafe impl` is", 2);
+            self.later(i.ty.span, "`unsafe impl` is", 3);
         }
         let generics = self.generics(&i.generics, &[]);
         self.no_defaults(&i.generics);
@@ -1599,7 +1688,7 @@ impl<'a> Checker<'a> {
                     Ty::Error
                 }
             },
-            TypeKind::Ptr(..) => self.later_ty(t.span, "raw pointers are"),
+            TypeKind::Ptr(m, t) => Ty::Ptr(*m, Box::new(self.sized_ty(t, scope))),
             TypeKind::Fn(ps, r) => {
                 let ps = ps.iter().map(|t| self.sized_ty(t, scope)).collect();
                 let r = r.as_ref().map_or(Ty::unit(), |t| self.sized_ty(t, scope));
@@ -1649,11 +1738,6 @@ impl<'a> Checker<'a> {
     /// A type outside of anything generic.
     pub fn plain_ty(&mut self, t: &'a Type, module: ModId) -> Ty {
         self.ty(t, &mut TyScope::new(module, &[]))
-    }
-
-    fn later_ty(&mut self, span: Span, what: &str) -> Ty {
-        self.later(span, what, 2);
-        Ty::Error
     }
 
     fn sized_ty(&mut self, t: &Type, scope: &mut TyScope) -> Ty {
@@ -1870,6 +1954,8 @@ impl<'a> Checker<'a> {
             Ty::Iter(t) => format!("iterator of {}", self.show(t)),
             Ty::Ref(true, t) => format!("&mut {}", self.show(t)),
             Ty::Ref(false, t) => format!("&{}", self.show(t)),
+            Ty::Ptr(true, t) => format!("*mut {}", self.show(t)),
+            Ty::Ptr(false, t) => format!("*const {}", self.show(t)),
             Ty::Adt(id, ts) if ts.is_empty() => self.adts[*id].name.clone(),
             Ty::Adt(id, ts) => format!("{}<{}>", self.adts[*id].name, list(ts)),
             Ty::Param(_, n) => n.clone(),

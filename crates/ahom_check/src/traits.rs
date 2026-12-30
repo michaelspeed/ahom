@@ -66,7 +66,9 @@ fn fit(pat: &Ty, ty: &Ty, binds: &mut [Option<Ty>]) -> Fit {
             all(binds, &xs.iter().collect::<Vec<_>>(), &ys.iter().collect::<Vec<_>>())
         }
         (Ty::Array(a, n), Ty::Array(b, m)) if n == m => all(binds, &[a], &[b]),
-        (Ty::Ref(m, a), Ty::Ref(n, b)) if m == n => all(binds, &[a], &[b]),
+        (Ty::Ref(m, a), Ty::Ref(n, b)) | (Ty::Ptr(m, a), Ty::Ptr(n, b)) if m == n => {
+            all(binds, &[a], &[b])
+        }
         (Ty::Vec(a), Ty::Vec(b))
         | (Ty::Box(a), Ty::Box(b))
         | (Ty::Slice(a), Ty::Slice(b))
@@ -708,6 +710,12 @@ impl<'a> Checker<'a> {
         }
         if f.self_kind != w.self_kind || f.params.len() != w.params.len() {
             let message = "the trait has other parameters here";
+            let d = Diagnostic::error("E0208", span, message).see(w.span, "declared here");
+            self.diags.push(d);
+            return;
+        }
+        if f.ast.is_unsafe && !w.ast.is_unsafe {
+            let message = "the trait promises that this function is safe to call";
             let d = Diagnostic::error("E0208", span, message).see(w.span, "declared here");
             self.diags.push(d);
             return;

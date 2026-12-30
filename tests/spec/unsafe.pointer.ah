@@ -1,0 +1,105 @@
+//# list: run
+extern "C" {
+    fn malloc(n: usize) -> *mut u8;
+    fn free(p: *mut u8);
+}
+
+struct Node {
+    value: String,
+    next: *mut Node,
+}
+
+struct Stack {
+    top: *mut Node,
+}
+
+impl Stack {
+    fn push(&mut self, value: String) {
+        unsafe {
+            let n = malloc(size_of::<Node>()) as *mut Node;
+            n.write(Node { value, next: self.top });
+            self.top = n;
+        }
+    }
+
+    fn pop(&mut self) -> Option<String> {
+        if self.top.is_null() {
+            return None;
+        }
+        unsafe {
+            let n = self.top.read();
+            free(self.top as *mut u8);
+            self.top = n.next;
+            Some(n.value)
+        }
+    }
+}
+
+fn main() {
+    let mut s = Stack { top: 0 as *mut Node };
+    s.push("a".to_string());
+    s.push("b".to_string());
+    println("{s.pop():?} {s.pop():?} {s.pop():?}");
+}
+//= Some("b") Some("a") None
+
+//# places: run
+fn main() {
+    let mut x = (1, "one".to_string());
+    let p = &mut x as *mut (i32, String);
+    unsafe {
+        (*p).0 += 4;
+        (*p).1 = "five".to_string();
+        let part = &(*p).1;
+        println("{part} {part.len()}");
+    }
+    println("{x:?} {p == p} {p as usize == 0}");
+    let xs = [1u16, 2, 3];
+    let first = xs.as_ptr();
+    unsafe {
+        let last = first.add(2);
+        println("{*last} {*last.offset(-1)} {last as usize - first as usize}");
+        println("{*(first as *const u32) == 0x20001}");
+    }
+    let c: *const i32 = &7;
+    println("{unsafe { *c }} {size_of::<(u8, i64)>()} {size_of::<Option<u8>>()}");
+}
+//= five 4
+//= (5, "five") true false
+//= 3 2 4
+//= true
+//= 7 16 8
+
+//# read_outside: error E0410 `read` on a raw pointer needs an `unsafe` block
+fn main() {
+    let x = 1;
+    let p: *const i32 = &x;
+    let y = p.read();
+}
+
+//# from_shared: error E0201 `&i32` cannot be converted to `*mut i32`
+fn main() {
+    let x = 1;
+    let p = &x as *mut i32;
+}
+
+//# change_const: error E0401 this is behind a `*const` pointer, so it cannot be changed
+fn main() {
+    let x = 1;
+    let p = &x as *const i32;
+    unsafe { *p = 2; }
+}
+
+//# moves: error E0402 this would move a `String` that is behind a pointer
+fn main() {
+    let x = String::new();
+    let p = &x as *const String;
+    let y = unsafe { *p };
+}
+
+//# to_bool: error E0201 `*const i32` cannot be converted to `bool`
+fn main() {
+    let x = 1;
+    let p = &x as *const i32;
+    let y = p as bool;
+}

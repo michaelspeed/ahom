@@ -1034,6 +1034,11 @@ impl Gen<'_, '_, '_> {
 
     fn cast(&mut self, inner: &Expr, to: &Ty, span: Span, want: Want) -> Res<Option<Value>> {
         let (at, from) = self.operand(inner)?;
+        // Addresses stay what they are.
+        if matches!(to, Ty::Ptr(..)) || matches!(from, Ty::Ptr(..)) {
+            let v = self.load(at, types::I64);
+            return Ok(self.give(v, want));
+        }
         // Characters are numbers here.
         let source = match from {
             Ty::Char => Ty::Int(IntTy::U32),

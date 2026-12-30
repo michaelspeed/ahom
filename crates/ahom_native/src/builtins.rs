@@ -259,6 +259,45 @@ impl Gen<'_, '_, '_> {
                 };
                 if b == B::Len { len } else { self.b.ins().icmp_imm(IntCC::Equal, len, 0) }
             }
+            B::SizeOf => {
+                let size = self.size(&es[0].ty);
+                self.int(size as i64)
+            }
+            B::AsPtr => {
+                let v = self.operand(&es[0])?;
+                let v = self.peel(v);
+                match &v.1 {
+                    Ty::String | Ty::Str => self.words(v).0,
+                    Ty::Ref(_, to) if **to == Ty::Str => self.words(v).0,
+                    _ => self.list(v).0,
+                }
+            }
+            B::IsNull => {
+                let p = self.scalar(&es[0], types::I64)?;
+                self.b.ins().icmp_imm(IntCC::Equal, p, 0)
+            }
+            B::PtrAdd => {
+                let Ty::Ptr(_, of) = ty else { unreachable!() };
+                let size = self.size(of);
+                let args = self.consumed(es)?;
+                let by = self.b.ins().imul_imm(args[1], size as i64);
+                self.b.ins().iadd(args[0], by)
+            }
+            B::PtrRead => {
+                let p = self.scalar(&es[0], types::I64)?;
+                let from = At::Mem(p, 0);
+                if reg(ty).is_some() {
+                    return Ok(self.read(from, ty, false, want));
+                }
+                self.copy(from, out, self.size(ty));
+                return Ok(self.unit(want));
+            }
+            B::PtrWrite => {
+                let args = self.consumed(es)?;
+                let x = self.held(es, &args, 1);
+                self.copy(x.0, At::Mem(args[0], 0), self.size(&x.1));
+                return Ok(self.unit(want));
+            }
             B::StringNew => {
                 self.empty(out, 1);
                 return Ok(self.unit(want));

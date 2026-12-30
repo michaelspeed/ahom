@@ -17,3 +17,7 @@ ahom_native = { path = "crates/ahom_native" }
 [profile.dev]
 opt-level = 1
 debug = "line-tables-only"
+
+# Cranelift does most of the work when the tests build native programs.
+[profile.dev.package."*"]
+opt-level = 2

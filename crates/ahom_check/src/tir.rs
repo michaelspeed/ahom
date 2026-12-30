@@ -19,7 +19,18 @@ pub struct Program {
     pub tables: Vec<Vec<FnId>>,
     pub examples: Vec<Example>,
     pub subjects: Vec<Subject>,
+    /// What a native program is linked with.
+    pub libraries: Vec<Library>,
+    /// Whether it uses raw pointers or functions of C, which the interpreter cannot do.
+    pub native: bool,
     pub main: FnId,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Library {
+    pub name: String,
+    /// One of the frameworks of macOS.
+    pub framework: bool,
 }
 
 pub struct Adt {
@@ -59,6 +70,8 @@ pub struct Fn {
     pub own: Option<AdtId>,
     /// The parameters that are `&mut` references to that struct.
     pub keeps: Vec<usize>,
+    /// The name that C knows it by. Then `body` holds nothing.
+    pub foreign: Option<String>,
 }
 
 #[derive(Clone)]
@@ -435,6 +448,23 @@ pub enum Builtin {
     /// The largest or smallest value of an integer type.
     IntMax(IntTy),
     IntMin(IntTy),
+    /// The rest exists only in native programs. This one is about the type of its operand.
+    SizeOf,
+    /// The address of the first item, or of the first byte of a text.
+    AsPtr,
+    IsNull,
+    /// Moves a pointer by a number of values.
+    PtrAdd,
+    PtrRead,
+    /// Does not look at the value that was there.
+    PtrWrite,
+}
+
+impl Builtin {
+    pub fn only_native(self) -> bool {
+        use Builtin::*;
+        matches!(self, SizeOf | AsPtr | IsNull | PtrAdd | PtrRead | PtrWrite)
+    }
 }
 
 impl Expr {

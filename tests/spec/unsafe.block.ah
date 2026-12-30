@@ -1,0 +1,69 @@
+//# calls: run
+unsafe fn first(p: *const i32) -> i32 {
+    unsafe { *p }
+}
+
+struct Cell {
+    at: *mut i32,
+}
+
+impl Cell {
+    unsafe fn set(&self, v: i32) {
+        unsafe { *self.at = v; }
+    }
+}
+
+fn main() {
+    let mut xs = [4, 5];
+    println("{unsafe { first(xs.as_ptr()) }}");
+    let c = Cell { at: xs.as_mut_ptr() };
+    let set = |v| unsafe { c.set(v) };
+    set(9);
+    println("{xs:?}");
+}
+//= 4
+//= [9, 5]
+
+//# call_outside: error E0410 calling `f` needs an `unsafe` block
+unsafe fn f() {}
+
+fn main() {
+    f();
+}
+
+//# method_outside: error E0410 calling `get` needs an `unsafe` block
+struct A {}
+
+impl A {
+    unsafe fn get(&self) {}
+}
+
+fn main() {
+    A {}.get();
+}
+
+//# inside_unsafe_fn: error E0410 following a raw pointer needs an `unsafe` block
+unsafe fn f(p: *const i32) -> i32 {
+    *p
+}
+
+fn main() {}
+
+//# as_value: error E0410 `f` is unsafe, so it cannot be used as a value
+unsafe fn f() {}
+
+fn main() {
+    let g = f;
+    g();
+}
+
+//# trait_is_safe: error E0208 the trait promises that this function is safe to call
+trait Run {
+    fn run(&self);
+}
+
+impl Run for i32 {
+    unsafe fn run(&self) {}
+}
+
+fn main() {}

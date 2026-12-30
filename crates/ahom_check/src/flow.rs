@@ -387,6 +387,16 @@ impl<'c, 'a> Flow<'c, 'a> {
                 let p = self.place(inner);
                 self.field(&p, &inner.ty, 0, *i, &ty)
             }
+            // Nobody knows how long this lives. The program promised that it is long enough.
+            ExprKind::Deref(inner) if matches!(inner.ty, Ty::Ptr(..)) => {
+                let p = self.place(inner);
+                let mut out = self.keep(Vec::new(), e.span);
+                out.path.push(DEREF);
+                out.through = vec![(false, self.region())];
+                out.regs = self.fresh(&ty);
+                self.act(Kind::Copy, &p, e.span);
+                out
+            }
             ExprKind::Deref(inner) => {
                 let p = self.place(inner);
                 self.target(&p, &inner.ty)
@@ -503,6 +513,7 @@ impl<'c, 'a> Flow<'c, 'a> {
                 let out = self.call(*id, targs, &vs, &tys, &ty);
                 self.returned(&ty, out)
             }
+            ExprKind::Builtin(tir::Builtin::SizeOf, _) => Vec::new(),
             ExprKind::Builtin(b, args) => {
                 let vs = self.all(args.iter_mut(), span);
                 let tys: Vec<Ty> = args.iter().map(|a| a.ty.clone()).collect();

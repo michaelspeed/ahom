@@ -30,7 +30,7 @@ fn main() {
 Ahom is at an early stage, and nothing is stable yet. `ahom run` interprets a program, and `ahom build` turns it into a native one. The [plan](docs/plan.md) has eight steps, and the first one is done:
 
 1. **Core (done):** the specification, parser, formatter, type checker and interpreter.
-2. **Native and safe (in progress):** traits, operators, closures, `dyn`, `impl Trait`, iterators, move and borrow checking and native code work; next are C calls, compile-time evaluation and `unsafe`.
+2. **Native and safe (in progress):** traits, operators, closures, `dyn`, `impl Trait`, iterators, move and borrow checking, native code, `unsafe` and C calls work; next are compile-time evaluation, destructors and a language server.
 3. **Effects and tests (contracts and `ahom test` work already):** providing services, typed failures, tasks.
 4. **Backend:** the application layer, HTTP, JSON, PostgreSQL.
 5. **UI:** one GPU-drawn interface for macOS, Windows and Linux.
@@ -119,6 +119,24 @@ fn longer(a: &str, b: &str) -> &str from {a, b} {
 ```
 
 Structs can hold references too: `struct Reader { text: &str, at: usize }`.
+
+## Calling C
+
+Functions of C are declared in an `extern` block, and called in an `unsafe` one. They can have contracts too, so a wrong call stops with a clear message instead of doing damage:
+
+```rust
+extern "C" {
+    fn labs(n: i64) -> i64
+        requires n > i64::MIN
+        ensures result >= 0;
+}
+
+fn main() {
+    println("{unsafe { labs(-7) }}");
+}
+```
+
+[`examples/counter.ah`](examples/counter.ah) opens a window on macOS this way.
 
 ## The code
 

@@ -55,7 +55,9 @@
 - `expr.method` (now): `x.f()` finds `f` on the type of `x`, then on what `x` refers to, and borrows `x` as `f` needs.
 - `expr.closure` (now): `|x| x + n` is a function that can use the variables around it. It borrows them, or takes them if it moves them or starts with `move`. It is `Fn`, or `FnMut` if it changes something outside, or `FnOnce` if it moves something out.
 - `expr.function` (now): the name of a function or constructor is a value of type `fn(A) -> B`, and so is a closure that uses nothing from outside.
-- `expr.unsafe` (step 2): raw pointers, `unsafe` and `extern`.
+- `unsafe.block` (now): only code inside of `unsafe { .. }` may follow a raw pointer, or call an `unsafe fn` or a function of C. There, the programmer promises what the compiler cannot check. The body of an `unsafe fn` needs such blocks too.
+- `unsafe.pointer` (now): `*const T` and `*mut T` are addresses. `&T` becomes `*const T` and `&mut T` becomes `*mut T` where one is wanted; `as` converts between pointers, and to and from `usize`. `*p` is the value there, `p.read()` moves it out, and `p.write(x)` puts one in without dropping what was there. `p.add(n)` and `p.offset(n)` move by whole values. `as_ptr` and `as_mut_ptr` give the address of the first item of a list, or byte of a text. `size_of::<T>()` is in bytes.
+- `unsafe.extern` (now): `extern "C" { fn abs(n: i32) -> i32; }` declares functions of C. They take and give numbers, `bool`, raw pointers and `fn(..)` of those, may have contracts, and cannot take a varying number of arguments. `#[link(name = "z")]` and `#[link(framework = "AppKit")]` before the block name libraries, and `#[link_name = "abs"]` before a function gives its name in C. Programs that use raw pointers or C always run as native code.
 
 ## Patterns
 

@@ -13,6 +13,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::ptr::null_mut;
 
+#[cfg(not(target_os = "macos"))]
 const STACK: usize = 1 << 30;
 const LONGEST: usize = 80;
 
@@ -209,11 +210,35 @@ mod count {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn main() -> i32 {
-    let run = || {
-        let marker = 0u8;
-        let here = &raw const marker as usize;
+    // Only the first thread of a program may open windows on macOS. The linker made its stack large.
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let this = pthread_self();
+        run(pthread_get_stackaddr_np(this) as usize - pthread_get_stacksize_np(this))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let start = || {
+            let marker = 0u8;
+            run(&raw const marker as usize - STACK)
+        };
+        let thread = std::thread::Builder::new().stack_size(STACK).spawn(start);
+        let _ = thread.expect("a thread can start").join();
+        70
+    }
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn pthread_self() -> usize;
+    fn pthread_get_stackaddr_np(thread: usize) -> *mut u8;
+    fn pthread_get_stacksize_np(thread: usize) -> usize;
+}
+
+/// Runs the program on this thread, whose stack ends at `end`.
+fn run(end: usize) -> ! {
         unsafe {
-            *ahom_floor.0.get() = here - STACK + (1 << 20);
+            *ahom_floor.0.get() = end + (1 << 20);
             #[cfg(count)]
             let status = count::watch(|| ahom_start());
             #[cfg(not(count))]
@@ -221,10 +246,6 @@ pub extern "C" fn main() -> i32 {
             flush();
             std::process::exit(status as u8 as i32)
         }
-    };
-    let thread = std::thread::Builder::new().stack_size(STACK).spawn(run);
-    let _ = thread.expect("a thread can start").join();
-    70
 }
 
 fn flush() -> bool {

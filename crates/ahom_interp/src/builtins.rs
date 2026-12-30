@@ -58,6 +58,9 @@ pub fn call(b: B, mut args: Vec<Value>, ty: &Ty) -> Res {
     };
     let words = |vs: Vec<&str>| Value::Iter(vs.into_iter().map(|s| Value::Str(s.into())).collect());
     Ok(match b {
+        B::SizeOf | B::AsPtr | B::IsNull | B::PtrAdd | B::PtrRead | B::PtrWrite => {
+            return Err(crate::NATIVE.into());
+        }
         B::Print
         | B::Println
         | B::Panic

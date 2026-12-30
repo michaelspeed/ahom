@@ -28,6 +28,7 @@ pub fn build(ck: &Checker, main: FnId) -> Result<Program, Diagnostic> {
         tables: Vec::new(),
         error: None,
         implements: HashMap::new(),
+        native: false,
     };
     for (i, imp) in ck.trait_impls.iter().enumerate() {
         m.implements.extend(imp.fns.values().map(|f| (*f, i)));
@@ -47,6 +48,7 @@ pub fn build(ck: &Checker, main: FnId) -> Result<Program, Diagnostic> {
                 m.body(&mut f.body, &args);
                 f.olds.iter_mut().for_each(|o| m.expr(&mut o.1, &args));
                 m.contracts(&mut f, id, &args);
+                m.native |= f.foreign.is_some();
                 m.fns[at] = Some(f);
             }
             Todo::Const(at, id, args) => {
@@ -72,6 +74,8 @@ pub fn build(ck: &Checker, main: FnId) -> Result<Program, Diagnostic> {
         tables: m.tables,
         examples,
         subjects,
+        libraries: ck.libraries.clone(),
+        native: m.native,
         main,
     })
 }
@@ -98,6 +102,7 @@ struct Mono<'c, 'a> {
     error: Option<Diagnostic>,
     /// The `impl` of a trait that a function belongs to.
     implements: HashMap<FnId, usize>,
+    native: bool,
 }
 
 /// Where a call of a trait's function ends up.
@@ -368,6 +373,7 @@ impl Mono<'_, '_> {
             contracts: Vec::new(),
             own: None,
             keeps: Vec::new(),
+            foreign: None,
         }));
         self.fns.len() - 1
     }
@@ -416,6 +422,11 @@ impl Mono<'_, '_> {
             *at = self.table(&tr, &from);
         }
         e.ty = self.ty(&e.ty, args);
+        self.native |= match &e.kind {
+            ExprKind::Cast(_) => matches!(e.ty, Ty::Ptr(..)),
+            ExprKind::Builtin(b, _) => b.only_native(),
+            _ => false,
+        };
         let mut call = None;
         match &mut e.kind {
             ExprKind::Call(id, targs, _) => {

@@ -33,6 +33,14 @@ fn command(args: &[String]) -> u8 {
     let rest = args.get(1..).unwrap_or(&[]);
     match args.first().map(String::as_str) {
         Some("run") => one_path(rest, |p| match check(p) {
+            Some((mut program, map)) if program.native => ahom_native::run(&mut program, &map)
+                .map_or_else(
+                    |message| {
+                        eprintln!("error: {message}");
+                        70
+                    },
+                    |status| status as u8,
+                ),
             Some((program, map)) => run(&program, &map),
             None => 1,
         }),

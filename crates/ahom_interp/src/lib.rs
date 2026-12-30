@@ -22,6 +22,9 @@ use std::io::Write;
 use std::rc::Rc;
 use value::{Place, Proj, Slot, Value, View};
 
+/// What a program is told when it does something that only native code can.
+pub const NATIVE: &str = "raw pointers and functions of C only work in native programs";
+
 pub struct Panic {
     pub message: String,
     pub span: Span,
@@ -115,6 +118,9 @@ impl<'p, 'o> Vm<'p, 'o> {
         self.room(span)?;
         let program = self.program;
         let def = &program.fns[f];
+        if def.foreign.is_some() {
+            return panic(NATIVE, span);
+        }
         let outer = std::mem::replace(&mut self.watch.own, def.own);
         let watched = !def.contracts.is_empty() || def.own.is_some();
         let result = if watched && self.watch.quiet == 0 {
@@ -305,6 +311,10 @@ impl<'p, 'o> Vm<'p, 'o> {
                 let hi = end(hi)?;
                 Value::Range(Rc::new((lo, hi, *inclusive)))
             }
+            ExprKind::Cast(inner) if matches!(e.ty, Ty::Ptr(..)) => {
+                self.eval(inner, f)?;
+                return panic(NATIVE, span);
+            }
             ExprKind::Cast(inner) => {
                 let v = self.eval(inner, f)?;
                 match ops::cast(&v, &e.ty) {
@@ -320,6 +330,7 @@ impl<'p, 'o> Vm<'p, 'o> {
                     }
                 }
             }
+            ExprKind::Builtin(b, _) if b.only_native() => return panic(NATIVE, span),
             ExprKind::Call(id, _, args) => {
                 let args = self.all(args, f)?;
                 self.call(*id, args, span)?
