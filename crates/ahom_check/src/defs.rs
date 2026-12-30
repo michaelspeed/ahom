@@ -2,6 +2,7 @@
 
 use crate::Checked;
 use crate::body;
+use crate::consteval::Val;
 use crate::contract;
 use crate::tir::{self, Builtin, ConstId, FnId, Shape};
 use crate::traits::{Answer, Source, TraitDef, header_span};
@@ -79,10 +80,42 @@ pub struct VariantDef {
     pub fields: Vec<FieldDef>,
 }
 
+/// A type parameter, or a constant one.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Generic {
+    pub name: String,
+    /// The type of a constant parameter.
+    pub of: Option<IntTy>,
+}
+
+impl Generic {
+    pub fn of_type(name: &str) -> Generic {
+        Generic { name: name.to_string(), of: None }
+    }
+
+    /// The parameter as a type, if it stands at position `i`.
+    pub fn param(&self, i: usize) -> Ty {
+        Ty::Param(i, self.name.clone())
+    }
+}
+
+fn generic(p: &GenericParam) -> Generic {
+    let of = p.const_ty.as_ref().map(|t| number(t).unwrap_or(IntTy::Usize));
+    Generic { name: p.name.name.clone(), of }
+}
+
+/// The type of whole numbers that a type names.
+fn number(t: &Type) -> Option<IntTy> {
+    match &t.kind {
+        TypeKind::Path(p) if p.segments.len() == 1 => IntTy::from_name(&p.segments[0].ident.name),
+        _ => None,
+    }
+}
+
 pub struct AdtDef<'a> {
     pub name: String,
     pub is_enum: bool,
-    pub generics: Vec<String>,
+    pub generics: Vec<Generic>,
     /// Bounds that hold for the arguments of every value of the type.
     pub preds: Vec<Pred>,
     pub caps: Vec<Cap>,
@@ -108,7 +141,7 @@ pub struct FnDef<'a> {
     pub name: String,
     pub module: ModId,
     pub ast: &'a FnItem,
-    pub generics: Vec<String>,
+    pub generics: Vec<Generic>,
     /// The name that C knows it by, if it is written in another language.
     pub foreign: Option<String>,
     /// Bounds of the `impl` or trait around it, and later its own as well.
@@ -147,7 +180,7 @@ pub enum Dep {
 pub struct ConstDef<'a> {
     pub ast: &'a ConstItem,
     pub module: ModId,
-    pub generics: Vec<String>,
+    pub generics: Vec<Generic>,
     pub preds: Vec<Pred>,
     pub assoc: HashMap<String, Ty>,
     pub in_trait: Option<TraitId>,
@@ -227,7 +260,7 @@ pub struct Checker<'a> {
 /// Where a type is written.
 pub struct TyScope<'s> {
     pub module: ModId,
-    pub generics: &'s [String],
+    pub generics: &'s [Generic],
     pub self_ty: Option<&'s Ty>,
     pub preds: Vec<Pred>,
     /// Associated types that the `impl` around it sets.
@@ -241,7 +274,7 @@ pub struct TyScope<'s> {
 }
 
 impl<'s> TyScope<'s> {
-    pub fn new(module: ModId, generics: &'s [String]) -> TyScope<'s> {
+    pub fn new(module: ModId, generics: &'s [Generic]) -> TyScope<'s> {
         TyScope {
             module,
             generics,
@@ -384,7 +417,10 @@ impl<'a> Checker<'a> {
         self.enter(&[]);
         for id in 0..self.consts.len() {
             let Some(mut body) = self.consts[id].out.take() else { continue };
-            crate::flow::check_body(self, &shared, &mut body.expr, &mut found);
+            // A trait's constant may leave its value to each `impl`.
+            if self.consts[id].ast.value.is_some() {
+                crate::flow::check_body(self, &shared, &mut body.expr, &mut found);
+            }
             self.consts[id].out = Some(body);
         }
         let mut examples = std::mem::take(&mut self.examples);
@@ -657,17 +693,20 @@ impl<'a> Checker<'a> {
     }
 
     /// Adds the names of type parameters to those around them.
-    fn generics(&mut self, g: &Generics, outer: &[String]) -> Vec<String> {
+    fn generics(&mut self, g: &Generics, outer: &[Generic]) -> Vec<Generic> {
         let mut names = outer.to_vec();
         for p in &g.params {
-            if p.const_ty.is_some() {
-                self.later(p.name.span, "constant parameters are", 2);
+            if let Some(t) = p.const_ty.as_ref().filter(|t| number(t).is_none()) {
+                let d =
+                    Diagnostic::error("E0201", t.span, "a constant parameter is a whole number")
+                        .help("write its type, such as `usize`");
+                self.diags.push(d);
             }
-            if names.contains(&p.name.name) {
+            if names.iter().any(|n| n.name == p.name.name) {
                 let message = format!("the type parameter `{}` is declared twice", p.name.name);
                 self.error("E0102", p.name.span, message);
             }
-            names.push(p.name.name.clone());
+            names.push(generic(p));
         }
         names
     }
@@ -779,7 +818,7 @@ impl<'a> Checker<'a> {
             }
             ItemKind::Trait(t) => {
                 let id = self.traits.len();
-                let generics = self.generics(&t.generics, &["Self".to_string()]);
+                let generics = self.generics(&t.generics, &[Generic::of_type("Self")]);
                 self.traits.push(TraitDef {
                     name: t.name.name.clone(),
                     module,
@@ -814,8 +853,8 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn names_only(&self, g: &Generics) -> Vec<String> {
-        g.params.iter().map(|p| p.name.name.clone()).collect()
+    fn names_only(&self, g: &Generics) -> Vec<Generic> {
+        g.params.iter().map(generic).collect()
     }
 
     fn add_use(
@@ -1102,7 +1141,7 @@ impl<'a> Checker<'a> {
         module: ModId,
         ast: &'a FnItem,
         vis: Vis,
-        outer: &[String],
+        outer: &[Generic],
         self_ty: Option<Ty>,
     ) -> FnId {
         let generics = self.generics(&ast.generics, outer);
@@ -1278,7 +1317,7 @@ impl<'a> Checker<'a> {
     }
 
     fn self_type(&self, id: AdtId) -> Ty {
-        let args = self.adts[id].generics.iter().enumerate().map(|(i, n)| Ty::Param(i, n.clone()));
+        let args = self.adts[id].generics.iter().enumerate().map(|(i, g)| g.param(i));
         Ty::Adt(id, args.collect())
     }
 
@@ -1358,6 +1397,7 @@ impl<'a> Checker<'a> {
     pub fn has(&self, ty: &Ty, cap: Cap, params: bool) -> bool {
         match ty {
             Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Never | Ty::Error => true,
+            Ty::Num(_) => true,
             Ty::Infer(_) => true,
             Ty::Str => !matches!(cap, Cap::Copy | Cap::Clone),
             Ty::Fn(..) => matches!(cap, Cap::Copy | Cap::Clone),
@@ -1390,7 +1430,11 @@ impl<'a> Checker<'a> {
             Ty::Ref(_, t) => self.has(t, cap, params),
             Ty::Adt(id, args) => {
                 let derived = self.adts[*id].caps.contains(&cap)
-                    && args.iter().all(|t| self.has(t, cap, params));
+                    && self.adts[*id]
+                        .generics
+                        .iter()
+                        .zip(args)
+                        .all(|(g, t)| g.of.is_some() || self.has(t, cap, params));
                 derived || self.has_impl(ty, cap)
             }
             Ty::Param(..) => {
@@ -1465,7 +1509,7 @@ impl<'a> Checker<'a> {
         let preds = scope.preds;
         self.fns[id].preds = preds[outer..].to_vec();
         self.fns[id].unnamed = unnamed.len();
-        self.fns[id].generics.extend(unnamed);
+        self.fns[id].generics.extend(unnamed.iter().map(|n| Generic::of_type(n)));
         let generics = self.fns[id].generics.clone();
         let mut scope = TyScope::new(module, &generics);
         scope.self_ty = self_ty.as_ref();
@@ -1560,7 +1604,7 @@ impl<'a> Checker<'a> {
             let in_trait = of_trait.iter().flat_map(|t| &t.args).any(|t| t.any(is_it));
             if !ty.any(is_it) && !in_trait {
                 let span = i.generics.params[n].name.span;
-                let message = format!("`{g}` does not appear in `{}`", self.show(&ty));
+                let message = format!("`{}` does not appear in `{}`", g.name, self.show(&ty));
                 self.error("E0202", span, message);
             }
         }
@@ -1697,8 +1741,8 @@ impl<'a> Checker<'a> {
             }
             TypeKind::Array(t, n) => {
                 let ty = self.sized_ty(t, scope);
-                let n = self.length(n, scope.module);
-                Ty::Array(Box::new(ty), n)
+                let n = self.length(n, scope.module, scope.generics);
+                Ty::Array(Box::new(ty), Box::new(n))
             }
             TypeKind::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| self.sized_ty(t, scope)).collect()),
             TypeKind::Never => Ty::Never,
@@ -1748,7 +1792,7 @@ impl<'a> Checker<'a> {
             self.error("E0101", span, "a trait's function cannot return `impl Trait`");
             return Ty::Error;
         }
-        let args = scope.generics.iter().enumerate().map(|(i, n)| Ty::Param(i, n.clone()));
+        let args = scope.generics.iter().enumerate().map(|(i, g)| g.param(i));
         let ty = Ty::Opaque(f, args.collect());
         let mut preds = Vec::new();
         self.bounds(&ty, bounds, scope, &mut preds);
@@ -1767,19 +1811,15 @@ impl<'a> Checker<'a> {
         ty
     }
 
-    pub fn length(&mut self, e: &Expr, module: ModId) -> u64 {
-        match self.const_int(e, module, 0) {
-            Ok(n) if n >= 0 && n <= u32::MAX as i128 => n as u64,
-            Ok(_) => {
-                self.error("E0203", e.span, "this is not a usable length");
-                0
-            }
-            Err(Some(span)) => {
-                self.later(span, "this kind of constant length is", 2);
-                0
-            }
-            Err(None) => 0,
+    pub fn length(&mut self, e: &Expr, module: ModId, generics: &[Generic]) -> Ty {
+        let n = self.const_num(e, IntTy::Usize, module, generics);
+        if let Ty::Num(v) = n
+            && v > u32::MAX as i128
+        {
+            self.error("E0203", e.span, "this is not a usable length");
+            return Ty::Error;
         }
+        n
     }
 
     /// The value of a constant that can stand in a pattern.
@@ -1796,60 +1836,19 @@ impl<'a> Checker<'a> {
             (ExprKind::Lit(Lit { kind: LitKind::Str(s), .. }), _) => tir::Lit::Str(s.clone()),
             (ExprKind::Lit(Lit { kind: LitKind::Char(c), .. }), _) => tir::Lit::Char(*c),
             (ExprKind::Lit(Lit { kind: LitKind::Bool(b), .. }), _) => tir::Lit::Bool(*b),
-            (_, Ty::Int(_)) => tir::Lit::Int(self.const_int(e, module, 0).ok()?),
+            (_, Ty::Int(t)) => match self.quiet_value(e, Some(*t), module)? {
+                Val::Int(v, _) => tir::Lit::Int(v),
+                _ => return None,
+            },
             _ => return None,
         })
-    }
-
-    /// `Err(None)` means that the error was reported.
-    fn const_int(&mut self, e: &Expr, m: ModId, depth: usize) -> Result<i128, Option<Span>> {
-        let bad = Err(Some(e.span));
-        match &e.kind {
-            ExprKind::Lit(Lit { kind: LitKind::Int(v, _), .. }) => {
-                i128::try_from(*v).map_err(|_| Some(e.span))
-            }
-            ExprKind::Paren(e) => self.const_int(e, m, depth),
-            ExprKind::Unary(UnOp::Neg, e) => {
-                self.const_int(e, m, depth)?.checked_neg().ok_or(Some(e.span))
-            }
-            ExprKind::Binary(op, a, b) => {
-                let (a, b) = (self.const_int(a, m, depth)?, self.const_int(b, m, depth)?);
-                let v = match op {
-                    BinOp::Add => a.checked_add(b),
-                    BinOp::Sub => a.checked_sub(b),
-                    BinOp::Mul => a.checked_mul(b),
-                    BinOp::Div => a.checked_div(b),
-                    BinOp::Rem => a.checked_rem(b),
-                    _ => return bad,
-                };
-                v.ok_or(Some(e.span))
-            }
-            ExprKind::Path(p) => match self.resolve(m, p, Ns::Value) {
-                // The depth limit also stops constants that depend on themselves.
-                Ok((Def::Const(c), n)) if n == p.segments.len() && depth < 64 => {
-                    let (ast, module) = (self.consts[c].ast, self.consts[c].module);
-                    match &ast.value {
-                        Some(v) => self.const_int(v, module, depth + 1).map_err(|_| Some(e.span)),
-                        None => Err(None),
-                    }
-                }
-                Ok((Def::Error, _)) => Err(None),
-                Ok(_) => bad,
-                Err(error) => {
-                    let names: Vec<&Ident> = p.segments.iter().map(|s| &s.ident).collect();
-                    self.path_error(&error, &names);
-                    Err(None)
-                }
-            },
-            _ => bad,
-        }
     }
 
     fn path_ty(&mut self, p: &Path, scope: &mut TyScope) -> Ty {
         if let [on, name] = &p.segments[..]
             && !p.global
         {
-            let generic = scope.generics.iter().rposition(|g| *g == on.ident.name);
+            let generic = scope.generics.iter().rposition(|g| g.name == on.ident.name);
             let base = match generic {
                 _ if on.ident.name == "Self" => scope.self_ty.cloned(),
                 Some(i) => Some(Ty::Param(i, on.ident.name.clone())),
@@ -1870,9 +1869,13 @@ impl<'a> Checker<'a> {
                 self.error("E0101", p.span, "`Self` has a meaning only inside an `impl` or a type");
                 return Ty::Error;
             }
-            if let Some(i) = scope.generics.iter().rposition(|g| g == name) {
+            if let Some(i) = scope.generics.iter().rposition(|g| g.name == *name) {
                 if !one.args.is_empty() {
                     self.error("E0204", p.span, "a type parameter takes no arguments");
+                }
+                if scope.generics[i].of.is_some() {
+                    self.error("E0201", p.span, format!("`{name}` is a number, not a type"));
+                    return Ty::Error;
                 }
                 return Ty::Param(i, name.clone());
             }
@@ -1900,6 +1903,29 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// What stands for a parameter: a type, or a number if `of` is set.
+    pub fn generic_arg(&mut self, a: &GenericArg, of: Option<IntTy>, scope: &mut TyScope) -> Ty {
+        match (a, of) {
+            (GenericArg::Type(t) | GenericArg::Assoc(_, t), None) => self.ty(t, scope),
+            (GenericArg::Type(t) | GenericArg::Assoc(_, t), Some(of)) => match &t.kind {
+                TypeKind::Infer => self.ty(t, scope),
+                TypeKind::Path(p) => {
+                    let e = Expr { kind: ExprKind::Path(p.clone()), span: t.span };
+                    self.const_num(&e, of, scope.module, scope.generics)
+                }
+                _ => {
+                    self.error("E0201", t.span, "a number belongs here, not a type");
+                    Ty::Error
+                }
+            },
+            (GenericArg::Value(e), Some(of)) => self.const_num(e, of, scope.module, scope.generics),
+            (GenericArg::Value(e), None) => {
+                self.error("E0201", e.span, "a type belongs here, not a number");
+                Ty::Error
+            }
+        }
+    }
+
     /// `None` if this is not a type.
     pub fn def_ty(
         &mut self,
@@ -1909,23 +1935,30 @@ impl<'a> Checker<'a> {
         scope: &mut TyScope,
     ) -> Option<Ty> {
         let allow = std::mem::take(&mut self.allow);
+        let kinds: Vec<Option<IntTy>> = match def {
+            Def::Vec | Def::Box => vec![None],
+            Def::Adt(id) => self.adts[id].generics.iter().map(|g| g.of).collect(),
+            Def::Alias(id) => {
+                self.names_only(&self.aliases[id].ast.generics).iter().map(|g| g.of).collect()
+            }
+            _ => Vec::new(),
+        };
+        let wanted = kinds.len();
         let mut tys = Vec::new();
         for a in args {
-            match a {
-                // What a box holds can have any size.
-                GenericArg::Type(t) if def == Def::Box => tys.push(self.ty(t, scope)),
-                GenericArg::Type(t) => tys.push(self.sized_ty(t, scope)),
-                GenericArg::Assoc(n, _) => {
-                    self.error("E0204", n.span, "only a trait takes named types");
-                }
+            if let GenericArg::Assoc(n, _) = a {
+                self.error("E0204", n.span, "only a trait takes named types");
+                continue;
             }
+            let ty = self.generic_arg(a, kinds.get(tys.len()).copied().flatten(), scope);
+            // What a box holds can have any size.
+            if let GenericArg::Type(t) = a
+                && def != Def::Box
+            {
+                self.sized(&ty, t.span);
+            }
+            tys.push(ty);
         }
-        let wanted = match def {
-            Def::Vec | Def::Box => 1,
-            Def::Adt(id) => self.adts[id].generics.len(),
-            Def::Alias(id) => self.aliases[id].ast.generics.params.len(),
-            _ => 0,
-        };
         if tys.is_empty()
             && let Some(f) = &mut scope.infer
         {
@@ -1989,7 +2022,8 @@ impl<'a> Checker<'a> {
             Ty::Never => "!".into(),
             Ty::Tuple(ts) if ts.len() == 1 => format!("({},)", self.show(&ts[0])),
             Ty::Tuple(ts) => format!("({})", list(ts)),
-            Ty::Array(t, n) => format!("[{}; {n}]", self.show(t)),
+            Ty::Array(t, n) => format!("[{}; {}]", self.show(t), self.show(n)),
+            Ty::Num(n) => n.to_string(),
             Ty::Slice(t) => format!("[{}]", self.show(t)),
             Ty::Vec(t) => format!("Vec<{}>", self.show(t)),
             Ty::Box(t) => format!("Box<{}>", self.show(t)),
@@ -2042,7 +2076,7 @@ pub fn overlaps(a: &Ty, b: &Ty) -> bool {
             overlaps(a, b)
         }
         (Ty::Ref(m, a), Ty::Ref(n, b)) => m == n && overlaps(a, b),
-        (Ty::Array(a, n), Ty::Array(b, m)) => n == m && overlaps(a, b),
+        (Ty::Array(a, n), Ty::Array(b, m)) => overlaps(n, m) && overlaps(a, b),
         _ => a == b,
     }
 }

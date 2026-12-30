@@ -1,0 +1,109 @@
+//# computed: run
+const SIDE: usize = 4;
+const BIG: bool = SIDE > 3;
+
+const fn primes(below: usize) -> usize {
+    let mut count = 0;
+    'next: for n in 2..below {
+        let mut d = 2;
+        while d * d <= n {
+            if n % d == 0 {
+                continue 'next;
+            }
+            d += 1;
+        }
+        count += 1;
+    }
+    count
+}
+
+const fn power(x: usize, n: usize) -> usize
+    requires x > 0
+    ensures result > 0
+{
+    if n == 0 { 1 } else { x * power(x, n - 1) }
+}
+
+const fn pick(x: usize) -> usize {
+    match x {
+        0 => return 1,
+        1..=3 | 9 => 2,
+        n if n > 100 => 3,
+        _ => x + 1,
+    }
+}
+
+fn main() {
+    let a = [0u8; primes(30)];
+    let b = [0u8; power(2, SIDE + 1) + 1];
+    let c: [u8; pick(7)] = [1; pick(7)];
+    println("{a.len()} {b.len()} {c.len()} {[0; pick(0)].len()} {[0; pick(200)].len()}");
+}
+
+//= 10 33 8 1 3
+
+//# not_const: error E0411 `f` is not a `const fn`, so constants cannot call it
+fn f() -> usize {
+    2
+}
+
+fn main() {
+    let a = [0; f()];
+}
+
+//# overflow: error E0411 computing this overflows `u8`
+const fn f(x: u8) -> u8 {
+    x * 2
+}
+
+struct A {
+    x: [i32; f(200) as usize],
+}
+
+fn main() {}
+
+//# negative: error E0203 `-1` does not fit in `usize`
+fn main() {
+    let a = [0; 1 - 2];
+}
+
+//# endless: error E0411 computing this takes too many steps
+const fn f() -> usize {
+    loop {}
+}
+
+fn main() {
+    let a = [0; f()];
+}
+
+//# deep: error E0411 this goes too deep, or depends on itself
+const fn f(n: usize) -> usize {
+    f(n + 1)
+}
+
+fn main() {
+    let a = [0; f(0)];
+}
+
+//# contract: error E0411 this call breaks a `requires` of `half`
+const fn half(n: usize) -> usize
+    requires n % 2 == 0
+{
+    n / 2
+}
+
+fn main() {
+    let a = [0; half(3)];
+}
+
+//# text: error E0411 types cannot depend on this
+fn main() {
+    let a = [0; "abc".len()];
+}
+
+//# wrong_type: error E0201 expected `usize`, found `i32`
+const N: i32 = 3;
+
+fn main() {
+    let a = [0; N];
+}

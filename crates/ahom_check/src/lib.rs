@@ -4,6 +4,7 @@ mod body;
 mod borrow;
 mod builtins;
 mod capture;
+mod consteval;
 mod contract;
 mod defs;
 mod exhaust;

@@ -779,6 +779,23 @@ impl Parser {
                 p.bump();
                 return Ok(GenericArg::Assoc(name, p.ty()?));
             }
+            if p.eat("{") {
+                let e = p.with_struct(true, Self::expr)?;
+                p.expect("}")?;
+                return Ok(GenericArg::Value(e));
+            }
+            if p.at("-") || matches!(p.tok(), Tok::Int { .. }) {
+                let lo = p.span();
+                let negative = p.eat("-");
+                let lit = p.lit()?;
+                let e = Expr { span: lit.span, kind: ExprKind::Lit(lit) };
+                return Ok(GenericArg::Value(if negative {
+                    let kind = ExprKind::Unary(UnOp::Neg, Box::new(e));
+                    Expr { kind, span: p.from(lo) }
+                } else {
+                    e
+                }));
+            }
             Ok(GenericArg::Type(p.ty()?))
         })
     }

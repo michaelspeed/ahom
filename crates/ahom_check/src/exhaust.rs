@@ -129,8 +129,8 @@ impl Cx<'_> {
             Ty::Bool => ranges(&used, &[(0, 1)]),
             Ty::Char => ranges(&used, &[(0, 0xD7FF), (0xE000, 0x10FFFF)]),
             Ty::Int(t) => ranges(&used, &[(order(ty, t.min()), order(ty, t.max() as i128))]),
-            Ty::Array(_, n) => vec![Con::Len(*n as usize)],
-            Ty::Slice(_) => {
+            Ty::Array(_, n) if n.len().is_some() => vec![Con::Len(n.len().unwrap() as usize)],
+            Ty::Array(..) | Ty::Slice(_) => {
                 let max = rows
                     .iter()
                     .map(|r| &r[0])

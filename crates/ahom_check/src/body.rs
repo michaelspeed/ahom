@@ -1,7 +1,9 @@
 //! Checks one body: infers types, and makes borrows, dereferences and conversions explicit.
 
 use crate::builtins::{OPTION, RESULT};
-use crate::defs::{Checker, ClosureDef, Def, Dep, ModId, Ns, PathError, SelfKind, TyScope};
+use crate::defs::{
+    Checker, ClosureDef, Def, Dep, Generic, ModId, Ns, PathError, SelfKind, TyScope,
+};
 use crate::tir::{self, Builtin, Expr, ExprKind, FnId, FnKind, LocalId, LoopId, Shape};
 use crate::traits::{Answer, Source};
 use crate::ty::{
@@ -61,7 +63,7 @@ pub struct Body<'c, 'a> {
     pub locals: Vec<Local>,
     pub scopes: Vec<Vec<(String, LocalId)>>,
     pub module: ModId,
-    pub generics: Vec<String>,
+    pub generics: Vec<Generic>,
     pub self_ty: Option<Ty>,
     pub ret: Option<Ty>,
     pub loops: Vec<LoopCx>,
@@ -206,13 +208,12 @@ pub fn check_const(ck: &mut Checker, id: usize) -> tir::Body {
     let mut b = Body::new(ck, module, generics, self_ty, None, Some(Vec::new()));
     b.assoc = assoc;
     b.fixed = true;
-    let expr = match &ast.value {
-        Some(v) => {
-            let e = b.expr(v, Some(&ty));
-            b.coerce(e, &ty)
-        }
-        None => b.err(ast.name.span),
+    let Some(value) = &ast.value else {
+        // Each `impl` of the trait has one.
+        return tir::Body { locals: 0, expr: b.err(ast.name.span), ty };
     };
+    let e = b.expr(value, Some(&ty));
+    let expr = b.coerce(e, &ty);
     let mut body = tir::Body { locals: 0, ty: ty.clone(), expr };
     b.finish(&mut [], &mut body);
     let uses = std::mem::take(&mut b.uses);
@@ -234,6 +235,8 @@ enum Value {
     Variant(AdtId, usize, Vec<Ty>),
     Fn(FnId, Vec<Ty>),
     Const(usize, Vec<Ty>),
+    /// A constant parameter.
+    Param(usize, IntTy),
     Builtin(Builtin, Ty),
     Error,
 }
@@ -242,7 +245,7 @@ impl<'c, 'a> Body<'c, 'a> {
     pub fn new(
         ck: &'c mut Checker<'a>,
         module: ModId,
-        generics: Vec<String>,
+        generics: Vec<Generic>,
         self_ty: Option<Ty>,
         ret: Option<Ty>,
         needs: Option<Vec<usize>>,
@@ -380,7 +383,7 @@ impl<'c, 'a> Body<'c, 'a> {
             (Ty::Adt(x, xs), Ty::Adt(y, ys)) => {
                 x == y && xs.iter().zip(ys).all(|(x, y)| self.unify(x, y))
             }
-            (Ty::Array(x, n), Ty::Array(y, m)) => n == m && self.unify(x, y),
+            (Ty::Array(x, n), Ty::Array(y, m)) => self.unify(n, m) && self.unify(x, y),
             (Ty::Closure(x, xs), Ty::Closure(y, ys)) | (Ty::Opaque(x, xs), Ty::Opaque(y, ys)) => {
                 x == y && xs.iter().zip(ys).all(|(x, y)| self.unify(x, y))
             }
@@ -965,6 +968,19 @@ impl<'c, 'a> Body<'c, 'a> {
         self.ck.refined_ty(t, &mut scope)
     }
 
+    fn generic_arg(&mut self, a: &ast::GenericArg, of: Option<IntTy>, span: Span) -> Ty {
+        match (a, of) {
+            (ast::GenericArg::Type(t), None) => self.ty(t),
+            (ast::GenericArg::Type(t), Some(_)) if matches!(t.kind, ast::TypeKind::Infer) => {
+                self.any(span)
+            }
+            _ => {
+                let mut scope = TyScope::new(self.module, &self.generics);
+                self.ck.generic_arg(a, of, &mut scope)
+            }
+        }
+    }
+
     fn def_ty(&mut self, def: Def, args: &[ast::GenericArg], span: Span) -> Option<Ty> {
         let vars = &mut self.vars;
         let mut infer = |span: Span| {
@@ -997,6 +1013,13 @@ impl<'c, 'a> Body<'c, 'a> {
         {
             return Value::Local(id);
         }
+        if let [one] = &p.segments[..]
+            && !p.global
+            && let Some(i) = self.generics.iter().rposition(|g| g.name == one.ident.name)
+            && let Some(of) = self.generics[i].of
+        {
+            return Value::Param(i, of);
+        }
         let first = &p.segments[0];
         if first.ident.name == "Self" && !p.global {
             let Some(ty) = self.self_ty.clone() else {
@@ -1022,7 +1045,8 @@ impl<'c, 'a> Body<'c, 'a> {
         }
         if let [on, name] = &p.segments[..]
             && !p.global
-            && let Some(i) = self.generics.iter().rposition(|g| *g == on.ident.name)
+            && let Some(i) =
+                self.generics.iter().rposition(|g| g.name == on.ident.name && g.of.is_none())
         {
             return self.associated(&Ty::Param(i, on.ident.name.clone()), name, p.span);
         }
@@ -1128,7 +1152,10 @@ impl<'c, 'a> Body<'c, 'a> {
         }
         for i in 0..wanted {
             args.push(match given.get(i) {
-                Some(ast::GenericArg::Type(t)) => self.ty(t),
+                Some(a) => {
+                    let of = self.ck.fns[f].generics[args.len()].of;
+                    self.generic_arg(a, of, span)
+                }
                 _ => self.any(span),
             });
         }
@@ -1345,16 +1372,17 @@ impl<'c, 'a> Body<'c, 'a> {
                 let item = self.item_type(wanted, span);
                 let es: Vec<Expr> = es.iter().map(|e| self.check(e, &item)).collect();
                 let n = es.len() as u64;
-                mk(ExprKind::Array(es), Ty::Array(Box::new(item), n), span)
+                mk(ExprKind::Array(es), Ty::array(item, n), span)
             }
             A::Repeat(e, n) => {
                 let item = self.item_type(wanted, span);
                 let e = self.check(e, &item);
-                let n = self.ck.length(n, self.module);
-                if n > 1 {
+                let n = self.ck.length(n, self.module, &self.generics);
+                if n.len().is_none_or(|n| n > 1) {
                     self.later.push(Later::Has(item.clone(), Cap::Copy, e.span, "repeat"));
                 }
-                mk(ExprKind::Repeat(Box::new(e), n), Ty::Array(Box::new(item), n), span)
+                let ty = Ty::Array(Box::new(item), Box::new(n));
+                mk(ExprKind::Repeat(Box::new(e)), ty, span)
             }
             A::Unary(op, inner) => self.unary(*op, inner, wanted, span),
             A::Ref(m, inner) => {
@@ -2205,6 +2233,7 @@ impl<'c, 'a> Body<'c, 'a> {
                 }
                 self.constructor_value(adt, variant, args, span)
             }
+            Value::Param(i, of) => mk(ExprKind::Param(i), Ty::Int(of), span),
             Value::Const(id, args) => {
                 self.uses.push(Dep::Const(id));
                 let ty = self.ck.consts[id].ty.clone();
@@ -2592,7 +2621,7 @@ impl<'c, 'a> Body<'c, 'a> {
                 let f = mk(ExprKind::Local(id), self.locals[id].ty.clone(), f.span);
                 self.call_value(f, args, span)
             }
-            Value::Const(..) => {
+            Value::Const(..) | Value::Param(..) => {
                 let f = self.path(p, f.span);
                 self.call_value(f, args, span)
             }
@@ -2728,7 +2757,7 @@ impl<'c, 'a> Body<'c, 'a> {
         self.closures.push(id);
         let locals = first..self.locals.len();
         let code = tir::ClosureCode { params: pats, ret: Ty::Error, body, locals, takes, kind };
-        let args = self.generics.iter().enumerate().map(|(i, n)| Ty::Param(i, n.clone()));
+        let args = self.generics.iter().enumerate().map(|(i, g)| g.param(i));
         let ty = Ty::Closure(id, args.collect());
         mk(ExprKind::Closure { id, captures: Vec::new(), code: Some(Box::new(code)) }, ty, span)
     }
@@ -2915,7 +2944,7 @@ fn could_match(a: &Ty, b: &Ty) -> bool {
         (Ty::Tuple(xs), Ty::Tuple(ys)) => {
             xs.len() == ys.len() && xs.iter().zip(ys).all(|(a, b)| could_match(a, b))
         }
-        (Ty::Array(a, n), Ty::Array(b, m)) => n == m && could_match(a, b),
+        (Ty::Array(a, n), Ty::Array(b, m)) => could_match(n, m) && could_match(a, b),
         (Ty::Ref(m, a), Ty::Ref(n, b)) | (Ty::Ptr(m, a), Ty::Ptr(n, b)) => {
             m == n && could_match(a, b)
         }

@@ -146,7 +146,7 @@ pub fn check_invariants(ck: &mut Checker, id: AdtId) -> Option<Contract> {
     let (name, span) = (adt.name.clone(), adt.span);
     let fields: Vec<(String, Ty)> =
         adt.variants[0].fields.iter().map(|f| (f.name.clone(), f.ty.clone())).collect();
-    let args = generics.iter().enumerate().map(|(i, n)| Ty::Param(i, n.clone())).collect();
+    let args = generics.iter().enumerate().map(|(i, g)| g.param(i)).collect();
     let ty = Ty::Adt(id, args);
     ck.enter(&preds);
     let mut b = Body::new(ck, module, generics, Some(ty.clone()), None, Some(Vec::new()));

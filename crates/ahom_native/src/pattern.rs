@@ -22,7 +22,7 @@ impl Gen<'_, '_, '_> {
     /// The first item of a list, how many there are, and their type.
     pub fn items<'t>(&mut self, p: Place, ty: &'t Ty) -> (Value, Value, &'t Ty) {
         match ty {
-            Ty::Array(t, n) => (self.addr(p.at), self.int(*n as i64), t),
+            Ty::Array(t, n) => (self.addr(p.at), self.int(n.len().unwrap() as i64), t),
             Ty::Slice(t) => (self.addr(p.at), p.meta.expect("a slice has a length"), t),
             Ty::Vec(t) => (self.load(p.at, types::I64), self.load(p.at.add(16), types::I64), t),
             _ => unreachable!("not a list: {ty:?}"),
@@ -340,7 +340,7 @@ impl Gen<'_, '_, '_> {
             }
             Ty::Array(t, n) => {
                 let at = self.own(src)?;
-                let len = self.int(*n as i64);
+                let len = self.int(n.len().unwrap() as i64);
                 self.count(len, head, next, exit, &mut |g, i, next, exit| {
                     let first = g.addr(at);
                     let from = g.item(first, i, t);

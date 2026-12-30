@@ -1,0 +1,168 @@
+//# values: run
+#[derive(Clone, Copy, Eq, Debug)]
+struct Grid<T, const W: usize, const H: usize> {
+    cells: [[T; W]; H],
+}
+
+impl<T: Copy, const W: usize, const H: usize> Grid<T, W, H> {
+    const AREA: usize = W * H;
+
+    fn filled(x: T) -> Grid<T, W, H> {
+        Grid { cells: [[x; W]; H] }
+    }
+
+    fn turned(&self) -> Grid<T, H, W> {
+        let mut out = Grid { cells: [[self.cells[0][0]; H]; W] };
+        for y in 0..H {
+            for x in 0..W {
+                out.cells[x][y] = self.cells[y][x];
+            }
+        }
+        out
+    }
+}
+
+fn main() {
+    let mut g: Grid<i32, 3, 2> = Grid::filled(0);
+    g.cells[1][2] = 5;
+    println("{g.cells:?} {g.turned().cells:?} {Grid::<u8, 4, 5>::AREA}");
+    println("{g == g.turned().turned()}");
+}
+
+//= [[0, 0, 0], [0, 0, 5]] [[0, 0], [0, 0], [0, 5]] 20
+//= true
+
+//# found_by_argument: run
+fn sum<const N: usize>(xs: [i32; N]) -> i32 {
+    let mut out = 0;
+    for x in xs {
+        out += x;
+    }
+    out
+}
+
+fn first<T: Copy, const N: usize>(xs: &[T; N]) -> Option<T> {
+    match xs {
+        [x, ..] => Some(*x),
+        [] => None,
+    }
+}
+
+fn main() {
+    println("{sum([1, 2, 3])} {sum([])} {first(&["a"]):?} {first::<i32, 0>(&[]):?}");
+    let more = [4; 5];
+    println("{sum(more)}");
+}
+
+//= 6 0 Some("a") None
+//= 20
+
+//# other_numbers: run
+fn times<const N: i32>(x: i32) -> i32 {
+    x * N
+}
+
+const TEN: i32 = 10;
+
+fn main() {
+    println("{times::<3>(2)} {times::<-1>(2)} {times::<{TEN + 1}>(2)} {times::<TEN>(2)}");
+    let f = |x: i32| times::<4>(x);
+    println("{f(2)}");
+}
+
+//= 6 -2 22 20
+//= 8
+
+//# in_traits: run
+trait Size {
+    const SIZE: usize;
+}
+
+impl<T, const N: usize> Size for [T; N] {
+    const SIZE: usize = N;
+}
+
+trait Shift<const N: i32> {
+    fn shift(&self) -> i32;
+}
+
+impl<const N: i32> Shift<N> for i32 {
+    fn shift(&self) -> i32 {
+        *self + N
+    }
+}
+
+fn size<T: Size>(x: &T) -> usize {
+    T::SIZE
+}
+
+fn moved(x: impl Shift<7>) -> i32 {
+    x.shift()
+}
+
+fn main() {
+    println("{size(&[0u8; 9])} {moved(1)}");
+}
+
+//= 9 8
+
+//# different: error E0201
+struct Block<const N: usize> {}
+
+fn same(a: Block<2>) {}
+
+fn main() {
+    let b: Block<3> = Block {};
+    same(b);
+}
+
+//# type_for_number: error E0201 a number belongs here, not a type
+struct Block<const N: usize> {}
+
+fn f(b: Block<(i32, i32)>) {}
+
+fn main() {}
+
+//# number_for_type: error E0201 a type belongs here, not a number
+fn f(b: Option<3>) {}
+
+fn main() {}
+
+//# number_as_type: error E0201 `N` is a number, not a type
+fn f<const N: usize>(b: N) {}
+
+fn main() {}
+
+//# type_as_length: error E0201 `T` is a type, not a number
+fn f<T>(b: [i32; T]) {}
+
+fn main() {}
+
+//# other_type: error E0201 expected a `usize`, but `N` is a `u8`
+fn f<const N: u8>(b: [i32; N]) {}
+
+fn main() {}
+
+//# computed: error E0411 a type can only use `N` on its own
+fn f<const N: usize>(b: [i32; N + 1]) {}
+
+fn main() {}
+
+//# not_whole: error E0201 a constant parameter is a whole number
+fn f<const N: &str>() {}
+
+fn main() {}
+
+//# too_big: error E0203 `300` does not fit in `u8`
+fn f<const N: u8>() {}
+
+fn main() {
+    f::<300>();
+}
+
+//# unknown: error E0202
+fn f<const N: usize>() {}
+
+fn main() {
+    f();
+}

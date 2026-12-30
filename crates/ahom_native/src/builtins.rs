@@ -98,8 +98,13 @@ impl Gen<'_, '_, '_> {
             B::VecFrom => {
                 let args = self.consumed(es)?;
                 let Ty::Array(t, n) = &es[0].ty else { unreachable!() };
-                let args =
-                    [self.desc(t), args[0], self.int(*n as i64), byte(self, false), self.addr(out)];
+                let args = [
+                    self.desc(t),
+                    args[0],
+                    self.int(n.len().unwrap() as i64),
+                    byte(self, false),
+                    self.addr(out),
+                ];
                 self.rt("vec_from", &args);
                 return Ok(self.unit(want));
             }

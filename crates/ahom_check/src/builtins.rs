@@ -99,7 +99,7 @@ impl<'a> Body<'_, 'a> {
                     }
                     _ => 0,
                 };
-                (vec![Ty::Array(t.clone(), n)], ty.clone())
+                (vec![Ty::array((**t).clone(), n)], ty.clone())
             }
             (Builtin::BoxNew, Ty::Box(t)) => {
                 // `Box<dyn Fn(i32)>` tells a closure what its parameters are.

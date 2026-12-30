@@ -1,6 +1,6 @@
 //! Finds out which types implement which traits.
 
-use crate::defs::{Checker, Def, FnDef, ImplDef, ModId, Ns, PathError, TyScope};
+use crate::defs::{Checker, Def, FnDef, Generic, ImplDef, ModId, Ns, PathError, TyScope};
 use crate::tir::{Bind, ConstId, FnId};
 use crate::ty::{
     AdtId, Cap, DROP, FN, FN_MUT, FN_ONCE, ITERATOR, OPS, Pred, TraitId, TraitRef, Ty, trait_op,
@@ -14,7 +14,7 @@ pub struct TraitDef<'a> {
     pub module: ModId,
     pub ast: &'a TraitItem,
     /// `Self` comes first.
-    pub generics: Vec<String>,
+    pub generics: Vec<Generic>,
     /// The bounds on `Self` that come from other traits.
     pub supers: Vec<Pred>,
     /// Associated types, with the bounds on each.
@@ -67,7 +67,7 @@ fn fit(pat: &Ty, ty: &Ty, binds: &mut [Option<Ty>]) -> Fit {
         (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => {
             all(binds, &xs.iter().collect::<Vec<_>>(), &ys.iter().collect::<Vec<_>>())
         }
-        (Ty::Array(a, n), Ty::Array(b, m)) if n == m => all(binds, &[a], &[b]),
+        (Ty::Array(a, n), Ty::Array(b, m)) => all(binds, &[a, n], &[b, m]),
         (Ty::Ref(m, a), Ty::Ref(n, b)) | (Ty::Ptr(m, a), Ty::Ptr(n, b)) if m == n => {
             all(binds, &[a], &[b])
         }
@@ -425,7 +425,11 @@ impl<'a> Checker<'a> {
         let mut assoc = Vec::new();
         for a in &p.segments[names.len() - 1].args {
             match a {
-                GenericArg::Type(t) => args.push(self.ty(t, scope)),
+                GenericArg::Type(_) | GenericArg::Value(_) => {
+                    // The first one is `Self`.
+                    let of = self.traits[id].generics.get(args.len() + 1).and_then(|g| g.of);
+                    args.push(self.generic_arg(a, of, scope));
+                }
                 GenericArg::Assoc(name, t) => {
                     let known = self.assoc_names(id).any(|n| n == name.name);
                     if !known {
@@ -529,7 +533,7 @@ impl<'a> Checker<'a> {
         let generics = self.traits[id].generics.clone();
         let this = Ty::Param(0, "Self".into());
         let args = generics[1..].iter().enumerate();
-        let tr = TraitRef { id, args: args.map(|(i, n)| Ty::Param(i + 1, n.clone())).collect() };
+        let tr = TraitRef { id, args: args.map(|(i, g)| g.param(i + 1)).collect() };
         let own = Pred { ty: this.clone(), tr: tr.clone(), assoc: Vec::new() };
         let mut scope = TyScope::new(module, &generics);
         scope.self_ty = Some(&this);
@@ -789,7 +793,7 @@ impl<'a> Checker<'a> {
             return;
         }
         let mut args = full.to_vec();
-        args.extend((0..own).map(|i| Ty::Param(outer + i, f.generics[outer + i].clone())));
+        args.extend((0..own).map(|i| f.generics[outer + i].param(outer + i)));
         let tys = f.params.iter().chain([&f.ret]).zip(w.params.iter().chain([&w.ret]));
         let mut diags = Vec::new();
         for (i, (found, wanted)) in tys.enumerate() {

@@ -593,8 +593,7 @@ impl<'c, 'a> Flow<'c, 'a> {
         // Everything that comes from type parameters.
         let general = self.universal();
         let count = ck.fns[id].generics.len();
-        let tys: Vec<Ty> =
-            (0..count).map(|i| Ty::Param(i, ck.fns[id].generics[i].clone())).collect();
+        let tys: Vec<Ty> = (0..count).map(|i| ck.fns[id].generics[i].param(i)).collect();
         let mut inst = self.inst(&tys, vec![vec![general]; count]);
         inst.mix = Some(general);
         let mut out = Vec::new();

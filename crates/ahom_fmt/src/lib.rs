@@ -661,6 +661,13 @@ impl<'a> Formatter<'a> {
             .iter()
             .map(|a| match a {
                 GenericArg::Type(t) => self.ty(t),
+                GenericArg::Value(e) => match &e.kind {
+                    ExprKind::Lit(_) => self.expr(e),
+                    ExprKind::Unary(_, inner) if matches!(inner.kind, ExprKind::Lit(_)) => {
+                        self.expr(e)
+                    }
+                    _ => cat(vec![text("{"), self.expr(e), text("}")]),
+                },
                 GenericArg::Assoc(n, t) => cat(vec![self.name(n), text(" = "), self.ty(t)]),
             })
             .collect();

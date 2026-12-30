@@ -86,3 +86,21 @@ trait Bag {
 impl Bag for i32 {}
 
 fn main() {}
+
+//# required_constant: run
+trait Size {
+    const SIZE: usize;
+}
+
+impl Size for i32 {
+    const SIZE: usize = 4;
+}
+
+fn size<T: Size>(x: &T) -> usize {
+    T::SIZE
+}
+
+fn main() {
+    println("{size(&1)}");
+}
+//= 4

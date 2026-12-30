@@ -37,7 +37,9 @@
 - `trait.hidden` (now): `impl Trait` as a parameter accepts any type with the trait. As a result it hides the type, and callers only know the trait.
 - `const.fn` (now): a constant can only call a `const fn`, whose body in turn uses no other functions of the program, no `static`, and no `unsafe`. Constants with a plain number, text, `char` or `bool` can stand in patterns.
 - `const.static` (now): `static` names a value that has one address and never ends. It is computed when it is first used, and cannot be changed.
-- `type.comptime` (step 2): constant generic arguments, lengths that call functions, and typed derives.
+- `const.generic` (now): a type parameter can be a whole number, as in `struct Block<const N: usize>`. Its argument is a number, a constant, or anything between braces that can be computed. A type can use such a parameter only on its own, not in `N + 1`. In code it is a value like any other, and calls find it from array lengths.
+- `const.length` (now): array lengths and constant arguments are computed before anything is checked. They can use whole numbers, `bool`, constants, and `const fn` with simple code. Overflow, a broken `requires` or `ensures`, and code that runs too long are errors.
+- `type.comptime` (step 2): typed derives.
 
 ## Expressions
 

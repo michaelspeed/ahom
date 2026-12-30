@@ -352,8 +352,9 @@ impl Maker<'_> {
             Ty::Tuple(ts) => {
                 Value::Tuple(ts.iter().map(|t| self.value(t, depth + 1)).collect::<Option<_>>()?)
             }
-            Ty::Array(t, n) if *n <= 64 => {
-                Value::Array((0..*n).map(|_| self.value(t, depth + 1)).collect::<Option<_>>()?)
+            Ty::Array(t, n) if n.len().is_some_and(|n| n <= 64) => {
+                let n = n.len().unwrap();
+                Value::Array((0..n).map(|_| self.value(t, depth + 1)).collect::<Option<_>>()?)
             }
             Ty::Vec(t) => Value::Vec(self.list(t, depth)?),
             Ty::Box(t) if !matches!(**t, Ty::Dyn(..)) => {

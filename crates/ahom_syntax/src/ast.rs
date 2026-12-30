@@ -25,6 +25,8 @@ pub struct Segment {
 #[derive(Clone, Debug)]
 pub enum GenericArg {
     Type(Type),
+    /// A number, or anything else between braces.
+    Value(Expr),
     Assoc(Ident, Type),
 }
 

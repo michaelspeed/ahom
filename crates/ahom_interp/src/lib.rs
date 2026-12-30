@@ -254,9 +254,10 @@ impl<'p, 'o> Vm<'p, 'o> {
             }
             ExprKind::Tuple(es) => Value::Tuple(self.all(es, f)?),
             ExprKind::Array(es) => Value::Array(self.all(es, f)?),
-            ExprKind::Repeat(e, n) => {
-                let v = self.eval(e, f)?;
-                Value::Array(vec![v; *n as usize])
+            ExprKind::Param(_) => unreachable!("numbers have replaced them"),
+            ExprKind::Repeat(of) => {
+                let v = self.eval(of, f)?;
+                Value::Array(vec![v; e.ty.len().unwrap() as usize])
             }
             ExprKind::Adt { adt, .. } if self.program.adts[*adt].destructor.is_some() => {
                 return panic(NATIVE, span);

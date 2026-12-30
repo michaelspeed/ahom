@@ -222,7 +222,11 @@ impl Mono<'_, '_> {
                 continue;
             }
             // Numbers stand in for type parameters.
-            let args = vec![Ty::Int(IntTy::I32); f.generics.len()];
+            let args = f.generics.iter().map(|g| match g.of {
+                Some(_) => Ty::Num(3),
+                None => Ty::Int(IntTy::I32),
+            });
+            let args: Vec<Ty> = args.collect();
             let fits = f.outer_preds.iter().chain(&f.preds).all(|p| {
                 let p = p.subst(&args);
                 p.assoc.is_empty() && matches!(ck.solve(&p.ty, &p.tr), Answer::Yes(_))
@@ -455,6 +459,10 @@ impl Mono<'_, '_> {
                 }
                 *id = at;
                 captures.iter_mut().for_each(|c| c.ty = self.ty(&c.ty, args));
+            }
+            ExprKind::Param(i) => {
+                let Ty::Num(v) = args[*i] else { unreachable!() };
+                e.kind = ExprKind::Int(v);
             }
             ExprKind::Static(id) => *id = self.constant(*id, Vec::new()),
             ExprKind::Const(id, targs) => {

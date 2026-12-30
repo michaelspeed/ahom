@@ -524,7 +524,7 @@ impl<'p> Cx<'p> {
                 8
             }
             Ty::Array(t, len) => {
-                (of, n) = (Some(t), *len);
+                (of, n) = (Some(t), len.len().unwrap());
                 9
             }
             Ty::Slice(t) => {

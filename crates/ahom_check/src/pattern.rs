@@ -126,7 +126,7 @@ impl<'a> Body<'_, 'a> {
             }
             ast::PatKind::Slice(ps) => {
                 let (item, len) = match &ty {
-                    Ty::Array(t, n) => ((**t).clone(), Some(*n as usize)),
+                    Ty::Array(t, n) => ((**t).clone(), n.len().map(|n| n as usize)),
                     Ty::Slice(t) => ((**t).clone(), None),
                     _ => {
                         if ty != Ty::Error {

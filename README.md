@@ -30,7 +30,7 @@ fn main() {
 Ahom is at an early stage, and nothing is stable yet. `ahom run` interprets a program, and `ahom build` turns it into a native one. The [plan](docs/plan.md) has eight steps, and the first one is done:
 
 1. **Core (done):** the specification, parser, formatter, type checker and interpreter.
-2. **Native and safe (in progress):** traits, operators, closures, `dyn`, `impl Trait`, iterators, move and borrow checking, native code, `unsafe` and C calls, `const fn`, destructors and linear structs work; next are constant generic arguments, typed derives and a language server.
+2. **Native and safe (in progress):** traits, operators, closures, `dyn`, `impl Trait`, iterators, move and borrow checking, native code, `unsafe` and C calls, `const fn`, destructors, linear structs and constant type parameters work; next are typed derives and a language server.
 3. **Effects and tests (contracts and `ahom test` work already):** providing services, typed failures, tasks.
 4. **Backend:** the application layer, HTTP, JSON, PostgreSQL.
 5. **UI:** one GPU-drawn interface for macOS, Windows and Linux.

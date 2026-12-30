@@ -114,7 +114,10 @@ pub enum Ty {
     String,
     Never,
     Tuple(Vec<Ty>),
-    Array(Box<Ty>, u64),
+    /// The length is `Num`, or a constant parameter.
+    Array(Box<Ty>, Box<Ty>),
+    /// What stands for a constant parameter.
+    Num(i128),
     Slice(Box<Ty>),
     Vec(Box<Ty>),
     Box(Box<Ty>),
@@ -156,6 +159,19 @@ impl Ty {
         Ty::Ref(false, Box::new(self))
     }
 
+    pub fn array(of: Ty, len: u64) -> Ty {
+        Ty::Array(Box::new(of), Box::new(Ty::Num(len as i128)))
+    }
+
+    /// The length of an array that is known.
+    pub fn len(&self) -> Option<u64> {
+        match self {
+            Ty::Num(n) => u64::try_from(*n).ok(),
+            Ty::Array(_, n) => n.len(),
+            _ => None,
+        }
+    }
+
     pub fn is_unit(&self) -> bool {
         matches!(self, Ty::Tuple(ts) if ts.is_empty())
     }
@@ -166,7 +182,10 @@ impl Ty {
         }
         let mut one = |t: &Ty| Box::new(t.map(f));
         match self {
-            Ty::Array(t, n) => Ty::Array(one(t), *n),
+            Ty::Array(t, n) => {
+                let t = one(t);
+                Ty::Array(t, Box::new(n.map(f)))
+            }
             Ty::Slice(t) => Ty::Slice(one(t)),
             Ty::Vec(t) => Ty::Vec(one(t)),
             Ty::Box(t) => Ty::Box(one(t)),

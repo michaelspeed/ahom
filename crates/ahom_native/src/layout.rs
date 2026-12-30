@@ -94,7 +94,7 @@ impl<'p> Layouts<'p> {
             }
             Ty::Array(of, n) => {
                 let of = self.of(of);
-                let size = of.size.saturating_mul(*n);
+                let size = of.size.saturating_mul(n.len().unwrap());
                 Layout {
                     size,
                     align: of.align,

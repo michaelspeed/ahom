@@ -628,7 +628,8 @@ impl Gen<'_, '_, '_> {
                 let items = items.map(|(i, e)| (at.add(i as u64 * size), (**t).clone(), e));
                 self.build(items.collect(), false)?;
             }
-            ExprKind::Repeat(v, n) => {
+            ExprKind::Repeat(v) => {
+                let n = e.ty.len().unwrap();
                 let ty = &v.ty;
                 let from = match reg(ty) {
                     Some(r) => {
@@ -644,7 +645,7 @@ impl Gen<'_, '_, '_> {
                 self.b.ins().jump(head, &[]);
                 self.b.switch_to_block(head);
                 let now = self.load(i, types::I64);
-                let more = self.b.ins().icmp_imm(IntCC::UnsignedLessThan, now, *n as i64);
+                let more = self.b.ins().icmp_imm(IntCC::UnsignedLessThan, now, n as i64);
                 self.need(more, exit);
                 let to = self.item(first, now, ty);
                 self.read(from, ty, false, Want::Mem(to));

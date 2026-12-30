@@ -328,6 +328,7 @@ impl Body<'_, '_> {
                 targs.iter_mut().for_each(|t| *t = self.full(t));
                 es.iter_mut().for_each(|e| self.value(e));
             }
+            ExprKind::Param(_) => {}
             ExprKind::Const(_, targs) => targs.iter_mut().for_each(|t| *t = self.full(t)),
             ExprKind::Adt { fields, base, .. } => {
                 fields.iter_mut().for_each(|(_, e)| self.value(e));
@@ -355,7 +356,7 @@ impl Body<'_, '_> {
             ExprKind::Range { lo, hi, .. } => {
                 lo.iter_mut().chain(hi).for_each(|e| self.value(e));
             }
-            ExprKind::Repeat(e, _)
+            ExprKind::Repeat(e)
             | ExprKind::Cast(e)
             | ExprKind::Unsize(e)
             | ExprKind::ToDyn(e, _) => self.value(e),

@@ -120,7 +120,10 @@ pub enum ExprKind {
     Static(ConstId),
     Tuple(Vec<Expr>),
     Array(Vec<Expr>),
-    Repeat(Box<Expr>, u64),
+    /// The type says how often.
+    Repeat(Box<Expr>),
+    /// The value of a constant parameter. It is a number once `mono` has run.
+    Param(usize),
     /// Fields are in the order they were written, each with its position.
     Adt {
         adt: AdtId,
@@ -476,7 +479,7 @@ impl Expr {
     pub fn children(&mut self) -> Vec<&mut Expr> {
         use ExprKind::*;
         match &mut self.kind {
-            Int(_) | Float(_) | Bool(_) | Char(_) | Str(_) | Const(..) | Static(_)
+            Int(_) | Float(_) | Bool(_) | Char(_) | Str(_) | Const(..) | Static(_) | Param(_)
             | FnValue(..) | Local(_) | LoopStart(_) | Continue(_) | Error => Vec::new(),
             Assert(c) => c.exprs().collect(),
             LoopCheck(c) => {
@@ -498,7 +501,7 @@ impl Expr {
                 let base = base.iter_mut().map(|b| &mut *b.expr);
                 fields.iter_mut().map(|f| &mut f.1).chain(base).collect()
             }
-            Repeat(e, _)
+            Repeat(e)
             | Unary(_, e)
             | Cast(e)
             | Field(e, _)
