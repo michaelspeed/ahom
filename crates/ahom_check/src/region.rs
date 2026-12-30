@@ -1,0 +1,749 @@
+//! Regions: how long the references inside a value have to stay valid.
+//!
+//! A type has a slot for each reference in it, and for each part that may hide some, such as a
+//! type parameter. A value has a region in every slot. `link(a, b)` says that whatever is
+//! borrowed for `a` stays borrowed for as long as `b` is needed.
+
+use crate::defs::{Checker, SelfKind};
+use crate::flow::Flow;
+use crate::tir::{Bind, FnId, FnKind};
+use crate::traits::{Answer, Source as From};
+use crate::ty::{AdtId, FN, FN_ONCE, ITERATOR, TraitRef, Ty};
+use ahom_syntax::{Diagnostic, Span, ast};
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+pub type Region = usize;
+pub type Regs = Vec<Region>;
+
+/// Where a region of a closure comes from: a slot of its parameters, of what it captured, or of
+/// its result.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Slot {
+    Param(usize),
+    Capture(usize),
+    Result(usize),
+}
+
+/// What the check of one body tells the others.
+#[derive(Default)]
+pub struct Shared {
+    /// For each closure, the slots that its code links.
+    pub closures: RefCell<HashMap<usize, Vec<(Slot, Slot)>>>,
+    shapes: RefCell<HashMap<AdtId, Shape>>,
+    /// The trait function behind each function of a trait's `impl`.
+    pub wanted: HashMap<FnId, FnId>,
+}
+
+/// Whether a type of the program has references of its own, and whether something can be put in
+/// through it, so that its regions have to match exactly.
+#[derive(Clone, Copy, Default)]
+struct Shape {
+    refs: bool,
+    exact: bool,
+}
+
+/// How a type's own reference stands in it.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Own {
+    Plain,
+    /// Behind a `&mut`.
+    Exact,
+    /// The hidden type of an `impl Trait`.
+    Hidden,
+}
+
+/// The type arguments of something generic, with their regions.
+pub struct Inst {
+    tys: Vec<Ty>,
+    regs: Vec<Regs>,
+    mix: Option<Region>,
+}
+
+/// What a result with references is borrowed from.
+pub enum Source {
+    Params(Vec<usize>),
+    Unclear,
+}
+
+impl Shared {
+    pub fn new(ck: &Checker) -> Shared {
+        let mut out = Shared::default();
+        for i in &ck.trait_impls {
+            let Some(tr) = &i.of_trait else { continue };
+            for (name, id) in &i.fns {
+                if let Some(&wanted) = ck.traits[tr.id].fns.get(name) {
+                    out.wanted.insert(*id, wanted);
+                }
+            }
+        }
+        out
+    }
+
+    fn shape(&self, ck: &Checker, id: AdtId) -> Shape {
+        if let Some(s) = self.shapes.borrow().get(&id) {
+            return *s;
+        }
+        let mut s = Shape::default();
+        // Types can hold each other, so this visits each one once.
+        let mut seen = vec![id];
+        let mut i = 0;
+        while i < seen.len() {
+            for f in ck.adts[seen[i]].variants.iter().flat_map(|v| &v.fields) {
+                f.ty.map(&mut |t| {
+                    s.refs |= matches!(t, Ty::Ref(..) | Ty::Iter(_) | Ty::Dyn(..));
+                    s.exact |=
+                        matches!(t, Ty::Ref(true, _) | Ty::Dyn(..) | Ty::Assoc(..) | Ty::Fn(..));
+                    if let Ty::Adt(inner, _) = t
+                        && !seen.contains(inner)
+                    {
+                        seen.push(*inner);
+                    }
+                    None
+                });
+            }
+            i += 1;
+        }
+        self.shapes.borrow_mut().insert(id, s);
+        s
+    }
+
+    /// The slots of a type, and whether each one has to match exactly.
+    pub fn slots(&self, ck: &Checker, ty: &Ty) -> Vec<bool> {
+        let mut out = Vec::new();
+        self.add_slots(ck, ty, false, &mut out);
+        out
+    }
+
+    fn add_slots(&self, ck: &Checker, ty: &Ty, exact: bool, out: &mut Vec<bool>) {
+        match ty {
+            Ty::Ref(m, t) => {
+                out.push(exact);
+                self.add_slots(ck, t, exact || *m, out);
+            }
+            Ty::Iter(t) => {
+                out.push(exact);
+                self.add_slots(ck, t, exact, out);
+            }
+            Ty::Tuple(ts) => ts.iter().for_each(|t| self.add_slots(ck, t, exact, out)),
+            Ty::Array(t, _) | Ty::Slice(t) | Ty::Vec(t) | Ty::Box(t) | Ty::Range(t) => {
+                self.add_slots(ck, t, exact, out)
+            }
+            Ty::Adt(id, args) => {
+                let shape = self.shape(ck, *id);
+                let exact = exact || shape.exact;
+                if shape.refs {
+                    out.push(exact);
+                }
+                args.iter().for_each(|t| self.add_slots(ck, t, exact, out));
+            }
+            Ty::Closure(id, args) => {
+                for (how, t) in &ck.closures[*id].captures {
+                    let t = t.subst(args);
+                    match how {
+                        Bind::Ref(m) => {
+                            out.push(exact);
+                            self.add_slots(ck, &t, exact || *m, out);
+                        }
+                        _ => self.add_slots(ck, &t, exact, out),
+                    }
+                }
+            }
+            Ty::Dyn(tr, assoc) => {
+                out.push(exact);
+                if !(FN..=FN_ONCE).contains(&tr.id) {
+                    let parts = tr.args.iter().chain(assoc.iter().map(|a| &a.1));
+                    parts.for_each(|t| self.add_slots(ck, t, true, out));
+                }
+            }
+            Ty::Opaque(..) => out.push(true),
+            Ty::Param(..) | Ty::Assoc(..) => out.push(exact),
+            _ => {}
+        }
+    }
+
+    /// Whether a type from a header has references that it does not get from a type parameter.
+    pub fn has_own(&self, ck: &Checker, ty: &Ty) -> bool {
+        ty.any(|t| match t {
+            Ty::Ref(..) | Ty::Dyn(..) | Ty::Opaque(..) | Ty::Iter(_) => true,
+            Ty::Adt(id, _) => self.shape(ck, *id).refs,
+            _ => false,
+        })
+    }
+
+    /// The parameters that the references in a function's result come from.
+    pub fn source(&self, ck: &Checker, id: FnId) -> Source {
+        let f = &ck.fns[id];
+        if !self.has_own(ck, &f.ret) {
+            return Source::Params(Vec::new());
+        }
+        if !f.ast.origin.is_empty() {
+            let at = |name: &str| {
+                f.ast.params.iter().position(|p| match &p.kind {
+                    ast::ParamKind::Typed(pat, _) => ck.source(pat.span) == name,
+                    _ => name == "self",
+                })
+            };
+            return Source::Params(f.ast.origin.iter().filter_map(|o| at(&o.name)).collect());
+        }
+        if matches!(f.self_kind, Some(SelfKind::Ref(_))) {
+            return Source::Params(vec![0]);
+        }
+        let all = 0..f.params.len();
+        let own: Vec<usize> = all.clone().filter(|&i| self.has_own(ck, &f.params[i])).collect();
+        match own.len() {
+            0 => {
+                Source::Params(all.filter(|&i| !self.slots(ck, &f.params[i]).is_empty()).collect())
+            }
+            1 => Source::Params(own),
+            _ => Source::Unclear,
+        }
+    }
+}
+
+impl<'c, 'a> Flow<'c, 'a> {
+    pub fn slots(&self, ty: &Ty) -> Vec<bool> {
+        self.shared.slots(self.ck, ty)
+    }
+
+    pub fn region(&mut self) -> Region {
+        self.regions += 1;
+        self.regions - 1
+    }
+
+    pub fn fresh(&mut self, ty: &Ty) -> Regs {
+        (0..self.slots(ty).len()).map(|_| self.region()).collect()
+    }
+
+    pub fn link(&mut self, from: Region, to: Region) {
+        if from != to {
+            self.links.push((from, to, self.span));
+        }
+    }
+
+    fn same(&mut self, a: Region, b: Region) {
+        self.link(a, b);
+        self.link(b, a);
+    }
+
+    /// A value goes to a place of type `ty`.
+    pub fn pass(&mut self, from: &[Region], to: &[Region], ty: &Ty) {
+        let exact = self.slots(ty);
+        if from.len() == to.len() && to.len() == exact.len() {
+            for i in 0..to.len() {
+                self.link(from[i], to[i]);
+                if exact[i] {
+                    self.link(to[i], from[i]);
+                }
+            }
+            return;
+        }
+        for (i, &to) in to.iter().enumerate() {
+            for &from in from {
+                self.link(from, to);
+                if exact.get(i) == Some(&true) {
+                    self.link(to, from);
+                }
+            }
+        }
+    }
+
+    pub fn inst(&self, tys: &[Ty], regs: Vec<Regs>) -> Inst {
+        Inst { tys: tys.to_vec(), regs, mix: None }
+    }
+
+    /// Splits the regions of a list of types.
+    pub fn split(&self, tys: &[Ty], regs: &[Region]) -> Vec<Regs> {
+        let mut at = 0;
+        let mut out = Vec::new();
+        for t in tys {
+            let n = self.slots(t).len();
+            out.push(regs.iter().skip(at).take(n).copied().collect());
+            at += n;
+        }
+        out
+    }
+
+    /// One region for everything in the type arguments.
+    fn mix(&mut self, inst: &mut Inst) -> Region {
+        if let Some(m) = inst.mix {
+            return m;
+        }
+        let m = self.region();
+        for r in inst.regs.iter().flatten() {
+            self.same(m, *r);
+        }
+        inst.mix = Some(m);
+        m
+    }
+
+    /// The regions of a type from a header. `own` gives those of its own references.
+    pub fn walk(
+        &mut self,
+        ty: &Ty,
+        inst: &mut Inst,
+        own: &mut dyn FnMut(&mut Self, Own) -> Region,
+    ) -> Regs {
+        let mut out = Vec::new();
+        self.walk_in(ty, inst, false, own, &mut out);
+        out
+    }
+
+    fn walk_in(
+        &mut self,
+        ty: &Ty,
+        inst: &mut Inst,
+        exact: bool,
+        own: &mut dyn FnMut(&mut Self, Own) -> Region,
+        out: &mut Regs,
+    ) {
+        let kind = if exact { Own::Exact } else { Own::Plain };
+        match ty {
+            Ty::Ref(m, t) => {
+                out.push(own(self, kind));
+                self.walk_in(t, inst, exact || *m, own, out);
+            }
+            Ty::Iter(t) => {
+                out.push(own(self, kind));
+                self.walk_in(t, inst, exact, own, out);
+            }
+            Ty::Tuple(ts) => ts.iter().for_each(|t| self.walk_in(t, inst, exact, own, out)),
+            Ty::Array(t, _) | Ty::Slice(t) | Ty::Vec(t) | Ty::Box(t) | Ty::Range(t) => {
+                self.walk_in(t, inst, exact, own, out)
+            }
+            Ty::Adt(id, args) => {
+                if self.shared.shape(self.ck, *id).refs {
+                    out.push(own(self, kind));
+                }
+                args.iter().for_each(|t| self.walk_in(t, inst, exact, own, out));
+            }
+            Ty::Dyn(tr, assoc) => {
+                out.push(own(self, kind));
+                if !(FN..=FN_ONCE).contains(&tr.id) {
+                    let parts = tr.args.iter().chain(assoc.iter().map(|a| &a.1));
+                    parts.for_each(|t| self.walk_in(t, inst, true, own, out));
+                }
+            }
+            Ty::Opaque(..) => out.push(own(self, Own::Hidden)),
+            Ty::Param(i, _) => out.extend(inst.regs.get(*i).into_iter().flatten()),
+            Ty::Assoc(on, tr, name) => {
+                let regs = self.projected(on, tr, name, inst);
+                out.extend(regs);
+            }
+            Ty::Closure(..) => {
+                let known = self.ck.normalize(&ty.subst(&inst.tys));
+                let n = self.slots(&known).len();
+                if n > 0 {
+                    let m = self.mix(inst);
+                    out.extend(std::iter::repeat_n(m, n));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The regions of an associated type, found through the `impl` that sets it.
+    fn projected(&mut self, on: &Ty, tr: &TraitRef, name: &str, inst: &mut Inst) -> Regs {
+        let known = self.ck.normalize(&on.subst(&inst.tys));
+        let tr_known = TraitRef {
+            id: tr.id,
+            args: tr.args.iter().map(|t| self.ck.normalize(&t.subst(&inst.tys))).collect(),
+        };
+        let whole = Ty::Assoc(Box::new(known.clone()), tr_known.clone(), name.into());
+        let n = self.slots(&self.ck.normalize(&whole)).len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut regs = self.walk(on, inst, &mut |s, _| s.region());
+        if let (Ty::Iter(_), ITERATOR) = (&known, tr.id) {
+            return regs.split_off(1);
+        }
+        for t in &tr.args {
+            regs.extend(self.walk(t, inst, &mut |s, _| s.region()));
+        }
+        if let Answer::Yes(From::Impl(i, args)) = self.ck.solve(&known, &tr_known)
+            && let Some(decl) = self.ck.trait_impls[i].assoc.get(name)
+        {
+            let ck = self.ck;
+            let def = &ck.trait_impls[i];
+            let mut found = vec![None; args.len()];
+            let of = def.of_trait.as_ref().unwrap();
+            let mut at = 0;
+            for (d, t) in [(&def.ty, &known)].into_iter().chain(of.args.iter().zip(&tr_known.args))
+            {
+                let n = self.slots(t).len();
+                self.matching(d, t, &regs[at..at + n], &mut found);
+                at += n;
+            }
+            // For what the `impl` does not spell out, everything counts.
+            let mut own = None;
+            let mut rest = |s: &mut Self| {
+                *own.get_or_insert_with(|| {
+                    let m = s.region();
+                    regs.iter().for_each(|r| s.same(m, *r));
+                    m
+                })
+            };
+            let mut parts = Vec::new();
+            for (f, t) in found.into_iter().zip(&args) {
+                parts.push(match f {
+                    Some(regs) => regs,
+                    None => self.slots(t).iter().map(|_| rest(self)).collect(),
+                });
+            }
+            let mut inner = self.inst(&args, parts);
+            let out = self.walk(decl, &mut inner, &mut |s, _| rest(s));
+            if out.len() == n {
+                return out;
+            }
+        }
+        let m = self.region();
+        regs.iter().for_each(|r| self.same(m, *r));
+        vec![m; n]
+    }
+
+    /// Finds the regions of the type parameters in `decl`, which stands for `ty`.
+    fn matching(&self, decl: &Ty, ty: &Ty, regs: &[Region], found: &mut [Option<Regs>]) {
+        let list = |ds: &[Ty], ts: &[Ty], regs: &[Region], found: &mut [Option<Regs>]| {
+            for ((d, t), regs) in ds.iter().zip(ts).zip(self.split(ts, regs)) {
+                self.matching(d, t, &regs, found);
+            }
+        };
+        match (decl, ty) {
+            (Ty::Param(i, _), _) => found[*i] = Some(regs.to_vec()),
+            (Ty::Ref(_, d), Ty::Ref(_, t)) | (Ty::Iter(d), Ty::Iter(t)) => {
+                self.matching(d, t, &regs[1..], found)
+            }
+            (Ty::Array(d, _), Ty::Array(t, _))
+            | (Ty::Slice(d), Ty::Slice(t))
+            | (Ty::Vec(d), Ty::Vec(t))
+            | (Ty::Range(d), Ty::Range(t))
+            | (Ty::Box(d), Ty::Box(t)) => self.matching(d, t, regs, found),
+            (Ty::Tuple(ds), Ty::Tuple(ts)) => list(ds, ts, regs, found),
+            (Ty::Adt(id, ds), Ty::Adt(_, ts)) => {
+                let skip = usize::from(self.shared.shape(self.ck, *id).refs);
+                list(ds, ts, &regs[skip..], found)
+            }
+            _ => {}
+        }
+    }
+
+    /// Makes sure that there is a region for each slot of `ty`.
+    fn fitted(&mut self, regs: Regs, ty: &Ty, inst: &mut Inst) -> Regs {
+        let n = self.slots(ty).len();
+        if regs.len() == n {
+            return regs;
+        }
+        let m = self.mix(inst);
+        regs.iter().for_each(|r| self.same(m, *r));
+        vec![m; n]
+    }
+
+    /// The regions of a field of type `ty` in a value of type `of`.
+    pub fn field_regs(
+        &mut self,
+        of: &Ty,
+        regs: &[Region],
+        variant: usize,
+        i: usize,
+        ty: &Ty,
+    ) -> Regs {
+        match of {
+            Ty::Tuple(ts) => self.split(ts, regs).get(i).cloned().unwrap_or_default(),
+            Ty::Adt(id, args) => {
+                let refs = self.shared.shape(self.ck, *id).refs;
+                let own = if refs { regs.first().copied() } else { None };
+                let parts = self.split(args, &regs[usize::from(own.is_some())..]);
+                let mut inst = self.inst(args, parts);
+                let fields = &self.ck.adts[*id].variants[variant].fields;
+                let Some(decl) = fields.get(i).map(|f| f.ty.clone()) else { return Vec::new() };
+                let out = self.walk(&decl, &mut inst, &mut |s, _| match own {
+                    Some(r) => r,
+                    None => s.region(),
+                });
+                self.fitted(out, ty, &mut inst)
+            }
+            _ => regs.to_vec(),
+        }
+    }
+
+    /// Calls a function with `args`, whose types are `tys`. Gives the regions of the result.
+    pub fn call(&mut self, id: FnId, targs: &[Ty], args: &[Regs], tys: &[Ty], ret: &Ty) -> Regs {
+        let fresh = targs.iter().map(|t| self.fresh(t)).collect();
+        let mut inst = self.inst(targs, fresh);
+        let ck = self.ck;
+        let f = &ck.fns[id];
+        let mut params = Vec::new();
+        for ((decl, arg), ty) in f.params.iter().zip(args).zip(tys) {
+            let regs = self.walk(decl, &mut inst, &mut |s, _| s.region());
+            self.pass(arg, &regs, ty);
+            params.push(regs);
+        }
+        let sources = match self.shared.source(ck, id) {
+            Source::Params(ps) => ps,
+            Source::Unclear => (0..params.len()).collect(),
+        };
+        let mut all: Regs = Vec::new();
+        let mut inner: Regs = Vec::new();
+        for &i in &sources {
+            let Some(regs) = params.get(i) else { continue };
+            all.extend(regs);
+            let skip = usize::from(matches!(f.params[i], Ty::Ref(..)));
+            inner.extend(&regs[skip.min(regs.len())..]);
+        }
+        let every: Regs = params.iter().chain(&inst.regs).flatten().copied().collect();
+        let out = self.walk(&f.ret, &mut inst, &mut |s, kind| {
+            let r = s.region();
+            match kind {
+                Own::Plain => all.iter().for_each(|a| s.link(*a, r)),
+                Own::Exact => inner.iter().for_each(|a| s.same(*a, r)),
+                Own::Hidden => every.iter().for_each(|a| s.link(*a, r)),
+            }
+            r
+        });
+        let out = self.fitted(out, ret, &mut inst);
+        for p in f.outer_preds.iter().chain(&f.preds) {
+            self.bound(p, &mut inst);
+        }
+        out
+    }
+
+    /// What a bound of a function that is called says about the regions of its arguments.
+    fn bound(&mut self, p: &crate::ty::Pred, inst: &mut Inst) {
+        let on = self.walk(&p.ty, inst, &mut |s, _| s.region());
+        if !(FN..=FN_ONCE).contains(&p.tr.id) {
+            for (_, ty) in &p.assoc {
+                let regs = self.walk(ty, inst, &mut |s, _| s.region());
+                for r in &regs {
+                    on.iter().for_each(|o| self.same(*o, *r));
+                }
+            }
+            return;
+        }
+        let ty = self.ck.normalize(&p.ty.subst(&inst.tys));
+        let ret = p.assoc.first().map_or(Ty::unit(), |a| a.1.clone());
+        self.used_as(&ty, &on, &p.tr.args[0], &ret, inst);
+    }
+
+    /// A function value of type `ty` is used as `Fn(params) -> ret`. References in `params` only
+    /// last for one call.
+    pub fn used_as(&mut self, ty: &Ty, on: &[Region], params: &Ty, ret: &Ty, inst: &mut Inst) {
+        let mut late = Vec::new();
+        let mut open = Vec::new();
+        let params = self.walk(params, inst, &mut |s, _| {
+            late.push(s.region());
+            *late.last().unwrap()
+        });
+        let ret = self.walk(ret, inst, &mut |s, _| {
+            open.push(s.region());
+            *open.last().unwrap()
+        });
+        let edges = self.through(ty, on, &params, &ret);
+        for (from, to) in edges {
+            if late.contains(&from) && !open.contains(&to) {
+                self.short.push(self.span);
+            } else {
+                self.link(from, to);
+            }
+        }
+    }
+
+    /// How a function value links its arguments, what it holds, and its result.
+    pub fn through(
+        &self,
+        ty: &Ty,
+        on: &[Region],
+        params: &[Region],
+        ret: &[Region],
+    ) -> Vec<(Region, Region)> {
+        let (mut ty, mut on) = (ty, on);
+        while let Ty::Ref(..) | Ty::Box(_) = ty {
+            match ty {
+                Ty::Ref(_, t) => (ty, on) = (t, on.get(1..).unwrap_or(&[])),
+                Ty::Box(t) => ty = t,
+                _ => unreachable!(),
+            }
+        }
+        let mut out = Vec::new();
+        if let Ty::Closure(id, _) = ty
+            && let Some(links) = self.shared.closures.borrow().get(id)
+        {
+            let get = |s: &Slot| match s {
+                Slot::Param(i) => params.get(*i).copied(),
+                Slot::Capture(i) => on.get(*i).copied(),
+                Slot::Result(i) => ret.get(*i).copied(),
+            };
+            for (a, b) in links {
+                if let (Some(a), Some(b)) = (get(a), get(b)) {
+                    out.push((a, b));
+                }
+            }
+            return out;
+        }
+        for &r in ret {
+            out.extend(params.iter().chain(on).map(|p| (*p, r)));
+        }
+        out
+    }
+
+    /// Sets up what a function may assume about the references that it gets, and has to keep
+    /// about its result. Gives the regions of the parameters and of the result.
+    pub fn header(&mut self, id: FnId, params: &[Ty], ret: &Ty) -> (Vec<Regs>, Regs) {
+        let ck = self.ck;
+        // Everything that comes from type parameters.
+        let general = self.universal();
+        let count = ck.fns[id].generics.len();
+        let tys: Vec<Ty> =
+            (0..count).map(|i| Ty::Param(i, ck.fns[id].generics[i].clone())).collect();
+        let mut inst = self.inst(&tys, vec![vec![general]; count]);
+        inst.mix = Some(general);
+        let mut out = Vec::new();
+        for ty in params {
+            let regs = self.walk(ty, &mut inst, &mut |s, _| s.universal());
+            self.nested(ty, &regs);
+            out.push(regs);
+        }
+        let wanted = self.shared.wanted.get(&id).copied();
+        let decl = wanted.unwrap_or(id);
+        // Where a trait only says `Self::Item`, callers know of nothing but the type itself.
+        let fixed = wanted.is_some_and(|w| !self.shared.has_own(ck, &ck.fns[w].ret));
+        let mut all: Regs = Vec::new();
+        let mut inner: Regs = Vec::new();
+        let sources = match self.shared.source(ck, decl) {
+            _ if fixed => vec![0],
+            Source::Params(ps) => ps,
+            Source::Unclear => {
+                if !ck.fns[id].ast.origin.is_empty() || wanted.is_none() {
+                    self.unclear(id);
+                }
+                (0..out.len()).collect()
+            }
+        };
+        for i in sources {
+            let Some(regs) = out.get(i) else { continue };
+            let skip = usize::from(matches!(params[i], Ty::Ref(..))).min(regs.len());
+            all.extend(&regs[if fixed { skip } else { 0 }..]);
+            inner.extend(&regs[skip..]);
+        }
+        let every: Regs = out.iter().flatten().copied().chain([general]).collect();
+        let result = self.walk(ret, &mut inst, &mut |s, kind| {
+            let r = s.universal();
+            s.results.push(r);
+            let from = match kind {
+                Own::Plain => &all,
+                Own::Exact => &inner,
+                Own::Hidden => &every,
+            };
+            s.allowed.extend(from.iter().map(|a| (*a, r)));
+            if kind == Own::Exact {
+                s.allowed.extend(from.iter().map(|a| (r, *a)));
+            }
+            r
+        });
+        self.general = Some(general);
+        (out, result)
+    }
+
+    fn unclear(&mut self, id: FnId) {
+        let f = &self.ck.fns[id];
+        let span = f.ast.ret.as_ref().map_or(f.span, |t| t.span);
+        let d =
+            Diagnostic::error("E0409", span, "it is not clear what this result is borrowed from")
+                .help("name the parameter, as in `-> &str from a`, or several: `from {a, b}`");
+        self.diags.push(d);
+    }
+
+    pub fn universal(&mut self) -> Region {
+        let r = self.region();
+        self.universals.push(r);
+        r
+    }
+
+    /// What is behind a reference lives at least as long as the reference.
+    fn nested(&mut self, ty: &Ty, regs: &[Region]) {
+        match ty {
+            Ty::Ref(_, t) | Ty::Iter(t) if !regs.is_empty() => {
+                self.allowed.extend(regs[1..].iter().map(|r| (*r, regs[0])));
+                self.nested(t, &regs[1..]);
+            }
+            Ty::Array(t, _) | Ty::Slice(t) | Ty::Vec(t) | Ty::Box(t) => self.nested(t, regs),
+            Ty::Tuple(ts) => {
+                for (t, regs) in ts.iter().zip(self.split(ts, regs)) {
+                    self.nested(t, &regs);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The regions of what a built-in function gives back.
+    pub fn builtin(&mut self, b: crate::tir::Builtin, args: &[Regs], tys: &[Ty], ret: &Ty) -> Regs {
+        use crate::tir::Builtin as B;
+        let out = self.fresh(ret);
+        let Some(first) = args.first() else { return out };
+        let inner = match tys[0] {
+            Ty::Ref(..) => first.get(1..).unwrap_or(&[]),
+            _ => &first[..],
+        };
+        if matches!(b, B::VecPush | B::Insert | B::Replace) {
+            let last = args.last().unwrap();
+            for (from, to) in last.iter().zip(inner) {
+                self.same(*from, *to);
+            }
+        }
+        if b == B::Min || b == B::Max {
+            args.iter().for_each(|a| self.pass(a, &out, ret));
+            return out;
+        }
+        // The regions of the items come last. What stands before them is the borrow itself.
+        let inner = if b == B::Next && !inner.is_empty() { &inner[1..] } else { inner };
+        let extra = out.len().saturating_sub(inner.len());
+        for (from, to) in inner.iter().zip(&out[extra..]) {
+            self.same(*from, *to);
+        }
+        let takes = matches!(
+            b,
+            B::Pop | B::Remove | B::Replace | B::Next | B::Clone | B::ToVec | B::IntoItems
+        );
+        if !takes && matches!(tys[0], Ty::Ref(..)) {
+            for to in &out[..extra] {
+                self.link(first[0], *to);
+            }
+        }
+        out
+    }
+
+    /// What a closure of kind `kind` holds, as seen from inside: for each captured variable, the
+    /// references that it is reached through, and its regions.
+    pub fn captured(
+        &mut self,
+        how: Bind,
+        ty: &Ty,
+        kind: FnKind,
+        this: Region,
+    ) -> (Vec<(bool, Region)>, Regs) {
+        let mut through = Vec::new();
+        let mut held = Vec::new();
+        match how {
+            Bind::Ref(m) => {
+                let r = self.universal();
+                if m {
+                    through.push((true, this));
+                }
+                through.push((m, r));
+                held.push(r);
+            }
+            _ if kind != FnKind::Once => through.push((kind == FnKind::Mut, this)),
+            _ => {}
+        }
+        for _ in self.slots(ty) {
+            let r = self.universal();
+            held.push(r);
+        }
+        (through, held)
+    }
+
+    pub fn at(&mut self, span: Span) -> Span {
+        std::mem::replace(&mut self.span, span)
+    }
+}

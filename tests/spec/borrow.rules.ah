@@ -1,0 +1,638 @@
+//# changed_while_borrowed: error E0407 `x` cannot be changed while it is borrowed
+fn main() {
+    let mut x = 1;
+    let r = &x;
+    x = 2;
+    println("{r}");
+}
+
+//# borrow_ends_with_its_last_use: run
+fn main() {
+    let mut x = 1;
+    let r = &x;
+    println("{r}");
+    x = 2;
+    let m = &mut x;
+    *m += 1;
+    println("{x}");
+}
+//= 1
+//= 3
+
+//# two_mutable: error E0407
+fn main() {
+    let mut x = 1;
+    let a = &mut x;
+    let b = &mut x;
+    *a += 1;
+}
+
+//# mutable_and_shared: error E0407 while it is borrowed as `&mut`
+fn main() {
+    let mut x = 1;
+    let a = &mut x;
+    println("{x}");
+    *a += 1;
+}
+
+//# grown_while_an_item_is_borrowed: error E0407
+fn main() {
+    let mut v = Vec::from([1, 2]);
+    let first = &v[0];
+    v.push(3);
+    println("{first}");
+}
+
+//# grown_while_walked: error E0407
+fn main() {
+    let mut v = Vec::from([1, 2]);
+    for x in &v {
+        v.push(*x);
+    }
+}
+
+//# grown_while_walked_by_iter: error E0407
+fn main() {
+    let mut v = Vec::from([1, 2]);
+    for x in v.iter().map(|x| x + 1) {
+        v.push(x);
+    }
+}
+
+//# moved_while_borrowed: error E0407 `s` cannot be moved while it is borrowed
+fn take(s: String) {}
+
+fn main() {
+    let s = "a".to_string();
+    let r = &s;
+    take(s);
+    println(r);
+}
+
+//# own_fields_apart: run
+struct P {
+    a: String,
+    b: String,
+}
+
+fn main() {
+    let mut p = P { a: "a".to_string(), b: "b".to_string() };
+    let a = &mut p.a;
+    let b = &mut p.b;
+    a.push_str("1");
+    b.push_str("2");
+    println("{p.a}{p.b}");
+}
+//= a1b2
+
+//# whole_and_field: error E0407
+struct P {
+    a: i32,
+}
+
+fn main() {
+    let mut p = P { a: 1 };
+    let a = &mut p.a;
+    let q = &p;
+    *a = 2;
+}
+
+//# length_as_an_argument: run
+fn main() {
+    let mut v = Vec::from([1]);
+    v.push(v.len());
+    println("{v:?}");
+}
+//= [1, 1]
+
+//# through_a_function: error E0407
+fn first(v: &Vec<i32>) -> &i32 {
+    &v[0]
+}
+
+fn main() {
+    let mut v = Vec::from([1]);
+    let f = first(&v);
+    v.clear();
+    println("{f}");
+}
+
+//# item_of_a_reference_goes_on: run
+fn longest(v: &Vec<&str>) -> usize {
+    let mut best = "";
+    for s in v {
+        if s.len() > best.len() {
+            best = s;
+        }
+    }
+    best.len()
+}
+
+fn main() {
+    let mut v = Vec::from(["a", "bcd"]);
+    let s = v[1];
+    v.clear();
+    println("{s} {longest(&v)}");
+}
+//= bcd 0
+
+//# returned_local: error E0408 does not live long enough
+fn f() -> &str {
+    let s = "a".to_string();
+    &s
+}
+
+fn main() {}
+
+//# returned_view_of_a_parameter: error E0408
+fn f(s: String) -> &str {
+    s.trim()
+}
+
+fn main() {}
+
+//# ends_with_its_block: error E0408
+fn main() {
+    let r;
+    {
+        let x = 1;
+        r = &x;
+    }
+    println("{r}");
+}
+
+//# ends_with_its_turn: error E0408
+fn main() {
+    let mut all = Vec::new();
+    for i in 0..3 {
+        all.push(&i);
+    }
+    println("{all:?}");
+}
+
+//# kept_in_a_list: error E0407
+fn main() {
+    let mut x = 1;
+    let mut v = Vec::new();
+    v.push(&x);
+    x = 2;
+    println("{v:?}");
+}
+
+//# unclear_source: error E0409 it is not clear what this result is borrowed from
+fn pick(a: &str, b: &str) -> &str {
+    a
+}
+
+fn main() {}
+
+//# named_source: run
+fn pick(a: &str, b: &str) -> &str from a
+    needs { Stdio }
+{
+    println(b);
+    a
+}
+
+fn longer(a: &str, b: &str) -> &str from {a, b} {
+    if a.len() > b.len() { a } else { b }
+}
+
+fn main() {
+    let a = "ab".to_string();
+    let r;
+    {
+        let b = "c".to_string();
+        r = pick(&a, &b);
+        println(longer(&a, &b));
+    }
+    println(r);
+}
+//= c
+//= ab
+//= ab
+
+//# wrong_source: error E0409
+fn pick(a: &str, b: &str) -> &str from a {
+    b
+}
+
+fn main() {}
+
+//# unknown_source: error E0101
+fn pick(a: &str, b: &str) -> &str from c {
+    b
+}
+
+fn main() {}
+
+//# both_sources_count: error E0408
+fn longer(a: &str, b: &str) -> &str from {a, b} {
+    if a.len() > b.len() { a } else { b }
+}
+
+fn main() {
+    let a = "ab".to_string();
+    let r;
+    {
+        let b = "c".to_string();
+        r = longer(&a, &b);
+    }
+    println(r);
+}
+
+//# kept_by_a_function: error E0409
+fn add(v: &mut Vec<&str>, s: &str) {
+    v.push(s);
+}
+
+fn main() {}
+
+//# kept_with_one_type_parameter: run
+fn add<T>(v: &mut Vec<T>, x: T) {
+    v.push(x);
+}
+
+fn main() {
+    let s = "a".to_string();
+    let mut v = Vec::new();
+    add(&mut v, &s);
+    println("{v:?}");
+}
+//= ["a"]
+
+//# kept_for_too_long: error E0408
+fn add<T>(v: &mut Vec<T>, x: T) {
+    v.push(x);
+}
+
+fn main() {
+    let mut v = Vec::new();
+    {
+        let n = 1;
+        add(&mut v, &n);
+    }
+    println("{v:?}");
+}
+
+//# closure_borrows: error E0407
+fn main() {
+    let mut n = 1;
+    let f = || n + 1;
+    n = 5;
+    println("{f()}");
+}
+
+//# closure_changes: run
+fn main() {
+    let mut n = 1;
+    let mut add = |x| n += x;
+    add(2);
+    add(3);
+    println("{n}");
+}
+//= 6
+
+//# closure_changes_while_used: error E0407
+fn main() {
+    let mut n = 1;
+    let mut add = |x: i32| n += x;
+    println("{n}");
+    add(3);
+}
+
+//# closure_returned: error E0408
+fn adder(n: i32) -> impl Fn(i32) -> i32 {
+    |x| x + n
+}
+
+fn main() {}
+
+//# closure_returned_with_its_values: run
+fn adder(n: i32) -> impl Fn(i32) -> i32 {
+    move |x| x + n
+}
+
+fn main() {
+    println("{adder(2)(3)}");
+}
+//= 5
+
+//# closure_keeps_its_argument: error E0409
+fn each(f: impl FnMut(&i32)) {
+    let mut f = f;
+    f(&1);
+}
+
+fn main() {
+    let mut all = Vec::new();
+    each(|x| all.push(x));
+    println("{all:?}");
+}
+
+//# closure_keeps_items: run
+fn main() {
+    let xs = Vec::from([1, 2, 3]);
+    let mut big = Vec::new();
+    xs.iter().for_each(|x| if *x > 1 {
+        big.push(x);
+    });
+    println("{big:?}");
+}
+//= [2, 3]
+
+//# closure_gives_out_what_it_changes: error E0409
+fn main() {
+    let mut v = Vec::from([1]);
+    let mut f = || &mut v;
+    f();
+}
+
+//# in_a_box: error E0408
+fn f() -> Box<dyn Fn() -> i32> {
+    let n = 1;
+    Box::new(|| n)
+}
+
+fn main() {}
+
+//# in_a_box_that_lives: error E0408
+fn main() {
+    let f: Box<dyn Fn() -> i32>;
+    {
+        let n = 1;
+        f = Box::new(|| n);
+    }
+    println("{f()}");
+}
+
+//# chosen_in_a_loop: run
+fn main() {
+    let words = Vec::from(["a".to_string(), "bcd".to_string(), "ef".to_string()]);
+    let mut best = &words[0];
+    for w in &words {
+        if w.len() > best.len() {
+            best = w;
+        }
+    }
+    println(best);
+}
+//= bcd
+
+//# list_of_nodes: run
+struct Node {
+    value: i32,
+    next: Option<Box<Node>>,
+}
+
+fn last(n: &mut Node) -> &mut Node {
+    let mut at = n;
+    while at.next.is_some() {
+        at = at.next.as_mut().unwrap();
+    }
+    at
+}
+
+fn main() {
+    let mut n = Node { value: 1, next: Some(Box::new(Node { value: 2, next: None })) };
+    last(&mut n).next = Some(Box::new(Node { value: 3, next: None }));
+    last(&mut n).value += 10;
+    let mut at = Some(&n);
+    while let Some(n) = at {
+        println("{n.value}");
+        at = match &n.next {
+            Some(b) => Some(&**b),
+            None => None,
+        };
+    }
+}
+//= 1
+//= 2
+//= 13
+
+//# match_on_a_borrow: error E0407
+fn main() {
+    let mut o = Some("a".to_string());
+    match &o {
+        Some(s) => {
+            o = None;
+            println(s);
+        }
+        None => {}
+    }
+}
+
+//# method_result: error E0407
+struct Bag {
+    items: Vec<String>,
+}
+
+impl Bag {
+    fn first(&self) -> Option<&String> {
+        self.items.first()
+    }
+
+    fn add(&mut self, s: &str) {
+        self.items.push(s.to_string());
+    }
+}
+
+fn main() {
+    let mut b = Bag { items: Vec::new() };
+    let f = b.first();
+    b.add("x");
+    println("{f:?}");
+}
+
+//# get_or_add: run
+struct Bag {
+    items: Vec<String>,
+}
+
+impl Bag {
+    fn item(&mut self, i: usize) -> &mut String {
+        while self.items.len() <= i {
+            self.items.push(String::new());
+        }
+        &mut self.items[i]
+    }
+}
+
+fn main() {
+    let mut b = Bag { items: Vec::new() };
+    b.item(1).push_str("x");
+    let it = b.item(0);
+    it.push_str("y");
+    println("{b.items:?}");
+}
+//= ["y", "x"]
+
+//# each_capture_counts: error E0407
+fn main() {
+    let mut a = 1;
+    let b = 2;
+    let c = 3;
+    let f = || a + b + c;
+    a = 5;
+    println("{f()}");
+}
+
+//# in_a_struct_with_a_base: error E0407
+struct P<T> {
+    a: T,
+    b: T,
+    c: T,
+}
+
+fn main() {
+    let mut x = 1;
+    let y = 2;
+    let p = P { a: &y, b: &y, c: &x };
+    let q = P { a: &y, ..p };
+    x = 3;
+    println("{q.b} {q.c}");
+}
+
+//# in_a_tuple: error E0407
+fn main() {
+    let mut x = 1;
+    let y = 2;
+    let t = (&x, &y, 1);
+    x = 3;
+    println("{t.0}");
+}
+
+//# from_a_branch: error E0407
+fn main() {
+    let mut x = 1;
+    let y = 2;
+    let r = if y > 1 { &x } else { &y };
+    x = 3;
+    println("{r}");
+}
+
+//# from_an_arm: error E0407
+fn main() {
+    let mut x = 1;
+    let y = 2;
+    let r = match y {
+        2 => &x,
+        _ => &y,
+    };
+    x = 3;
+    println("{r}");
+}
+
+//# from_a_loop: error E0407
+fn main() {
+    let mut x = 1;
+    let r = loop {
+        break &x;
+    };
+    x = 3;
+    println("{r}");
+}
+
+//# through_dyn: error E0407
+trait Named {
+    fn name(&self) -> &str;
+}
+
+struct A {
+    n: String,
+}
+
+impl Named for A {
+    fn name(&self) -> &str {
+        &self.n
+    }
+}
+
+fn main() {
+    let mut a = A { n: "a".to_string() };
+    let d: &dyn Named = &a;
+    let s = d.name();
+    a.n = "b".to_string();
+    println(s);
+}
+
+//# mutable_through_mutable: error E0407
+fn main() {
+    let mut x = 1;
+    let r = &mut x;
+    let a = &mut *r;
+    let b = &mut *r;
+    *a = 2;
+}
+
+//# again_in_a_loop: error E0407
+fn main() {
+    let mut x = 1;
+    let mut all = Vec::new();
+    for i in 0..2 {
+        all.push(&mut x);
+    }
+}
+
+//# swapped_while_borrowed: error E0407
+fn main() {
+    let mut a = "a".to_string();
+    let r = a.trim();
+    let old = replace(&mut a, String::new());
+    println(r);
+}
+
+//# taken_out_of_an_option: error E0407
+fn main() {
+    let mut o = Some("a".to_string());
+    if let Some(s) = &mut o {
+        o.take();
+        s.push('b');
+    }
+}
+
+//# iterator_of_a_local: error E0408
+fn f() -> impl Iterator<Item = i32> {
+    let v = Vec::from([1, 2]);
+    v.iter().map(|x| *x)
+}
+
+fn main() {}
+
+//# iterator_of_a_parameter: run
+fn f(v: &Vec<i32>) -> impl Iterator<Item = &i32> {
+    v.iter().filter(|x| **x > 1)
+}
+
+fn main() {
+    let v = Vec::from([1, 2, 3]);
+    println("{f(&v).collect():?}");
+}
+//= [2, 3]
+
+//# iterator_of_a_parameter_holds_it: error E0407
+fn f(v: &Vec<i32>) -> impl Iterator<Item = &i32> {
+    v.iter().filter(|x| **x > 1)
+}
+
+fn main() {
+    let mut v = Vec::from([1, 2, 3]);
+    let it = f(&v);
+    v.clear();
+    println("{it.collect():?}");
+}
+
+//# impl_needs_more_than_its_trait: error E0409
+trait Pick {
+    fn pick(&self, a: &str) -> &str;
+}
+
+struct A;
+
+impl Pick for A {
+    fn pick(&self, a: &str) -> &str from a {
+        a
+    }
+}
+
+fn main() {}

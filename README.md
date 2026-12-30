@@ -30,7 +30,7 @@ fn main() {
 Ahom is at an early stage, and nothing is stable yet. Programs run in an interpreter. The [plan](docs/plan.md) has eight steps, and the first one is done:
 
 1. **Core (done):** the specification, parser, formatter, type checker and interpreter.
-2. **Native and safe (in progress):** traits, operators, closures, `dyn`, `impl Trait`, iterators and move checking work; next are borrow checking, native code, C calls.
+2. **Native and safe (in progress):** traits, operators, closures, `dyn`, `impl Trait`, iterators, move and borrow checking work; next are native code and C calls.
 3. **Effects and tests (contracts and `ahom test` work already):** providing services, typed failures, tasks.
 4. **Backend:** the application layer, HTTP, JSON, PostgreSQL.
 5. **UI:** one GPU-drawn interface for macOS, Windows and Linux.
@@ -108,7 +108,15 @@ This gives a programmer or an AI a precise answer after each change, without tes
 - **Numbers never wrap silently:** overflow panics in every build, and so does an `as` between integers when the value does not fit. `wrapping_add` and `checked_add` say otherwise.
 - **Services are visible:** a function that prints, or calls one that does, says so with `needs { Stdio }`. Files, time and network will work the same way.
 
-Moves are only caught while running for now: using a moved value panics. Compile-time borrow checking is part of step 2.
+Moves and borrows are checked at compile time, without lifetime names. A returned reference is borrowed from `self` or from the only parameter with a reference; where that is not clear, the header says it:
+
+```rust
+fn longer(a: &str, b: &str) -> &str from {a, b} {
+    if a.len() > b.len() { a } else { b }
+}
+```
+
+Structs can hold references too: `struct Reader { text: &str, at: usize }`.
 
 ## The code
 

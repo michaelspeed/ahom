@@ -377,6 +377,7 @@ impl Body<'_, '_> {
                 c.changes = code.kind != FnKind::Fn;
                 c.looks = captures.iter().any(|c| matches!(c.how, Bind::Ref(_)));
                 let keeps = captures.iter().filter(|c| !matches!(c.how, Bind::Ref(_)));
+                c.captures = captures.iter().map(|c| (c.how, c.ty.clone())).collect();
                 c.keeps = keeps.map(|c| c.ty.clone()).collect();
             }
             ExprKind::Field(inner, _) | ExprKind::Ref(_, inner) => self.place(inner),

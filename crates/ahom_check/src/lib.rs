@@ -1,6 +1,7 @@
 //! Resolves names and checks types.
 
 mod body;
+mod borrow;
 mod builtins;
 mod capture;
 mod contract;
@@ -9,7 +10,9 @@ mod exhaust;
 mod finish;
 mod flow;
 mod mono;
+mod moves;
 mod pattern;
+mod region;
 pub mod tir;
 mod traits;
 pub mod ty;

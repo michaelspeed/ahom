@@ -2589,6 +2589,7 @@ impl<'c, 'a> Body<'c, 'a> {
             keeps,
             changes: false,
             looks: false,
+            captures: Vec::new(),
         });
         self.closures.push(id);
         let locals = first..self.locals.len();

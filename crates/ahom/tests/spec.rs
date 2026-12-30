@@ -231,7 +231,7 @@ fn sources_in_the_repository_are_formatted() {
 }
 
 /// Panics that checking has to rule out.
-const NEVER: [&str; 1] = ["already moved"];
+const NEVER: [&str; 2] = ["already moved", "is gone"];
 
 /// Cuts a source into words and the single characters between them.
 fn words(text: &str) -> Vec<&str> {

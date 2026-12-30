@@ -1,0 +1,214 @@
+//# reader: run
+struct Reader {
+    text: &str,
+    at: usize,
+}
+
+impl Reader {
+    fn new(text: &str) -> Reader {
+        Reader { text, at: 0 }
+    }
+
+    fn word(&mut self) -> Option<&str> {
+        let start = self.at;
+        while self.at < self.text.len() && !self.text[self.at..].starts_with(" ") {
+            self.at += 1;
+        }
+        if start == self.at {
+            return None;
+        }
+        let word = &self.text[start..self.at];
+        if self.at < self.text.len() {
+            self.at += 1;
+        }
+        Some(word)
+    }
+}
+
+fn main() {
+    let text = "ab cd e".to_string();
+    let mut r = Reader::new(&text);
+    while let Some(w) = r.word() {
+        println(w);
+    }
+}
+//= ab
+//= cd
+//= e
+
+//# holds_what_it_borrows: error E0407
+struct View {
+    of: &Vec<i32>,
+}
+
+fn main() {
+    let mut v = Vec::from([1]);
+    let view = View { of: &v };
+    v.push(2);
+    println("{view.of:?}");
+}
+
+//# outlives: error E0408
+struct View {
+    of: &i32,
+}
+
+fn main() {
+    let v;
+    {
+        let n = 1;
+        v = View { of: &n };
+    }
+    println("{v.of}");
+}
+
+//# returned_with_a_local: error E0408
+struct View {
+    of: &i32,
+}
+
+fn f() -> View {
+    let n = 1;
+    View { of: &n }
+}
+
+fn main() {}
+
+//# changes_through_it: run
+struct Counter {
+    n: &mut i32,
+}
+
+impl Counter {
+    fn up(&mut self) {
+        *self.n += 1;
+    }
+}
+
+fn main() {
+    let mut n = 1;
+    let mut c = Counter { n: &mut n };
+    c.up();
+    c.up();
+    println("{n}");
+}
+//= 3
+
+//# mutable_is_not_copied: error E0405
+struct Counter {
+    n: &mut i32,
+}
+
+fn main() {
+    let mut n = 1;
+    let c = Counter { n: &mut n };
+    let d = c;
+    *c.n = 2;
+}
+
+//# in_an_enum: error E0407
+enum Token {
+    Word(&str),
+    End,
+}
+
+fn next(s: &str) -> Token {
+    if s.is_empty() { Token::End } else { Token::Word(s) }
+}
+
+fn main() {
+    let mut s = "a".to_string();
+    let t = next(&s);
+    s.push('b');
+    match t {
+        Token::Word(w) => println(w),
+        Token::End => {}
+    }
+}
+
+//# own_iterator: run
+struct Evens {
+    of: &[i32],
+    at: usize,
+}
+
+impl Iterator for Evens {
+    type Item = &i32;
+
+    fn next(&mut self) -> Option<&i32> {
+        while self.at < self.of.len() {
+            self.at += 1;
+            if self.of[self.at - 1] % 2 == 0 {
+                return Some(&self.of[self.at - 1]);
+            }
+        }
+        None
+    }
+}
+
+fn main() {
+    let v = Vec::from([1, 2, 3, 4]);
+    let all = Evens { of: &v, at: 0 }.collect();
+    println("{all:?}");
+}
+//= [2, 4]
+
+//# own_iterator_of_itself: error E0409
+struct Own {
+    n: i32,
+}
+
+impl Iterator for Own {
+    type Item = &i32;
+
+    fn next(&mut self) -> Option<&i32> {
+        Some(&self.n)
+    }
+}
+
+fn main() {}
+
+//# kept_inside: error E0409
+struct All {
+    items: Vec<&i32>,
+}
+
+impl All {
+    fn add(&mut self, n: &i32) {
+        self.items.push(n);
+    }
+}
+
+fn main() {}
+
+//# boxed_function: error E0407
+struct Button {
+    press: Box<dyn Fn() -> i32>,
+}
+
+fn main() {
+    let mut n = 1;
+    let b = Button { press: Box::new(|| n + 1) };
+    n = 2;
+    println("{(b.press)()}");
+}
+
+//# in_types_that_hold_each_other: error E0407
+struct A {
+    b: Vec<B>,
+    name: &str,
+}
+
+struct B {
+    a: Option<Box<A>>,
+}
+
+fn main() {
+    let mut s = "x".to_string();
+    let b = B { a: Some(Box::new(A { b: Vec::new(), name: &s })) };
+    s.push('y');
+    match &b.a {
+        Some(a) => println(a.name),
+        None => {}
+    }
+}

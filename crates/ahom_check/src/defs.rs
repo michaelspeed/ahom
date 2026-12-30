@@ -157,6 +157,8 @@ pub struct ClosureDef {
     pub changes: bool,
     /// Whether it refers to variables outside.
     pub looks: bool,
+    /// Each variable that it uses from outside.
+    pub captures: Vec<(tir::Bind, Ty)>,
 }
 
 pub struct AliasDef<'a> {
@@ -354,26 +356,33 @@ impl<'a> Checker<'a> {
             return;
         }
         let mut found = Vec::new();
+        let shared = crate::region::Shared::new(self);
         for id in 0..self.fns.len() {
             let Some(mut f) = self.fns[id].out.take() else { continue };
             let preds: Vec<_> =
                 self.fns[id].outer_preds.iter().chain(&self.fns[id].preds).cloned().collect();
             self.enter(&preds);
-            crate::flow::check_fn(self, &mut f, &mut found);
+            crate::flow::check_fn(self, &shared, id, &mut f, &mut found);
             self.fns[id].out = Some(f);
         }
         self.enter(&[]);
         for id in 0..self.consts.len() {
             let Some(mut body) = self.consts[id].out.take() else { continue };
-            crate::flow::check_body(self, &mut body.expr, &mut found);
+            crate::flow::check_body(self, &shared, &mut body.expr, &mut found);
             self.consts[id].out = Some(body);
         }
         let mut examples = std::mem::take(&mut self.examples);
         for e in examples.iter_mut().filter_map(|e| e.body.as_mut()) {
-            crate::flow::check_body(self, e, &mut found);
+            crate::flow::check_body(self, &shared, e, &mut found);
         }
         self.examples = examples;
         self.diags.extend(found);
+    }
+
+    /// The result of a closure, if its type is known.
+    pub fn closure_ret(&self, id: usize) -> Option<Ty> {
+        let ty = self.normalize(&self.closures[id].ret);
+        (!ty.is_open()).then_some(ty)
     }
 
     /// The text at `span`, on one line.
@@ -1155,9 +1164,6 @@ impl<'a> Checker<'a> {
                 } else {
                     self.ty(&f.ty, &mut scope)
                 };
-                if has_ref(&ty) {
-                    self.later(f.ty.span, "references inside a type are", 2);
-                }
                 let is_enum = self.adts[id].is_enum;
                 let visible = if is_enum { None } else { self.visible(f.vis, module) };
                 defs.push(FieldDef { name: f.name.name.clone(), ty, visible, span: f.ty.span });
@@ -1307,8 +1313,15 @@ impl<'a> Checker<'a> {
         if ast.is_unsafe {
             self.later(ast.name.span, "`unsafe fn` is", 2);
         }
-        if let Some(o) = ast.origin.first() {
-            self.later(o.span, "`from` is", 2);
+        for o in &ast.origin {
+            let known = ast.params.iter().any(|p| match &p.kind {
+                ParamKind::Typed(pat, _) => self.source(pat.span) == o.name,
+                _ => o.name == "self",
+            });
+            if !known {
+                let message = format!("there is no parameter `{}`", o.name);
+                self.error("E0101", o.span, message);
+            }
         }
         if ast.body.is_none() && self.fns[id].in_trait.is_none() {
             self.error("E0002", ast.name.span, "this function needs a body");
@@ -1884,15 +1897,6 @@ fn shape(f: &Fields) -> Shape {
         Fields::Tuple(_) => Shape::Tuple,
         Fields::Named(_) => Shape::Named,
     }
-}
-
-fn has_ref(ty: &Ty) -> bool {
-    let mut found = false;
-    ty.map(&mut |t| {
-        found |= matches!(t, Ty::Ref(..));
-        None
-    });
-    found
 }
 
 /// Whether some type matches both `impl` headers.

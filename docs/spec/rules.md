@@ -68,7 +68,8 @@
 ## Memory
 
 - `move.value` (now): using a value whose type is not `Copy` moves it. Using it again is an error if any way through the function may have moved it. A part can be moved on its own, and assigning gives a moved variable or part a value again. `replace(&mut place, new)` puts in a new value and returns the old one.
-- `borrow.rules` (step 2): many `&` or one `&mut` at a time, checked at compile time with inferred lifetimes. `from` names the source of a returned reference when it is ambiguous.
+- `borrow.inside` (now): a struct or enum may hold references, without naming how long they live. A value of the type then counts as one borrow of everything that its references lead to.
+- `borrow.rules` (now): many `&` or one `&mut` at a time, checked at compile time. A borrow lasts until its last use, and fields can be borrowed apart. A value without a name ends with the block around it. A returned reference is borrowed from `self`, or from the only parameter with a reference. `from a` or `from {a, b}` says it where that is not clear.
 - `drop.order` (step 2): destructors run in reverse order of declaration.
 - `linear.consume` (step 2): a `linear struct` value must be consumed exactly once.
 
