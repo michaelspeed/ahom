@@ -175,7 +175,7 @@ pub fn check_fn<'a>(ck: &mut Checker<'a>, id: FnId) -> tir::Fn {
         // A trait's function without a default, or one that was refused.
         None => mk(ExprKind::Error, Ty::Error, ast.name.span),
     };
-    let mut body = tir::Body { locals: 0, expr };
+    let mut body = tir::Body { locals: 0, ty: ret.clone(), expr };
     b.finish(&mut pats, &mut body);
     let olds = b.fin_olds();
     let hidden = b.full(&hidden);
@@ -202,7 +202,7 @@ pub fn check_const(ck: &mut Checker, id: usize) -> tir::Body {
         }
         None => b.err(ast.name.span),
     };
-    let mut body = tir::Body { locals: 0, expr };
+    let mut body = tir::Body { locals: 0, ty: ty.clone(), expr };
     b.finish(&mut [], &mut body);
     let uses = std::mem::take(&mut b.const_uses);
     ck.consts[id].uses = uses;
@@ -2593,7 +2593,7 @@ impl<'c, 'a> Body<'c, 'a> {
         });
         self.closures.push(id);
         let locals = first..self.locals.len();
-        let code = tir::ClosureCode { params: pats, body, locals, takes, kind };
+        let code = tir::ClosureCode { params: pats, ret: Ty::Error, body, locals, takes, kind };
         let args = self.generics.iter().enumerate().map(|(i, n)| Ty::Param(i, n.clone()));
         let ty = Ty::Closure(id, args.collect());
         mk(ExprKind::Closure { id, captures: Vec::new(), code: Some(Box::new(code)) }, ty, span)

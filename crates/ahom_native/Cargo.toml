@@ -1,0 +1,13 @@
+[package]
+name = "ahom_native"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+ahom_syntax.workspace = true
+ahom_check.workspace = true
+cranelift-codegen = { version = "0.132", default-features = false, features = ["std", "unwind", "host-arch"] }
+cranelift-frontend = { version = "0.132", default-features = false, features = ["std"] }
+cranelift-module = { version = "0.132", default-features = false, features = ["std"] }
+cranelift-object = { version = "0.132", default-features = false }

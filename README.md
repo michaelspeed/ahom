@@ -27,10 +27,10 @@ fn main() {
 
 ## Status
 
-Ahom is at an early stage, and nothing is stable yet. Programs run in an interpreter. The [plan](docs/plan.md) has eight steps, and the first one is done:
+Ahom is at an early stage, and nothing is stable yet. `ahom run` interprets a program, and `ahom build` turns it into a native one. The [plan](docs/plan.md) has eight steps, and the first one is done:
 
 1. **Core (done):** the specification, parser, formatter, type checker and interpreter.
-2. **Native and safe (in progress):** traits, operators, closures, `dyn`, `impl Trait`, iterators, move and borrow checking work; next are native code and C calls.
+2. **Native and safe (in progress):** traits, operators, closures, `dyn`, `impl Trait`, iterators, move and borrow checking and native code work; next are C calls, compile-time evaluation and `unsafe`.
 3. **Effects and tests (contracts and `ahom test` work already):** providing services, typed failures, tasks.
 4. **Backend:** the application layer, HTTP, JSON, PostgreSQL.
 5. **UI:** one GPU-drawn interface for macOS, Windows and Linux.
@@ -42,16 +42,18 @@ The parser already accepts the syntax of later steps. The checker refuses it wit
 
 ## Try it
 
-You need [Rust](https://rustup.rs) 1.93 or newer. There are no other dependencies.
+You need [Rust](https://rustup.rs) 1.93 or newer, and a C toolchain, whose `cc` links native programs. Cargo downloads [Cranelift](https://cranelift.dev), which writes the machine code.
 
 ```sh
 cargo build --release
 target/release/ahom run examples/hello.ah
+target/release/ahom build examples/hello.ah && ./hello
 ```
 
 | Command | What it does |
 |---|---|
 | `ahom run [PATH]` | checks a program and runs it |
+| `ahom build [PATH] [-o FILE]` | makes a native program |
 | `ahom check [PATH]` | only checks it |
 | `ahom test [PATH]` | runs its examples and tests, and searches for inputs that break a contract |
 | `ahom fmt PATH...` | rewrites files in the standard layout |
@@ -126,7 +128,8 @@ Structs can hold references too: `struct Reader { text: &str, at: usize }`.
 | `crates/ahom_syntax` | lexer, parser, syntax tree, error display |
 | `crates/ahom_fmt` | formatter |
 | `crates/ahom_check` | names, types, exhaustive matching |
-| `crates/ahom_interp` | interpreter |
+| `crates/ahom_interp` | interpreter, which says what programs mean |
+| `crates/ahom_native` | native code, and the runtime that is linked to it |
 | `crates/ahom` | the `ahom` command |
 | `tests/spec/` | programs that test each rule of the specification |
 

@@ -114,12 +114,13 @@ pub fn call(b: B, mut args: Vec<Value>, ty: &Ty) -> Res {
         },
         B::Sqrt | B::Floor | B::Ceil | B::Round => {
             let Value::Float(v) = args[0] else { unreachable!() };
-            Value::Float(match b {
+            let v = match b {
                 B::Sqrt => v.sqrt(),
                 B::Floor => v.floor(),
                 B::Ceil => v.ceil(),
                 _ => v.round(),
-            })
+            };
+            ops::float(v, ty)
         }
         B::IsNan => {
             let Value::Float(v) = args[0] else { unreachable!() };

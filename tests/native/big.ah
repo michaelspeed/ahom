@@ -1,0 +1,44 @@
+struct W {
+    v: i128,
+    u: u128,
+}
+
+fn sum(xs: &[i128]) -> i128 {
+    let mut t = 0;
+    for x in xs {
+        t += *x;
+    }
+    t
+}
+
+fn main() {
+    let a: i128 = 170141183460469231731687303715884105727;
+    let b: u128 = 340282366920938463463374607431768211455;
+    println("{a} {b} {-a} {a / 7} {b % 10} {a >> 100} {b << 0} {!a}");
+    let w = W { v: -5, u: 5 };
+    println("{w.v * 3} {w.u.pow(20)} {w.v.abs()} {w.v.min(3)} {w.u.max(9)}");
+    println("{sum(&[1, 2, a - 10])} {a as f64} {b as f32} {-5i128 as i8} {200u8 as i128}");
+    println(
+        "{a == a} {a < -a} {w.v < 0} {a.checked_add(1):?} {a.wrapping_add(1)} {b.wrapping_mul(3)}",
+    );
+    match w.v {
+        -5 => println("five"),
+        _ => println("other"),
+    }
+    match w.u {
+        0..=4 => println("low"),
+        5..=10 => println("mid"),
+        _ => println("high"),
+    }
+    for i in (a - 2)..=a {
+        println("{i}");
+    }
+    for i in 250u8..=255 {
+        print("{i} ");
+    }
+    println("");
+    println("{1.5f32 / 3.0f32} {7.0 % 2.5} {2.5f64.round()} {-0.0} {1e300 * 1e10} {0.1 + 0.2}");
+    println("{2.0f32.sqrt()} {2.0.sqrt()} {(-2.5f32).round()} {1u64 << 63} {-7 / 2} {-7 % 2}");
+    let k = 300;
+    println("{k as u8}");
+}

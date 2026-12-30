@@ -259,7 +259,7 @@ pub fn check_test<'a>(
     b.scopes.push(bound);
     let e = b.block(&test.body, Some(&unit));
     let expr = b.coerce(e, &unit);
-    let mut body = tir::Body { locals: 0, expr };
+    let mut body = tir::Body { locals: 0, ty: unit.clone(), expr };
     b.finish(&mut params, &mut body);
     let name = match &test.name.kind {
         ast::LitKind::Str(s) => s.clone(),

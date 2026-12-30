@@ -64,6 +64,8 @@ pub struct Fn {
 #[derive(Clone)]
 pub struct Body {
     pub locals: usize,
+    /// The type it was declared with. The one of `expr` may be `!`.
+    pub ty: Ty,
     pub expr: Expr,
 }
 
@@ -290,6 +292,8 @@ pub struct Capture {
 #[derive(Clone, Debug)]
 pub struct ClosureCode {
     pub params: Vec<Pat>,
+    /// Known once `mono` has run, like the types of its variables.
+    pub ret: Ty,
     pub body: Expr,
     /// The variables that belong to the closure are the ones in this range.
     pub locals: std::ops::Range<LocalId>,

@@ -8,6 +8,7 @@ Usage: ahom <command> [path]
 
 Commands:
   run [PATH]              check a program and run it
+  build [PATH] [-o FILE]  check a program and make a native one; FILE defaults to its name
   check [PATH]            check a program
   test [PATH]             check a program and run its examples and tests
   fmt [--check] PATH...   rewrite files in the standard layout; --check only lists them
@@ -35,6 +36,7 @@ fn command(args: &[String]) -> u8 {
             Some((program, map)) => run(&program, &map),
             None => 1,
         }),
+        Some("build") => build(rest),
         Some("check") => one_path(rest, |p| if check(p).is_some() { 0 } else { 1 }),
         Some("test") => one_path(rest, |p| match check(p) {
             Some((program, map)) => test(&program, &map),
@@ -117,6 +119,38 @@ fn run(program: &ahom_check::tir::Program, map: &SourceMap) -> u8 {
             let _ = out.flush();
             eprint!("{}", describe(&p, map));
             101
+        }
+    }
+}
+
+fn build(args: &[String]) -> u8 {
+    let (mut path, mut out) = (None, None);
+    let mut args = args.iter();
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "-o" => match args.next() {
+                Some(file) => out = Some(PathBuf::from(file)),
+                None => return usage("`-o` needs a file"),
+            },
+            flag if flag.starts_with('-') => return usage(&format!("unknown option `{flag}`")),
+            _ if path.is_some() => return usage("expected one path"),
+            _ => path = Some(Path::new(a)),
+        }
+    }
+    let path = path.unwrap_or(Path::new("."));
+    let Some((mut program, map)) = check(path) else { return 1 };
+    // A folder gives its own name to the program.
+    let full = path.canonicalize().unwrap_or(path.to_path_buf());
+    let out = out.unwrap_or_else(|| PathBuf::from(full.file_stem().unwrap_or("main".as_ref())));
+    if out.is_dir() {
+        eprintln!("error: {} is a folder; choose another name with `-o`", out.display());
+        return 1;
+    }
+    match ahom_native::build(&mut program, &map, &out) {
+        Ok(()) => 0,
+        Err(message) => {
+            eprintln!("error: {message}");
+            1
         }
     }
 }

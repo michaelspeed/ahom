@@ -1,0 +1,76 @@
+trait Speak {
+    fn say(&self) -> String;
+
+    fn grow(&mut self) {}
+}
+
+struct Dog {
+    n: i32,
+}
+
+struct Cat {
+    name: String,
+}
+
+impl Speak for Dog {
+    fn say(&self) -> String {
+        "dog {self.n}"
+    }
+
+    fn grow(&mut self) {
+        self.n += 1;
+    }
+}
+
+impl Speak for Cat {
+    fn say(&self) -> String {
+        "cat {self.name}"
+    }
+}
+
+fn make(k: i32) -> Box<dyn Fn(i32, String) -> String> {
+    let tag = "t{k}";
+    Box::new(move |a, s| "{tag}:{s}:{a + k}")
+}
+
+fn once(f: Box<dyn FnOnce() -> String>) -> String {
+    f()
+}
+
+fn apply<F: FnMut(i32)>(mut f: F) {
+    f(1);
+    f(2);
+}
+
+fn plain(a: i32) -> i32 {
+    a * 2
+}
+
+fn run(f: &dyn Fn(i32) -> i32) -> i32 {
+    f(21)
+}
+
+fn main() {
+    let mut all: Vec<Box<dyn Speak>> = Vec::new();
+    all.push(Box::new(Dog { n: 1 }));
+    all.push(Box::new(Cat { name: "Tom".to_string() }));
+    for a in all.iter_mut() {
+        a.grow();
+    }
+    for a in &all {
+        println(&a.say());
+    }
+    let fs = Vec::from([make(1), make(2)]);
+    for f in &fs {
+        println(&f(10, "x".to_string()));
+    }
+    let s = "moved".to_string();
+    println(&once(Box::new(move || s)));
+    let mut seen = Vec::new();
+    apply(|x| seen.push(x));
+    println("{seen:?} {run(&plain)} {run(&|x| x + 1)}");
+    let p: fn(i32) -> i32 = plain;
+    println("{run(&p)}");
+    let words = "b a c a".split_whitespace().map(|w| w.to_string()).collect();
+    println("{words:?}");
+}

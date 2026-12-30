@@ -1,0 +1,103 @@
+struct P {
+    a: String,
+    b: String,
+    n: i32,
+}
+
+enum Shape {
+    Two(String, String),
+    One { s: String },
+    None,
+}
+
+fn get(ok: bool, s: &str) -> Option<String> {
+    if ok { Some(s.to_string()) } else { None }
+}
+
+fn half(ok: bool) -> Option<P> {
+    Some(P { a: "a".to_string(), b: get(ok, "b")?, n: 1 })
+}
+
+fn list(ok: bool) -> Option<Vec<String>> {
+    Some(Vec::from(["x".to_string(), "y".to_string(), get(ok, "z")?]))
+}
+
+fn text(ok: bool) -> Option<String> {
+    Some("start {"mid".to_string()} {get(ok, "end")?} {1}")
+}
+
+fn both(a: String, b: String, c: Option<String>) -> usize {
+    a.len() + b.len() + c.unwrap_or("".to_string()).len()
+}
+
+fn args(ok: bool) -> Option<usize> {
+    Some(both("one".to_string(), get(ok, "two")?, Some("three".to_string())))
+}
+
+fn shape(n: i32) -> Shape {
+    match n {
+        0 => Shape::Two("l".to_string(), "r".to_string()),
+        1 => Shape::One { s: "only".to_string() },
+        _ => Shape::None,
+    }
+}
+
+fn main() {
+    for ok in [true, false] {
+        match half(ok) {
+            Some(p) => println("{p.a}{p.b}{p.n}"),
+            None => println("none"),
+        }
+        println("{list(ok):?} {text(ok):?} {args(ok):?}");
+    }
+    let mut kept: Vec<String> = Vec::new();
+    for i in 0..10 {
+        let s = "item {i}";
+        if i == 3 {
+            continue;
+        }
+        let pair = (s.clone(), "other".to_string());
+        if i == 6 {
+            let _x = P {
+                a: s,
+                b: pair.0,
+                n: {
+                    if i == 6 {
+                        break;
+                    }
+                    1
+                },
+            };
+        }
+        if i % 2 == 0 {
+            kept.push("k{i}");
+        }
+    }
+    println("{kept:?}");
+    for i in 0..3 {
+        match shape(i) {
+            Shape::Two(a, _) => println(&a),
+            Shape::One { s } if s.len() > 10 => println("long"),
+            Shape::One { s } => println(&s),
+            Shape::None => println("-"),
+        }
+    }
+    let found = loop {
+        let s = "in the loop".to_string();
+        if s.len() > 3 {
+            break s;
+        }
+    };
+    println(&found);
+    let mut p = P { a: "1".to_string(), b: "2".to_string(), n: 3 };
+    let old = std_replace(&mut p.a);
+    p.b = old;
+    let q = P { n: 4, ..p };
+    println("{q.a} {q.b} {q.n}");
+}
+
+fn std_replace(s: &mut String) -> String {
+    let t = s.clone();
+    *s = "new".to_string();
+    t
+}

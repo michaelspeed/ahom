@@ -9,3 +9,4 @@ ahom_syntax.workspace = true
 ahom_fmt.workspace = true
 ahom_check.workspace = true
 ahom_interp.workspace = true
+ahom_native.workspace = true

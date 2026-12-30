@@ -8,6 +8,7 @@ use ahom_syntax::{Diagnostic, SourceMap, parser};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 const STACK: usize = 256 << 20;
 
@@ -123,6 +124,140 @@ fn judge(case: &Case) -> Result<(), String> {
     }
     let same = trim(&out) == trim(&case.output);
     expect(same, format!("expected:\n{}\nprinted:\n{out}", case.output))
+}
+
+/// What running a program gives: what it prints, how it ends, and what it says about it.
+type Outcome = (String, i32, String);
+
+fn interpret(program: &ahom_check::tir::Program, map: &SourceMap, fuel: Option<u64>) -> Outcome {
+    let mut out = Vec::new();
+    let result = ahom_interp::run_for(program, &mut out, STACK, fuel);
+    let out = String::from_utf8(out).unwrap();
+    let p = match result {
+        Ok(status) => return (out, status as i32, String::new()),
+        Err(p) => p,
+    };
+    let at = |span: ahom_syntax::Span| {
+        let at = map.position(span.file, span.lo);
+        format!("{}:{}:{}", at.file, at.line, at.column)
+    };
+    let mut message = format!("panic at {}: {}\n", at(p.span), p.message);
+    if let Some((note, span)) = p.note.filter(|n| n.1 != Default::default()) {
+        message += &format!("  {note}: {}\n", at(span));
+    }
+    (out, 101, message)
+}
+
+fn native(program: &mut ahom_check::tir::Program, map: &SourceMap, exe: &Path) -> Outcome {
+    if let Err(e) = ahom_native::build(program, map, exe) {
+        return (String::new(), -1, e);
+    }
+    // Freed memory is overwritten, and what is never freed is reported.
+    let watch = [("AHOM_COUNT", "1"), ("MallocScribble", "1"), ("MallocNanoZone", "0")];
+    // A wrong program may never end.
+    let out = Command::new("sh")
+        .args(["-c", "ulimit -t 10; exec \"$0\""])
+        .arg(exe)
+        .envs(watch)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(exe);
+    let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
+    (text(out.stdout), out.status.code().unwrap_or(-2), text(out.stderr))
+}
+
+/// Runs programs both ways, on all processors, and reports where they differ. `fuel` limits how long
+/// they may take; the ones that need more are left out.
+fn compare(programs: &[(String, String)], fuel: Option<u64>) -> usize {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let name = format!("ahom-spec-{}-{}", std::process::id(), NEXT.fetch_add(1, Relaxed));
+    let dir = std::env::temp_dir().join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (next, ran) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let failed = std::sync::Mutex::new(Vec::new());
+    let work = || {
+        loop {
+            let i = next.fetch_add(1, Relaxed);
+            let Some((name, source)) = programs.get(i) else { return };
+            let mut map = SourceMap::default();
+            let id = map.add("case.ah".into(), source.clone());
+            let parsed = parser::parse(id, source);
+            if parsed.diags.iter().any(Diagnostic::is_error) {
+                continue;
+            }
+            // Another test reports programs that should check and do not.
+            let Some(mut program) = ahom_check::check(&mut map, &parsed.file).program else {
+                continue;
+            };
+            let wanted = interpret(&program, &map, fuel);
+            if fuel.is_some() && wanted.2.contains("too long") {
+                continue;
+            }
+            ran.fetch_add(1, Relaxed);
+            let exe = dir.join(i.to_string());
+            let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                native(&mut program, &map, &exe)
+            }));
+            let got = made.unwrap_or_else(|_| (String::new(), -3, "the compiler panicked".into()));
+            if got != wanted {
+                let mut text = format!("--- {name}\nwanted {wanted:?}\ngot    {got:?}\n");
+                if fuel.is_some() {
+                    text += source;
+                }
+                failed.lock().unwrap().push(text);
+            }
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
+            let thread = std::thread::Builder::new().stack_size(STACK + (16 << 20));
+            thread.spawn_scoped(s, work).unwrap();
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let failed = failed.into_inner().unwrap();
+    let ran = ran.into_inner();
+    assert!(failed.is_empty(), "{} of {ran} differ\n{}", failed.len(), failed.join("\n"));
+    ran
+}
+
+fn runnable() -> Vec<Case> {
+    let only = std::env::var("AHOM_CASE").unwrap_or_default();
+    let kinds = ["run", "status", "panic"];
+    let mut all = all_cases();
+    all.retain(|c| kinds.contains(&c.kind.split(' ').next().unwrap()) && c.name.contains(&only));
+    all
+}
+
+/// Native programs do the same as interpreted ones, down to the last message.
+#[test]
+fn native_programs_behave_the_same() {
+    let mut all: Vec<_> = runnable().into_iter().map(|c| (c.name, c.source)).collect();
+    // Longer programs, for what is hard to get right in native code.
+    for f in std::fs::read_dir(root().join("tests/native")).unwrap() {
+        let path = f.unwrap().path();
+        all.push((path.display().to_string(), std::fs::read_to_string(path).unwrap()));
+    }
+    assert_eq!(compare(&all, None), all.len());
+}
+
+/// So do programs that were changed, as long as they still make sense.
+#[test]
+fn changed_programs_behave_the_same() {
+    let rounds = std::env::var("AHOM_NATIVE_ROUNDS").map_or(1, |n| n.parse().unwrap());
+    let mut random = random(std::env::var("AHOM_SEED").map_or(0, |n| n.parse().unwrap()));
+    let mut all = Vec::new();
+    for case in runnable() {
+        for _ in 0..rounds {
+            let kind = 4 + random(3);
+            let text = damage(&case.source, kind, &mut random);
+            if text.trim_end() != case.source.trim_end() {
+                all.push((case.name.clone(), text));
+            }
+        }
+    }
+    let ran = compare(&all, Some(5000));
+    println!("{ran} of {} programs ran", all.len());
 }
 
 /// The input that failed and the message, or a note that nothing could run.
@@ -250,56 +385,65 @@ fn words(text: &str) -> Vec<&str> {
     out
 }
 
+/// Numbers that look random. They are always the same, so that a failure repeats.
+fn random(part: u64) -> impl FnMut(usize) -> usize {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64 + part;
+    move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    }
+}
+
+/// Changes a program. The kinds from 4 on often still make sense.
+fn damage(source: &str, kind: usize, random: &mut impl FnMut(usize) -> usize) -> String {
+    let pieces =
+        ["{", "}", "(", ")", "\"", "let ", "::", "<", "..", "&", "match ", "0", "x", "'", "|"];
+    let chars: Vec<char> = source.chars().collect();
+    let (a, b) = (random(chars.len() + 1), random(12));
+    let cut = |i: usize| chars[..i.min(chars.len())].iter().collect::<String>();
+    let rest = |i: usize| chars[i.min(chars.len())..].iter().collect::<String>();
+    let lines: Vec<&str> = source.lines().collect();
+    match kind {
+        4 => {
+            let (from, to) = (random(lines.len()), random(lines.len()));
+            let mut lines = lines.clone();
+            lines.insert(to, lines[from]);
+            lines.join("\n")
+        }
+        5 => {
+            let mut lines = lines.clone();
+            lines.remove(random(lines.len()));
+            lines.join("\n")
+        }
+        6 => {
+            let mut words = words(source);
+            let names: Vec<usize> = (0..words.len())
+                .filter(|&i| words[i].starts_with(|c: char| c.is_ascii_lowercase()))
+                .collect();
+            let (from, to) = (random(names.len()), random(names.len()));
+            words[names[to]] = words[names[from]];
+            words.concat()
+        }
+        0 => cut(a),
+        1 => cut(a) + &rest(a + b),
+        2 => cut(a) + pieces[random(pieces.len())] + &rest(a),
+        _ => cut(a + b) + &rest(a),
+    }
+}
+
 /// Damages every program in many ways. Whatever comes out, the tools must answer and not crash.
 #[test]
 fn broken_programs_are_survived() {
     const THREADS: usize = 6;
     let run = |part: usize| {
-        // Fixed, so that a failure repeats.
-        let mut seed = 0x9e37_79b9_7f4a_7c15u64 + part as u64;
-        let mut random = move |n: usize| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            (seed % n as u64) as usize
-        };
-        let pieces =
-            ["{", "}", "(", ")", "\"", "let ", "::", "<", "..", "&", "match ", "0", "x", "'", "|"];
+        let mut random = random(part as u64);
         let rounds = std::env::var("AHOM_ROUNDS").map_or(40, |n| n.parse().unwrap());
         for case in all_cases().into_iter().skip(part).step_by(THREADS) {
-            let chars: Vec<char> = case.source.chars().collect();
             for _ in 0..rounds {
-                let (a, b) = (random(chars.len() + 1), random(12));
-                let cut = |i: usize| chars[..i.min(chars.len())].iter().collect::<String>();
-                let rest = |i: usize| chars[i.min(chars.len())..].iter().collect::<String>();
-                let lines: Vec<&str> = case.source.lines().collect();
-                let text = match random(7) {
-                    // These often still make sense, and run.
-                    4 => {
-                        let (from, to) = (random(lines.len()), random(lines.len()));
-                        let mut lines = lines.clone();
-                        lines.insert(to, lines[from]);
-                        lines.join("\n")
-                    }
-                    5 => {
-                        let mut lines = lines.clone();
-                        lines.remove(random(lines.len()));
-                        lines.join("\n")
-                    }
-                    6 => {
-                        let mut words = words(&case.source);
-                        let names: Vec<usize> = (0..words.len())
-                            .filter(|&i| words[i].starts_with(|c: char| c.is_ascii_lowercase()))
-                            .collect();
-                        let (from, to) = (random(names.len()), random(names.len()));
-                        words[names[to]] = words[names[from]];
-                        words.concat()
-                    }
-                    0 => cut(a),
-                    1 => cut(a) + &rest(a + b),
-                    2 => cut(a) + pieces[random(pieces.len())] + &rest(a),
-                    _ => cut(a + b) + &rest(a),
-                };
+                let kind = random(7);
+                let text = damage(&case.source, kind, &mut random);
                 let tried = std::panic::catch_unwind(|| {
                     let mut map = SourceMap::default();
                     let id = map.add("case.ah".into(), text.clone());

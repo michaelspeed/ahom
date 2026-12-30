@@ -1,0 +1,33 @@
+struct Grid {
+    cells: [[i64; 300]; 300],
+    name: String,
+}
+
+fn fill(k: i64) -> Grid {
+    let mut g = Grid { cells: [[0; 300]; 300], name: "grid {k}" };
+    for i in 0..300usize {
+        for j in 0..300usize {
+            g.cells[i][j] = (i * j) as i64 + k;
+        }
+    }
+    g
+}
+
+fn deep(n: i64) -> i64 {
+    let big = [n; 2000];
+    if n == 0 { 0 } else { big[1999] - n + 1 + deep(n - 1) }
+}
+
+fn main() {
+    let g = fill(3);
+    let h = Grid { name: "copy".to_string(), ..g };
+    let mut t = 0;
+    for row in &h.cells {
+        for c in row {
+            t += c;
+        }
+    }
+    println("{t} {h.name} {deep(5000)}");
+    let boxed = Box::new([7u8; 100000]);
+    println("{boxed[99999]}");
+}

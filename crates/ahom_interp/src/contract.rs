@@ -51,7 +51,7 @@ impl<'p> Vm<'p, '_> {
         let program = self.program;
         let f = &program.fns[id];
         let mut held = Vec::new();
-        let mut measured = false;
+        let mut measured = 0;
         for c in &f.contracts {
             let mut frame: Frame = vec![None; c.locals];
             for (p, v) in c.params.iter().zip(&args) {
@@ -80,7 +80,7 @@ impl<'p> Vm<'p, '_> {
                     return fail(message, span, "declared here", d.expr.span);
                 }
                 self.watch.measures.push((id, now));
-                measured = true;
+                measured += 1;
             }
             self.fill_olds(&c.olds, &mut frame)?;
             let (mut before, mut allowed) = (Vec::new(), Vec::new());
@@ -116,7 +116,7 @@ impl<'p> Vm<'p, '_> {
 
         let result = self.call_plain(f, args)?;
 
-        if measured {
+        for _ in 0..measured {
             self.watch.measures.pop();
         }
         if f.own.is_some() && caller != f.own {

@@ -12,6 +12,7 @@ ahom_syntax = { path = "crates/ahom_syntax" }
 ahom_fmt = { path = "crates/ahom_fmt" }
 ahom_check = { path = "crates/ahom_check" }
 ahom_interp = { path = "crates/ahom_interp" }
+ahom_native = { path = "crates/ahom_native" }
 
 [profile.dev]
 opt-level = 1

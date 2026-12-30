@@ -44,14 +44,14 @@ pub fn build(ck: &Checker, main: FnId) -> Result<Program, Diagnostic> {
             Todo::Fn(at, id, args) => {
                 let mut f = ck.fns[id].out.clone().expect("checked");
                 f.params.iter_mut().for_each(|p| m.pat(p, &args));
-                m.expr(&mut f.body.expr, &args);
+                m.body(&mut f.body, &args);
                 f.olds.iter_mut().for_each(|o| m.expr(&mut o.1, &args));
                 m.contracts(&mut f, id, &args);
                 m.fns[at] = Some(f);
             }
             Todo::Const(at, id, args) => {
                 let mut c = ck.consts[id].out.clone().expect("checked");
-                m.expr(&mut c.expr, &args);
+                m.body(&mut c, &args);
                 m.consts[at] = Some(c);
             }
             Todo::Invariant(at, id, args) => {
@@ -357,9 +357,9 @@ impl Mono<'_, '_> {
             values.push(Expr { kind: ExprKind::Local(i), ty, span, moves: true });
         }
         let ty = self.ty(&def.ret, args);
-        let expr = Expr { kind: body(self, values), ty, span, moves: false };
+        let expr = Expr { kind: body(self, values), ty: ty.clone(), span, moves: false };
         let locals = params.len();
-        let body = Body { locals, expr };
+        let body = Body { locals, ty, expr };
         self.fns.push(Some(Fn {
             name: def.name.clone(),
             params,
@@ -402,6 +402,11 @@ impl Mono<'_, '_> {
         (id, args)
     }
 
+    fn body(&mut self, b: &mut Body, args: &[Ty]) {
+        b.ty = self.ty(&b.ty, args);
+        self.expr(&mut b.expr, args);
+    }
+
     fn expr(&mut self, e: &mut Expr, args: &[Ty]) {
         if let ExprKind::ToDyn(inner, at) = &mut e.kind
             && let Ty::Ref(_, to) | Ty::Box(to) = self.concrete(&e.ty, args)
@@ -421,8 +426,12 @@ impl Mono<'_, '_> {
                 let targs = targs.iter().map(|t| self.concrete(t, args)).collect();
                 e.kind = ExprKind::FnValue(self.address(*id, targs), Vec::new());
             }
-            ExprKind::Closure { id, captures, .. } => {
+            ExprKind::Closure { id, captures, code } => {
                 let Ty::Closure(at, _) = e.ty else { unreachable!() };
+                if let Some(c) = code {
+                    let ret = self.ck.closure_ret(*id).unwrap_or(c.body.ty.clone());
+                    c.ret = self.ty(&ret, args);
+                }
                 *id = at;
                 captures.iter_mut().for_each(|c| c.ty = self.ty(&c.ty, args));
             }
@@ -511,7 +520,8 @@ impl Mono<'_, '_> {
 fn no_code() -> ClosureCode {
     let span = Span::default();
     let body = Expr { kind: ExprKind::Error, ty: Ty::Never, span, moves: false };
-    ClosureCode { params: Vec::new(), body, locals: 0..0, takes: false, kind: FnKind::Fn }
+    let (params, ret) = (Vec::new(), Ty::Never);
+    ClosureCode { params, ret, body, locals: 0..0, takes: false, kind: FnKind::Fn }
 }
 
 fn depth(ty: &Ty) -> usize {

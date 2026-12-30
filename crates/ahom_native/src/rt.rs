@@ -1,0 +1,1744 @@
+//! The part of every native program that is written in Rust. `build.rs` compiles it on its own,
+//! and `ahom build` links it to what the compiler emits.
+//!
+//! Generated code describes each type with a `Desc`. Text, comparisons, copies and the end of
+//! values work from these. A value that was moved away is all zeros, and dropping it does nothing.
+
+#![allow(clippy::missing_safety_doc)]
+
+use std::alloc::{Layout, alloc, dealloc, realloc};
+use std::cell::{RefCell, UnsafeCell};
+use std::cmp::Ordering;
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::ptr::null_mut;
+
+const STACK: usize = 1 << 30;
+const LONGEST: usize = 80;
+
+type P = *mut u8;
+
+#[repr(C)]
+pub struct Name {
+    ptr: *const u8,
+    len: usize,
+}
+
+#[repr(C)]
+pub struct Part {
+    name: Name,
+    desc: *const Desc,
+    at: usize,
+}
+
+#[repr(C)]
+pub struct Variant {
+    name: Name,
+    /// 0 for a unit, 1 for a tuple, 2 for named fields.
+    shape: usize,
+    parts: *const Part,
+    count: usize,
+}
+
+#[repr(C)]
+pub struct Desc {
+    kind: usize,
+    size: usize,
+    align: usize,
+    drops: usize,
+    /// The type inside, for lists, boxes and references.
+    of: *const Desc,
+    /// The length of an array, or the bits of a number.
+    n: usize,
+    variants: *const Variant,
+    count: usize,
+    /// In the order of `Cap`.
+    glue: [*const u8; 6],
+    invariant: *const u8,
+}
+
+#[repr(C)]
+pub struct Loc {
+    file: Name,
+    line: usize,
+    column: usize,
+}
+
+/// `String` and `Vec<T>`. An empty one has a pointer that is not zero.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct List {
+    ptr: P,
+    cap: usize,
+    len: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Fat {
+    ptr: P,
+    meta: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Iter {
+    /// The items, or the list that the items refer to.
+    ptr: P,
+    cap: usize,
+    start: usize,
+    end: usize,
+    stride: usize,
+    /// 1 if the items are references into a list, plus 2 if they come last to first.
+    mode: usize,
+}
+
+const SIGNED: usize = 0;
+const UNSIGNED: usize = 1;
+const FLOAT: usize = 2;
+const BOOL: usize = 3;
+const CHAR: usize = 4;
+const STR: usize = 5;
+const STRING: usize = 6;
+const ADT: usize = 7;
+const TUPLE: usize = 8;
+const ARRAY: usize = 9;
+const SLICE: usize = 10;
+const VEC: usize = 11;
+const BOX: usize = 12;
+const RANGE: usize = 13;
+const ITER: usize = 14;
+const REF: usize = 15;
+const FN: usize = 16;
+const CLOSURE: usize = 17;
+const DYN: usize = 18;
+
+const CLONE: usize = 1;
+const EQ: usize = 2;
+const ORD: usize = 3;
+const DEBUG: usize = 4;
+const DISPLAY: usize = 5;
+
+struct Shared<T>(UnsafeCell<T>);
+unsafe impl<T> Sync for Shared<T> {}
+
+struct State {
+    out: Vec<u8>,
+    witnesses: Vec<String>,
+    shown: Vec<String>,
+    measures: Vec<(usize, Vec<(i128, bool)>)>,
+}
+
+thread_local! {
+    static STATE: RefCell<State> = const {
+        RefCell::new(State {
+            out: Vec::new(),
+            witnesses: Vec::new(),
+            shown: Vec::new(),
+            measures: Vec::new(),
+        })
+    };
+}
+
+/// Above zero while a contract is checked.
+#[unsafe(no_mangle)]
+static ahom_quiet: Shared<usize> = Shared(UnsafeCell::new(0));
+/// The struct with invariants whose function is running, counted from one.
+#[unsafe(no_mangle)]
+static ahom_own: Shared<usize> = Shared(UnsafeCell::new(0));
+/// Where the function that starts now was called.
+#[unsafe(no_mangle)]
+static ahom_site: Shared<*const Loc> = Shared(UnsafeCell::new(std::ptr::null()));
+/// The lowest address that the stack may reach.
+#[unsafe(no_mangle)]
+static ahom_floor: Shared<usize> = Shared(UnsafeCell::new(0));
+
+unsafe extern "C" {
+    fn ahom_start() -> i64;
+}
+
+/// Counts what is allocated, for the tests of the compiler.
+#[cfg(count)]
+mod count {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
+
+    pub static LIVE: AtomicIsize = AtomicIsize::new(0);
+
+    struct Counted;
+
+    #[global_allocator]
+    static ALL: Counted = Counted;
+
+    unsafe impl GlobalAlloc for Counted {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            LIVE.fetch_add(1, Relaxed);
+            unsafe { System.alloc(l) }
+        }
+
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            LIVE.fetch_sub(1, Relaxed);
+            unsafe { System.dealloc(p, l) }
+        }
+
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, size: usize) -> *mut u8 {
+            unsafe { System.realloc(p, l, size) }
+        }
+    }
+
+    /// Runs the program and reports what is left of its memory.
+    pub fn watch(f: impl FnOnce() -> i64) -> i64 {
+        // The standard output keeps memory of its own once it is used.
+        super::flush();
+        let before = LIVE.load(Relaxed);
+        let status = f();
+        super::STATE.with_borrow_mut(|s| {
+            s.witnesses = Vec::new();
+            s.shown = Vec::new();
+            s.measures = Vec::new();
+        });
+        super::flush();
+        super::STATE.with_borrow_mut(|s| s.out = Vec::new());
+        let left = LIVE.load(Relaxed) - before;
+        if left != 0 && std::env::var_os("AHOM_COUNT").is_some() {
+            eprintln!("{left} pieces of memory were never given back");
+        }
+        status
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    let run = || {
+        let marker = 0u8;
+        let here = &raw const marker as usize;
+        unsafe {
+            *ahom_floor.0.get() = here - STACK + (1 << 20);
+            #[cfg(count)]
+            let status = count::watch(|| ahom_start());
+            #[cfg(not(count))]
+            let status = ahom_start();
+            flush();
+            std::process::exit(status as u8 as i32)
+        }
+    };
+    let thread = std::thread::Builder::new().stack_size(STACK).spawn(run);
+    let _ = thread.expect("a thread can start").join();
+    70
+}
+
+fn flush() -> bool {
+    STATE.with_borrow_mut(|s| {
+        let mut out = std::io::stdout().lock();
+        let ok = out.write_all(&s.out).and_then(|()| out.flush()).is_ok();
+        s.out.clear();
+        ok
+    })
+}
+
+unsafe fn text<'a>(ptr: *const u8, len: usize) -> &'a str {
+    if len == 0 {
+        return "";
+    }
+    unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, len)) }
+}
+
+impl Name {
+    fn get(&self) -> &str {
+        unsafe { text(self.ptr, self.len) }
+    }
+}
+
+fn place(loc: *const Loc) -> Option<String> {
+    let l = unsafe { loc.as_ref()? };
+    Some(format!("{}:{}:{}", l.file.get(), l.line, l.column))
+}
+
+fn stop(message: &str, loc: *const Loc, note: Option<(&str, *const Loc)>) -> ! {
+    flush();
+    let mut out = format!("panic at {}: {message}\n", place(loc).unwrap_or_default());
+    if let Some((note, at)) = note
+        && let Some(at) = place(at)
+    {
+        let _ = writeln!(out, "  {note}: {at}");
+    }
+    let _ = std::io::stderr().write_all(out.as_bytes());
+    std::process::exit(101)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_panic(ptr: *const u8, len: usize, loc: *const Loc) -> ! {
+    stop(unsafe { text(ptr, len) }, loc, None)
+}
+
+/// Like `ahom_panic`, with another place that has to do with it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_fail(
+    message: &List,
+    loc: *const Loc,
+    note: *const u8,
+    len: usize,
+    at: *const Loc,
+) -> ! {
+    let note = if len == 0 { None } else { Some((unsafe { text(note, len) }, at)) };
+    stop(unsafe { text(message.ptr, message.len) }, loc, note)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ahom_bounds(i: usize, len: usize, loc: *const Loc) -> ! {
+    // The index is shown with its sign.
+    stop(&format!("index {i} is out of bounds; the length is {len}"), loc, None)
+}
+
+// Memory
+
+fn layout(size: usize, align: usize) -> Layout {
+    Layout::from_size_align(size, align.max(1)).unwrap_or_else(|_| {
+        flush();
+        eprintln!("out of memory");
+        std::process::exit(70)
+    })
+}
+
+fn obtain(size: usize, align: usize) -> P {
+    if size == 0 {
+        return align.max(1) as P;
+    }
+    let l = layout(size, align);
+    let p = unsafe { alloc(l) };
+    if p.is_null() {
+        std::alloc::handle_alloc_error(l);
+    }
+    p
+}
+
+unsafe fn give_back(p: P, size: usize, align: usize) {
+    if size > 0 && !p.is_null() {
+        unsafe { dealloc(p, layout(size, align)) }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ahom_alloc(size: usize, align: usize) -> P {
+    obtain(size, align)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_free(p: P, size: usize, align: usize) {
+    unsafe { give_back(p, size, align) }
+}
+
+fn bytes(count: usize, size: usize) -> usize {
+    count.checked_mul(size).unwrap_or(usize::MAX)
+}
+
+unsafe fn grow(l: &mut List, d: &Desc) {
+    if l.len < l.cap || d.size == 0 {
+        return;
+    }
+    let cap = (l.cap * 2).max(4);
+    unsafe {
+        l.ptr = if l.cap == 0 {
+            obtain(bytes(cap, d.size), d.align)
+        } else {
+            let old = layout(l.cap * d.size, d.align);
+            let new = layout(bytes(cap, d.size), d.align);
+            let p = realloc(l.ptr, old, new.size());
+            if p.is_null() {
+                std::alloc::handle_alloc_error(new);
+            }
+            p
+        };
+    }
+    l.cap = cap;
+}
+
+unsafe fn copy(from: *const u8, to: P, size: usize) {
+    unsafe { std::ptr::copy(from, to, size) }
+}
+
+/// Lets a function of Rust change a `String`.
+unsafe fn string<T>(l: &mut List, f: impl FnOnce(&mut String) -> T) -> T {
+    unsafe {
+        let mut s = if l.cap == 0 {
+            String::new()
+        } else {
+            String::from_raw_parts(l.ptr, l.len, l.cap)
+        };
+        let out = f(&mut s);
+        *l = owned(s);
+        out
+    }
+}
+
+fn owned(s: String) -> List {
+    let mut s = std::mem::ManuallyDrop::new(s);
+    List { ptr: s.as_mut_ptr(), cap: s.capacity(), len: s.len() }
+}
+
+// Values
+
+impl Desc {
+    unsafe fn of(&self) -> &Desc {
+        unsafe { &*self.of }
+    }
+
+    unsafe fn variants(&self) -> &[Variant] {
+        unsafe { std::slice::from_raw_parts(self.variants, self.count) }
+    }
+
+    /// The variant of a value and its fields. Tuples and closures have a single one.
+    unsafe fn parts(&self, p: P) -> (usize, &Variant, &[Part]) {
+        unsafe {
+            let at = if self.kind == ADT && self.n == 1 { *(p as *const u32) as usize } else { 0 };
+            let v = &self.variants()[at];
+            (at, v, if v.count == 0 { &[] } else { std::slice::from_raw_parts(v.parts, v.count) })
+        }
+    }
+}
+
+/// What a reference or a box leads to: a type, an address and a length.
+unsafe fn target(d: &Desc, p: P) -> (&Desc, P, usize) {
+    unsafe {
+        let of = d.of();
+        match of.kind {
+            STR | SLICE => {
+                let f = *(p as *const Fat);
+                (of, f.ptr, f.meta)
+            }
+            DYN => {
+                let f = *(p as *const Fat);
+                if f.ptr.is_null() {
+                    return (of, null_mut(), 0);
+                }
+                let mut d = &**(f.meta as *const *const Desc);
+                // A box may stand for what it holds.
+                if d.kind == DYN {
+                    d = of;
+                }
+                (d, f.ptr, 0)
+            }
+            _ => (of, *(p as *const P), 0),
+        }
+    }
+}
+
+/// The items of a list: their type, the first one and how many there are.
+unsafe fn list(d: &Desc, p: P, n: usize) -> Option<(&Desc, P, usize)> {
+    unsafe {
+        Some(match d.kind {
+            ARRAY => (d.of(), p, d.n),
+            SLICE => (d.of(), p, n),
+            VEC => {
+                let l = *(p as *const List);
+                (d.of(), l.ptr, l.len)
+            }
+            _ => return None,
+        })
+    }
+}
+
+unsafe fn number(d: &Desc, p: P) -> i128 {
+    unsafe {
+        match (d.kind, d.n) {
+            (SIGNED, 8) => *(p as *const i8) as i128,
+            (SIGNED, 16) => *(p as *const i16) as i128,
+            (SIGNED, 32) => *(p as *const i32) as i128,
+            (SIGNED, 64) => *(p as *const i64) as i128,
+            (_, 8) => *p as i128,
+            (_, 16) => *(p as *const u16) as i128,
+            (_, 32) => *(p as *const u32) as i128,
+            (_, 64) => *(p as *const u64) as i128,
+            _ => *(p as *const i128),
+        }
+    }
+}
+
+unsafe fn set_number(p: P, bits: usize, v: i128) {
+    unsafe {
+        match bits {
+            8 => *p = v as u8,
+            16 => *(p as *mut u16) = v as u16,
+            32 => *(p as *mut u32) = v as u32,
+            64 => *(p as *mut u64) = v as u64,
+            _ => *(p as *mut i128) = v,
+        }
+    }
+}
+
+unsafe fn float(d: &Desc, p: P) -> f64 {
+    unsafe { if d.n == 32 { *(p as *const f32) as f64 } else { *(p as *const f64) } }
+}
+
+unsafe fn words(d: &Desc, p: P, n: usize) -> &str {
+    unsafe {
+        if d.kind == STRING {
+            let l = *(p as *const List);
+            return text(l.ptr, l.len);
+        }
+        text(p, n)
+    }
+}
+
+/// The address of the item at `i`, which counts from `start`. For references, `spare` holds it.
+unsafe fn item(it: &Iter, size: usize, i: usize, spare: &mut P) -> P {
+    unsafe {
+        let at = if it.mode & 2 == 0 { it.start + i } else { it.end - 1 - i };
+        if it.mode & 1 == 0 {
+            return it.ptr.add(at * size);
+        }
+        *spare = it.ptr.add(at * it.stride);
+        spare as *mut P as P
+    }
+}
+
+/// Ends a value. With `deep`, what its references lead to ends as well, as in a snapshot.
+unsafe fn end(d: &Desc, p: P, deep: bool) {
+    if d.drops == 0 && !deep {
+        return;
+    }
+    unsafe {
+        match d.kind {
+            STRING => {
+                let l = *(p as *const List);
+                give_back(l.ptr, l.cap, 1);
+            }
+            VEC => {
+                let l = *(p as *const List);
+                let of = d.of();
+                if l.ptr.is_null() {
+                    return;
+                }
+                if of.drops > 0 || deep {
+                    (0..l.len).for_each(|i| end(of, l.ptr.add(i * of.size), deep));
+                }
+                give_back(l.ptr, l.cap * of.size, of.align);
+            }
+            ARRAY => (0..d.n).for_each(|i| end(d.of(), p.add(i * d.of().size), deep)),
+            BOX => {
+                let (of, q, _) = target(d, p);
+                if !q.is_null() {
+                    end(of, q, deep);
+                    give_back(q, of.size, of.align);
+                }
+            }
+            REF if deep => {
+                let (of, q, n) = target(d, p);
+                if q.is_null() {
+                    return;
+                }
+                match of.kind {
+                    STR => give_back(q, n, 1),
+                    SLICE => {
+                        let of = of.of();
+                        (0..n).for_each(|i| end(of, q.add(i * of.size), true));
+                        give_back(q, n * of.size, of.align);
+                    }
+                    _ => {
+                        end(of, q, true);
+                        give_back(q, of.size, of.align);
+                    }
+                }
+            }
+            ITER => {
+                let it = *(p as *const Iter);
+                if it.mode & 1 == 1 || it.ptr.is_null() {
+                    return;
+                }
+                let of = d.of();
+                (it.start..it.end).for_each(|i| end(of, it.ptr.add(i * of.size), deep));
+                give_back(it.ptr, it.cap * of.size, of.align);
+            }
+            ADT | TUPLE | CLOSURE => {
+                for f in d.parts(p).2 {
+                    end(&*f.desc, p.add(f.at), deep);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum How {
+    /// The program's own `clone` functions decide.
+    Clone,
+    /// Everything that the value owns.
+    Own,
+    /// Also what its references lead to.
+    Deep,
+}
+
+unsafe fn duplicate(d: &Desc, from: P, to: P, how: How) {
+    unsafe {
+        let many = |of: &Desc, from: P, n: usize| {
+            let to = obtain(bytes(n, of.size), of.align);
+            for i in 0..n {
+                duplicate(of, from.add(i * of.size), to.add(i * of.size), how);
+            }
+            to
+        };
+        let single = d.drops == 0 && how != How::Deep;
+        match d.kind {
+            ADT if how == How::Clone && !d.glue[CLONE].is_null() => {
+                let f: extern "C" fn(P, P) = std::mem::transmute(d.glue[CLONE]);
+                f(to, from);
+            }
+            // Its own `clone` may stand deeper inside.
+            _ if single && how == How::Own => copy(from, to, d.size),
+            STRING => {
+                let l = *(from as *const List);
+                if l.ptr.is_null() {
+                    return copy(from, to, d.size);
+                }
+                *(to as *mut List) = owned(text(l.ptr, l.len).to_string());
+            }
+            VEC => {
+                let l = *(from as *const List);
+                if l.ptr.is_null() {
+                    return copy(from, to, d.size);
+                }
+                let ptr = many(d.of(), l.ptr, l.len);
+                *(to as *mut List) = List { ptr, cap: l.len, len: l.len };
+            }
+            ARRAY => {
+                let of = d.of();
+                for i in 0..d.n {
+                    duplicate(of, from.add(i * of.size), to.add(i * of.size), how);
+                }
+            }
+            BOX => {
+                let (of, q, _) = target(d, from);
+                copy(from, to, d.size);
+                if !q.is_null() {
+                    *(to as *mut P) = many(of, q, 1);
+                }
+            }
+            REF if how == How::Deep => {
+                let (of, q, n) = target(d, from);
+                copy(from, to, d.size);
+                if q.is_null() {
+                    return;
+                }
+                *(to as *mut P) = match of.kind {
+                    STR => {
+                        let new = obtain(n, 1);
+                        copy(q, new, n);
+                        new
+                    }
+                    SLICE => many(of.of(), q, n),
+                    _ => many(of, q, 1),
+                };
+            }
+            ITER => {
+                let mut it = *(from as *const Iter);
+                if it.mode & 1 == 0 && !it.ptr.is_null() {
+                    let of = d.of();
+                    let n = it.end - it.start;
+                    it.ptr = many(of, it.ptr.add(it.start * of.size), n);
+                    (it.cap, it.start, it.end) = (n, 0, n);
+                }
+                *(to as *mut Iter) = it;
+            }
+            ADT | TUPLE | CLOSURE => {
+                // The tag, and nothing between the fields.
+                copy(from, to, d.size);
+                for f in d.parts(from).2 {
+                    duplicate(&*f.desc, from.add(f.at), to.add(f.at), how);
+                }
+            }
+            _ => copy(from, to, d.size),
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_drop(d: &Desc, p: P) {
+    unsafe { end(d, p, false) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_release(d: &Desc, p: P) {
+    unsafe {
+        // Never filled in.
+        if std::slice::from_raw_parts(p, d.size).iter().any(|b| *b != 0) {
+            end(d, p, true)
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_clone(d: &Desc, from: P, to: P) {
+    unsafe { duplicate(d, from, to, How::Clone) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_dup(d: &Desc, from: P, to: P) {
+    unsafe { duplicate(d, from, to, How::Own) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_snapshot(d: &Desc, from: P, to: P) {
+    unsafe { duplicate(d, from, to, How::Deep) }
+}
+
+// Text
+
+unsafe fn write(d: &Desc, p: P, n: usize, debug: bool, out: &mut String) {
+    unsafe {
+        match d.kind {
+            UNSIGNED if d.n == 128 => drop(write!(out, "{}", number(d, p) as u128)),
+            SIGNED | UNSIGNED => drop(write!(out, "{}", number(d, p))),
+            FLOAT => drop(write!(out, "{:?}", float(d, p))),
+            BOOL => drop(write!(out, "{}", *p != 0)),
+            CHAR if debug => drop(write!(out, "{:?}", *(p as *const char))),
+            CHAR => out.push(*(p as *const char)),
+            STR | STRING if debug => drop(write!(out, "{:?}", words(d, p, n))),
+            STR | STRING => out.push_str(words(d, p, n)),
+            TUPLE => {
+                let parts = d.parts(p).2;
+                out.push('(');
+                fields(p, parts, false, out);
+                out.push_str(if parts.len() == 1 { ",)" } else { ")" });
+            }
+            ARRAY | SLICE | VEC => {
+                let (of, q, n) = list(d, p, n).unwrap();
+                out.push('[');
+                for i in 0..n {
+                    out.push_str(if i > 0 { ", " } else { "" });
+                    write(of, q.add(i * of.size), 0, true, out);
+                }
+                out.push(']');
+            }
+            ITER => {
+                let it = &*(p as *const Iter);
+                out.push('[');
+                let mut spare = null_mut();
+                for i in 0..it.end - it.start {
+                    out.push_str(if i > 0 { ", " } else { "" });
+                    write(d.of(), item(it, d.of().size, i, &mut spare), 0, true, out);
+                }
+                out.push(']');
+            }
+            ADT => {
+                let own = d.glue[if debug { DEBUG } else { DISPLAY }];
+                if !own.is_null() {
+                    let f: extern "C" fn(&mut List, P) = std::mem::transmute(own);
+                    let mut s = List { ptr: null_mut(), cap: 0, len: 0 };
+                    f(&mut s, p);
+                    out.push_str(text(s.ptr, s.len));
+                    give_back(s.ptr, s.cap, 1);
+                    return;
+                }
+                let (_, v, parts) = d.parts(p);
+                out.push_str(v.name.get());
+                match v.shape {
+                    0 => {}
+                    1 => {
+                        out.push('(');
+                        fields(p, parts, false, out);
+                        out.push(')');
+                    }
+                    _ if parts.is_empty() => out.push_str(" {}"),
+                    _ => {
+                        out.push_str(" { ");
+                        fields(p, parts, true, out);
+                        out.push_str(" }");
+                    }
+                }
+            }
+            BOX | REF => {
+                let (of, q, n) = target(d, p);
+                write(of, q, n, debug, out);
+            }
+            RANGE => range_text(d, p, out),
+            _ => {}
+        }
+    }
+}
+
+unsafe fn fields(p: P, parts: &[Part], named: bool, out: &mut String) {
+    for (i, f) in parts.iter().enumerate() {
+        out.push_str(if i > 0 { ", " } else { "" });
+        if named {
+            let _ = write!(out, "{}: ", f.name.get());
+        }
+        unsafe { write(&*f.desc, p.add(f.at), 0, true, out) };
+    }
+}
+
+/// The start and the end, if there are any, and whether the end is included.
+unsafe fn ends(d: &Desc, p: P) -> (Option<i128>, Option<i128>, bool) {
+    unsafe {
+        let of = d.of();
+        let flags = p.add(2 * of.size);
+        let at = |i: usize| (*flags.add(i) != 0).then(|| number(of, p.add(i * of.size)));
+        (at(0), at(1), *flags.add(2) != 0)
+    }
+}
+
+unsafe fn range_text(d: &Desc, p: P, out: &mut String) {
+    unsafe {
+        let (lo, hi, inclusive) = ends(d, p);
+        let size = d.of().size;
+        if lo.is_some() {
+            write(d.of(), p, 0, false, out);
+        }
+        out.push_str(if inclusive { "..=" } else { ".." });
+        if hi.is_some() {
+            write(d.of(), p.add(size), 0, false, out);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_text(d: &Desc, p: P, debug: u8, out: &mut List) {
+    // The program's own functions may run in between, so nothing is borrowed for long.
+    let mut s = String::new();
+    unsafe {
+        write(d, p, 0, debug != 0, &mut s);
+        string(out, |o| if o.is_empty() { *o = s } else { o.push_str(&s) });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_push_str(out: &mut List, ptr: *const u8, len: usize) {
+    unsafe { string(out, |s| s.push_str(text(ptr, len))) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_push(out: &mut List, c: u32) {
+    unsafe { string(out, |s| s.push(char::from_u32_unchecked(c))) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_print(ptr: *const u8, len: usize, line: u8, loc: *const Loc) {
+    let full = STATE.with_borrow_mut(|s| {
+        s.out.extend_from_slice(unsafe { text(ptr, len) }.as_bytes());
+        if line != 0 {
+            s.out.push(b'\n');
+        }
+        s.out.len() > 8192
+    });
+    if full && !flush() {
+        stop("cannot write to standard output", loc, None);
+    }
+}
+
+// Comparing
+
+unsafe fn order(d: &Desc, a: P, b: P, n: (usize, usize), eq: bool) -> Option<Ordering> {
+    unsafe {
+        Some(match d.kind {
+            SIGNED => number(d, a).cmp(&number(d, b)),
+            UNSIGNED => (number(d, a) as u128).cmp(&(number(d, b) as u128)),
+            FLOAT => return float(d, a).partial_cmp(&float(d, b)),
+            BOOL => (*a != 0).cmp(&(*b != 0)),
+            CHAR => (*(a as *const u32)).cmp(&*(b as *const u32)),
+            STR | STRING => words(d, a, n.0).cmp(words(d, b, n.1)),
+            BOX | REF => {
+                let (of, p, x) = target(d, a);
+                let (_, q, y) = target(d, b);
+                return order(of, p, q, (x, y), eq);
+            }
+            ADT | TUPLE => {
+                if !d.glue[EQ].is_null() && eq {
+                    let f: extern "C" fn(P, P) -> u8 = std::mem::transmute(d.glue[EQ]);
+                    return (f(a, b) != 0).then_some(Ordering::Equal);
+                }
+                if !d.glue[ORD].is_null() && !eq {
+                    let f: extern "C" fn(&mut u32, P, P) = std::mem::transmute(d.glue[ORD]);
+                    let mut out = 0;
+                    f(&mut out, a, b);
+                    return Some(out.cmp(&1));
+                }
+                let (v, _, xs) = d.parts(a);
+                let (w, ..) = d.parts(b);
+                if v != w {
+                    return Some(v.cmp(&w));
+                }
+                for f in xs {
+                    match order(&*f.desc, a.add(f.at), b.add(f.at), (0, 0), eq) {
+                        Some(Ordering::Equal) => {}
+                        other => return other,
+                    }
+                }
+                Ordering::Equal
+            }
+            RANGE => {
+                if ends(d, a) == ends(d, b) { Ordering::Equal } else { Ordering::Less }
+            }
+            ARRAY | SLICE | VEC => {
+                let (of, p, x) = list(d, a, n.0)?;
+                let (_, q, y) = list(d, b, n.1)?;
+                if eq && x != y {
+                    return None;
+                }
+                for i in 0..x.min(y) {
+                    match order(of, p.add(i * of.size), q.add(i * of.size), (0, 0), eq) {
+                        Some(Ordering::Equal) => {}
+                        other => return other,
+                    }
+                }
+                x.cmp(&y)
+            }
+            _ => return None,
+        })
+    }
+}
+
+/// -1, 0 or 1, or 2 if there is no order. The two may differ in how many references and which
+/// kind of list or text they are.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_order(d: &Desc, a: P, e: &Desc, b: P, eq: u8) -> i32 {
+    unsafe {
+        let peel = |mut d: *const Desc, mut p: P| {
+            let mut n = 0;
+            while (*d).kind == REF {
+                let (of, q, m) = target(&*d, p);
+                (d, p, n) = (of, q, m);
+            }
+            (&*d, p, n)
+        };
+        let ((d, a, x), (e, b, y)) = (peel(d, a), peel(e, b));
+        let o = if d.kind != e.kind && matches!(d.kind, STR | STRING) {
+            Some(words(d, a, x).cmp(words(e, b, y)))
+        } else if d.kind != e.kind && list(d, a, x).is_some() {
+            let ((of, p, x), (_, q, y)) = (list(d, a, x).unwrap(), list(e, b, y).unwrap());
+            let slice = Desc { kind: SLICE, of, ..std::ptr::read(d) };
+            order(&slice, p, q, (x, y), eq != 0)
+        } else {
+            order(d, a, b, (x, y), eq != 0)
+        };
+        o.map_or(2, |o| o as i32)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_has(d: &Desc, p: P, n: usize, e: &Desc, x: P) -> u8 {
+    unsafe { (0..n).any(|i| ahom_order(d, p.add(i * d.size), e, x, 1) == 0) as u8 }
+}
+
+/// Sorts like the interpreter: equal items, and those without an order, keep their places.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_sort(d: &Desc, p: P, n: usize) {
+    if n < 2 || d.size == 0 {
+        return;
+    }
+    unsafe fn part(d: &Desc, p: P, at: &mut [usize]) {
+        if at.len() < 2 {
+            return;
+        }
+        let half = at.len() / 2;
+        let (l, r) = at.split_at_mut(half);
+        unsafe {
+            part(d, p, l);
+            part(d, p, r);
+            let mut out = Vec::with_capacity(l.len() + r.len());
+            let (mut i, mut j) = (0, 0);
+            while i < l.len() && j < r.len() {
+                let (x, y) = (p.add(l[i] * d.size), p.add(r[j] * d.size));
+                if order(d, y, x, (0, 0), false) == Some(Ordering::Less) {
+                    out.push(r[j]);
+                    j += 1;
+                } else {
+                    out.push(l[i]);
+                    i += 1;
+                }
+            }
+            out.extend_from_slice(&l[i..]);
+            out.extend_from_slice(&r[j..]);
+            at.copy_from_slice(&out);
+        }
+    }
+    let mut at: Vec<usize> = (0..n).collect();
+    unsafe {
+        part(d, p, &mut at);
+        let old = std::slice::from_raw_parts(p, n * d.size).to_vec();
+        for (i, from) in at.into_iter().enumerate() {
+            copy(old.as_ptr().add(from * d.size), p.add(i * d.size), d.size);
+        }
+    }
+}
+
+// Numbers
+
+fn fits(v: i128, bits: usize, signed: bool) -> bool {
+    let unused = 128 - bits as u32;
+    if signed {
+        v << unused >> unused == v
+    } else {
+        bits == 128 || v >= 0 && v >> bits == 0
+    }
+}
+
+fn exact(op: u32, a: i128, b: i128, bits: usize, signed: bool) -> Option<i128> {
+    if bits == 128 && !signed {
+        let (a, b) = (a as u128, b as u128);
+        return match op {
+            0 => a.checked_add(b),
+            1 => a.checked_sub(b),
+            2 => a.checked_mul(b),
+            3 => a.checked_div(b),
+            4 => a.checked_rem(b),
+            5 => (b < 128 && a << b >> b == a).then(|| a << b),
+            _ => (b < 128).then(|| a >> b),
+        }
+        .map(|v| v as i128);
+    }
+    let v = match op {
+        0 => a.checked_add(b),
+        1 => a.checked_sub(b),
+        2 => a.checked_mul(b),
+        3 => a.checked_div(b),
+        4 if signed && b == -1 && a == i128::MIN >> (128 - bits) => None,
+        4 => a.checked_rem(b),
+        5 => ((0..bits as i128).contains(&b) && a << b >> b == a).then(|| a << b),
+        _ => (0..bits as i128).contains(&b).then(|| a >> b),
+    }?;
+    fits(v, bits, signed).then_some(v)
+}
+
+/// Computes with numbers of any size. Gives 0 if the result does not fit.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_int(op: u32, d: &Desc, a: P, e: &Desc, b: P, out: P) -> u8 {
+    unsafe {
+        let mut y = number(e, b);
+        // A huge shift by a `u128` must not look negative.
+        if op >= 5 && e.kind == UNSIGNED && y < 0 {
+            y = i128::MAX;
+        }
+        match exact(op, number(d, a), y, d.n, d.kind == SIGNED) {
+            Some(v) => {
+                set_number(out, d.n, v);
+                1
+            }
+            None => 0,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_pow(d: &Desc, a: P, n: u32, out: P) -> u8 {
+    unsafe {
+        let signed = d.kind == SIGNED;
+        let (mut base, mut n, mut v) = (Some(number(d, a)), n, 1);
+        while n > 0 {
+            if n % 2 == 1 {
+                let Some(x) = base.and_then(|b| exact(2, v, b, d.n, signed)) else { return 0 };
+                v = x;
+            }
+            n /= 2;
+            base = base.and_then(|b| exact(2, b, b, d.n, signed));
+        }
+        set_number(out, d.n, v);
+        1
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_to_float(d: &Desc, p: P, bits: u32) -> f64 {
+    unsafe {
+        let v = number(d, p);
+        match (d.kind, bits) {
+            (UNSIGNED, 32) => v as u128 as f32 as f64,
+            (UNSIGNED, _) => v as u128 as f64,
+            (_, 32) => v as f32 as f64,
+            _ => v as f64,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_from_float(v: f64, d: &Desc, out: P) -> u8 {
+    let v = v.trunc();
+    let signed = d.kind == SIGNED;
+    let most = if signed { u128::MAX >> (129 - d.n) } else { u128::MAX >> (128 - d.n) };
+    let least = if signed { i128::MIN >> (128 - d.n) } else { 0 };
+    if !(v >= least as f64 && v < (most / 2 + 1) as f64 * 2.0) {
+        return 0;
+    }
+    unsafe { set_number(out, d.n, if signed { v as i128 } else { v as u128 as i128 }) };
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ahom_rem(a: f64, b: f64) -> f64 {
+    a % b
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ahom_round(a: f64) -> f64 {
+    a.round()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ahom_least(a: f64, b: f64, max: u8) -> f64 {
+    if max == 0 { a.min(b) } else { a.max(b) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_misfit(d: &Desc, p: P, name: *const u8, len: usize, loc: *const Loc) -> ! {
+    unsafe {
+        let mut s = String::new();
+        write(d, p, 0, false, &mut s);
+        stop(&format!("`{s}` does not fit in `{}`", text(name, len)), loc, None)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ahom_is(c: u32, what: u32) -> u8 {
+    let c = unsafe { char::from_u32_unchecked(c) };
+    (match what {
+        0 => c.is_alphabetic(),
+        1 => c.is_numeric(),
+        _ => c.is_whitespace(),
+    }) as u8
+}
+
+// Lists and text
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_vec_push(d: &Desc, l: &mut List, x: P) {
+    unsafe {
+        grow(l, d);
+        copy(x, l.ptr.add(l.len * d.size), d.size);
+    }
+    l.len += 1;
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_vec_pop(d: &Desc, l: &mut List, out: P) -> u8 {
+    if l.len == 0 {
+        return 0;
+    }
+    l.len -= 1;
+    unsafe { copy(l.ptr.add(l.len * d.size), out, d.size) };
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_vec_insert(d: &Desc, l: &mut List, i: usize, x: P, loc: *const Loc) {
+    if i > l.len {
+        let len = l.len;
+        stop(&format!("position {i} is out of bounds; the length is {len}"), loc, None);
+    }
+    unsafe {
+        grow(l, d);
+        let at = l.ptr.add(i * d.size);
+        copy(at, at.add(d.size), (l.len - i) * d.size);
+        copy(x, at, d.size);
+    }
+    l.len += 1;
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_vec_remove(d: &Desc, l: &mut List, i: usize, out: P, loc: *const Loc) {
+    if i >= l.len {
+        ahom_bounds(i, l.len, loc);
+    }
+    l.len -= 1;
+    unsafe {
+        let at = l.ptr.add(i * d.size);
+        copy(at, out, d.size);
+        copy(at.add(d.size), at, (l.len - i) * d.size);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_vec_truncate(d: &Desc, l: &mut List, n: usize) {
+    while l.len > n {
+        l.len -= 1;
+        unsafe { end(d, l.ptr.add(l.len * d.size), false) };
+    }
+}
+
+/// Copies items into a new list. With `clone`, by the program's own functions.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_vec_from(d: &Desc, p: P, n: usize, clone: u8, out: &mut List) {
+    unsafe {
+        let ptr = obtain(bytes(n, d.size), d.align);
+        if clone == 0 {
+            copy(p, ptr, n * d.size);
+        } else {
+            (0..n).for_each(|i| ahom_clone(d, p.add(i * d.size), ptr.add(i * d.size)));
+        }
+        *out = List { ptr, cap: n, len: n };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_swap(d: &Desc, p: P, n: usize, i: usize, j: usize, loc: *const Loc) {
+    if i.max(j) >= n {
+        ahom_bounds(i.max(j), n, loc);
+    }
+    if i != j {
+        unsafe { std::ptr::swap_nonoverlapping(p.add(i * d.size), p.add(j * d.size), d.size) };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_reverse(d: &Desc, p: P, n: usize) {
+    for i in 0..n / 2 {
+        let (a, b) = (i * d.size, (n - 1 - i) * d.size);
+        unsafe { std::ptr::swap_nonoverlapping(p.add(a), p.add(b), d.size) };
+    }
+}
+
+fn hand_out<T>(items: Vec<T>) -> Iter {
+    let mut v = std::mem::ManuallyDrop::new(items.into_boxed_slice());
+    let n = v.len();
+    Iter { ptr: v.as_mut_ptr() as P, cap: n, start: 0, end: n, stride: 0, mode: 0 }
+}
+
+fn fat(s: &str) -> Fat {
+    Fat { ptr: s.as_ptr() as P, meta: s.len() }
+}
+
+/// `chars`, `bytes`, `lines` and `split_whitespace`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_pieces(ptr: *const u8, len: usize, what: u32, out: &mut Iter) {
+    let s = unsafe { text(ptr, len) };
+    *out = match what {
+        0 => hand_out(s.chars().collect()),
+        1 => hand_out(s.bytes().collect()),
+        2 => hand_out(s.lines().map(fat).collect()),
+        _ => hand_out(s.split_whitespace().map(fat).collect()),
+    };
+}
+
+/// `contains`, `starts_with` and `ends_with`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_match(p: *const u8, n: usize, q: *const u8, m: usize, what: u32) -> u8 {
+    let (s, t) = unsafe { (text(p, n), text(q, m)) };
+    (match what {
+        0 => s.contains(t),
+        1 => s.starts_with(t),
+        _ => s.ends_with(t),
+    }) as u8
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_find(p: *const u8, n: usize, q: *const u8, m: usize) -> isize {
+    unsafe { text(p, n).find(text(q, m)).map_or(-1, |i| i as isize) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_trim(p: *const u8, n: usize, out: &mut Fat) {
+    *out = fat(unsafe { text(p, n) }.trim());
+}
+
+/// Works out the part of a list or text that a range names.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_part(
+    d: &Desc,
+    range: P,
+    words: *const u8,
+    is_text: u8,
+    len: usize,
+    out: &mut [usize; 2],
+    loc: *const Loc,
+) {
+    let (lo, hi, inclusive) = unsafe { ends(d, range) };
+    let lo = lo.map_or(0, |v| v as u64 as usize);
+    let hi = match hi {
+        Some(v) if inclusive => (v as u64 as usize).saturating_add(1),
+        Some(v) => v as u64 as usize,
+        None => len,
+    };
+    if lo > hi || hi > len {
+        stop(&format!("range {lo}..{hi} is out of bounds; the length is {len}"), loc, None);
+    }
+    if is_text != 0 {
+        let s = unsafe { text(words, len) };
+        if s.get(lo..hi).is_none() {
+            let at = if s.is_char_boundary(lo) { hi } else { lo };
+            stop(&format!("byte {at} is inside a character"), loc, None);
+        }
+    }
+    *out = [lo, hi - lo];
+}
+
+// Iterators
+
+/// Moves the next item to `out`. Gives 0 if there is none.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_next(d: &Desc, it: &mut Iter, out: P) -> u8 {
+    if it.start >= it.end {
+        return 0;
+    }
+    unsafe {
+        let mut spare = null_mut();
+        let from = item(it, d.size, 0, &mut spare);
+        copy(from, out, d.size);
+    }
+    if it.mode & 2 == 0 {
+        it.start += 1;
+    } else {
+        it.end -= 1;
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_range_next(d: &Desc, p: P, out: P, loc: *const Loc) -> u8 {
+    unsafe {
+        let of = d.of();
+        let (lo, hi, inclusive) = ends(d, p);
+        let Some(at) = lo else { stop("a range without a start cannot be walked", loc, None) };
+        let signed = of.kind == SIGNED;
+        if let Some(hi) = hi {
+            let o = if signed { at.cmp(&hi) } else { (at as u128).cmp(&(hi as u128)) };
+            if o.is_gt() || o.is_eq() && !inclusive {
+                return 0;
+            }
+        }
+        match exact(0, at, 1, of.n, signed) {
+            Some(next) => set_number(p, of.n, next),
+            None if hi.is_some() => {
+                set_number(p.add(of.size), of.n, at);
+                *p.add(2 * of.size + 2) = 0;
+            }
+            None => ahom_range_end(of, loc),
+        }
+        set_number(out, of.n, at);
+        1
+    }
+}
+
+/// A range without an end that got past the largest number.
+#[unsafe(no_mangle)]
+pub extern "C" fn ahom_range_end(d: &Desc, loc: *const Loc) -> ! {
+    // The type carries its own name.
+    let name = unsafe { &*d.variants }.name.get();
+    stop(&format!("this range overflows `{name}`"), loc, None)
+}
+
+// Contracts
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ahom_witness_reset() {
+    STATE.with_borrow_mut(|s| s.witnesses.clear())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ahom_witnesses() -> usize {
+    STATE.with_borrow(|s| s.witnesses.len())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ahom_witness_cut(n: usize) {
+    STATE.with_borrow_mut(|s| s.witnesses.truncate(n))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_witness(d: &Desc, p: P) {
+    let text = unsafe { brief(d, p) };
+    STATE.with_borrow_mut(|s| s.witnesses.push(text))
+}
+
+/// Adds `name = value` to what a message shows.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_show(name: *const u8, len: usize, d: &Desc, p: P) {
+    unsafe {
+        // A part of a box that was moved away has an address near zero.
+        if p as usize > 4096 && !gone(d, p) {
+            let text = format!("{} = {}", text(name, len), brief(d, p));
+            STATE.with_borrow_mut(|s| s.shown.push(text));
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_shown(out: &mut List) {
+    let text = STATE.with_borrow_mut(|s| {
+        let mut all = std::mem::take(&mut s.shown);
+        let mut witnesses = std::mem::take(&mut s.witnesses);
+        if !witnesses.is_empty() {
+            witnesses.reverse();
+            all.push(format!("false for {}", witnesses.join(", then ")));
+        }
+        if all.is_empty() { String::new() } else { format!("; {}", all.join(", ")) }
+    });
+    unsafe { string(out, |s| s.push_str(&text)) }
+}
+
+/// Whether a value was moved away as a whole.
+unsafe fn gone(d: &Desc, p: P) -> bool {
+    unsafe {
+        match d.kind {
+            STRING | VEC | BOX | ITER => (*(p as *const P)).is_null(),
+            ADT | TUPLE if d.drops > 0 => {
+                let mut own = d.parts(p).2.iter().filter(|f| (*f.desc).drops > 0).peekable();
+                own.peek().is_some() && own.all(|f| gone(&*f.desc, p.add(f.at)))
+            }
+            _ => false,
+        }
+    }
+}
+
+unsafe fn brief(d: &Desc, p: P) -> String {
+    let mut out = String::new();
+    unsafe { sketch(d, p, 0, &mut out) };
+    if out.chars().count() > LONGEST {
+        out = out.chars().take(LONGEST - 2).chain("..".chars()).collect();
+    }
+    out
+}
+
+/// A text for any value that never runs code of the program.
+unsafe fn sketch(d: &Desc, p: P, n: usize, out: &mut String) {
+    if out.len() > 4 * LONGEST {
+        return;
+    }
+    unsafe {
+        let many = |out: &mut String, of: &Desc, q: P, n: usize| {
+            out.push('[');
+            for i in 0..n.min(LONGEST) {
+                out.push_str(if i > 0 { ", " } else { "" });
+                sketch(of, q.add(i * of.size), 0, out);
+            }
+            out.push(']');
+        };
+        let parts = |out: &mut String, parts: &[Part], named: bool| {
+            for (i, f) in parts.iter().enumerate().take(LONGEST) {
+                out.push_str(if i > 0 { ", " } else { "" });
+                if named {
+                    let _ = write!(out, "{}: ", f.name.get());
+                }
+                sketch(&*f.desc, p.add(f.at), 0, out);
+            }
+        };
+        match d.kind {
+            STRING | VEC | BOX | ITER if gone(d, p) => out.push_str("a moved value"),
+            TUPLE => {
+                let all = d.parts(p).2;
+                out.push('(');
+                parts(out, all, false);
+                out.push_str(if all.len() == 1 { ",)" } else { ")" });
+            }
+            ADT => {
+                let (_, v, all) = d.parts(p);
+                out.push_str(v.name.get());
+                match v.shape {
+                    0 => {}
+                    1 => {
+                        out.push('(');
+                        parts(out, all, false);
+                        out.push(')');
+                    }
+                    _ => {
+                        out.push_str(" { ");
+                        parts(out, all, true);
+                        out.push_str(" }");
+                    }
+                }
+            }
+            ARRAY | SLICE | VEC => {
+                let (of, q, n) = list(d, p, n).unwrap();
+                many(out, of, q, n);
+            }
+            ITER => {
+                let it = &*(p as *const Iter);
+                out.push('[');
+                let mut spare = null_mut();
+                for i in 0..(it.end - it.start).min(LONGEST) {
+                    out.push_str(if i > 0 { ", " } else { "" });
+                    sketch(d.of(), item(it, d.of().size, i, &mut spare), 0, out);
+                }
+                out.push(']');
+            }
+            BOX | REF => {
+                let (of, q, n) = target(d, p);
+                sketch(of, q, n, out);
+            }
+            FN | CLOSURE => out.push_str("a function"),
+            _ => write(d, p, n, true, out),
+        }
+    }
+}
+
+/// What a `&mut` parameter led to at the start of a call.
+pub struct Before {
+    desc: *const Desc,
+    now: P,
+    len: usize,
+    copy: P,
+    /// The parts of the copy that may change.
+    open: Vec<(*const Desc, P)>,
+}
+
+/// Copies what the reference at `p` leads to.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_before(d: &Desc, p: P) -> *mut Before {
+    unsafe {
+        let copy = obtain(d.size, d.align);
+        duplicate(d, p, copy, How::Deep);
+        let (_, now, len) = target(d, p);
+        Box::into_raw(Box::new(Before { desc: d, now, len, copy, open: Vec::new() }))
+    }
+}
+
+/// Lets a part change. `d` is its type and `p` where it is now.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_open(b: &mut Before, d: &Desc, p: P, n: usize) {
+    unsafe {
+        let (of, copy, _) = target(&*b.desc, b.copy);
+        // `self` stands for everything behind it.
+        let (d, p) = match d.kind {
+            REF => {
+                let (of, q, _) = target(d, p);
+                (of, q)
+            }
+            _ => (d, p),
+        };
+        let _ = n;
+        let mut open = Vec::new();
+        locate(of, b.now, copy, b.len, d, p, &mut open);
+        b.open.extend(open);
+    }
+}
+
+/// Finds the part at `p` of type `d` in a value, and gives the same part of its copy.
+unsafe fn locate(
+    of: &Desc,
+    now: P,
+    copy: P,
+    n: usize,
+    d: &Desc,
+    p: P,
+    out: &mut Vec<(*const Desc, P)>,
+) {
+    unsafe {
+        if std::ptr::eq(of, d) && now == p {
+            return out.push((of, copy));
+        }
+        match of.kind {
+            ADT | TUPLE => {
+                for f in of.parts(now).2 {
+                    locate(&*f.desc, now.add(f.at), copy.add(f.at), 0, d, p, out);
+                }
+            }
+            ARRAY | SLICE | VEC => {
+                let (t, a, len) = list(of, now, n).unwrap();
+                let (_, b, _) = list(of, copy, n).unwrap();
+                for i in 0..len {
+                    locate(t, a.add(i * t.size), b.add(i * t.size), 0, d, p, out);
+                }
+            }
+            BOX | REF => {
+                let (t, a, len) = target(of, now);
+                let (_, b, _) = target(of, copy);
+                if !a.is_null() {
+                    locate(t, a, b, len, d, p, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Writes the way to a part that changed to `out`. Gives 0 if there is none.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_changed(b: *mut Before, out: &mut List) -> u8 {
+    unsafe {
+        let b = Box::from_raw(b);
+        let (of, copy, n) = target(&*b.desc, b.copy);
+        let found = difference(of, copy, b.now, (n, b.len), &b.open);
+        end(&*b.desc, b.copy, true);
+        give_back(b.copy, (*b.desc).size, (*b.desc).align);
+        let Some(path) = found else { return 0 };
+        string(out, |s| s.push_str(&path));
+        1
+    }
+}
+
+type Open = [(*const Desc, P)];
+
+unsafe fn difference(d: &Desc, a: P, b: P, n: (usize, usize), open: &Open) -> Option<String> {
+    let differ = |same: bool| if same { None } else { Some(String::new()) };
+    unsafe {
+        if open.iter().any(|o| std::ptr::eq(o.0, d) && o.1 == a) {
+            return None;
+        }
+        match d.kind {
+            FLOAT if d.n == 32 => differ(*(a as *const u32) == *(b as *const u32)),
+            FLOAT => differ(*(a as *const u64) == *(b as *const u64)),
+            STR | STRING => differ(words(d, a, n.0) == words(d, b, n.1)),
+            ADT | TUPLE => {
+                let (v, _, parts) = d.parts(a);
+                if v != d.parts(b).0 {
+                    return Some(String::new());
+                }
+                parts.iter().find_map(|f| {
+                    let rest = difference(&*f.desc, a.add(f.at), b.add(f.at), (0, 0), open)?;
+                    Some(format!(".{}{rest}", f.name.get()))
+                })
+            }
+            ARRAY | SLICE | VEC => {
+                let (of, p, x) = list(d, a, n.0)?;
+                let (_, q, y) = list(d, b, n.1)?;
+                if x != y {
+                    return Some(String::new());
+                }
+                (0..x).find_map(|i| {
+                    let at = i * of.size;
+                    let rest = difference(of, p.add(at), q.add(at), (0, 0), open)?;
+                    Some(format!("[{i}]{rest}"))
+                })
+            }
+            ITER => {
+                let (x, y) = (&*(a as *const Iter), &*(b as *const Iter));
+                if x.end - x.start != y.end - y.start {
+                    return Some(String::new());
+                }
+                let of = d.of();
+                (0..x.end - x.start).find_map(|i| {
+                    let (mut s, mut t) = (null_mut(), null_mut());
+                    let (p, q) = (item(x, of.size, i, &mut s), item(y, of.size, i, &mut t));
+                    difference(of, p, q, (0, 0), open).map(|rest| format!("[{i}]{rest}"))
+                })
+            }
+            BOX | REF => {
+                let (of, p, x) = target(d, a);
+                let (other, q, y) = target(d, b);
+                if !std::ptr::eq(of, other) || p.is_null() != q.is_null() {
+                    return Some(String::new());
+                }
+                if p.is_null() { None } else { difference(of, p, q, (x, y), open) }
+            }
+            RANGE => differ(ends(d, a) == ends(d, b)),
+            SIGNED | UNSIGNED => differ(number(d, a) == number(d, b)),
+            BOOL => differ(*a == *b),
+            CHAR => differ(*(a as *const u32) == *(b as *const u32)),
+            _ => None,
+        }
+    }
+}
+
+type Measure = Vec<(i128, bool)>;
+
+unsafe fn measure(d: &Desc, p: P, what: &str, loc: *const Loc) -> Measure {
+    unsafe {
+        let one = |d: &Desc, p: P| {
+            let (v, signed) = (number(d, p), d.kind == SIGNED);
+            if signed && v < 0 {
+                stop(&format!("`decreases {what}` went below zero, to {v}"), loc, None);
+            }
+            (v, signed)
+        };
+        if d.kind != TUPLE {
+            return vec![one(d, p)];
+        }
+        d.parts(p).2.iter().map(|f| one(&*f.desc, p.add(f.at))).collect()
+    }
+}
+
+fn less(now: &Measure, last: &Measure) -> bool {
+    for ((a, _), (b, _)) in now.iter().zip(last) {
+        // Nothing here is negative, except for a large `u128`.
+        match (*a as u128).cmp(&(*b as u128)) {
+            Ordering::Equal => {}
+            o => return o.is_lt(),
+        }
+    }
+    false
+}
+
+fn listed(m: &Measure) -> String {
+    let all: Vec<String> = m.iter().map(|(v, _)| (*v as u128).to_string()).collect();
+    if all.len() == 1 { all[0].clone() } else { format!("({})", all.join(", ")) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_call_measure(
+    id: usize,
+    name: &Name,
+    what: &Name,
+    d: &Desc,
+    p: P,
+    site: *const Loc,
+    loc: *const Loc,
+) {
+    let now = unsafe { measure(d, p, what.get(), loc) };
+    let last = STATE.with_borrow(|s| s.measures.iter().rfind(|m| m.0 == id).map(|m| m.1.clone()));
+    if let Some(last) = last
+        && !less(&now, &last)
+    {
+        let message = format!(
+            "`{}` calls itself, but `{}` does not decrease: it was {} and is {}",
+            name.get(),
+            what.get(),
+            listed(&last),
+            listed(&now)
+        );
+        stop(&message, site, Some(("declared here", loc)));
+    }
+    STATE.with_borrow_mut(|s| s.measures.push((id, now)));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ahom_call_measured() {
+    STATE.with_borrow_mut(|s| drop(s.measures.pop()))
+}
+
+/// `last` holds what the turn before gave. It is forgotten when the loop starts again.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_loop_measure(
+    last: &mut *mut Measure,
+    what: &Name,
+    d: &Desc,
+    p: P,
+    loc: *const Loc,
+) {
+    unsafe {
+        let now = measure(d, p, what.get(), loc);
+        if last.is_null() {
+            *last = Box::into_raw(Box::new(now));
+            return;
+        }
+        if !less(&now, &**last) {
+            let (text, last, now) = (what.get(), listed(&**last), listed(&now));
+            let message = format!("the loop did not decrease `{text}`: it was {last} and is {now}");
+            stop(&message, loc, None);
+        }
+        **last = now;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_loop_start(last: &mut *mut Measure) {
+    if !last.is_null() {
+        drop(unsafe { Box::from_raw(*last) });
+        *last = null_mut();
+    }
+}
+
+/// Checks every value of the struct `own` inside of a value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_keeps(d: &Desc, p: P, own: &Desc, by: &Name, loc: *const Loc) {
+    unsafe {
+        if std::ptr::eq(d, own) && !d.invariant.is_null() {
+            let f: extern "C" fn(P, *const Name, *const Loc) = std::mem::transmute(d.invariant);
+            f(p, by, loc);
+        }
+        match d.kind {
+            ADT | TUPLE => {
+                for f in d.parts(p).2 {
+                    ahom_keeps(&*f.desc, p.add(f.at), own, by, loc);
+                }
+            }
+            ARRAY | VEC => {
+                let (of, q, n) = list(d, p, 0).unwrap();
+                (0..n).for_each(|i| ahom_keeps(of, q.add(i * of.size), own, by, loc));
+            }
+            BOX if (*d.of).kind != DYN => {
+                let (of, q, _) = target(d, p);
+                if !q.is_null() {
+                    ahom_keeps(of, q, own, by, loc);
+                }
+            }
+            _ => {}
+        }
+    }
+}
