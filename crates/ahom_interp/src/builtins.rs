@@ -259,7 +259,7 @@ pub fn call(b: B, mut args: Vec<Value>, ty: &Ty) -> Res {
                 Value::Iter(vs) => Ok(vs.pop_front()),
                 Value::Range(r) => {
                     let (lo, hi, inclusive) = **r;
-                    let (at, t) = lo.expect("checked to have a start");
+                    let (at, t) = lo.ok_or("a range without a start cannot be walked")?;
                     if let Some((end, _)) = hi {
                         let order = ops::order(at, end, t);
                         if order.is_gt() || order.is_eq() && !inclusive {

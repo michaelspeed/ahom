@@ -328,6 +328,7 @@ impl<'a> Checker<'a> {
             contract::check_refinement(&mut self, id);
         }
         self.const_cycles();
+        self.flows();
         let main = self.find_main(root);
         self.diags.sort_by_key(|d| (d.span.file.0, d.span.lo));
         // A refined type is checked again wherever it is used.
@@ -345,6 +346,40 @@ impl<'a> Checker<'a> {
             _ => None,
         };
         Checked { program, diags: self.diags }
+    }
+
+    /// Checks moves, once everything has its type.
+    fn flows(&mut self) {
+        if self.diags.iter().any(Diagnostic::is_error) {
+            return;
+        }
+        let mut found = Vec::new();
+        for id in 0..self.fns.len() {
+            let Some(mut f) = self.fns[id].out.take() else { continue };
+            let preds: Vec<_> =
+                self.fns[id].outer_preds.iter().chain(&self.fns[id].preds).cloned().collect();
+            self.enter(&preds);
+            crate::flow::check_fn(self, &mut f, &mut found);
+            self.fns[id].out = Some(f);
+        }
+        self.enter(&[]);
+        for id in 0..self.consts.len() {
+            let Some(mut body) = self.consts[id].out.take() else { continue };
+            crate::flow::check_body(self, &mut body.expr, &mut found);
+            self.consts[id].out = Some(body);
+        }
+        let mut examples = std::mem::take(&mut self.examples);
+        for e in examples.iter_mut().filter_map(|e| e.body.as_mut()) {
+            crate::flow::check_body(self, e, &mut found);
+        }
+        self.examples = examples;
+        self.diags.extend(found);
+    }
+
+    /// The text at `span`, on one line.
+    pub fn source(&self, span: Span) -> String {
+        let text = &self.map.file(span.file).text[span.lo as usize..span.hi as usize];
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
     pub fn tir_adts(&self) -> Vec<tir::Adt> {

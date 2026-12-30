@@ -300,7 +300,17 @@ pub struct ClosureCode {
 
 #[derive(Clone, Debug)]
 pub enum Stmt {
-    Let { pat: Pat, init: Expr, els: Option<Expr> },
+    Let {
+        pat: Pat,
+        init: Expr,
+        els: Option<Expr>,
+    },
+    /// A `let` without a value.
+    Declare {
+        local: LocalId,
+        mutable: bool,
+        span: Span,
+    },
     Expr(Expr),
 }
 
@@ -482,6 +492,7 @@ impl Expr {
                 let mut out = Vec::new();
                 for s in stmts {
                     match s {
+                        Stmt::Declare { .. } => {}
                         Stmt::Expr(e) => out.push(e),
                         Stmt::Let { init, els, .. } => {
                             out.push(init);
@@ -505,7 +516,7 @@ impl Expr {
                 .iter_mut()
                 .filter_map(|s| match s {
                     Stmt::Let { pat, .. } => Some(pat),
-                    Stmt::Expr(_) => None,
+                    Stmt::Expr(_) | Stmt::Declare { .. } => None,
                 })
                 .collect(),
             _ => Vec::new(),

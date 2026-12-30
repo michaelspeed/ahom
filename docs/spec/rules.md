@@ -7,6 +7,7 @@
 - `mod.file` (now): `mod a;` loads `a.ah` or `a/mod.ah` next to the root file, or inside the parent module's folder. Having both is an error.
 - `mod.private` (now): an item or field without `pub` is visible only in its own module and the modules inside it.
 - `mod.use` (now): `use` brings an item into scope, optionally renamed with `as`. `use a::*` brings in every visible item, and named items win over those.
+- `name.late` (now): `let x;` declares a variable without a value. It needs one on every way to a use of it. Without `mut` it gets a value only once.
 - `name.shadow` (now): a `let` may reuse a name. The new variable hides the old one.
 
 ## Types
@@ -66,7 +67,7 @@
 
 ## Memory
 
-- `move.value` (now): using a value whose type is not `Copy` moves it. Until step 2 finds this at compile time, using it again panics. `replace(&mut place, new)` puts in a new value and returns the old one.
+- `move.value` (now): using a value whose type is not `Copy` moves it. Using it again is an error if any way through the function may have moved it. A part can be moved on its own, and assigning gives a moved variable or part a value again. `replace(&mut place, new)` puts in a new value and returns the old one.
 - `borrow.rules` (step 2): many `&` or one `&mut` at a time, checked at compile time with inferred lifetimes. `from` names the source of a returned reference when it is ambiguous.
 - `drop.order` (step 2): destructors run in reverse order of declaration.
 - `linear.consume` (step 2): a `linear struct` value must be consumed exactly once.

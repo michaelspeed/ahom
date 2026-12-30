@@ -1,0 +1,96 @@
+//# on_every_way: run
+fn main() {
+    let word;
+    let n = 3;
+    if n > 2 {
+        word = "big";
+    } else {
+        word = "small";
+    }
+    println(word);
+    let count: i32;
+    loop {
+        count = 5;
+        break;
+    }
+    println("{count}");
+}
+//= big
+//= 5
+
+//# in_each_turn: run
+fn main() {
+    for i in 0..2 {
+        let x;
+        x = i * 2;
+        println("{x}");
+    }
+}
+//= 0
+//= 2
+
+//# changed_later: run
+fn main() {
+    let mut x: Vec<i32>;
+    x = Vec::new();
+    x.push(1);
+    x = Vec::from([2]);
+    println("{x:?}");
+}
+//= [2]
+
+//# not_on_every_way: error E0406 `x` may not have a value yet
+fn main() {
+    let x: i32;
+    if 1 < 2 {
+        x = 1;
+    }
+    println("{x}");
+}
+
+//# twice: error E0401 already has its value
+fn main() {
+    let x: i32;
+    x = 1;
+    x = 2;
+}
+
+//# in_a_loop: error E0401
+fn main() {
+    let x: i32;
+    for i in 0..2 {
+        x = i;
+    }
+}
+
+//# by_a_closure: error E0401
+fn main() {
+    let x: i32;
+    x = 1;
+    let mut f = || x = 2;
+    f();
+}
+
+//# changed_without_mut: error E0401
+fn main() {
+    let x: Vec<i32>;
+    x = Vec::new();
+    x.push(1);
+}
+
+//# unknown_type: error E0202
+fn main() {
+    let x;
+}
+
+//# refined: panic this value is not a `Percent`
+type Percent = u8 where self <= 100;
+
+fn main() {
+    let p: Percent;
+    p = 50;
+    println("{p}");
+    let q: Percent;
+    q = 101;
+}
+//= 50

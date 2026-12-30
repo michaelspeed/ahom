@@ -388,6 +388,10 @@ impl Body<'_, '_> {
             ExprKind::Block(stmts, tail) => {
                 for s in stmts {
                     match s {
+                        Stmt::Declare { local, .. } => {
+                            let ty = self.locals[*local].ty.clone();
+                            self.full(&ty);
+                        }
                         Stmt::Expr(e) => {
                             // `x;` only names a place, and moves nothing.
                             if e.kind.is_place() { self.place(e) } else { self.value(e) }

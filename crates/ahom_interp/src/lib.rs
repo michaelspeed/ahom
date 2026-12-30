@@ -55,7 +55,18 @@ pub fn run_example(
 
 /// Returns the exit status.
 pub fn run(program: &Program, out: &mut dyn Write, stack: usize) -> Result<u8, Panic> {
+    run_for(program, out, stack, None)
+}
+
+/// Like `run`, but gives up after a number of calls and turns of loops.
+pub fn run_for(
+    program: &Program,
+    out: &mut dyn Write,
+    stack: usize,
+    fuel: Option<u64>,
+) -> Result<u8, Panic> {
     let mut vm = Vm::new(program, out, stack);
+    vm.fuel = fuel;
     let result = vm.call(program.main, Vec::new(), Span::default());
     let _ = vm.out.flush();
     match result {
@@ -531,6 +542,9 @@ impl<'p, 'o> Vm<'p, 'o> {
             }
             Stmt::Expr(e) => {
                 self.eval(e, f)?;
+            }
+            Stmt::Declare { local, .. } => {
+                f[*local] = Some(Rc::new(RefCell::new(Value::Moved)));
             }
             Stmt::Let { pat, init, els } => {
                 let p = self.place(init, f)?;

@@ -66,3 +66,14 @@ fn main() {
 //= [3, 1] false [3]
 //= a b c|Some(4)|true|false
 //= a,b,c,1 2 true 3 2.5
+
+//# self_outside_a_method: error E0101 `self` exists only in a function that takes it
+fn main() {
+    println("{self.count}");
+}
+
+//# item_of_another_type: error E0201
+fn main() {
+    let v = Vec::from([3, 1, 2]);
+    println("{v.contains("z")}");
+}

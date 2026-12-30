@@ -65,3 +65,10 @@ fn main() {
         break 1;
     }
 }
+
+//# calling_continue: error E0201
+fn main() {
+    loop {
+        continue(1);
+    }
+}

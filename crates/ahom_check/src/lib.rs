@@ -7,6 +7,7 @@ mod contract;
 mod defs;
 mod exhaust;
 mod finish;
+mod flow;
 mod mono;
 mod pattern;
 pub mod tir;

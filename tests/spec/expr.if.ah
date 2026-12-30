@@ -39,3 +39,12 @@ fn main() {
     }
 }
 //= 3 4
+
+//# names_end_before_else: error E0101
+fn main() {
+    if let Some(s) = Some(1) {
+        println("{s}");
+    } else {
+        println("{s}");
+    }
+}

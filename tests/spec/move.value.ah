@@ -1,4 +1,4 @@
-//# used_again: panic already moved
+//# used_again: error E0405 `s` was moved away before
 fn take(s: String) {}
 
 fn main() {
@@ -55,3 +55,179 @@ fn main() {
     println("{v:?} {o.take():?} {o:?}");
 }
 //= [] Some([1]) None
+
+//# on_one_way: error E0405
+fn main() {
+    let s = "a".to_string();
+    if s.len() > 3 {
+        let t = s;
+    }
+    println("{s}");
+}
+
+//# on_a_way_that_leaves: run
+fn f(s: String, stop: bool) -> String {
+    if stop {
+        let t = s;
+        return t;
+    }
+    s
+}
+
+fn main() {
+    println("{f("a".to_string(), true)}{f("b".to_string(), false)}");
+}
+//= ab
+
+//# in_a_loop: error E0405 `s` was moved away before
+fn take(s: String) {}
+
+fn main() {
+    let s = "a".to_string();
+    for i in 0..2 {
+        take(s);
+    }
+}
+
+//# in_a_loop_with_a_new_value: run
+fn take(s: String) -> usize {
+    s.len()
+}
+
+fn main() {
+    let mut s = "a".to_string();
+    for i in 0..3 {
+        println("{take(s)}");
+        s = "bb".to_string();
+    }
+    loop {
+        println(&s);
+        let t = s;
+        break;
+    }
+}
+//= 1
+//= 2
+//= 2
+//= bb
+
+//# whole_after_a_part: error E0405 a part of `t` was moved away before
+fn main() {
+    let t = ("a".to_string(), 1);
+    let a = t.0;
+    println("{t:?}");
+}
+
+//# part_put_back: run
+fn main() {
+    let mut t = ("a".to_string(), 1);
+    let a = t.0;
+    t.0 = "b".to_string();
+    println("{a} {t:?}");
+}
+//= a ("b", 1)
+
+//# part_of_a_moved_value: error E0405
+struct P {
+    name: String,
+}
+
+fn main() {
+    let mut p = P { name: "a".to_string() };
+    let q = p;
+    p.name = "b".to_string();
+}
+
+//# by_a_pattern: error E0405
+fn main() {
+    let o = Some("a".to_string());
+    if let Some(s) = o {
+        println(&s);
+    }
+    println("{o:?}");
+}
+
+//# only_where_the_pattern_fits: run
+fn main() {
+    let o = Some("a".to_string());
+    if let Some(s) = o && s.len() == 1 {
+        println(&s);
+    } else {
+        println("no");
+    }
+    let e: Result<String, String> = Err("bad".to_string());
+    if let Ok(s) = e {
+        println(&s);
+    } else {
+        println("{e:?}");
+    }
+}
+//= a
+//= Err("bad")
+
+//# in_one_arm: run
+fn main() {
+    let o = Some("a".to_string());
+    match o {
+        Some(s) if s.is_empty() => println("empty"),
+        Some(s) => println(&s),
+        None => println("{o:?}"),
+    }
+}
+//= a
+
+//# out_of_a_box: error E0405
+fn main() {
+    let b = Box::new("a".to_string());
+    let s = *b;
+    println("{b}");
+}
+
+//# twice_in_one_call: error E0405
+fn two(a: String, b: String) {}
+
+fn main() {
+    let s = "a".to_string();
+    two(s, s);
+}
+
+//# inside_a_closure: error E0405
+fn main() {
+    let f = |s: String| {
+        let t = s;
+        s
+    };
+    f("a".to_string());
+}
+
+//# into_a_closure: error E0405
+fn main() {
+    let s = "a".to_string();
+    let f = move || s.len();
+    println("{f()} {s}");
+}
+
+//# by_the_base_of_a_struct: error E0405
+struct P {
+    name: String,
+    age: i32,
+}
+
+fn main() {
+    let p = P { name: "a".to_string(), age: 1 };
+    let q = P { age: 2, ..p };
+    println(&p.name);
+}
+
+//# contracts_only_look: run
+fn keep(s: String) -> String
+    requires s.len() > 0
+    ensures result.len() == s.len()
+{
+    s
+}
+
+fn main() {
+    println(&keep("a".to_string()));
+}
+//= a

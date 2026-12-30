@@ -30,7 +30,7 @@ fn main() {
 Ahom is at an early stage, and nothing is stable yet. Programs run in an interpreter. The [plan](docs/plan.md) has eight steps, and the first one is done:
 
 1. **Core (done):** the specification, parser, formatter, type checker and interpreter.
-2. **Native and safe (in progress):** traits, operators, closures, `dyn`, `impl Trait` and iterators work; next are borrow checking, native code, C calls.
+2. **Native and safe (in progress):** traits, operators, closures, `dyn`, `impl Trait`, iterators and move checking work; next are borrow checking, native code, C calls.
 3. **Effects and tests (contracts and `ahom test` work already):** providing services, typed failures, tasks.
 4. **Backend:** the application layer, HTTP, JSON, PostgreSQL.
 5. **UI:** one GPU-drawn interface for macOS, Windows and Linux.

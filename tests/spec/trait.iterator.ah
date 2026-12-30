@@ -123,3 +123,8 @@ fn total(xs: impl Iterator<Item = u32>) {}
 fn main() {
     total("ab".chars());
 }
+
+//# range_without_a_start: panic a range without a start cannot be walked
+fn main() {
+    (..3).map(|x| x + 1).next();
+}

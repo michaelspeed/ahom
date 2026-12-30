@@ -281,8 +281,7 @@ fn drop_repeats(ck: &mut Checker, before: usize) {
 
 impl<'a> Body<'_, 'a> {
     fn text(&self, span: Span) -> String {
-        let text = &self.ck.map.file(span.file).text[span.lo as usize..span.hi as usize];
-        text.split_whitespace().collect::<Vec<_>>().join(" ")
+        self.ck.source(span)
     }
 
     /// Checks one condition or measure, which only looks at values.

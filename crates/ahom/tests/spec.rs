@@ -230,6 +230,26 @@ fn sources_in_the_repository_are_formatted() {
     assert_eq!((status, out.as_str(), err.as_str()), (0, "", ""));
 }
 
+/// Panics that checking has to rule out.
+const NEVER: [&str; 1] = ["already moved"];
+
+/// Cuts a source into words and the single characters between them.
+fn words(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut before = false;
+    for (i, c) in text.char_indices() {
+        if i > start && !(before && word(c)) {
+            out.push(&text[start..i]);
+            start = i;
+        }
+        before = word(c);
+    }
+    out.push(&text[start..]);
+    out
+}
+
 /// Damages every program in many ways. Whatever comes out, the tools must answer and not crash.
 #[test]
 fn broken_programs_are_survived() {
@@ -252,7 +272,29 @@ fn broken_programs_are_survived() {
                 let (a, b) = (random(chars.len() + 1), random(12));
                 let cut = |i: usize| chars[..i.min(chars.len())].iter().collect::<String>();
                 let rest = |i: usize| chars[i.min(chars.len())..].iter().collect::<String>();
-                let text = match random(4) {
+                let lines: Vec<&str> = case.source.lines().collect();
+                let text = match random(7) {
+                    // These often still make sense, and run.
+                    4 => {
+                        let (from, to) = (random(lines.len()), random(lines.len()));
+                        let mut lines = lines.clone();
+                        lines.insert(to, lines[from]);
+                        lines.join("\n")
+                    }
+                    5 => {
+                        let mut lines = lines.clone();
+                        lines.remove(random(lines.len()));
+                        lines.join("\n")
+                    }
+                    6 => {
+                        let mut words = words(&case.source);
+                        let names: Vec<usize> = (0..words.len())
+                            .filter(|&i| words[i].starts_with(|c: char| c.is_ascii_lowercase()))
+                            .collect();
+                        let (from, to) = (random(names.len()), random(names.len()));
+                        words[names[to]] = words[names[from]];
+                        words.concat()
+                    }
                     0 => cut(a),
                     1 => cut(a) + &rest(a + b),
                     2 => cut(a) + pieces[random(pieces.len())] + &rest(a),
@@ -265,7 +307,18 @@ fn broken_programs_are_survived() {
                     let mut diags = parsed.diags;
                     if !diags.iter().any(Diagnostic::is_error) {
                         assert!(ahom_fmt::format(id, &text).is_ok(), "the formatter gave up");
-                        diags = ahom_check::check(&mut map, &parsed.file).diags;
+                        let checked = ahom_check::check(&mut map, &parsed.file);
+                        diags = checked.diags;
+                        if let Some(program) = checked.program {
+                            let mut out = Vec::new();
+                            let end =
+                                ahom_interp::run_for(&program, &mut out, STACK / 2, Some(5000));
+                            if let Err(e) = end {
+                                for bad in NEVER {
+                                    assert!(!e.message.contains(bad), "{}", e.message);
+                                }
+                            }
+                        }
                     }
                     diags.iter().for_each(|d| drop(d.render(&map)));
                 });

@@ -29,6 +29,8 @@ pub struct Local {
     pub ty: Ty,
     pub mutable: bool,
     pub span: Span,
+    /// Declared without a value. The first assignment is not a change.
+    pub late: bool,
     /// The refined types that it was declared with.
     pub refined: Vec<usize>,
 }
@@ -270,7 +272,14 @@ impl<'c, 'a> Body<'c, 'a> {
     }
 
     pub fn local(&mut self, name: &str, ty: Ty, mutable: bool, span: Span) -> LocalId {
-        self.locals.push(Local { name: name.into(), ty, mutable, span, refined: Vec::new() });
+        self.locals.push(Local {
+            name: name.into(),
+            ty,
+            mutable,
+            span,
+            late: false,
+            refined: Vec::new(),
+        });
         self.locals.len() - 1
     }
 
@@ -674,8 +683,11 @@ impl<'c, 'a> Body<'c, 'a> {
             let span = e.span;
             let goal = self.at(to_inner);
             let mut inner = self.at(from_inner);
-            if matches!(goal, Ty::Infer(_)) && m_from == m_to && !*m_from {
-                self.unify(to_inner, from_inner);
+            if matches!(goal, Ty::Infer(_))
+                && m_from == m_to
+                && !*m_from
+                && self.unify(to_inner, from_inner)
+            {
                 return e;
             }
             if let Ty::Dyn(..) = goal {
@@ -796,6 +808,7 @@ impl<'c, 'a> Body<'c, 'a> {
                 diverges |= match &stmt {
                     tir::Stmt::Let { init, .. } => s.at(&init.ty) == Ty::Never,
                     tir::Stmt::Expr(e) => s.at(&e.ty) == Ty::Never,
+                    tir::Stmt::Declare { .. } => false,
                 };
                 stmts.push(stmt);
             }
@@ -828,12 +841,22 @@ impl<'c, 'a> Body<'c, 'a> {
                     resolved
                 });
                 let Some(init) = init else {
-                    self.ck.later(s.span, "a `let` without a value is", 2);
-                    let ty = ty.unwrap_or(Ty::Error);
+                    let ty = ty.unwrap_or_else(|| self.any(pat.span));
                     let mut names = Vec::new();
-                    self.pattern(pat, &ty, &mut names);
+                    let bound = self.pattern(pat, &ty, &mut names);
                     self.bind_names(names);
-                    return None;
+                    let tir::PatKind::Bind(local, _, None) = bound.kind else {
+                        self.error(
+                            "E0002",
+                            pat.span,
+                            "a `let` without a value needs a single name",
+                        );
+                        return None;
+                    };
+                    let l = &mut self.locals[local];
+                    (l.refined, l.late) = (refined, true);
+                    let mutable = l.mutable;
+                    return Some(tir::Stmt::Declare { local, mutable, span: s.span });
                 };
                 let init = match &ty {
                     Some(t) => self.check(init, t),
@@ -998,6 +1021,16 @@ impl<'c, 'a> Body<'c, 'a> {
                     }
                     Def::Const(c) => Value::Const(c, Vec::new()),
                     Def::Builtin(b) => Value::Builtin(b, Ty::Error),
+                    Def::Mod(_) => {
+                        let message = match &names(p)[..] {
+                            [one] if one.name == "self" => {
+                                "`self` exists only in a function that takes it".to_string()
+                            }
+                            _ => "this is a module, not a value".to_string(),
+                        };
+                        self.error("E0101", p.span, message);
+                        Value::Error
+                    }
                     _ => Value::Error,
                 }
             }
@@ -1349,9 +1382,9 @@ impl<'c, 'a> Body<'c, 'a> {
                     return mk(kind, Ty::unit(), span);
                 };
                 let then = s.block(then, wanted);
-                s.scopes.push(Vec::new());
+                // The names of an `if let` end here.
+                s.scopes.last_mut().unwrap().clear();
                 let els = s.expr(els, wanted.or(Some(&then.ty)).filter(|t| **t != Ty::Never));
-                s.scopes.pop();
                 let (then, els, ty) = s.join(then, els, wanted);
                 let kind = ExprKind::If(Box::new(cond), Box::new(then), Some(Box::new(els)));
                 mk(kind, ty, span)
@@ -1934,7 +1967,12 @@ impl<'c, 'a> Body<'c, 'a> {
         }
         let ty = target.ty.clone();
         let target = if op.is_some() { self.peel(target) } else { target };
-        self.need_mut(&target);
+        // Whether a late variable gets only one value is checked along with moves.
+        let first =
+            op.is_none() && matches!(target.kind, ExprKind::Local(id) if self.locals[id].late);
+        if !first {
+            self.need_mut(&target);
+        }
         let value = match op {
             None => self.check(value, &ty),
             Some(op) => {

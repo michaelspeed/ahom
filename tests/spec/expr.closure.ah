@@ -120,7 +120,7 @@ fn main() {
     f(1, 2);
 }
 
-//# captures_a_moved_value: panic already moved
+//# captures_a_moved_value: error E0405
 fn main() {
     let s = "a".to_string();
     let f = move || s.len();
