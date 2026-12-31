@@ -207,6 +207,8 @@ dependencies = [
  "cranelift-frontend",
  "cranelift-module",
  "cranelift-object",
+ "gimli",
+ "object",
 ]
 
 [[package]]

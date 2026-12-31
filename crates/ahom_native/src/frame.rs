@@ -6,6 +6,7 @@
 //! values starts as zeros, and why a `return` can simply drop all of them.
 
 use crate::data::{Cx, fail, param_types};
+use crate::debug::Spot;
 use crate::layout::{is_nothing, reg};
 use crate::scan::FrameId;
 use ahom_check::tir::{Bind, LocalId, LoopId, Pat, PatKind};
@@ -13,7 +14,7 @@ use ahom_check::ty::{IntTy, Ty};
 use ahom_syntax::Span;
 use cranelift_codegen::ir::{
     AbiParam, Block, BlockArg, FuncRef, Function, GlobalValue, InstBuilder, MemFlags, SigRef,
-    StackSlot, StackSlotData, StackSlotKind, Type, Value, condcodes::IntCC, types,
+    SourceLoc, StackSlot, StackSlotData, StackSlotKind, Type, Value, condcodes::IntCC, types,
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{DataId, FuncId, Module};
@@ -227,6 +228,7 @@ impl<'a, 'f, 'p> Gen<'a, 'f, 'p> {
     pub fn function(&mut self, i: usize) -> Result<(), String> {
         let f = &self.cx.p.fns[i];
         self.frame = FrameId::Fn(i);
+        self.debugged(&f.name, f.std, f.body.expr.span, &f.body.ty);
         self.returns(&f.body.ty);
         if self.cx.has_invariants && self.cx.fns[i] == self.cx.plain[i] {
             self.own = Some(self.known(Known::Own));
@@ -325,6 +327,7 @@ impl<'a, 'f, 'p> Gen<'a, 'f, 'p> {
     pub fn closure(&mut self, i: usize) -> Result<(), String> {
         let c = &self.cx.p.closures[i];
         self.frame = FrameId::Closure(i);
+        self.debugged("closure", false, c.body.span, &c.ret);
         self.returns(&c.ret);
         let env = self.params.remove(0);
         let ty = Ty::Closure(i, Vec::new());
@@ -337,6 +340,7 @@ impl<'a, 'f, 'p> Gen<'a, 'f, 'p> {
                 _ => at,
             };
             self.slots.insert(c.local, at);
+            self.spot(c.local, &c.ty, at);
         }
         let params = std::mem::take(&mut self.params);
         self.enter(&c.params, &params);
@@ -417,6 +421,8 @@ impl<'a, 'f, 'p> Gen<'a, 'f, 'p> {
             };
             match p.kind {
                 PatKind::Bind(id, Bind::Copy | Bind::Move, None) if !self.pinned(id, &p.ty) => {
+                    self.named(id, p.span);
+                    self.spot(id, &p.ty, at);
                     self.slots.insert(id, at);
                 }
                 _ => self.bind(p, at.into(), true),
@@ -635,7 +641,9 @@ impl<'a, 'f, 'p> Gen<'a, 'f, 'p> {
     // Variables
 
     fn pinned(&self, id: LocalId, ty: &Ty) -> bool {
-        reg(ty).is_some() && self.cx.infos[&self.frame].pinned.contains(&id)
+        // Only memory has a place that a debugger can look at.
+        reg(ty).is_some()
+            && (self.cx.debug.now.is_some() || self.cx.infos[&self.frame].pinned.contains(&id))
     }
 
     /// Where the variable lives. Its value ends with the scope that is open now.
@@ -655,7 +663,53 @@ impl<'a, 'f, 'p> Gen<'a, 'f, 'p> {
             self.register(at, ty, End::Drop);
         }
         self.slots.insert(id, at);
+        self.spot(id, ty, at);
         at
+    }
+
+    // Debugging
+
+    /// Says which function this is, if a debugger should know.
+    fn debugged(&mut self, name: &str, std: bool, span: Span, ret: &Ty) {
+        // Files of `std` are not on the disk.
+        let real = |s: Span| !self.cx.map.file(s.file).name.starts_with('<');
+        if self.cx.debug.on && !std && real(span) {
+            self.cx.debug.now = Some((name.to_string(), span, ret.clone()));
+        }
+    }
+
+    /// The code that follows belongs to this place. Gives the one before.
+    pub fn from_source(&mut self, span: Span) -> SourceLoc {
+        let old = self.b.srcloc();
+        if self.cx.debug.now.is_some() && span != Span::default() {
+            let n = self.cx.debug.number(span);
+            self.b.set_srcloc(SourceLoc::new(n));
+        }
+        old
+    }
+
+    pub fn named(&mut self, id: LocalId, span: Span) {
+        if self.cx.debug.now.is_some() && span != Span::default() {
+            self.cx.debug.names.insert(id, span);
+        }
+    }
+
+    fn spot(&mut self, id: LocalId, ty: &Ty, at: At) {
+        if self.cx.debug.now.is_none() {
+            return;
+        }
+        let spot = match at {
+            At::Stack(s, o) => Spot::Slot(s, o),
+            At::Heap(s, o) => Spot::Behind(s, o),
+            At::Mem(v, o) => {
+                let data = StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3);
+                let slot = self.b.create_sized_stack_slot(data);
+                self.b.ins().stack_store(v, slot, 0);
+                Spot::Behind(slot, o)
+            }
+            At::Var(_) => return,
+        };
+        self.cx.debug.spots.push((id, ty.clone(), spot));
     }
 
     // Control flow

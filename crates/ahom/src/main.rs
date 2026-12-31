@@ -12,7 +12,9 @@ Usage: ahom <command> [path]
 Commands:
   new [--lib] PATH        make a folder with a new package, for a program or a library
   run [PATH] [-- ARGS]    check a program and run it, with arguments for `Env::args`
-  build [PATH] [-o FILE]  check a program and make a native one; FILE defaults to its name
+  build [PATH] [-o FILE] [--debug]
+                          check a program and make a native one; FILE defaults to its name;
+                          --debug adds what a debugger needs, and leaves out optimizations
   check [PATH]            check a program
   test [PATH] [--only TEXT] [--seed N]
                           check a program and run its examples and tests; --only picks those
@@ -436,7 +438,7 @@ fn run(program: &ahom_check::tir::Program, map: &SourceMap) -> u8 {
 }
 
 fn build(args: &[String]) -> u8 {
-    let (mut path, mut out) = (None, None);
+    let (mut path, mut out, mut debug) = (None, None, false);
     let mut args = args.iter();
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -444,6 +446,7 @@ fn build(args: &[String]) -> u8 {
                 Some(file) => out = Some(PathBuf::from(file)),
                 None => return usage("`-o` needs a file"),
             },
+            "--debug" => debug = true,
             flag if flag.starts_with('-') => return usage(&format!("unknown option `{flag}`")),
             _ if path.is_some() => return usage("expected one path"),
             _ => path = Some(Path::new(a)),
@@ -458,7 +461,7 @@ fn build(args: &[String]) -> u8 {
         eprintln!("error: {} is a folder; choose another name with `-o`", out.display());
         return 1;
     }
-    match ahom_native::build(&mut program, &map, &out) {
+    match ahom_native::build(&mut program, &map, &out, debug) {
         Ok(()) => 0,
         Err(message) => {
             eprintln!("error: {message}");

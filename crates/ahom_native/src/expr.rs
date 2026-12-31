@@ -17,6 +17,16 @@ pub type Res<T = ()> = Result<T, String>;
 impl Gen<'_, '_, '_> {
     /// Computes a value. It is given back if it is wanted in a register.
     pub fn expr(&mut self, e: &Expr, want: Want) -> Res<Option<Value>> {
+        if matches!(e.kind, ExprKind::Block(..)) {
+            return self.expr_here(e, want);
+        }
+        let before = self.from_source(e.span);
+        let v = self.expr_here(e, want);
+        self.b.set_srcloc(before);
+        v
+    }
+
+    fn expr_here(&mut self, e: &Expr, want: Want) -> Res<Option<Value>> {
         let span = e.span;
         if let (Ty::Closure(id, _), Want::Reg(_)) = (&e.ty, want) {
             // Used as a plain function, which is only allowed if it captures nothing.
@@ -322,6 +332,20 @@ impl Gen<'_, '_, '_> {
     }
 
     fn stmt(&mut self, s: &Stmt) -> Res {
+        let e = match s {
+            Stmt::Expr(e) | Stmt::Let { init: e, .. } => e,
+            _ => return self.stmt_here(s),
+        };
+        if matches!(e.kind, ExprKind::Block(..)) {
+            return self.stmt_here(s);
+        }
+        let before = self.from_source(e.span);
+        self.stmt_here(s)?;
+        self.b.set_srcloc(before);
+        Ok(())
+    }
+
+    fn stmt_here(&mut self, s: &Stmt) -> Res {
         match s {
             Stmt::Expr(e) => self.discard(e)?,
             Stmt::Defer(..) | Stmt::RunDefers(_) => unreachable!("gone after checking"),
@@ -336,6 +360,7 @@ impl Gen<'_, '_, '_> {
                 if let PatKind::Bind(id, Bind::Copy | Bind::Move, None) = pat.kind
                     && !init.kind.is_place()
                 {
+                    self.named(id, pat.span);
                     let at = self.declare(id, &pat.ty, false);
                     let want = reg(&pat.ty).map_or(Want::Mem(at), Want::Reg);
                     if let Some(v) = self.expr(init, want)? {

@@ -33,6 +33,11 @@ jobs:
           "$RUNNER_TEMP/z3/bin/pip" install --only-binary :all: z3-solver==5.5.0.0
           "$RUNNER_TEMP/z3/bin/z3" --version
           echo "AHOM_Z3=$RUNNER_TEMP/z3/bin/z3" >> "$GITHUB_ENV"
+      - name: Install a debugger
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -qy gdb
+          echo "AHOM_GDB=1" >> "$GITHUB_ENV"
       # The tests link programs with the libraries that this puts next to `ahom`.
       - run: cargo build --workspace
       - run: cargo test --workspace

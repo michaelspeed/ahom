@@ -121,7 +121,7 @@ fn judge(case: &Case) -> Result<(), String> {
     }
     let (out, status, message) = if program.native {
         let exe = temp_file();
-        ahom_native::build(&mut program, &map, &exe)?;
+        ahom_native::build(&mut program, &map, &exe, false)?;
         let out = native(&exe, 0);
         let _ = std::fs::remove_file(&exe);
         out
@@ -237,7 +237,7 @@ fn each<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
 
 /// Runs programs both ways, and reports where they differ. `fuel` limits how long they may take; the
 /// ones that need more are left out.
-fn compare(programs: &[(String, String)], fuel: Option<u64>) -> usize {
+fn compare(programs: &[(String, String)], fuel: Option<u64>, debug: bool) -> usize {
     let made = each(programs.len(), |i| {
         let mut map = SourceMap::default();
         let id = map.add("case.ah".into(), programs[i].1.clone());
@@ -256,7 +256,7 @@ fn compare(programs: &[(String, String)], fuel: Option<u64>) -> usize {
         }
         let start = format!("ahom_start_{i}");
         let object = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            ahom_native::object(&mut program, &map, &start)
+            ahom_native::object(&mut program, &map, &start, debug)
         }));
         Some((i, wanted, object.unwrap_or(Err("the compiler panicked".into()))))
     });
@@ -313,7 +313,44 @@ fn native_programs_behave_the_same() {
         let path = f.unwrap().path();
         all.push((path.display().to_string(), std::fs::read_to_string(path).unwrap()));
     }
-    assert_eq!(compare(&all, None), all.len());
+    assert_eq!(compare(&all, None, false), all.len());
+    // What a debugger needs changes the code, but not what it does.
+    assert_eq!(compare(&all, None, true), all.len());
+}
+
+/// A debugger stops at lines and shows variables. This needs `gdb`, and `AHOM_GDB` insists on it.
+#[test]
+fn a_debugger_understands_programs() {
+    let must = std::env::var_os("AHOM_GDB").is_some();
+    if !must && Command::new("gdb").arg("--version").output().is_err() {
+        return;
+    }
+    let f = Folder::new("debug");
+    let source = "struct Point { x: i32, name: String }\n\nfn sum(p: &Point, more: i32) -> i32 {\n    \
+                  let twice = more * 2;\n    p.x + twice\n}\n\nfn main() {\n    \
+                  let p = Point { x: 40, name: \"corner\".to_string() };\n    \
+                  let xs = Vec::from([5, 6]);\n    println(\"{sum(&p, 1)} {xs.len()}\");\n}\n";
+    f.write("d.ah", source);
+    let (status, _, err) = f.ahom(&["build", "--debug", "d.ah", "-o", "d"]);
+    assert_eq!(status, 0, "{err}");
+    let mut gdb = Command::new("gdb");
+    gdb.current_dir(&f.0).args(["-batch", "-nx", "d"]);
+    for c in [
+        "break d.ah:5",
+        "run",
+        "print twice",
+        "print p->x",
+        "print p->name.len",
+        "up",
+        "print xs.len",
+    ] {
+        gdb.args(["-ex", c]);
+    }
+    let out = gdb.output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+    for line in ["d.ah:5", "$1 = 2\n", "$2 = 40\n", "$3 = 6\n", "$4 = 2\n"] {
+        assert!(text.contains(line), "`{line}` in {text}");
+    }
 }
 
 /// So do programs that were changed, as long as they still make sense.
@@ -331,7 +368,7 @@ fn changed_programs_behave_the_same() {
             }
         }
     }
-    let ran = compare(&all, Some(5000));
+    let ran = compare(&all, Some(5000), false);
     println!("{ran} of {} programs ran", all.len());
 }
 

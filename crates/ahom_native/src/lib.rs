@@ -4,6 +4,7 @@
 mod builtins;
 mod contract;
 mod data;
+mod debug;
 mod expr;
 mod frame;
 mod layout;
@@ -22,9 +23,14 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 static RUNTIME: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libahom_rt.a"));
 
 /// Gives the bytes of an object file, whose function `start` runs the program. The program is only
-/// marked, not changed.
-pub fn object(program: &mut Program, map: &SourceMap, start: &str) -> Result<Vec<u8>, String> {
-    object_for(program, map, start, &[])
+/// marked, not changed. With `debug` it is for a debugger.
+pub fn object(
+    program: &mut Program,
+    map: &SourceMap,
+    start: &str,
+    debug: bool,
+) -> Result<Vec<u8>, String> {
+    object_for(program, map, start, &[], debug)
 }
 
 /// With `tests`, `start` runs the one of these functions that the runtime names.
@@ -33,11 +39,12 @@ fn object_for(
     map: &SourceMap,
     start: &str,
     tests: &[usize],
+    debug: bool,
 ) -> Result<Vec<u8>, String> {
     let scan = scan::scan(program);
     let mut flags = settings::builder();
     let mut set = |name, value| flags.set(name, value).map_err(|e| e.to_string());
-    set("opt_level", "speed")?;
+    set("opt_level", if debug { "none" } else { "speed" })?;
     set("is_pic", "true")?;
     set("preserve_frame_pointers", "true")?;
     // The stack is one large piece that nothing else uses, and calls look after its end.
@@ -50,13 +57,14 @@ fn object_for(
         .finish(settings::Flags::new(flags))
         .map_err(|e| e.to_string())?;
     let names = cranelift_module::default_libcall_names();
-    let mut builder = ObjectBuilder::new(isa, "ahom", names).map_err(|e| e.to_string())?;
+    let mut builder = ObjectBuilder::new(isa.clone(), "ahom", names).map_err(|e| e.to_string())?;
     // Lets the linker leave out what nothing uses.
     builder.per_function_section(true);
     let module = ObjectModule::new(builder);
-    let mut cx = data::Cx::new(program, map, module, scan);
+    let mut cx = data::Cx::new(program, map, module, isa, scan);
+    cx.debug.on = debug;
     cx.program(start, tests)?;
-    let mut made = cx.module.finish();
+    let mut made = cx.finish()?;
     if cfg!(target_os = "macos") {
         // The linker wants to know the oldest system that the program is for: macOS 11.
         let mut version = cranelift_object::object::write::MachOBuildVersion::default();
@@ -68,10 +76,16 @@ fn object_for(
     made.emit().map_err(|e| e.to_string())
 }
 
-/// Writes a program that can run on its own to `out`.
-pub fn build(program: &mut Program, map: &SourceMap, out: &Path) -> Result<(), String> {
-    let object = object(program, map, "ahom_start")?;
-    link(&[("program.o", &object)], &program.libraries, has_windows(program), out)
+/// Writes a program that can run on its own to `out`. With `debug`, a debugger can show its source
+/// and variables, and it is slower.
+pub fn build(
+    program: &mut Program,
+    map: &SourceMap,
+    out: &Path,
+    debug: bool,
+) -> Result<(), String> {
+    let object = object_for(program, map, "ahom_start", &[], debug)?;
+    link(&[("program.o", &object)], &program.libraries, has_windows(program), out, debug)
 }
 
 /// Puts many programs into one file, for the tests. The environment variable `AHOM_PROGRAM` picks
@@ -90,14 +104,14 @@ pub fn bundle(objects: &[(usize, Vec<u8>)], out: &Path) -> Result<(), String> {
     c += "    }\n    return 70;\n}\n";
     let mut files: Vec<(&str, &[u8])> = vec![("choose.c", c.as_bytes())];
     files.extend(names.iter().zip(objects).map(|(n, o)| (n.as_str(), &o.1[..])));
-    link(&files, &[], false, out)
+    link(&files, &[], false, out, false)
 }
 
 /// Makes a native program, and runs it at once. Gives the status that it ends with.
 pub fn run(program: &mut Program, map: &SourceMap, args: &[String]) -> Result<i32, String> {
     let name = format!("ahom-run-{}-{}", std::process::id(), unique());
     let exe = std::env::temp_dir().join(name);
-    build(program, map, &exe)?;
+    build(program, map, &exe, false)?;
     let status = Command::new(&exe).args(args).status();
     let _ = std::fs::remove_file(&exe);
     let status = status.map_err(|e| format!("cannot start the program: {e}"))?;
@@ -148,9 +162,9 @@ pub fn test(program: &mut Program, map: &SourceMap) -> Result<Vec<Ending>, Strin
     if tests.is_empty() {
         return Ok(Vec::new());
     }
-    let object = object_for(program, map, "ahom_start", &tests)?;
+    let object = object_for(program, map, "ahom_start", &tests, false)?;
     let exe = std::env::temp_dir().join(format!("ahom-test-{}-{}", std::process::id(), unique()));
-    link(&[("program.o", &object)], &program.libraries, has_windows(program), &exe)?;
+    link(&[("program.o", &object)], &program.libraries, has_windows(program), &exe, false)?;
     let next = AtomicUsize::new(0);
     let work = || {
         let mut out = Vec::new();
@@ -240,6 +254,7 @@ fn link(
     libraries: &[Library],
     windows: bool,
     out: &Path,
+    debug: bool,
 ) -> Result<(), String> {
     let runtime = if windows { Some(window_library()?) } else { None };
     let dir = std::env::temp_dir().join(format!("ahom-{}-{}", std::process::id(), unique()));
@@ -258,7 +273,18 @@ fn link(
             let runtime = runtime.unwrap_or(dir.join("libahom_rt.a"));
             let paths = files.iter().map(|f| dir.join(f.0)).chain([runtime]);
             let more = if windows { WINDOW_FLAGS } else { &[] };
-            run_linker(paths.collect(), libraries, more, out)
+            run_linker(paths.collect(), libraries, more, out)?;
+            if debug && cfg!(target_os = "macos") {
+                // The program only names the files that it was made of, which are about to go.
+                let to = PathBuf::from(format!("{}.dSYM", out.display()));
+                let made = Command::new("dsymutil").arg(out).arg("-o").arg(&to).output();
+                let made = made.map_err(|e| format!("cannot run `dsymutil`: {e}"))?;
+                if !made.status.success() {
+                    let text = String::from_utf8_lossy(&made.stderr);
+                    return Err(format!("`dsymutil` failed:\n{text}"));
+                }
+            }
+            Ok(())
         });
     let _ = std::fs::remove_dir_all(&dir);
     done

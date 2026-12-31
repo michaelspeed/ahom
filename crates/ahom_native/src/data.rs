@@ -1,5 +1,6 @@
 //! The parts of an object file: functions, texts, places in the source, and descriptions of types.
 
+use crate::debug::{self, Debug};
 use crate::frame::Gen;
 use crate::layout::{Layouts, captured, is_nothing, is_unsized, reg};
 use crate::scan::{FrameId, Info, Scan, circles};
@@ -7,9 +8,10 @@ use ahom_check::tir::{Expr, Program, Shape};
 use ahom_check::ty::{Cap, FN, FN_MUT, FN_ONCE, IntTy, Ty};
 use ahom_syntax::{SourceMap, Span};
 use cranelift_codegen::ir::{AbiParam, Signature, types};
+use cranelift_codegen::isa::OwnedTargetIsa;
 use cranelift_frontend::FunctionBuilderContext;
 use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
-use cranelift_object::ObjectModule;
+use cranelift_object::{ObjectModule, ObjectProduct};
 use std::collections::{HashMap, HashSet};
 
 /// The functions of the runtime, with their parameters and result: `p` for an address or a size,
@@ -119,6 +121,7 @@ pub struct Cx<'p> {
     pub p: &'p Program,
     pub map: &'p SourceMap,
     pub module: ObjectModule,
+    isa: OwnedTargetIsa,
     pub layouts: Layouts<'p>,
     pub infos: HashMap<FrameId, Info>,
     jumps: HashSet<*const Expr>,
@@ -153,6 +156,7 @@ pub struct Cx<'p> {
     new_getters: Vec<(usize, FuncId)>,
     bares: HashMap<usize, FuncId>,
     new_bares: Vec<(usize, FuncId)>,
+    pub debug: Debug,
 }
 
 pub fn fail(e: impl std::fmt::Display) -> String {
@@ -171,7 +175,13 @@ pub fn dyn_call(ty: &Ty) -> Option<(Vec<Ty>, Ty)> {
 }
 
 impl<'p> Cx<'p> {
-    pub fn new(p: &'p Program, map: &'p SourceMap, mut module: ObjectModule, s: Scan) -> Cx<'p> {
+    pub fn new(
+        p: &'p Program,
+        map: &'p SourceMap,
+        mut module: ObjectModule,
+        isa: OwnedTargetIsa,
+        s: Scan,
+    ) -> Cx<'p> {
         let mut global =
             |name| module.declare_data(name, Linkage::Import, true, false).expect("declared once");
         let globals = Globals { first: global("ahom_first") };
@@ -184,6 +194,8 @@ impl<'p> Cx<'p> {
             p,
             map,
             module,
+            isa,
+            debug: Debug::default(),
             circular: circular.collect(),
             groups,
             layouts: Layouts::new(p, s.captures),
@@ -347,6 +359,7 @@ impl<'p> Cx<'p> {
         let mut ctx = self.module.make_context();
         ctx.func.signature = sig;
         let mut fctx = FunctionBuilderContext::new();
+        self.debug.start();
         let mut g = Gen::new(self, &mut ctx.func, &mut fctx);
         body(&mut g)?;
         g.end()?;
@@ -358,7 +371,23 @@ impl<'p> Cx<'p> {
                 eprintln!("{}\n{e:#?}", ctx.func.display());
             }
             fail(format!("{e:?}"))
-        })
+        })?;
+        if let Some(code) = ctx.compiled_code() {
+            self.debug.done(id, code, self.module.isa(), self.map);
+        }
+        Ok(())
+    }
+
+    /// Gives the object file.
+    pub fn finish(mut self) -> Result<ObjectProduct, String> {
+        if !self.debug.on {
+            return Ok(self.module.finish());
+        }
+        let isa = self.isa.clone();
+        let mut made = self.module.finish();
+        let (p, map) = (self.p, self.map);
+        debug::write(&mut self.debug, p, &self.layouts, map, &*isa, &mut made)?;
+        Ok(made)
     }
 
     fn put(&mut self, id: DataId, b: Blob) -> Result<(), String> {

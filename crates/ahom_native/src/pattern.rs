@@ -172,6 +172,7 @@ impl Gen<'_, '_, '_> {
         match &pat.kind {
             PatKind::Wild | PatKind::Lit(_) | PatKind::Range(..) => {}
             PatKind::Bind(id, how, sub) => {
+                self.named(*id, pat.span);
                 if let Some(sub) = sub {
                     self.bind(sub, p, take);
                 }
