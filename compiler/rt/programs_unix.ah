@@ -103,6 +103,11 @@ fn end_of(id: i32) -> i32 {
     status
 }
 
+/// The socket itself says when nobody reads it anymore.
+pub fn is_gone(_: usize) -> bool {
+    false
+}
+
 /// Ends a program that still runs.
 pub fn stop_program(id: usize) {
     unsafe { kill(id as i32, 9) };

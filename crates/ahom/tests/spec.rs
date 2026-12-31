@@ -529,8 +529,8 @@ fn make_the_same_programs(debug: bool) {
     let wanted = run_all(&theirs, None);
     let compare = |target: &str, got: Vec<Outcome>| {
         for (c, (wanted, got)) in all.iter().zip(wanted.iter().zip(&got)) {
-            // Nobody can talk to programs there yet.
-            if target.contains("windows") && c.source.contains("Programs::start") {
+            // The compiler in Rust cannot talk to programs there, so nothing says what is right.
+            if cfg!(windows) && c.source.contains("Programs::start") {
                 continue;
             }
             assert_eq!(got, wanted, "{} for {target}", c.name);

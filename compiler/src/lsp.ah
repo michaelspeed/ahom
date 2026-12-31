@@ -18,7 +18,7 @@ use crate::source::{FileId, SourceFile, SourceMap, Span};
 use crate::verify;
 use json::{Json, from_hex, hex, map, number, text};
 use std::collections::{BTreeMap, HashMap};
-use std::env::Env;
+use std::env::{Env, system};
 use std::fs::{Files, read_text};
 use std::os::IoError;
 use std::path;
@@ -705,6 +705,7 @@ fn spaced(text: &str) -> Vec<&str> {
 
 /// The names in a path, by which paths are compared and sorted.
 fn parts(path: &str) -> Vec<String> {
+    let path = if system() == "windows" { path.replace("\\", "/") } else { path.to_string() };
     let root = if path.starts_with("/") { "/" } else { "" };
     let names = path.split("/").filter(|p| !p.is_empty() && *p != ".");
     [root].into_iter().chain(names).map(|p| p.to_string()).collect()
@@ -732,11 +733,14 @@ pub fn to_path(uri: &str) -> Option<String> {
             i += 1;
         }
     }
-    String::from_utf8(&bytes)
+    let path = String::from_utf8(&bytes)?;
+    // `/C:/x` on Windows.
+    let drive = system() == "windows" && path.chars().skip(2).next() == Some(':');
+    Some(if drive { path[1..].to_string() } else { path })
 }
 
 pub fn to_uri(path: &str) -> String {
-    let text = path;
+    let text = if system() == "windows" { path.replace("\\", "/") } else { path.to_string() };
     let mut out = (if text.starts_with("/") { "file://" } else { "file:///" }).to_string();
     for b in text.bytes() {
         match b as char {

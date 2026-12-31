@@ -737,6 +737,14 @@ W static int w_getsockname(u64 s, void *out, int *len) {
     return 0;
 }
 
+W static int w_getpeername(u64 s, void *out, int *len) {
+    if (getpeername(s, out, (socklen_t *)len)) return fail() - 1;
+    *(u16 *)out = family_to(((struct sockaddr *)out)->sa_family);
+    return 0;
+}
+
+W static int w_shutdown(u64 s, int how) { return shutdown(s, how) ? fail() - 1 : 0; }
+
 W static int w_setsockopt(u64 s, int level, int name, const void *value, int n) {
     if (level != 6 || name != 1) die("setsockopt with an unknown number");
     return setsockopt(s, IPPROTO_TCP, 1, value, n) ? fail() - 1 : 0;
@@ -851,9 +859,9 @@ static const struct { const char *name; void *at; } names[] = {
     F(TryAcquireSRWLockExclusive), F(WSAPoll), F(WSASocketW), F(WSAStartup), F(WaitForSingleObject),
     F(WakeAllConditionVariable), F(WakeConditionVariable), F(WriteFile), F(_exit), F(accept),
     F(atoi), F(bind), F(closesocket), F(connect), F(exit), F(fmax), F(fmin), F(fmod), F(free),
-    F(freeaddrinfo), F(getaddrinfo), F(getenv), F(getsockname), F(ioctlsocket), F(listen), F(malloc),
+    F(freeaddrinfo), F(getaddrinfo), F(getenv), F(getpeername), F(getsockname), F(ioctlsocket), F(listen), F(malloc),
     F(memchr), F(memcmp), F(memmove), F(memset), F(realloc), F(recv), F(round), F(send),
-    F(setsockopt), F(strtod), {"ReadConsoleW", w_console}, {"WriteConsoleW", w_console},
+    F(setsockopt), F(shutdown), F(strtod), {"ReadConsoleW", w_console}, {"WriteConsoleW", w_console},
 };
 static const int count = sizeof names / sizeof *names;
 

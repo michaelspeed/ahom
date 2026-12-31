@@ -145,6 +145,7 @@ struct Use {
     at: usize,
     file: File,
     waits: *mut Waits,
+    program: usize,
 }
 
 impl Drop for Use {
@@ -182,7 +183,7 @@ fn take(at: i64, listens: bool) -> Result<Use, i64> {
         let s = &mut w.sockets[at as usize];
         if s.used && !s.closed && s.listens == listens {
             s.users += 1;
-            out = Ok(Use { at: at as usize, file: s.file, waits: s.waits });
+            out = Ok(Use { at: at as usize, file: s.file, waits: s.waits, program: s.program });
         }
     }
     w.sockets_lock.unlock();
@@ -340,6 +341,9 @@ pub fn read(at: i64, how: &str) -> Result<i64, i64> {
 pub fn write(at: i64, how: &str, all: &[u8]) -> Result<i64, i64> {
     let s = take(at, false)?;
     let ms = numbers(how).1;
+    if s.program != 0 && crate::programs::is_gone(s.program) {
+        return Err(-4);
+    }
     let mut done = 0;
     while done < all.len() {
         unsafe { (*s.waits).try_again(WRITE) };

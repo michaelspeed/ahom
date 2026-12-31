@@ -19,6 +19,8 @@ extern "C" {
     fn c_accept(s: File, from: usize, len: usize) -> File;
     fn setsockopt(s: File, level: i32, name: i32, value: *const i32, len: i32) -> i32;
     fn getsockname(s: File, out: P, len: *mut i32) -> i32;
+    fn getpeername(s: File, out: P, len: *mut i32) -> i32;
+    fn shutdown(s: File, how: i32) -> i32;
     fn recv(s: File, to: P, n: i32, how: i32) -> i32;
     fn send(s: File, from: *const u8, n: i32, how: i32) -> i32;
     fn ioctlsocket(s: File, what: i32, value: *mut u32) -> i32;
@@ -93,18 +95,20 @@ pub fn hurry(file: File) {
     unsafe { setsockopt(file, 6, 1, &yes, 4) };
 }
 
+fn begin() -> Result<(), i64> {
+    // Version 2.2. The system counts how often this is called, which does not matter.
+    let mut about = [0 as u64; 64];
+    let status = unsafe { WSAStartup(0x202, about.as_mut_ptr() as P) };
+    if status != 0 { Err(failed_with(status)) } else { Ok(()) }
+}
+
 /// Tries `f` with every address that a name and a port stand for, until it works.
 pub fn each(
     host: &str,
     port: &str,
     f: &dyn Fn(&Address) -> Result<File, i64>,
 ) -> Result<File, i64> {
-    // Version 2.2. The system counts how often this is called, which does not matter.
-    let mut about = [0 as u64; 64];
-    let status = unsafe { WSAStartup(0x202, about.as_mut_ptr() as P) };
-    if status != 0 {
-        return Err(failed_with(status));
-    }
+    begin()?;
     // A stream of bytes, and a port that is a number.
     let how = Address {
         flags: 8,
@@ -196,4 +200,59 @@ pub fn port(s: File) -> Result<i64, i64> {
         return Err(failed());
     }
     Ok(room[2] as i64 * 256 + room[3] as i64)
+}
+
+/// Says that nothing more comes, while the other side can still write.
+pub fn end_writing(s: File) {
+    unsafe { shutdown(s, 1) };
+}
+
+/// Two sockets that are connected with each other.
+pub fn pair() -> Result<(File, File), i64> {
+    begin()?;
+    // `sockaddr_in`: the family, a port that the system picks, and 127.0.0.1.
+    let mut place = [0 as u8; 16];
+    place[0] = 2;
+    place[4] = 127;
+    place[7] = 1;
+    let mut a = Address {
+        flags: 0,
+        family: 2,
+        kind: 1,
+        protocol: 0,
+        len: 16,
+        name: 0,
+        at: place.as_ptr() as usize,
+        next: 0 as *const Address,
+    };
+    let nothing = |_: File| Ok(());
+    let listener = attempt(&a, true, &nothing)?;
+    let here = port(listener).and_then(|n| {
+        place[2] = (n / 256) as u8;
+        place[3] = (n % 256) as u8;
+        a.at = place.as_ptr() as usize;
+        attempt(&a, false, &nothing)
+    });
+    let there = here.and_then(|h| other_end(listener, h));
+    if let (Ok(h), Err(_)) = (here, there) {
+        close(h);
+    }
+    close(listener);
+    Ok((here?, there?))
+}
+
+/// Another program can connect as well, so this takes the connection that comes from `here`.
+fn other_end(listener: File, here: File) -> Result<File, i64> {
+    let own = port(here)?;
+    loop {
+        let Some(new) = accept(listener) else { return Err(failed()) };
+        let mut room = [0 as u8; 128];
+        let mut len: i32 = 128;
+        if unsafe { getpeername(new, room.as_mut_ptr(), &mut len) } == 0
+                && room[4] == 127
+                && room[2] as i64 * 256 + room[3] as i64 == own {
+            return Ok(new);
+        }
+        close(new);
+    }
 }

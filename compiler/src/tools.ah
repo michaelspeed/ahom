@@ -14,7 +14,7 @@ use std::fs::{Files, read_text};
 use std::io::Stdio;
 use std::os::IoError;
 use std::path;
-use std::process::Programs;
+use std::process::{Command, Programs};
 use std::random::Random;
 
 /// The folders around the program itself, the closest one first.
@@ -182,4 +182,72 @@ fn load(
         return Err("the {what} has errors:\n{d.render(&loaded.map)}");
     }
     Ok((found.program.expect("nothing is wrong with it"), loaded.map))
+}
+
+// The linker of Microsoft. Another program is often called `link` too, so its place matters.
+
+const NO_LINKER: &str = "the linker of Microsoft is missing; install the C++ build tools of Visual \
+    Studio, or name another linker with `AHOM_LINKER`";
+
+/// The numbers in a version such as `14.44.35207`, by which versions are compared.
+fn version_numbers(name: &str) -> Vec<u64> {
+    name.split(".").map(|n| n.trim().parse::<u64>().unwrap_or(0)).collect()
+}
+
+/// The newest folder in `dir`, among those that have the file `needed`.
+fn newest(dir: &str, needed: &str) -> Option<String> needs { Files } {
+    let names = try { Files::list(dir)? }.unwrap_or(Vec::new());
+    let mut found: Vec<String> = Vec::new();
+    for n in names {
+        if is_file(&path::join(&path::join(dir, &n), needed)) {
+            found.push(n);
+        }
+    }
+    found.sort_by_key(|n| version_numbers(n));
+    found.pop().map(|n| path::join(dir, &n))
+}
+
+/// Where Visual Studio, or only its build tools, are installed.
+fn studio(programs: &str) -> Option<String> needs { Programs } {
+    let finder = path::join(programs, "Microsoft Visual Studio\\Installer\\vswhere.exe");
+    let tools = "Microsoft.VisualStudio.Component.VC.Tools.x86.x64";
+    let args = [
+        "-latest",
+        "-products",
+        "*",
+        "-requires",
+        tools,
+        "-property",
+        "installationPath",
+        "-utf8",
+    ];
+    let done = try { Programs::run(&Command::new(&finder, &args))? }.ok()?;
+    let text = String::from_utf8(&done.out)?;
+    let first = text.lines().next()?.trim().to_string();
+    if first.is_empty() { None } else { Some(first) }
+}
+
+/// The linker, and the arguments that say where the libraries of the system are.
+pub fn microsoft_linker() -> Result<(String, Vec<String>), String> needs { Env, Files, Programs } {
+    let link = "bin\\Hostx64\\x64\\link.exe";
+    // The command line of Visual Studio says where everything is.
+    if let (Some(dir), Some(_)) = (Env::var("VCToolsInstallDir"), Env::var("LIB")) {
+        let own = path::join(&dir, link);
+        if is_file(&own) {
+            return Ok((own, Vec::new()));
+        }
+    }
+    let programs = Env::var("ProgramFiles(x86)").unwrap_or("C:\\Program Files (x86)".to_string());
+    let tools = studio(&programs).and_then(|s| newest(&path::join(&s, "VC\\Tools\\MSVC"), link));
+    let Some(tools) = tools else { return Err(NO_LINKER.to_string()) };
+    let kits = path::join(&programs, "Windows Kits\\10\\Lib");
+    let Some(kit) = newest(&kits, "um\\x64\\kernel32.lib") else {
+        return Err("the libraries of Windows are missing; install the Windows SDK".to_string());
+    };
+    let places = [
+        path::join(&tools, "lib\\x64"),
+        path::join(&kit, "um\\x64"),
+        path::join(&kit, "ucrt\\x64"),
+    ];
+    Ok((path::join(&tools, link), places.iter().map(|p| "/LIBPATH:{p}").collect()))
 }

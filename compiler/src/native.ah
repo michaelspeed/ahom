@@ -173,12 +173,16 @@ fn link_file(
         tools::runtime(spare, target)?
     };
     let microsoft = target.system == System::Windows;
-    let usual = if microsoft { "link" } else { "cc" };
-    let linker = Env::var("AHOM_LINKER").unwrap_or(usual.to_string());
+    let (linker, places) = match Env::var("AHOM_LINKER") {
+        Some(l) => (l, Vec::new()),
+        None if microsoft && target == Target::own() => tools::microsoft_linker()?,
+        None => ((if microsoft { "link" } else { "cc" }).to_string(), Vec::new()),
+    };
     let exe = "/OUT:{out}";
     let mut args: Vec<&str> = Vec::from([file, &runtime]);
     if microsoft {
         args.push(&exe);
+        args.extend(places.iter().map(|p| p.as_str()));
     } else {
         args.extend(["-o", out]);
     }

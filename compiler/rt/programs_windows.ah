@@ -2,11 +2,15 @@
 
 use crate::files::{read_all, some};
 use crate::memory::{give_back, obtain};
+use crate::net;
+use crate::net::File;
 use crate::os::{Command, failed, leave_ended, other};
+use crate::socket;
 use crate::start::flush;
 use crate::system::*;
 use crate::types::*;
-use crate::world::{Local, world};
+use crate::workers::{blocking, forever};
+use crate::world::{Local, add, load, store, world};
 
 extern "C" {
     fn CreateProcessW(
@@ -39,6 +43,7 @@ extern "C" {
         flags: u32,
         like: usize,
     ) -> usize;
+    fn ReadFile(file: usize, to: *mut u8, n: u32, done: *mut u32, zero: usize) -> i32;
     fn CloseHandle(what: usize) -> i32;
     fn memset(p: P, byte: i32, n: usize) -> P;
 }
@@ -227,8 +232,17 @@ fn end_of(process: usize) -> u32 {
     status
 }
 
-/// Ends a program that still runs.
-pub fn stop_program(process: usize) {
+/// Whether a program that this one talks to has closed its output, as each does when it ends.
+pub fn is_gone(bridge: usize) -> bool {
+    load(unsafe { &(*(bridge as *const Bridge)).gone }) != 0
+}
+
+/// Ends a program that this one talks to, if it still runs.
+pub fn stop_program(bridge: usize) {
+    end_now(unsafe { (*(bridge as *const Bridge)).process });
+}
+
+fn end_now(process: usize) {
     unsafe { TerminateProcess(process, 1) };
     end_of(process);
 }
@@ -352,7 +366,121 @@ pub fn run(c: &Command, input: &[u8]) -> Result<i64, i64> {
     Ok((status & 255) as i64)
 }
 
-/// A socket is no file here that every program can read and write.
-pub fn talk_to(_: &Command, _: &[u8]) -> Result<i64, i64> {
-    Err(other("programs cannot be talked to on this system yet"))
+/// What two threads carry between a program and the socket that stands for it. A socket is no file
+/// here that every program can read and write.
+struct Bridge {
+    socket: File,
+    to: usize,
+    from: usize,
+    /// How many of the two still use the socket.
+    users: usize,
+    process: usize,
+    /// Set to 1 before the socket says that nothing more comes.
+    gone: usize,
+}
+
+const CARRIED: usize = 16384;
+
+/// The last of the two closes the socket.
+fn leave(b: &mut Bridge) {
+    if add(&mut b.users, usize::MAX) == 1 {
+        net::close(b.socket);
+    }
+}
+
+fn carry_in(p: P) -> P {
+    let b = unsafe { &mut *(p as *mut Bridge) };
+    let mut room = [0 as u8; CARRIED];
+    let mut listens = true;
+    loop {
+        let n = net::read(b.socket, room.as_mut_ptr(), CARRIED);
+        if n <= 0 {
+            break;
+        }
+        // The program need not read all of it. What comes later is dropped.
+        listens = listens && write_to(b.to, room.as_ptr(), n as usize);
+    }
+    close(b.to);
+    leave(b);
+    none()
+}
+
+fn carry_out(p: P) -> P {
+    let b = unsafe { &mut *(p as *mut Bridge) };
+    let mut room = [0 as u8; CARRIED];
+    loop {
+        let mut n: u32 = 0;
+        if unsafe { ReadFile(b.from, room.as_mut_ptr(), CARRIED as u32, &mut n, 0) } == 0
+                || n == 0 {
+            break;
+        }
+        let mut at = 0;
+        while at < n as usize {
+            let sent = net::write(b.socket, unsafe { room.as_ptr().add(at) }, n as usize - at);
+            if sent <= 0 {
+                break;
+            }
+            at += sent as usize;
+        }
+        if at < n as usize {
+            break;
+        }
+    }
+    close(b.from);
+    store(&mut b.gone, 1);
+    net::end_writing(b.socket);
+    leave(b);
+    none()
+}
+
+/// Starts a program, and gives a socket: what is written there is what the program reads, and the
+/// other way around.
+pub fn talk_to(c: &Command, input: &[u8]) -> Result<i64, i64> {
+    let mut ends = [0 as usize; 4];
+    let p = ends.as_mut_ptr();
+    if unsafe { CreatePipe(p, p.add(1), 0, 0) } == 0 {
+        return Err(failed());
+    }
+    if unsafe { CreatePipe(p.add(2), p.add(3), 0, 0) } == 0 {
+        let e = failed();
+        close(ends[0]);
+        close(ends[1]);
+        return Err(e);
+    }
+    // `GENERIC_WRITE`, shared with all, and `OPEN_EXISTING`
+    let name = wide("NUL");
+    let hidden = unsafe { CreateFileW(name.as_ptr(), 0x4000_0000, 7, 0, 3, 128, 0) };
+    let started = blocking(&|| start(c, [ends[0], ends[3], hidden]));
+    close(ends[0]);
+    close(ends[3]);
+    close(hidden);
+    let pair = if started.is_ok() { net::pair() } else { Err(-1) };
+    if started.is_err() || pair.is_err() {
+        close(ends[1]);
+        close(ends[2]);
+    }
+    let process = started?;
+    if pair.is_err() {
+        end_now(process);
+    }
+    let (here, there) = pair?;
+    // Both threads may still use it when the stream is gone, so it is never given back.
+    let bridge = forever(size_of::<Bridge>()) as *mut Bridge;
+    let new = Bridge { socket: there, to: ends[1], from: ends[2], users: 2, process, gone: 0 };
+    unsafe { bridge.write(new) };
+    for code in [carry_in, carry_out] {
+        let thread = start_thread(code, bridge as P, 1 << 20);
+        if thread == 0 {
+            crate::start::stop("the system cannot start another task", nowhere());
+        }
+        let_thread_go(thread);
+    }
+    let at = socket::keep_program(here, bridge as usize);
+    match socket::write(at, "0 0", input) {
+        Ok(_) => Ok(at),
+        Err(e) => {
+            socket::close(at);
+            Err(e)
+        }
+    }
 }
