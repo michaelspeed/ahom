@@ -13,6 +13,7 @@ use crate::check::traits::{Answer, Source as From};
 use crate::check::ty::{AdtId, FN, FN_ONCE, ITERATOR, TraitRef, Ty};
 use crate::diag::Diagnostic;
 use crate::source::Span;
+use std::sync::Lock;
 use crate::ast;
 
 pub type Region = usize;
@@ -31,8 +32,8 @@ pub enum Slot {
 #[derive(Default)]
 pub struct Shared {
     /// For each closure, the slots that its code links.
-    pub closures: RefCell<HashMap<usize, Vec<(Slot, Slot)>>>,
-    shapes: RefCell<HashMap<AdtId, Shape>>,
+    pub closures: Lock<HashMap<usize, Vec<(Slot, Slot)>>>,
+    shapes: Lock<HashMap<AdtId, Shape>>,
     /// The trait function behind each function of a trait's `impl`.
     pub wanted: HashMap<FnId, FnId>,
 }
@@ -55,7 +56,7 @@ struct Shape {
 impl Shape {
     /// How many slots its own references have.
     fn own(self) -> usize {
-        usize::from(self.refs) + usize::from(self.holder)
+        self.refs as usize + self.holder as usize
     }
 }
 
@@ -112,6 +113,11 @@ fn puts_in(ck: &Checker, id: AdtId) -> (bool, bool) {
         i += 1;
     }
     (out || firm, firm)
+}
+
+/// The regions from a place on, or none.
+pub fn rest(regs: &[Region], from: usize) -> &[Region] {
+    &regs[from.min(regs.len())..]
 }
 
 /// Notes the references in the type of a field.
@@ -174,8 +180,8 @@ impl Shared {
     }
 
     fn shape(&self, ck: &Checker, id: AdtId) -> Shape {
-        if let Some(s) = self.shapes.borrow().get(&id) {
-            return *s;
+        if let Some(s) = self.shapes.with(|all| all.get(&id).copied()) {
+            return s;
         }
         let (exact, firm) = puts_in(ck, id);
         let mut s = Shape { exact, firm, ..Shape::default() };
@@ -189,7 +195,7 @@ impl Shared {
             }
             i += 1;
         }
-        self.shapes.borrow_mut().insert(id, s);
+        self.shapes.with(|all| all.insert(id, s));
         s
     }
 
@@ -281,7 +287,7 @@ impl Shared {
         if (match f.self_kind { Some(SelfKind::Ref(_)) => true, _ => false }) && !hidden {
             return Source::Params(Vec::from([0]));
         }
-        let all = usize::from(hidden)..f.ast.params.len();
+        let all = (hidden as usize)..f.ast.params.len();
         let own: Vec<usize> = all.clone().filter(|&i| self.has_own(ck, &f.params[i])).collect();
         match own.len() {
             0 => {
@@ -425,7 +431,7 @@ impl Flow {
                 }
             }
             Ty::Opaque(..) => out.push(own(self, Own::Hidden)),
-            Ty::Param(i, _) => out.extend(inst.regs.get(*i).into_iter().flatten()),
+            Ty::Param(i, _) => out.extend(inst.regs.get(*i).into_iter().flatten().copied()),
             Ty::Assoc(on, tr, name) => {
                 let regs = self.projected(on, tr, name, inst, exact);
                 out.extend(regs);
@@ -435,7 +441,7 @@ impl Flow {
                 let n = self.slots(&known).len();
                 if n > 0 {
                     let m = self.mix(inst);
-                    out.extend(std::iter::repeat_n(m, n));
+                    out.extend(repeat(&m, n));
                 }
             }
             _ => {}
@@ -471,7 +477,7 @@ impl Flow {
             regs.extend(self.walk(t, inst, &mut |s, _| s.region()));
         }
         if let Answer::Yes(From::Impl(i, args)) = self.ck.solve(&known, &tr_known)
-            && let Some(decl) = self.ck.trait_impls[i].assoc.get(name)
+            && let Some(decl) = self.ck.trait_impls[i].assoc.get(&name.to_string())
         {
             let ck = self.ck;
             let def = &ck.trait_impls[i];
@@ -523,7 +529,7 @@ impl Flow {
 
     /// For each slot of a type, whether it belongs to a type parameter of this function.
     pub fn from_params(&mut self, ty: &Ty) -> Vec<bool> {
-        let mut count = 0;
+        let mut count: usize = 0;
         ty.map(&mut |t| {
             if let Ty::Param(i, _) = t {
                 count = count.max(i + 1);
@@ -631,9 +637,9 @@ impl Flow {
         let mut inner: Regs = Vec::new();
         for &i in &sources {
             let Some(regs) = params.get(i) else { continue };
-            all.extend(regs);
-            let skip = usize::from((match f.params[i] { Ty::Ref(..) => true, _ => false }));
-            inner.extend(&regs[skip.min(regs.len())..]);
+            all.extend(regs.iter().copied());
+            let skip = (match f.params[i] { Ty::Ref(..) => 1, _ => 0 });
+            inner.extend(rest(regs, skip).iter().copied());
         }
         let every: Regs = params.iter().chain(&inst.regs).flatten().copied().collect();
         self.gives = true;
@@ -770,21 +776,21 @@ impl Flow {
         let (mut ty, mut on) = (ty, on);
         while let Ty::Ref(..) | Ty::Box(_) = ty {
             match ty {
-                Ty::Ref(_, t) => (ty, on) = (t, on.get(1..).unwrap_or(&[])),
+                Ty::Ref(_, t) => (ty, on) = (t, rest(on, 1)),
                 Ty::Box(t) => ty = t,
                 _ => panic("unreachable"),
             }
         }
         let mut out = Vec::new();
         if let Ty::Closure(id, _) = ty
-            && let Some(links) = self.shared.closures.borrow().get(id)
+            && let Some(links) = self.shared.closures.with(|all| all.get(id).cloned())
         {
             let get = |s: &Slot| match s {
                 Slot::Param(i) => params.get(*i).copied(),
                 Slot::Capture(i) => on.get(*i).copied(),
                 Slot::Result(i) => ret.get(*i).copied(),
             };
-            for (a, b) in links {
+            for (a, b) in &links {
                 if let (Some(a), Some(b)) = (get(a), get(b)) {
                     out.push((a, b));
                 }
@@ -834,9 +840,9 @@ impl Flow {
             // With `self` by value, the reference is a part of the type and not a borrow of it.
             let whole = fixed && ck.fns[id].self_kind == Some(SelfKind::Value);
             let borrow = (match params[i] { Ty::Ref(..) => true, _ => false }) && !whole;
-            let skip = usize::from(borrow).min(regs.len());
-            all.extend(&regs[if fixed { skip } else { 0 }..]);
-            inner.extend(&regs[skip..]);
+            let skip = (borrow as usize).min(regs.len());
+            all.extend(regs[if fixed { skip } else { 0 }..].iter().copied());
+            inner.extend(regs[skip..].iter().copied());
         }
         let every: Regs = out.iter().flatten().copied().chain([general]).collect();
         let result = self.walk(ret, &mut inst, &mut |s, kind| {
@@ -890,7 +896,7 @@ impl Flow {
                 if shape.own() == 2 && shape.firm && regs.len() > 1 {
                     self.allowed.push((regs[0], regs[1]));
                 }
-                let parts = self.split(args, regs.get(shape.own()..).unwrap_or(&[]));
+                let parts = self.split(args, rest(regs, shape.own()));
                 for (t, regs) in args.iter().zip(parts) {
                     self.nested(t, &regs);
                 }
@@ -905,7 +911,7 @@ impl Flow {
         let out = self.fresh(ret);
         let Some(first) = args.first() else { return out };
         let inner = match tys[0] {
-            Ty::Ref(..) => first.get(1..).unwrap_or(&[]),
+            Ty::Ref(..) => rest(first, 1),
             _ => &first[..],
         };
         if (match b { B::VecPush | B::Insert | B::Replace => true, _ => false }) {

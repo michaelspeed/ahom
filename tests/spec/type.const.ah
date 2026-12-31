@@ -13,3 +13,25 @@ const A: i32 = B;
 const B: i32 = A;
 
 fn main() {}
+
+//# patterns_use_computed_constants: run
+type Id = usize;
+const LAST: Id = usize::MAX;
+const BEFORE: Id = LAST - 1;
+const LOW: i8 = i8::MIN;
+
+fn name(n: usize) -> &str {
+    match n {
+        LAST => "last",
+        BEFORE => "before",
+        _ => "other",
+    }
+}
+
+fn main() {
+    println("{name(usize::MAX)} {name(usize::MAX - 1)} {name(0)}");
+    let sizes: [u8; u8::MAX as usize] = [1; 255];
+    println("{sizes.len()} {(match -128 { LOW => true, _ => false })}");
+}
+//= last before other
+//= 255 true

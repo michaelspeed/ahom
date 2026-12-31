@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use crate::check::repeat;
 use crate::check::defs::Checker;
-use crate::check::region::{Region, Regs, Shared, Slot};
+use crate::check::region::{rest, Region, Regs, Shared, Slot};
 use crate::check::tir::{
     self, Arm, BinOp, Bind, Capture, ClosureCode, Expr, ExprKind, FnId, LocalId, LoopId, Pat,
     PatKind, Stmt,
@@ -287,7 +287,8 @@ impl Flow {
     /// scopes stay, since other ways may lead through them.
     fn end_scopes(&mut self, depth: usize, regs: &[Region], span: Span) {
         let held = self.hold(regs, span);
-        let ended: Vec<LocalId> = self.scopes[depth..].iter().flatten().rev().copied().collect();
+        let mut ended: Vec<LocalId> = self.scopes[depth..].iter().flatten().copied().collect();
+        ended.reverse();
         for id in ended {
             if self.droppers.contains(&id) {
                 self.whole(Kind::Drop, id, span);
@@ -357,7 +358,7 @@ impl Flow {
             self.vars.insert(id, regs);
         }
         let through = self.outer.get(&id).cloned().unwrap_or_default();
-        let regs = self.vars[&id].clone();
+        let regs = self.vars.get(&id).unwrap().clone();
         Place { root: id, path: Vec::new(), exact: 0, through, regs }
     }
 
@@ -392,7 +393,7 @@ impl Flow {
     fn target(&self, p: &Place, of: &Ty) -> Place {
         match of {
             Ty::Ref(m, _) => {
-                let mut out = self.part(p, DEREF, p.regs.get(1..).unwrap_or(&[]).to_vec());
+                let mut out = self.part(p, DEREF, rest(&p.regs, 1).to_vec());
                 out.through.extend(p.regs.first().map(|r| (*m, *r)));
                 out
             }
@@ -479,7 +480,7 @@ impl Flow {
             es.len() > 1 && (match &es[0].kind { ExprKind::Ref(true, place) if simple(place) => true, _ => false });
         let mut out = repeat(&Vec::new(), es.len());
         let mut held = Vec::new();
-        for i in usize::from(late)..es.len() {
+        for i in (late as usize)..es.len() {
             out[i] = self.value(es[i]);
             if i + 1 < es.len() || late {
                 held.push(self.hold(&out[i], es[i].span));
@@ -891,7 +892,7 @@ impl Flow {
                 slots.push((*r, Slot::Capture(count)));
                 count += 1;
             }
-            let skip = usize::from((match c.how { Bind::Ref(_) => true, _ => false }));
+            let skip = (match c.how { Bind::Ref(_) => 1, _ => 0 });
             inner.vars.insert(c.local, held[skip..].to_vec());
             if through.is_empty() {
                 inner.scopes[0].push(c.local);
@@ -917,7 +918,7 @@ impl Flow {
         inner.body(&mut code.params, params, &mut code.body);
         let links = inner.links_between(this, &slots);
         inner.allowed.extend(slots.iter().map(|s| (around, s.0)));
-        self.shared.closures.borrow_mut().insert(id, links);
+        self.shared.closures.with(|all| all.insert(id, links));
         let set = self.fixed.clone();
         inner.finish(set, &mut self.diags);
     }

@@ -336,7 +336,7 @@ pub const OPS: [(
     (BinOp::Shl, "Shl"),
     (BinOp::Shr, "Shr"),
 ];
-pub const NEG: TraitId = Cap::ALL.len() + OPS.len();
+pub const NEG: TraitId = 16;
 pub const NOT: TraitId = NEG + 1;
 
 /// `Fn`, `FnMut` and `FnOnce`. Their argument is a tuple of the parameters.
@@ -401,6 +401,7 @@ test "parameters are replaced everywhere" {
 }
 
 test "the numbers of traits fit together" {
+    assert(NEG == Cap::ALL.len() + OPS.len());
     assert(op_trait(BinOp::Add) == Cap::ALL.len() && trait_op(NEG) == None);
     assert(trait_op(op_trait(BinOp::Shr)) == Some(BinOp::Shr));
     assert(Cap::of(4) == Some(Cap::Debug) && Cap::Debug.name() == "Debug");

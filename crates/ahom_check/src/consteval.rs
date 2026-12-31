@@ -506,6 +506,17 @@ impl Eval<'_, '_, '_> {
                 return fail(span, format!("a type can only use `{name}` on its own"));
             }
         }
+        if let [of, limit] = &p.segments[..]
+            && !p.global
+            && let Some(t) = IntTy::from_name(&of.ident.name)
+        {
+            let v = match limit.ident.name.as_str() {
+                "MIN" => Some(t.min()),
+                "MAX" => i128::try_from(t.max()).ok(),
+                _ => None,
+            };
+            return v.map_or_else(|| unsupported(span), |v| Ok(Val::Int(v, Some(t))));
+        }
         match self.resolve(p)? {
             Def::Const(c) if self.ck.consts[c].is_static => {
                 fail(span, "a constant cannot use a `static`")
@@ -513,7 +524,13 @@ impl Eval<'_, '_, '_> {
             Def::Const(c) => {
                 let (ast, module) = (self.ck.consts[c].ast, self.ck.consts[c].module);
                 let Some(v) = &ast.value else { return unsupported(span) };
-                let Some(of) = prim(&ast.ty) else { return unsupported(span) };
+                // The type can have another name, which is known once all headers are.
+                let known = match &self.ck.consts[c].ty {
+                    Ty::Int(t) => Some(Some(*t)),
+                    Ty::Bool => Some(None),
+                    _ => None,
+                };
+                let Some(of) = prim(&ast.ty).or(known) else { return unsupported(span) };
                 let v = self.inside(module, Vec::new(), span, |s| s.expr(v))?;
                 self.typed(v, of, span)
             }

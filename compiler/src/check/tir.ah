@@ -326,6 +326,13 @@ pub enum FnKind {
     Once,
 }
 
+impl FnKind {
+    /// The one that asks for more.
+    pub fn or_more(self, other: FnKind) -> FnKind {
+        if other > self { other } else { self }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Capture {
     /// The variable, by its number outside. The closure's code uses the same number.

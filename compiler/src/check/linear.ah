@@ -226,7 +226,7 @@ impl Flow {
             for &n in &self.blocks[b].next {
                 let old = states[n].take();
                 let new = match &old {
-                    Some(o) => o | &s,
+                    Some(o) => BTreeSet::from(o.iter().chain(&s).copied()),
                     None => s.clone(),
                 };
                 if old.as_ref() != Some(&new) {
@@ -248,7 +248,7 @@ impl Flow {
         }
         for v in vars {
             let Some((_, kind, at)) = found.iter().find(|f| f.0 == v) else { continue };
-            let span = self.linear[&v];
+            let span = *self.linear.get(&v).unwrap();
             let name = self.ck.source(span);
             let name = name.strip_prefix("mut ").unwrap_or(&name);
             let message = "`{name}` has to be used up";

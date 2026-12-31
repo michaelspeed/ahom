@@ -15,11 +15,11 @@ struct Bits(Vec<u64>);
 
 impl Bits {
     fn new(n: usize) -> Bits {
-        Bits(repeat(&0, n.div_ceil(64)))
+        Bits(repeat(&0, (n + 63) / 64))
     }
 
     fn all(n: usize) -> Bits {
-        Bits(repeat(&!0, n.div_ceil(64)))
+        Bits(repeat(&!0, (n + 63) / 64))
     }
 
     fn has(&self, i: usize) -> bool {
@@ -123,7 +123,7 @@ impl Flow {
             let bad = self
                 .reached(u)
                 .into_iter()
-                .find(|r| self.universals.contains(r) && !allowed[&u].contains(r));
+                .find(|r| self.universals.contains(r) && !allowed.get(&u).unwrap().contains(r));
             let Some(bad) = bad else { continue };
             let span = self.blame(u, bad);
             let d = if self.results.contains(&bad) {
@@ -151,7 +151,7 @@ impl Flow {
         let mut todo = VecDeque::from([from]);
         while let Some(r) = todo.pop_front() {
             if r == to {
-                return before[&r].1;
+                return before.get(&r).unwrap().1;
             }
             for (_, b, span) in self.links.iter().filter(|l| l.0 == r) {
                 if *b != from && !before.contains_key(b) {
@@ -233,7 +233,7 @@ impl Flow {
     /// Leaves out the ends of variables that have no value there, whichever way the program went.
     fn skip_moved(&mut self) {
         let vars: Vec<usize> = self.droppers.iter().copied().collect();
-        let at: HashMap<usize, usize> = vars.iter().enumerate().map(|(i, v)| (*v, i)).collect();
+        let at = HashMap::from(vars.iter().enumerate().map(|(i, v)| (*v, i)));
         let step = |s: &mut Bits, a: &Act| {
             if let Some(&i) = at.get(&a.root).filter(|_| a.path.is_empty()) {
                 match a.kind {
@@ -257,7 +257,7 @@ impl Flow {
         }
         for (b, s) in self.blocks.iter_mut().zip(&mut states) {
             b.acts.retain(|a| {
-                let keep = a.kind != Kind::Drop || s.has(at[&a.root]);
+                let keep = a.kind != Kind::Drop || s.has(*at.get(&a.root).unwrap());
                 step(s, a);
                 keep
             });

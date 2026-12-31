@@ -81,6 +81,12 @@ pub struct Lock<T> {
     value: T,
 }
 
+impl<T: Default> Default for Lock<T> {
+    fn default() -> Lock<T> {
+        Lock::new(Default::default())
+    }
+}
+
 impl<T> Lock<T> {
     pub fn new(value: T) -> Lock<T> {
         Lock { words: [0, 0], puts: [], value }

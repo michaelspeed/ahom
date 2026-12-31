@@ -30,12 +30,28 @@ impl Entry {
 /// Puts source text on one line, in one way, wherever its lines ended.
 fn one_line(text: &str) -> String {
     let lines = text.lines().map(|l| l.split("//").next().unwrap_or(""));
-    let words: Vec<&str> = lines.flat_map(str::split_whitespace).collect();
+    let words: Vec<&str> = lines.flat_map(|l| l.split_whitespace()).collect();
     let mut out = words.join(" ");
     for (from, to) in [("( ", "("), (", )", ")"), ("[ ", "["), (", ]", "]"), (">", ">")] {
         out = out.replace(from, to);
     }
-    out.trim_end_matches([' ', ';', ',']).to_string()
+    trim_end_matches(&out, |c| c == ' ' || c == ';' || c == ',').to_string()
+}
+
+/// A text without the last characters for which `f` holds.
+fn trim_end_matches<F: Fn(char) -> bool>(text: &str, f: F) -> &str from text {
+    let mut end = 0;
+    for (i, c) in text.char_indices() {
+        if !f(c) {
+            end = i + c.len_utf8();
+        }
+    }
+    &text[..end]
+}
+
+/// Where the first character stands for which `f` holds.
+fn find_char<F: Fn(char) -> bool>(text: &str, f: F) -> Option<usize> {
+    text.char_indices().find(|(_, c)| f(*c)).map(|(i, _)| i)
 }
 
 struct Walk {
@@ -65,9 +81,11 @@ impl Checker {
     fn module_docs(&self, m: ModId) -> String {
         let Some(at) = self.file_of(m) else { return String::new() };
         let lines = self.map.file(at).text.lines();
-        let docs =
-            lines.map_while(|l| l.strip_prefix("//!")).map(|l| l.strip_prefix(' ').unwrap_or(l));
-        docs.collect::<Vec<_>>().join("\n")
+        let docs = lines.take_while(|l| l.starts_with("//!")).map(|l| {
+            let l = &l[3..];
+            l.strip_prefix(" ").unwrap_or(l)
+        });
+        docs.collect().join("\n")
     }
 }
 
@@ -133,7 +151,7 @@ impl Walk {
                             let mut text =
                                 "{given}{kind} {f.name.name}{self.signature(f)}";
                             for fact in f.clauses.iter().flat_map(|c| self.clause(c)) {
-                                text += &" {fact}";
+                                text.push_str(&" {fact}");
                             }
                             text
                         }
@@ -163,7 +181,11 @@ impl Walk {
                         let params = l.ast.params.iter().flatten();
                         let params: Vec<_> = params
                             .map(|p| {
-                                one_line(&ck.source(p.span)).trim_start_matches("mut ").to_string()
+                                let mut text = one_line(&ck.source(p.span));
+                                while let Some(rest) = text.strip_prefix("mut ") {
+                                    text = rest.to_string();
+                                }
+                                text
                             })
                             .collect();
                         let rest = if l.ast.params.is_some() {
@@ -215,7 +237,7 @@ impl Walk {
                 }
                 let kind = if s.linear { "linear struct" } else { "struct" };
                 let shape = if (match s.fields { Fields::Tuple(_) => true, _ => false }) { " of a tuple" } else { "" };
-                let rest = self.generics(s.name.span, &s.generics) + shape;
+                let rest = "{self.generics(s.name.span, &s.generics)}{shape}";
                 self.out.push(Entry { facts, ..entry(kind, &path, &rest, docs) });
             }
             ItemKind::Enum(e) => {
@@ -275,8 +297,8 @@ impl Walk {
             }
             let mut what = "{ck.show_trait(tr)} for {ck.show(&i.ty)}";
             for (n, p) in i.preds.iter().enumerate() {
-                what += if n == 0 { " where " } else { ", " };
-                what += &"{ck.show(&p.ty)}: {ck.show_bound(p)}";
+                what.push_str(if n == 0 { " where " } else { ", " });
+                what.push_str(&"{ck.show(&p.ty)}: {ck.show_bound(p)}");
             }
             self.out.push(entry("impl", &what, "", String::new()));
         }
@@ -288,7 +310,7 @@ impl Walk {
             let ItemKind::Fn(f) = &m.kind else { continue };
             let mut text = "fn {f.name.name}{self.signature(f)}";
             for fact in f.clauses.iter().flat_map(|c| self.clause(c)) {
-                text += &" {fact}";
+                text.push_str(&" {fact}");
             }
             e.facts.push(text);
         }
@@ -318,7 +340,7 @@ impl Walk {
                 let from = f.ret.as_ref().map(|t| t.span.hi);
                 let from = from.or(f.params.iter().map(|p| p.span.hi).max());
                 let from = from.unwrap_or(f.name.span.hi).max(f.name.span.hi) as usize;
-                text[from..].find(';').map_or(text.len(), |i| from + i)
+                text[from..].find(";").map_or(text.len(), |i| from + i)
             }
         };
         self.between(f.name.span, end as u32)
@@ -331,7 +353,7 @@ impl Walk {
             .replace("(mut ", "(")
             .replace(", mut ", ", ");
         // A name and what follows it only have a space between them if there was one.
-        if self.raw(name, end).starts_with([' ', '\n']) { " {text}" } else { text }
+        if self.raw(name, end).starts_with(" ") || self.raw(name, end).starts_with("\n") { " {text}" } else { text }
     }
 
     fn raw(&self, name: Span, end: u32) -> String {
@@ -341,7 +363,7 @@ impl Walk {
 
     fn until_brace(&self, name: Span, end: u32) -> String {
         let text = &self.ck.map.file(name.file).text;
-        let stop = text[name.hi as usize..].find('{').map_or(end, |i| name.hi + i as u32);
+        let stop = text[name.hi as usize..].find("{{").map_or(end, |i| name.hi + i as u32);
         self.between(name, stop)
     }
 
@@ -351,7 +373,7 @@ impl Walk {
         }
         let text = &self.ck.map.file(name.file).text[name.hi as usize..];
         // Constant parameters cannot hold these outside of a pair of `<` and `>`.
-        let end = text.find(['{', '(', ';']).unwrap_or(text.len());
+        let end = find_char(text, |c| c == '{' || c == '(' || c == ';').unwrap_or(text.len());
         self.between(name, name.hi + end as u32)
     }
 
@@ -384,15 +406,15 @@ pub fn write(name: &str, version: &str, entries: &[Entry]) -> String {
     let mut blocks: Vec<String> = entries
         .iter()
         .map(|e| {
-            let mut text = e.head() + "\n";
+            let mut text = "{e.head()}\n";
             for f in &e.facts {
-                text += &"    {f}\n";
+                text.push_str(&"    {f}\n");
             }
             text
         })
         .collect();
     blocks.sort();
-    out += &blocks.concat();
+    out.push_str(&blocks.join(""));
     out
 }
 
@@ -411,7 +433,7 @@ pub fn parse(text: &str) -> (String, Items) {
     let mut version = String::new();
     let mut items = Items::new();
     let mut last = String::new();
-    for line in text.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+    for line in text.lines().filter(|l| !l.starts_with("#") && !l.trim().is_empty()) {
         if let Some(v) = line.strip_prefix("version ") {
             version = v.to_string();
         } else if let Some(fact) = line.strip_prefix("    ") {
@@ -434,12 +456,12 @@ fn key(head: &str) -> String {
         "fn", "struct", "enum", "trait", "type", "const", "static", "mod", "use", "service",
         "layer", "unsafe",
     ];
-    let words: Vec<&str> = head.split(' ').collect();
+    let words: Vec<&str> = head.split(" ").collect();
     // `const fn f` is a function, and `const N` is not.
     let at = words.iter().position(|w| !KINDS.contains(w) && *w != "linear").unwrap_or(0);
     let path = words[at..].join(" ");
-    let end = path.find(|c: char| !c.is_alphanumeric() && c != '_' && c != ':');
-    let path = path[..end.unwrap_or(path.len())].trim_end_matches(':');
+    let end = find_char(&path, |c| !c.is_alphanumeric() && c != '_' && c != ':');
+    let path = trim_end_matches(&path[..end.unwrap_or(path.len())], |c| c == ':');
     let values = ["fn", "const", "static"];
     // Types and values have separate names.
     let space = if values.contains(&words[at.max(1) - 1]) { "value" } else { "type" };
@@ -495,7 +517,7 @@ pub fn compare(old: &Items, new: &Items) -> Change {
 /// Whether a version may break what an older one offered. Before 1.0, the second number counts.
 pub fn may_break(old: &str, new: &str) -> bool {
     let parts = |v: &str| {
-        let mut n = v.split(['.', '-']).map(|n| n.parse::<u64>().unwrap_or(0));
+        let mut n = v.split(".").flat_map(|n| n.split("-")).map(|n| n.parse::<u64>().unwrap_or(0));
         [n.next().unwrap_or(0), n.next().unwrap_or(0), n.next().unwrap_or(0)]
     };
     let (old, new) = (parts(old), parts(new));
