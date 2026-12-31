@@ -94,6 +94,20 @@ pub fn build(
     link(&[("program.o", &object)], &program.libraries, has_windows(program), out, debug)
 }
 
+/// The C code that starts one of many programs, for `bundle`. It works without headers, which are
+/// missing for other systems.
+pub fn chooser(objects: &[(usize, Vec<u8>)]) -> String {
+    let mut c = String::from("int atoi(const char *);\nchar *getenv(const char *);\n");
+    for (i, _) in objects {
+        c += &format!("long long ahom_start_{i}(void);\n");
+    }
+    c += "long long ahom_start(void) {\n    switch (atoi(getenv(\"AHOM_PROGRAM\"))) {\n";
+    for (i, _) in objects {
+        c += &format!("    case {i}: return ahom_start_{i}();\n");
+    }
+    c + "    }\n    return 70;\n}\n"
+}
+
 /// Puts many programs into one file, for the tests. The environment variable `AHOM_PROGRAM` picks
 /// one by its number, and `ahom_start_N` starts it. Systems look at every new file before it runs,
 /// which takes longer than all the rest. Another runtime can take the place of the usual one.
@@ -103,15 +117,7 @@ pub fn bundle(
     out: &Path,
 ) -> Result<(), String> {
     let names: Vec<String> = objects.iter().map(|(i, _)| format!("{i}.o")).collect();
-    let mut c = String::from("#include <stdlib.h>\n");
-    for (i, _) in objects {
-        c += &format!("long ahom_start_{i}(void);\n");
-    }
-    c += "long ahom_start(void) {\n    switch (atoi(getenv(\"AHOM_PROGRAM\"))) {\n";
-    for (i, _) in objects {
-        c += &format!("    case {i}: return ahom_start_{i}();\n");
-    }
-    c += "    }\n    return 70;\n}\n";
+    let c = chooser(objects);
     let mut files: Vec<(&str, &[u8])> = vec![("choose.c", c.as_bytes())];
     files.extend(names.iter().zip(objects).map(|(n, o)| (n.as_str(), &o.1[..])));
     // The linker does not look into the library for what it has already.

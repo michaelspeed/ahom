@@ -462,7 +462,10 @@ fn build(args: &[String]) -> u8 {
             },
             "--debug" => debug = true,
             "--target" => {
-                return Err(failed("only the `ahom` made in Ahom has other targets than this machine"));
+                eprintln!(
+                    "error: only the `ahom` made in Ahom has other targets than this machine"
+                );
+                return 1;
             }
             flag if flag.starts_with('-') => return usage(&format!("unknown option `{flag}`")),
             _ if path.is_some() => return usage("expected one path"),
