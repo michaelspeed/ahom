@@ -30,3 +30,7 @@ jobs:
       - run: cargo test --workspace
       - run: cargo build --release
       - run: target/release/ahom test examples/tasks
+      - name: Programs with windows link
+        run: |
+          target/release/ahom build examples/tasks/src/window.ah -o window
+          target/release/ahom build examples/counter.ah -o counter

@@ -71,7 +71,7 @@ fn object_for(
 /// Writes a program that can run on its own to `out`.
 pub fn build(program: &mut Program, map: &SourceMap, out: &Path) -> Result<(), String> {
     let object = object(program, map, "ahom_start")?;
-    link(&[("program.o", &object)], &program.libraries, out)
+    link(&[("program.o", &object)], &program.libraries, has_windows(program), out)
 }
 
 /// Puts many programs into one file, for the tests. The environment variable `AHOM_PROGRAM` picks
@@ -90,7 +90,7 @@ pub fn bundle(objects: &[(usize, Vec<u8>)], out: &Path) -> Result<(), String> {
     c += "    }\n    return 70;\n}\n";
     let mut files: Vec<(&str, &[u8])> = vec![("choose.c", c.as_bytes())];
     files.extend(names.iter().zip(objects).map(|(n, o)| (n.as_str(), &o.1[..])));
-    link(&files, &[], out)
+    link(&files, &[], false, out)
 }
 
 /// Makes a native program, and runs it at once. Gives the status that it ends with.
@@ -146,7 +146,7 @@ pub fn test(program: &mut Program, map: &SourceMap) -> Result<Vec<Ending>, Strin
     }
     let object = object_for(program, map, "ahom_start", &tests)?;
     let exe = std::env::temp_dir().join(format!("ahom-test-{}-{}", std::process::id(), unique()));
-    link(&[("program.o", &object)], &program.libraries, &exe)?;
+    link(&[("program.o", &object)], &program.libraries, has_windows(program), &exe)?;
     let next = AtomicUsize::new(0);
     let work = || {
         let mut out = Vec::new();
@@ -178,13 +178,66 @@ fn unique() -> usize {
     NEXT.fetch_add(1, Relaxed)
 }
 
-/// Links files with the runtime.
-fn link(files: &[(&str, &[u8])], libraries: &[Library], out: &Path) -> Result<(), String> {
+fn has_windows(p: &Program) -> bool {
+    p.fns.iter().any(|f| f.foreign.as_ref().is_some_and(|n| n.starts_with("ahom_ui_")))
+}
+
+/// The library for windows, which is too large to be a part of `ahom`. It stands next to it, or in
+/// `lib` next to its directory.
+fn window_library() -> Result<PathBuf, String> {
+    let name = "libahom_ui.a";
+    let exe = std::env::current_exe().map_err(|e| format!("cannot find `ahom` itself: {e}"))?;
+    let exe = exe.canonicalize().unwrap_or(exe);
+    let mut places =
+        exe.ancestors().skip(1).take(2).flat_map(|d| [d.join(name), d.join("lib").join(name)]);
+    places
+        .find(|p| p.exists())
+        .ok_or(format!("programs with windows need `{name}`, which is not next to `ahom`"))
+}
+
+/// What the library for windows uses of the system.
+const WINDOW_FLAGS: &[&str] = if cfg!(target_os = "macos") {
+    &[
+        "-framework",
+        "AppKit",
+        "-framework",
+        "ApplicationServices",
+        "-framework",
+        "Carbon",
+        "-framework",
+        "CoreFoundation",
+        "-framework",
+        "CoreGraphics",
+        "-framework",
+        "CoreText",
+        "-framework",
+        "CoreVideo",
+        "-framework",
+        "Foundation",
+        "-framework",
+        "Metal",
+        "-framework",
+        "QuartzCore",
+        "-lobjc",
+        "-liconv",
+    ]
+} else {
+    &["-lgcc_s", "-lutil", "-lrt"]
+};
+
+/// Links files with the runtime. The library for `windows` has it, too.
+fn link(
+    files: &[(&str, &[u8])],
+    libraries: &[Library],
+    windows: bool,
+    out: &Path,
+) -> Result<(), String> {
+    let runtime = if windows { Some(window_library()?) } else { None };
     let dir = std::env::temp_dir().join(format!("ahom-{}-{}", std::process::id(), unique()));
+    let own = if windows { None } else { Some(("libahom_rt.a", RUNTIME)) };
     let write = || {
         std::fs::create_dir(&dir)?;
-        // The runtime comes last, because linkers look for names from left to right.
-        for (name, bytes) in files.iter().chain(&[("libahom_rt.a", RUNTIME)]) {
+        for (name, bytes) in files.iter().chain(&own) {
             std::fs::write(dir.join(name), bytes)?;
         }
         Ok(())
@@ -192,16 +245,24 @@ fn link(files: &[(&str, &[u8])], libraries: &[Library], out: &Path) -> Result<()
     let done = write()
         .map_err(|e: std::io::Error| format!("cannot write to {}: {e}", dir.display()))
         .and_then(|()| {
-            let paths = files.iter().map(|f| dir.join(f.0)).chain([dir.join("libahom_rt.a")]);
-            run_linker(paths.collect(), libraries, out)
+            // The runtime comes last, because linkers look for names from left to right.
+            let runtime = runtime.unwrap_or(dir.join("libahom_rt.a"));
+            let paths = files.iter().map(|f| dir.join(f.0)).chain([runtime]);
+            let more = if windows { WINDOW_FLAGS } else { &[] };
+            run_linker(paths.collect(), libraries, more, out)
         });
     let _ = std::fs::remove_dir_all(&dir);
     done
 }
 
-fn run_linker(files: Vec<PathBuf>, libraries: &[Library], out: &Path) -> Result<(), String> {
+fn run_linker(
+    files: Vec<PathBuf>,
+    libraries: &[Library],
+    more: &[&str],
+    out: &Path,
+) -> Result<(), String> {
     let mut cc = Command::new("cc");
-    cc.args(files).arg("-o").arg(out);
+    cc.args(files).arg("-o").arg(out).args(more);
     for l in libraries {
         if l.framework {
             cc.arg("-framework").arg(&l.name);

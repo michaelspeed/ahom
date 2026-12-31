@@ -569,7 +569,14 @@ fn the_database_client_works() {
 
 #[test]
 fn the_tests_of_the_examples_pass() {
-    for path in ["examples/notes.ah", "examples/tasks", "examples/contracts.ah"] {
+    let window = "examples/tasks/src/window.ah";
+    for path in [
+        "examples/notes.ah",
+        "examples/tasks",
+        window,
+        "examples/counter.ah",
+        "examples/contracts.ah",
+    ] {
         let (status, out, err) = ahom(&["test", path]);
         assert_eq!(status, 0, "{path}: {out}{err}");
     }

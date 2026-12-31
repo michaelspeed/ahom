@@ -97,7 +97,28 @@ impl Cx<'_> {
             return None;
         }
         let rows: Vec<Vec<P>> = rows.iter().flat_map(|r| expand(r)).collect();
-        for con in self.split(&rows, head, &tys[0]) {
+        let cons = self.split(&rows, head, &tys[0]);
+        let wild = |p: &P| matches!(p, P::Wild);
+        if wild(head) && rows.iter().all(|r| wild(&r[0])) && !cons.is_empty() {
+            // Nobody looks at this part, so there is no need to tell its values apart.
+            let rows: Vec<Vec<P>> = rows.iter().map(|r| r[1..].to_vec()).collect();
+            let mut out = self.useful(&rows, rest, &tys[1..])?;
+            out.insert(0, "_".into());
+            return Some(out);
+        }
+        let named = |c: &Con| {
+            let mut all = rows.iter().map(|r| &r[0]).chain([head]);
+            all.any(|p| matches!(p, P::Con(d, _) if d == c))
+        };
+        let mut tried = false;
+        for con in cons {
+            // All variants that nobody names are alike.
+            if matches!(con, Con::Variant(_)) && !named(&con) {
+                if tried {
+                    continue;
+                }
+                tried = true;
+            }
             let fields = self.fields(&con, &tys[0]);
             let special: Vec<Vec<P>> =
                 rows.iter().filter_map(|r| specialize(r, &con, fields.len())).collect();
@@ -180,7 +201,12 @@ impl Cx<'_> {
 
     fn show(&self, con: &Con, fields: &[String], ty: &Ty) -> String {
         match (con, ty) {
-            (Con::Variant(_), Ty::Adt(TRIED, _)) => fields[0].clone(),
+            (Con::Variant(_), Ty::Adt(TRIED, _)) if fields[0] != "_" => fields[0].clone(),
+            // The kind of failure says enough.
+            (Con::Variant(_), Ty::Adt(TRIED, _)) => match &self.fields(con, ty)[..] {
+                [Ty::Adt(id, _)] => self.adts[*id].name.clone(),
+                _ => "_".into(),
+            },
             (Con::Variant(v), Ty::Adt(id, _)) => {
                 let adt = &self.adts[*id];
                 let v = &adt.variants[*v];

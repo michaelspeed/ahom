@@ -281,15 +281,15 @@ unsafe extern "C" {
 
 /// Runs the program on this thread, whose stack ends at `end`.
 fn run(end: usize) -> ! {
-        unsafe {
-            *(*ahom_first.0.get()).floor.get() = end + (1 << 20);
-            #[cfg(count)]
-            let status = count::watch(|| ahom_start());
-            #[cfg(not(count))]
-            let status = ahom_start();
-            flush();
-            std::process::exit(status as u8 as i32)
-        }
+    unsafe {
+        *(*ahom_first.0.get()).floor.get() = end + (1 << 20);
+        #[cfg(count)]
+        let status = count::watch(|| ahom_start());
+        #[cfg(not(count))]
+        let status = ahom_start();
+        flush();
+        std::process::exit(status as u8 as i32)
+    }
 }
 
 /// Which test to run.
@@ -462,18 +462,15 @@ unsafe fn copy(from: *const u8, to: P, size: usize) {
 /// Lets a function of Rust change a `String`.
 unsafe fn string<T>(l: &mut List, f: impl FnOnce(&mut String) -> T) -> T {
     unsafe {
-        let mut s = if l.cap == 0 {
-            String::new()
-        } else {
-            String::from_raw_parts(l.ptr, l.len, l.cap)
-        };
+        let mut s =
+            if l.cap == 0 { String::new() } else { String::from_raw_parts(l.ptr, l.len, l.cap) };
         let out = f(&mut s);
         *l = owned(s);
         out
     }
 }
 
-fn owned(s: String) -> List {
+pub fn owned(s: String) -> List {
     let mut s = std::mem::ManuallyDrop::new(s);
     List { ptr: s.as_mut_ptr(), cap: s.capacity(), len: s.len() }
 }
@@ -1019,7 +1016,11 @@ unsafe fn order(d: &Desc, a: P, b: P, n: (usize, usize), eq: bool) -> Option<Ord
                 Ordering::Equal
             }
             RANGE => {
-                if ends(d, a) == ends(d, b) { Ordering::Equal } else { Ordering::Less }
+                if ends(d, a) == ends(d, b) {
+                    Ordering::Equal
+                } else {
+                    Ordering::Less
+                }
             }
             ARRAY | SLICE | VEC => {
                 let (of, p, x) = list(d, a, n.0)?;
@@ -1118,11 +1119,7 @@ pub unsafe extern "C" fn ahom_sort(d: &Desc, p: P, n: usize) {
 
 fn fits(v: i128, bits: usize, signed: bool) -> bool {
     let unused = 128 - bits as u32;
-    if signed {
-        v << unused >> unused == v
-    } else {
-        bits == 128 || v >= 0 && v >> bits == 0
-    }
+    if signed { v << unused >> unused == v } else { bits == 128 || v >= 0 && v >> bits == 0 }
 }
 
 fn exact(op: u32, a: i128, b: i128, bits: usize, signed: bool) -> Option<i128> {
@@ -1231,7 +1228,13 @@ pub extern "C" fn ahom_least(a: f64, b: f64, max: u8) -> f64 {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ahom_misfit(d: &Desc, p: P, name: *const u8, len: usize, loc: *const Loc) -> ! {
+pub unsafe extern "C" fn ahom_misfit(
+    d: &Desc,
+    p: P,
+    name: *const u8,
+    len: usize,
+    loc: *const Loc,
+) -> ! {
     unsafe {
         let mut s = String::new();
         write(d, p, 0, false, &mut s);
@@ -1286,7 +1289,13 @@ pub unsafe extern "C" fn ahom_vec_insert(d: &Desc, l: &mut List, i: usize, x: P,
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ahom_vec_remove(d: &Desc, l: &mut List, i: usize, out: P, loc: *const Loc) {
+pub unsafe extern "C" fn ahom_vec_remove(
+    d: &Desc,
+    l: &mut List,
+    i: usize,
+    out: P,
+    loc: *const Loc,
+) {
     if i >= l.len {
         ahom_bounds(i, l.len, loc);
     }
@@ -1362,7 +1371,13 @@ pub unsafe extern "C" fn ahom_pieces(ptr: *const u8, len: usize, what: u32, out:
 
 /// `contains`, `starts_with` and `ends_with`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ahom_match(p: *const u8, n: usize, q: *const u8, m: usize, what: u32) -> u8 {
+pub unsafe extern "C" fn ahom_match(
+    p: *const u8,
+    n: usize,
+    q: *const u8,
+    m: usize,
+    what: u32,
+) -> u8 {
     let (s, t) = unsafe { (text(p, n), text(q, m)) };
     (match what {
         0 => s.contains(t),
@@ -2414,8 +2429,10 @@ mod os {
             6 => done(std::fs::rename(a, String::from_utf8_lossy(b).as_ref())),
             7 => done(std::fs::create_dir_all(a)),
             8 => {
-                let all: Result<Vec<_>, _> =
-                    std::fs::read_dir(a).map_err(wrong)?.map(|e| e.map(|e| e.file_name())).collect();
+                let all: Result<Vec<_>, _> = std::fs::read_dir(a)
+                    .map_err(wrong)?
+                    .map(|e| e.map(|e| e.file_name()))
+                    .collect();
                 names(all.map_err(wrong)?.into_iter());
                 Ok(0)
             }
@@ -2428,7 +2445,9 @@ mod os {
                 if a.is_empty() || a.contains(['=', '\0']) {
                     return Err(-1);
                 }
-                LEFT.set(std::env::var_os(a).ok_or(-1)?.to_string_lossy().into_owned().into_bytes());
+                LEFT.set(
+                    std::env::var_os(a).ok_or(-1)?.to_string_lossy().into_owned().into_bytes(),
+                );
                 Ok(0)
             }
             11 => {
@@ -2591,7 +2610,14 @@ mod os {
 mod crypto {
     unsafe extern "C" {
         fn CC_SHA256(data: *const u8, len: u32, out: *mut u8) -> *mut u8;
-        fn CCHmac(kind: u32, key: *const u8, key_len: usize, data: *const u8, len: usize, out: *mut u8);
+        fn CCHmac(
+            kind: u32,
+            key: *const u8,
+            key_len: usize,
+            data: *const u8,
+            len: usize,
+            out: *mut u8,
+        );
         fn CCKeyDerivationPBKDF(
             kind: u32,
             password: *const u8,
@@ -2639,7 +2665,8 @@ mod crypto {
         [c"libcrypto.so.3", c"libcrypto.so.1.1", c"libcrypto.so"].iter().find_map(|l| {
             // 2 is `RTLD_NOW`. Opening it again gives the same library.
             let library = unsafe { dlopen(l.as_ptr(), 2) };
-            let f = if library.is_null() { library } else { unsafe { dlsym(library, name.as_ptr()) } };
+            let f =
+                if library.is_null() { library } else { unsafe { dlsym(library, name.as_ptr()) } };
             (!f.is_null()).then_some(f)
         })
     }
@@ -2647,7 +2674,8 @@ mod crypto {
     pub fn sha256(data: &[u8], out: &mut [u8]) -> bool {
         let Some(f) = find(c"SHA256") else { return false };
         type F = unsafe extern "C" fn(*const u8, usize, *mut u8) -> *mut u8;
-        !unsafe { transmute::<*mut c_void, F>(f)(data.as_ptr(), data.len(), out.as_mut_ptr()) }.is_null()
+        !unsafe { transmute::<*mut c_void, F>(f)(data.as_ptr(), data.len(), out.as_mut_ptr()) }
+            .is_null()
     }
 
     fn digest() -> Option<*const c_void> {
@@ -2659,10 +2687,17 @@ mod crypto {
         let (Some(f), Some(d)) = (find(c"HMAC"), digest()) else { return false };
         let Ok(n) = c_int::try_from(key.len()) else { return false };
         type F = unsafe extern "C" fn(
-            *const c_void, *const u8, c_int, *const u8, usize, *mut u8, *mut u32,
+            *const c_void,
+            *const u8,
+            c_int,
+            *const u8,
+            usize,
+            *mut u8,
+            *mut u32,
         ) -> *mut u8;
         let f: F = unsafe { transmute(f) };
-        !unsafe { f(d, key.as_ptr(), n, data.as_ptr(), data.len(), out.as_mut_ptr(), null_mut()) }.is_null()
+        !unsafe { f(d, key.as_ptr(), n, data.as_ptr(), data.len(), out.as_mut_ptr(), null_mut()) }
+            .is_null()
     }
 
     pub fn pbkdf2(password: &[u8], salt: &[u8], rounds: u32, out: &mut [u8]) -> bool {
@@ -2673,9 +2708,19 @@ mod crypto {
             return false;
         };
         type F = unsafe extern "C" fn(
-            *const u8, c_int, *const u8, c_int, c_int, *const c_void, c_int, *mut u8,
+            *const u8,
+            c_int,
+            *const u8,
+            c_int,
+            c_int,
+            *const c_void,
+            c_int,
+            *mut u8,
         ) -> c_int;
         let f: F = unsafe { transmute(f) };
-        unsafe { f(password.as_ptr(), p, salt.as_ptr(), s, r, d, out.len() as c_int, out.as_mut_ptr()) == 1 }
+        unsafe {
+            f(password.as_ptr(), p, salt.as_ptr(), s, r, d, out.len() as c_int, out.as_mut_ptr())
+                == 1
+        }
     }
 }

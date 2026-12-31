@@ -68,6 +68,7 @@ const STD: &[(&str, &str)] = &[
     ("sync", include_str!("std/sync.ah")),
     ("text", include_str!("std/text.ah")),
     ("time", include_str!("std/time.ah")),
+    ("ui", include_str!("std/ui.ah")),
     ("url", include_str!("std/url.ah")),
 ];
 
@@ -141,5 +142,11 @@ fn run(map: &mut SourceMap, root: &File, notes: bool, whole: bool) -> Checked {
     let mut checker = defs::Checker::new(map, &arena);
     checker.notes = notes.then(Default::default);
     checker.whole = whole;
-    checker.run(&prelude.file, root)
+    let mut out = checker.run(&prelude.file, root);
+    // This one is only of use if there is nothing better to say.
+    let better = |d: &Diagnostic| d.is_error() && d.message != flow::NO_VALUE;
+    if out.diags.iter().any(better) {
+        out.diags.retain(|d| d.message != flow::NO_VALUE);
+    }
+    out
 }

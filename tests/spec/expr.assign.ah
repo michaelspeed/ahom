@@ -50,3 +50,40 @@ fn main() {
 fn main() {
     1 = 2;
 }
+
+//# several: run
+struct P {
+    x: i32,
+}
+
+fn main() {
+    let (mut a, mut b) = (1, 2);
+    (a, b) = (b, a);
+    println("{a} {b}");
+    let mut p = P { x: 0 };
+    let mut xs = [1, 2, 3];
+    (p.x, (xs[1], _)) = (7, (8, "x"));
+    println("{p.x} {xs:?}");
+    let first;
+    (first, xs[0]) = (xs[2], 9);
+    println("{first} {xs:?}");
+}
+
+//= 2 1
+//= 7 [1, 8, 3]
+//= 3 [9, 8, 3]
+
+//# several_not_mutable: error E0401
+fn main() {
+    let a = 1;
+    let mut b = 2;
+    (a, b) = (3, 4);
+    println("{a} {b}");
+}
+
+//# several_not_a_place: error E0401
+fn main() {
+    let mut b = 2;
+    (b, 3) = (3, 4);
+    println("{b}");
+}

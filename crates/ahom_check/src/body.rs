@@ -2119,31 +2119,102 @@ impl<'c, 'a> Body<'c, 'a> {
         value: &'a ast::Expr,
         span: Span,
     ) -> Expr {
+        if let (None, ast::ExprKind::Tuple(_)) = (op, &place.kind) {
+            let mut sets = Vec::new();
+            let (pat, ty) = self.assign_parts(place, &mut sets);
+            let init = self.check(value, &ty);
+            let mut stmts = vec![tir::Stmt::Let { pat, init, els: None }];
+            stmts.extend(sets.into_iter().map(tir::Stmt::Expr));
+            return mk(ExprKind::Block(stmts, None), Ty::unit(), span);
+        }
+        let refined = self.refined_root(place);
+        let outer = std::mem::replace(&mut self.assigning, refined.is_some());
+        let e = self.assign_to(op, place, value, span);
+        self.assigning = outer;
+        match refined {
+            Some(id) => self.assigned(id, e, place.span),
+            None => e,
+        }
+    }
+
+    /// The variable of a refined type that an assignment changes, if it does that.
+    fn refined_root(&self, place: &ast::Expr) -> Option<LocalId> {
         let mut root = place;
         while let ast::ExprKind::Field(e, _) | ast::ExprKind::Paren(e) = &root.kind {
             root = e;
         }
-        let refined = match &root.kind {
-            ast::ExprKind::Path(p) => match &p.segments[..] {
-                [one] => self.find_local(&one.ident.name),
-                _ => None,
-            },
-            _ => None,
-        };
-        let refined = refined.filter(|id| !self.locals[*id].refined.is_empty());
-        let outer = std::mem::replace(&mut self.assigning, refined.is_some());
-        let e = self.assign_to(op, place, value, span);
-        self.assigning = outer;
-        let Some(id) = refined else { return e };
+        let ast::ExprKind::Path(p) = &root.kind else { return None };
+        let [one] = &p.segments[..] else { return None };
+        self.find_local(&one.ident.name).filter(|id| !self.locals[*id].refined.is_empty())
+    }
+
+    /// Checks a variable of a refined type again after `e` changed it.
+    fn assigned(&mut self, id: LocalId, e: Expr, at: Span) -> Expr {
+        let span = e.span;
         let l = &self.locals[id];
         let (ty, name, aliases) = (l.ty.clone(), l.name.clone(), l.refined.clone());
         let mut stmts = vec![tir::Stmt::Expr(e)];
         for a in aliases {
-            let c = self.refinement(a, mk(ExprKind::Local(id), ty.clone(), root.span), &name);
+            let c = self.refinement(a, mk(ExprKind::Local(id), ty.clone(), at), &name);
             let check = mk(ExprKind::Assert(Box::new(c)), Ty::unit(), span);
             stmts.push(tir::Stmt::Expr(check));
         }
         mk(ExprKind::Block(stmts, None), Ty::unit(), span)
+    }
+
+    /// `(a, b) = x` takes `x` apart with a pattern, and then sets each place.
+    fn assign_parts(&mut self, place: &'a ast::Expr, sets: &mut Vec<Expr>) -> (tir::Pat, Ty) {
+        let span = place.span;
+        let pat = |kind, ty: &Ty| tir::Pat { kind, ty: ty.clone(), span };
+        match &place.kind {
+            ast::ExprKind::Paren(e) => return self.assign_parts(e, sets),
+            ast::ExprKind::Tuple(parts) => {
+                let parts = parts.iter().map(|p| self.assign_parts(p, sets));
+                let (pats, tys): (Vec<_>, Vec<_>) = parts.unzip();
+                let ty = Ty::Tuple(tys);
+                return (pat(tir::PatKind::Tuple(pats), &ty), ty);
+            }
+            ast::ExprKind::Path(p) if p.segments.len() == 1 && p.segments[0].ident.name == "_" => {
+                let ty = self.any(span);
+                return (pat(tir::PatKind::Wild, &ty), ty);
+            }
+            _ => {}
+        }
+        let refined = self.refined_root(place);
+        let outer = std::mem::replace(&mut self.assigning, refined.is_some());
+        let target = self.target(place, false);
+        self.assigning = outer;
+        let Some(target) = target else {
+            return (pat(tir::PatKind::Wild, &Ty::Error), Ty::Error);
+        };
+        let ty = target.ty.clone();
+        let id = self.local("part", ty.clone(), false, span);
+        let value = mk(ExprKind::Local(id), ty.clone(), span);
+        let set = ExprKind::Assign(None, Box::new(target), Box::new(value));
+        let set = mk(set, Ty::unit(), span);
+        sets.push(match refined {
+            Some(r) => self.assigned(r, set, span),
+            None => set,
+        });
+        (pat(tir::PatKind::Bind(id, tir::Bind::Move, None), &ty), ty)
+    }
+
+    /// A place that can be changed.
+    fn target(&mut self, place: &'a ast::Expr, through: bool) -> Option<Expr> {
+        let target = self.expr(place, None);
+        if !target.kind.is_place() {
+            if !matches!(target.kind, ExprKind::Error) {
+                self.error("E0401", place.span, "this is not something that can be assigned to");
+            }
+            return None;
+        }
+        let target = if through { self.peel(target) } else { target };
+        // Whether a late variable gets only one value is checked along with moves.
+        let late = matches!(target.kind, ExprKind::Local(id) if self.locals[id].late);
+        if through || !late {
+            self.need_mut(&target);
+        }
+        Some(target)
     }
 
     fn assign_to(
@@ -2161,22 +2232,11 @@ impl<'c, 'a> Body<'c, 'a> {
             let value = self.expr(value, None);
             return mk(ExprKind::Block(vec![tir::Stmt::Expr(value)], None), Ty::unit(), span);
         }
-        let target = self.expr(place, None);
-        if !target.kind.is_place() {
-            if !matches!(target.kind, ExprKind::Error) {
-                self.error("E0401", place.span, "this is not something that can be assigned to");
-            }
+        let Some(target) = self.target(place, op.is_some()) else {
             self.expr(value, None);
             return self.err(span);
-        }
+        };
         let ty = target.ty.clone();
-        let target = if op.is_some() { self.peel(target) } else { target };
-        // Whether a late variable gets only one value is checked along with moves.
-        let first =
-            op.is_none() && matches!(target.kind, ExprKind::Local(id) if self.locals[id].late);
-        if !first {
-            self.need_mut(&target);
-        }
         let value = match op {
             None => self.check(value, &ty),
             Some(op) => {

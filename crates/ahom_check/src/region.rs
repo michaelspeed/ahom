@@ -286,6 +286,7 @@ impl Shared {
                 Source::Params(all.filter(|&i| !self.slots(ck, &f.params[i]).is_empty()).collect())
             }
             1 => Source::Params(own),
+            _ if own[0] == 0 && f.self_kind.is_some() && !hidden => Source::Params(vec![0]),
             _ => Source::Unclear,
         }
     }
@@ -616,7 +617,9 @@ impl<'c, 'a> Flow<'c, 'a> {
         }
         if ck.joins_scope(id) {
             let held = params[0][1];
-            params.last().unwrap().clone().into_iter().for_each(|r| self.same(r, held));
+            // The tasks need what they borrow until the end of the scope, but nothing they borrow
+            // needs the scope.
+            params.last().unwrap().clone().into_iter().for_each(|r| self.link(r, held));
         }
         let sources = match self.shared.source(ck, id) {
             Source::Params(ps) => ps,

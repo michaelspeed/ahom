@@ -27,13 +27,13 @@ fn main() {
 
 ## Status
 
-Ahom is at an early stage, and nothing is stable yet. `ahom run` interprets a program, and `ahom build` turns it into a native one. The [plan](docs/plan.md) has eight steps, and the first four are done:
+Ahom is at an early stage, and nothing is stable yet. `ahom run` interprets a program, and `ahom build` turns it into a native one. The [plan](docs/plan.md) has eight steps, and the first five are done:
 
 1. **Core (done):** the specification, parser, formatter, type checker and interpreter.
 2. **Native and safe (done):** traits, closures, iterators, move and borrow checking, destructors, linear structs, `const fn`, constant type parameters, derives, native code, `unsafe`, C calls and a language server.
 3. **Effects and tests (done):** typed failures, `defer`, services with `provide`, contracts, `ahom test`, tasks, locks, channels, and the core of the standard library.
 4. **Backend (done):** the application layer, HTTP, JSON, PostgreSQL. Connections are not encrypted yet, so put a proxy in front of a service.
-5. **UI:** one GPU-drawn interface for macOS, Windows and Linux.
+5. **UI (done):** windows with one look everywhere, drawn on the GPU, for macOS and Linux. Windows comes with the toolchain of step 7.
 6. **Proofs:** proving contracts with the Z3 solver, so that they hold for every input.
 7. **Toolchain 1.0:** packages, API checks, documentation, debugging.
 8. **Self-hosting:** the compiler rewritten in Ahom.
@@ -119,6 +119,7 @@ It is written in Ahom, in [`crates/ahom_check/src/std`](crates/ahom_check/src/st
 | `std::db` | `Db` with a pool, transactions and migrations for PostgreSQL |
 | `std::app`, `std::log` | orderly shutdown, settings, `Log` |
 | `std::crypto` | digests, passwords, tokens; the library of the system does the work |
+| `std::ui` | windows, see [below](#windows) |
 | `std::time`, `std::random`, `std::env` | `Clock`, `Random`, `Env` |
 | `std::sync` | tasks, `Lock`, `Shared`, channels |
 
@@ -249,6 +250,47 @@ fn longer(a: &str, b: &str) -> &str from {a, b} {
 
 Structs can hold references too: `struct Reader { text: &str, at: usize }`.
 
+## Windows
+
+`std::ui` is a complete interface library, written in Ahom. A program has a state, a `view` that says what the window shows for it, and an `update` that changes it:
+
+```rust
+fn view(s: &Counter, v: &mut View<Msg>) {
+    v.title("Clicked {s.count} times");
+    v.row(|v| {
+        v.button("Add one", Msg::Add).primary();
+        v.button("Start over", Msg::Reset).disabled(s.count == 0);
+    });
+}
+
+fn update(s: &mut Counter, m: Msg) {
+    match m {
+        Msg::Add => s.count += 1,
+        Msg::Reset => s.count = 0,
+    }
+}
+
+fn main() {
+    ui::run(Window::new("Counter").size(320.0, 140.0), Counter { count: 0 }, view, update);
+}
+```
+
+The same functions run in tests, where nothing opens:
+
+```rust
+test "clicks are counted" {
+    let mut t = Tester::new(Counter { count: 0 }, view, update);
+    t.click("Add one");
+    assert(t.shows("Clicked 1 times"));
+}
+```
+
+There are rows, columns, cards, scrolling, dialogs, forms, text fields with undo and selection, check boxes, light and dark themes, and shortcuts. Everything works with the keyboard and with screen readers. Work that takes a while, such as asking a server, runs beside the window with `ui::run_with_jobs`.
+
+<img src="docs/tasks.png" alt="A list of tasks with check boxes, a field for new ones, and a filter" width="560">
+
+This is [`examples/tasks/src/window.ah`](examples/tasks/src/window.ah), the desktop client of the service in [`examples/tasks`](examples/tasks). Both share the code in `model.ah`.
+
 ## Calling C
 
 Functions of C are declared in an `extern` block, and called in an `unsafe` one. They can have contracts too, so a wrong call stops with a clear message instead of doing damage:
@@ -265,7 +307,7 @@ fn main() {
 }
 ```
 
-[`examples/counter.ah`](examples/counter.ah) opens a window on macOS this way.
+[`examples/appkit.ah`](examples/appkit.ah) opens a window on macOS this way, without `std::ui`.
 
 ## In an editor
 
@@ -303,6 +345,7 @@ language-servers = ["ahom"]
 | `crates/ahom_check` | names, types, exhaustive matching |
 | `crates/ahom_interp` | interpreter, which says what programs mean |
 | `crates/ahom_native` | native code, and the runtime that is linked to it |
+| `crates/ahom_ui` | windows, drawing, text, clipboard and screen readers for `std::ui` |
 | `crates/ahom_lsp` | language server |
 | `crates/ahom` | the `ahom` command |
 | `tests/spec/` | programs that test each rule of the specification |

@@ -1,112 +1,40 @@
-//! A window with a counter, made with AppKit. It only runs on macOS.
+//! A window with a counter, on every system.
 
-type Id = *mut u8;
+use std::ui::{self, Tester, View, Window};
 
-extern "C" {
-    fn objc_getClass(name: *const u8) -> Id;
-    fn sel_registerName(name: *const u8) -> Id;
-    fn objc_allocateClassPair(parent: Id, name: *const u8, extra: usize) -> Id;
-    fn objc_registerClassPair(class: Id);
-    fn class_addMethod(class: Id, name: Id, code: fn(Id, Id, Id), types: *const u8) -> bool;
-
-    #[link_name = "objc_msgSend"]
-    fn send(to: Id, what: Id) -> Id;
-    #[link_name = "objc_msgSend"]
-    fn send_id(to: Id, what: Id, a: Id) -> Id;
-    #[link_name = "objc_msgSend"]
-    fn send_int(to: Id, what: Id, a: i64) -> Id;
-    #[link_name = "objc_msgSend"]
-    fn send_bool(to: Id, what: Id, a: bool) -> Id;
-    #[link_name = "objc_msgSend"]
-    fn get_int(to: Id, what: Id) -> i64;
-    #[link_name = "objc_msgSend"]
-    fn send_float(to: Id, what: Id, a: f64) -> Id;
-    #[link_name = "objc_msgSend"]
-    fn send_frame(to: Id, what: Id, x: f64, y: f64, width: f64, height: f64) -> Id;
-    #[link_name = "objc_msgSend"]
-    fn new_window(
-        to: Id,
-        what: Id,
-        x: f64,
-        y: f64,
-        width: f64,
-        height: f64,
-        style: u64,
-        backing: u64,
-        wait: bool,
-    ) -> Id;
+struct Counter {
+    count: u32,
 }
 
-#[link(framework = "AppKit")]
-extern "C" {}
-
-/// The name of a method. C wants a zero at its end.
-fn name(s: &str) -> Id {
-    let s = "{s}\0";
-    unsafe { sel_registerName(s.as_ptr()) }
+enum Msg {
+    Add,
+    Reset,
 }
 
-fn class(s: &str) -> Id {
-    let s = "{s}\0";
-    unsafe { objc_getClass(s.as_ptr()) }
+fn view(s: &Counter, v: &mut View<Msg>) {
+    v.title("Clicked {s.count} times");
+    v.row(|v| {
+        v.button("Add one", Msg::Add).primary();
+        v.button("Start over", Msg::Reset).disabled(s.count == 0);
+    });
 }
 
-fn text(s: &str) -> Id {
-    let s = "{s}\0";
-    unsafe { send_id(class("NSString"), name("stringWithUTF8String:"), s.as_ptr() as Id) }
-}
-
-/// AppKit calls this when the button is clicked. The counter is the label's tag.
-fn clicked(me: Id, _what: Id, button: Id) {
-    unsafe {
-        let label = send_int(send(button, name("superview")), name("viewWithTag:"), 1);
-        let n = get_int(label, name("integerValue")) + 1;
-        send_int(label, name("setIntegerValue:"), n);
-    }
-}
-
-fn place(view: Id, x: f64, y: f64, width: f64, height: f64) {
-    unsafe {
-        send_frame(view, name("setFrame:"), x, y, width, height);
+fn update(s: &mut Counter, m: Msg) {
+    match m {
+        Msg::Add => s.count += 1,
+        Msg::Reset => s.count = 0,
     }
 }
 
 fn main() {
-    unsafe {
-        let app = send(class("NSApplication"), name("sharedApplication"));
-        send_int(app, name("setActivationPolicy:"), 0);
+    ui::run(Window::new("Counter").size(320.0, 140.0), Counter { count: 0 }, view, update);
+}
 
-        let made = objc_allocateClassPair(class("NSObject"), "AhomCounter\0".as_ptr(), 0);
-        class_addMethod(made, name("clicked:"), clicked, "v@:@\0".as_ptr());
-        objc_registerClassPair(made);
-        let target = send(made, name("new"));
-
-        // A title, a close button and a minimize button.
-        let window = send(class("NSWindow"), name("alloc"));
-        let what = name("initWithContentRect:styleMask:backing:defer:");
-        let window = new_window(window, what, 0.0, 0.0, 280.0, 140.0, 7, 2, false);
-        send_id(window, name("setTitle:"), text("Ahom counter"));
-        send(window, name("center"));
-        let view = send(window, name("contentView"));
-
-        let label = send_id(class("NSTextField"), name("labelWithString:"), text("0"));
-        send_int(label, name("setTag:"), 1);
-        send_int(label, name("setAlignment:"), 1);
-        let font = send_float(class("NSFont"), name("systemFontOfSize:"), 40.0);
-        send_id(label, name("setFont:"), font);
-        place(label, 20.0, 70.0, 240.0, 50.0);
-        send_id(view, name("addSubview:"), label);
-
-        let button = send(class("NSButton"), name("new"));
-        send_id(button, name("setTitle:"), text("Add one"));
-        send_int(button, name("setBezelStyle:"), 1);
-        send_id(button, name("setTarget:"), target);
-        send_id(button, name("setAction:"), name("clicked:"));
-        place(button, 80.0, 20.0, 120.0, 32.0);
-        send_id(view, name("addSubview:"), button);
-
-        send_id(window, name("makeKeyAndOrderFront:"), 0 as Id);
-        send_bool(app, name("activateIgnoringOtherApps:"), true);
-        send(app, name("run"));
-    }
+test "clicks are counted" {
+    let mut t = Tester::new(Counter { count: 0 }, view, update);
+    t.click("Add one");
+    t.click("Add one");
+    assert(t.shows("Clicked 2 times"));
+    t.click("Start over");
+    assert(t.shows("Clicked 0 times"));
 }

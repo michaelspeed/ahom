@@ -49,6 +49,11 @@ impl str {
         Some((&self[..i], &self[i + by.len()..]))
     }
 
+    /// Whether a character starts at this byte, or the text ends there.
+    pub fn is_char_boundary(&self, at: usize) -> bool {
+        at == self.len() || self.char_indices().any(|c| c.0 == at)
+    }
+
     /// Where `what` starts for the last time.
     pub fn rfind(&self, what: &str) -> Option<usize> {
         let mut found = None;

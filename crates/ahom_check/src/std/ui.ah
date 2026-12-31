@@ -1,0 +1,2894 @@
+//! Windows and what they show. A program has a state, a function `view` that says what the window
+//! shows for a state, and a function `update` that changes the state when something happens.
+//!
+//! `view` runs again after each change. It only describes: elements, their layout and their look.
+
+use super::sync::{Lock, channel, while_running};
+
+// Looks
+
+/// A color with its parts from 0 to 255. It is as solid as `a` says.
+#[derive(Copy, Clone, Eq, Debug)]
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Color {
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Color {
+        Color { r, g, b, a: 255 }
+    }
+
+    /// The same color, but less solid.
+    pub const fn with_alpha(self, a: u8) -> Color {
+        Color { r: self.r, g: self.g, b: self.b, a }
+    }
+
+    /// A color between this one and another one. 0 gives this one, and 100 the other one.
+    pub fn mix(self, other: Color, percent: i32) -> Color
+        requires 0 <= percent && percent <= 100
+    {
+        let part = |a: u8, b: u8| ((a as i32 * (100 - percent) + b as i32 * percent) / 100) as u8;
+        Color {
+            r: part(self.r, other.r),
+            g: part(self.g, other.g),
+            b: part(self.b, other.b),
+            a: part(self.a, other.a),
+        }
+    }
+
+    fn number(self) -> u32 {
+        (self.r as u32) << 24 | (self.g as u32) << 16 | (self.b as u32) << 8 | self.a as u32
+    }
+}
+
+/// The colors and measures that elements use by themselves.
+#[derive(Copy, Clone, Eq, Debug)]
+pub struct Theme {
+    /// Behind everything.
+    pub background: Color,
+    /// Of cards, fields and dialogs.
+    pub surface: Color,
+    pub text: Color,
+    /// For what matters less.
+    pub faint: Color,
+    /// For what matters most, such as the main button.
+    pub accent: Color,
+    /// Text on `accent` and `danger`.
+    pub on_accent: Color,
+    /// Around cards and fields.
+    pub edge: Color,
+    pub danger: Color,
+    /// How round corners are.
+    pub radius: f64,
+    /// The height of text.
+    pub size: f64,
+}
+
+impl Theme {
+    pub const fn light() -> Theme {
+        Theme {
+            background: Color::rgb(246, 247, 249),
+            surface: Color::rgb(255, 255, 255),
+            text: Color::rgb(27, 31, 36),
+            faint: Color::rgb(93, 102, 115),
+            accent: Color::rgb(37, 99, 220),
+            on_accent: Color::rgb(255, 255, 255),
+            edge: Color::rgb(214, 219, 226),
+            danger: Color::rgb(196, 43, 43),
+            radius: 7.0,
+            size: 14.0,
+        }
+    }
+
+    pub const fn dark() -> Theme {
+        Theme {
+            background: Color::rgb(22, 24, 28),
+            surface: Color::rgb(32, 35, 41),
+            text: Color::rgb(232, 234, 237),
+            faint: Color::rgb(158, 166, 178),
+            accent: Color::rgb(53, 111, 230),
+            on_accent: Color::rgb(255, 255, 255),
+            edge: Color::rgb(59, 64, 73),
+            danger: Color::rgb(205, 64, 64),
+            radius: 7.0,
+            size: 14.0,
+        }
+    }
+}
+
+/// How a window starts out.
+#[derive(Clone, Debug)]
+pub struct Window {
+    pub title: String,
+    pub width: f64,
+    pub height: f64,
+    /// `None` follows the system, which can be light or dark.
+    pub theme: Option<Theme>,
+}
+
+impl Window {
+    pub fn new(title: &str) -> Window {
+        Window { title: title.to_string(), width: 900.0, height: 640.0, theme: None }
+    }
+
+    pub fn size(self, width: f64, height: f64) -> Window
+        requires width >= 1.0 && height >= 1.0
+    {
+        Window { width, height, ..self }
+    }
+
+    pub fn theme(self, theme: Theme) -> Window {
+        Window { theme: Some(theme), ..self }
+    }
+}
+
+// The system
+
+/// Letters of a size. A usual weight is 400, and a bold one 600.
+#[derive(Copy, Clone, Eq, Debug)]
+pub struct Font {
+    pub size: f64,
+    pub weight: u32,
+}
+
+/// The keys that are held down while something else happens.
+#[derive(Copy, Clone, Eq, Debug)]
+pub struct Keys {
+    pub shift: bool,
+    /// Command on a Mac, and Control elsewhere.
+    pub main: bool,
+    /// The one that makes the arrows go by words: Option on a Mac, and Control elsewhere.
+    pub word: bool,
+}
+
+impl Keys {
+    pub const fn none() -> Keys {
+        Keys { shift: false, main: false, word: false }
+    }
+}
+
+/// What happens to a window.
+#[derive(Clone, Eq, Debug)]
+pub enum Event {
+    /// The window has to be drawn, with this width and height.
+    Draw(f64, f64),
+    Move(f64, f64),
+    /// The button of the mouse goes down. The number is 2 for the second click of a double one.
+    Down(f64, f64, u32, Keys),
+    Up(f64, f64),
+    /// How far the content moves.
+    Wheel(f64, f64),
+    Leave,
+    Typed(String),
+    /// Text that is not finished yet, as when writing Japanese.
+    Compose(String),
+    /// The name of a key, such as `a`, `Enter`, `Tab`, `Left` or `Escape`.
+    Key(String, Keys),
+    /// Whether the window gets what is typed now.
+    Focus(bool),
+    /// A screen reader clicks on an element, or goes to it, or writes into it.
+    Click(u64),
+    GoTo(u64),
+    Write(u64, String),
+    /// `Screen::wake` was called.
+    Wake,
+    /// The time of `Screen::again` is over.
+    Tick,
+    Close,
+}
+
+/// How the pointer looks.
+#[derive(Copy, Clone, Eq, Debug)]
+pub enum Pointer {
+    Arrow,
+    Hand,
+    Text,
+}
+
+/// What an element is, for screen readers.
+#[derive(Copy, Clone, Eq, Debug)]
+pub enum Role {
+    Window,
+    Text,
+    Button,
+    Field,
+    Password,
+    Check,
+    Title,
+    Group,
+}
+
+#[derive(Copy, Clone, Eq, Debug)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl Rect {
+    pub const fn new(x: f64, y: f64, width: f64, height: f64) -> Rect {
+        Rect { x, y, width, height }
+    }
+
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
+    }
+
+    /// The part that is in both.
+    pub fn common(&self, other: &Rect) -> Rect {
+        let (x, y) = (self.x.max(other.x), self.y.max(other.y));
+        let right = (self.x + self.width).min(other.x + other.width);
+        let bottom = (self.y + self.height).min(other.y + other.height);
+        Rect { x, y, width: (right - x).max(0.0), height: (bottom - y).max(0.0) }
+    }
+
+    /// The same with some space taken away on each side.
+    fn inside(&self, by: f64) -> Rect {
+        Rect::new(self.x + by, self.y + by, self.width - 2.0 * by, self.height - 2.0 * by)
+    }
+}
+
+/// A part of a picture. Later ones cover earlier ones.
+#[derive(Clone, Eq, Debug)]
+pub enum Shape {
+    /// How soft the outside is, as for a shadow.
+    Box { area: Rect, radius: f64, fill: Color, edge: Color, edge_width: f64, soft: f64 },
+    Text { x: f64, y: f64, text: String, font: Font, wrap: Option<f64>, color: Color },
+    /// Only what is in this area shows until the next `Unclip`.
+    Clip(Rect),
+    Unclip,
+}
+
+/// What a screen reader hears about an element.
+#[derive(Clone, Eq, Debug)]
+pub struct Node {
+    pub id: u64,
+    pub parent: u64,
+    pub role: Role,
+    pub area: Rect,
+    pub label: String,
+    pub value: String,
+    pub off: bool,
+    pub on: bool,
+    pub focus: bool,
+}
+
+/// Everything that a window shows at a moment.
+#[derive(Clone, Eq, Debug)]
+pub struct Picture {
+    pub background: Color,
+    pub shapes: Vec<Shape>,
+    pub nodes: Vec<Node>,
+}
+
+/// A window of the system, and what it knows about text.
+pub service Screen {
+    /// Opens a window, and calls `handler` with each event until `quit`.
+    fn run(window: &Window, handler: &mut dyn FnMut(Event));
+    fn quit();
+    /// Asks for a `Draw`.
+    fn redraw();
+    /// Asks for a `Tick` after some milliseconds.
+    fn again(ms: u64);
+    /// Asks for a `Wake`. Any task can do this.
+    fn wake();
+    fn show(picture: &Picture);
+    fn is_dark() -> bool;
+    fn pointer(look: Pointer);
+    /// Where text is being written, or that none is.
+    fn typing(at: Option<Rect>);
+    fn copy(text: &str);
+    fn paste() -> String;
+    /// The width and height of a text. Lines are not wider than `wrap`.
+    fn measure(text: &str, font: Font, wrap: Option<f64>) -> (f64, f64);
+    /// Where the line in front of a byte of the text stands.
+    fn caret(text: &str, font: Font, wrap: Option<f64>, index: usize) -> Rect;
+    /// The byte that is the closest to a point.
+    fn index_at(text: &str, font: Font, wrap: Option<f64>, x: f64, y: f64) -> usize;
+}
+
+extern "C" {
+    fn ahom_ui_run(
+        title: *const u8,
+        len: usize,
+        width: f64,
+        height: f64,
+        handler: fn(*mut u8, u32, f64, f64, *const u8, usize, u32),
+        data: *mut u8,
+    ) -> i32;
+    fn ahom_ui_quit();
+    fn ahom_ui_redraw();
+    fn ahom_ui_again(ms: u64);
+    fn ahom_ui_wake();
+    fn ahom_ui_is_dark() -> bool;
+    fn ahom_ui_cursor(kind: u32);
+    fn ahom_ui_typing(on: bool, x: f64, y: f64, height: f64);
+    fn ahom_ui_copy(text: *const u8, len: usize);
+    fn ahom_ui_paste(to: *mut Vec<u8>);
+    fn ahom_ui_measure(
+        text: *const u8,
+        len: usize,
+        size: f64,
+        weight: u32,
+        wrap: f64,
+        out: *mut f64,
+    );
+    fn ahom_ui_caret(
+        text: *const u8,
+        len: usize,
+        size: f64,
+        weight: u32,
+        wrap: f64,
+        index: usize,
+        out: *mut f64,
+    );
+    fn ahom_ui_hit(
+        text: *const u8,
+        len: usize,
+        size: f64,
+        weight: u32,
+        wrap: f64,
+        x: f64,
+        y: f64,
+    ) -> usize;
+    fn ahom_ui_begin();
+    fn ahom_ui_box(
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        radius: f64,
+        fill: u32,
+        edge_width: f64,
+        edge: u32,
+        soft: f64,
+    );
+    fn ahom_ui_text(
+        x: f64,
+        y: f64,
+        text: *const u8,
+        len: usize,
+        size: f64,
+        weight: u32,
+        wrap: f64,
+        color: u32,
+    );
+    fn ahom_ui_clip(x: f64, y: f64, width: f64, height: f64);
+    fn ahom_ui_unclip();
+    fn ahom_ui_node(
+        id: u64,
+        parent: u64,
+        role: u32,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        label: *const u8,
+        label_len: usize,
+        value: *const u8,
+        value_len: usize,
+        flags: u32,
+    );
+    fn ahom_ui_end(background: u32);
+    fn ahom_ui_picture(width: f64, height: f64, scale: f64) -> bool;
+    fn ahom_ui_save(path: *const u8, len: usize) -> bool;
+}
+
+fn text_at(at: *const u8, len: usize) -> String {
+    let mut bytes = Vec::new();
+    for i in 0..len {
+        bytes.push(unsafe { at.add(i).read() });
+    }
+    String::from_utf8(&bytes).unwrap_or(String::new())
+}
+
+/// The host calls this for each event. `data` is the handler.
+fn heard(data: *mut u8, kind: u32, x: f64, y: f64, text: *const u8, len: usize, flags: u32) {
+    let handler = unsafe { &mut *(data as *mut &mut dyn FnMut(Event)) };
+    let held = |bits: u32| {
+        Keys { shift: bits & 1 != 0, main: bits & 2 != 0, word: bits & 4 != 0 }
+    };
+    let text = text_at(text, len);
+    let event = match kind {
+        1 => Event::Draw(x, y),
+        2 => Event::Move(x, y),
+        3 => Event::Down(x, y, flags & 15, held(flags >> 4)),
+        4 => Event::Up(x, y),
+        5 => Event::Wheel(x, y),
+        6 => Event::Typed(text),
+        7 => Event::Key(text, held(flags)),
+        8 => Event::Close,
+        9 => Event::Wake,
+        10 => Event::Focus(flags != 0),
+        11 => {
+            let (id, value) = text.split_once(" ").unwrap_or((&text, ""));
+            let id = id.parse::<u64>().unwrap_or(0);
+            match flags {
+                1 => Event::Click(id),
+                2 => Event::GoTo(id),
+                _ => Event::Write(id, value.to_string()),
+            }
+        }
+        12 => Event::Tick,
+        13 => Event::Leave,
+        _ => Event::Compose(text),
+    };
+    (*handler)(event);
+}
+
+fn show_all(p: &Picture) {
+    unsafe { ahom_ui_begin() };
+    for s in &p.shapes {
+        match s {
+            Shape::Box {
+                area: a,
+                radius,
+                fill,
+                edge,
+                edge_width,
+                soft,
+            } => unsafe {
+                ahom_ui_box(
+                    a.x,
+                    a.y,
+                    a.width,
+                    a.height,
+                    *radius,
+                    fill.number(),
+                    *edge_width,
+                    edge.number(),
+                    *soft,
+                )
+            },
+            Shape::Text {
+                x,
+                y,
+                text,
+                font,
+                wrap,
+                color,
+            } => unsafe {
+                ahom_ui_text(
+                    *x,
+                    *y,
+                    text.as_ptr(),
+                    text.len(),
+                    font.size,
+                    font.weight,
+                    wrap.unwrap_or(-1.0),
+                    color.number(),
+                )
+            },
+            Shape::Clip(a) => unsafe { ahom_ui_clip(a.x, a.y, a.width, a.height) },
+            Shape::Unclip => unsafe { ahom_ui_unclip() },
+        }
+    }
+    for n in &p.nodes {
+        let a = &n.area;
+        let role = match n.role {
+            Role::Window => 0,
+            Role::Text => 1,
+            Role::Button => 2,
+            Role::Field => 3,
+            Role::Password => 4,
+            Role::Check => 5,
+            Role::Title => 6,
+            Role::Group => 9,
+        };
+        let flag = |on: bool, bit: u32| if on { bit } else { 0 };
+        let flags = flag(n.off, 1) | flag(n.on, 2) | flag(n.focus, 4);
+        unsafe {
+            ahom_ui_node(
+                n.id,
+                n.parent,
+                role,
+                a.x,
+                a.y,
+                a.width,
+                a.height,
+                n.label.as_ptr(),
+                n.label.len(),
+                n.value.as_ptr(),
+                n.value.len(),
+                flags,
+            )
+        };
+    }
+    unsafe { ahom_ui_end(p.background.number()) };
+}
+
+fn host_measure(text: &str, f: Font, wrap: Option<f64>) -> (f64, f64) {
+    let (p, n, wrap) = (text.as_ptr(), text.len(), wrap.unwrap_or(-1.0));
+    let mut out = [0.0, 0.0];
+    unsafe { ahom_ui_measure(p, n, f.size, f.weight, wrap, out.as_mut_ptr()) };
+    (out[0], out[1])
+}
+
+fn host_caret(text: &str, f: Font, wrap: Option<f64>, index: usize) -> Rect {
+    let (p, n, wrap) = (text.as_ptr(), text.len(), wrap.unwrap_or(-1.0));
+    let mut out = [0.0, 0.0, 0.0];
+    unsafe { ahom_ui_caret(p, n, f.size, f.weight, wrap, index, out.as_mut_ptr()) };
+    Rect::new(out[0], out[1], 1.0, out[2])
+}
+
+fn host_index_at(text: &str, f: Font, wrap: Option<f64>, x: f64, y: f64) -> usize {
+    let (p, n, wrap) = (text.as_ptr(), text.len(), wrap.unwrap_or(-1.0));
+    unsafe { ahom_ui_hit(p, n, f.size, f.weight, wrap, x, y) }
+}
+
+/// A window on this computer.
+pub layer Screen::host {
+    fn run(window: &Window, handler: &mut dyn FnMut(Event)) {
+        let mut handler = handler;
+        let data = &mut handler as *mut &mut dyn FnMut(Event) as *mut u8;
+        let (title, len) = (window.title.as_ptr(), window.title.len());
+        let code = unsafe { ahom_ui_run(title, len, window.width, window.height, heard, data) };
+        if code != 0 {
+            panic("this computer cannot open a window");
+        }
+    }
+
+    fn quit() {
+        unsafe { ahom_ui_quit() };
+    }
+
+    fn redraw() {
+        unsafe { ahom_ui_redraw() };
+    }
+
+    fn again(ms: u64) {
+        unsafe { ahom_ui_again(ms) };
+    }
+
+    fn wake() {
+        unsafe { ahom_ui_wake() };
+    }
+
+    fn show(picture: &Picture) {
+        show_all(picture);
+    }
+
+    fn is_dark() -> bool {
+        unsafe { ahom_ui_is_dark() }
+    }
+
+    fn pointer(look: Pointer) {
+        unsafe { ahom_ui_cursor(look as u32) };
+    }
+
+    fn typing(at: Option<Rect>) {
+        let r = at.unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0));
+        unsafe { ahom_ui_typing(at.is_some(), r.x, r.y, r.height) };
+    }
+
+    fn copy(text: &str) {
+        unsafe { ahom_ui_copy(text.as_ptr(), text.len()) };
+    }
+
+    fn paste() -> String {
+        let mut out: Vec<u8> = Vec::new();
+        unsafe { ahom_ui_paste(&mut out as *mut Vec<u8>) };
+        String::from_utf8(&out).unwrap_or(String::new())
+    }
+
+    fn measure(text: &str, font: Font, wrap: Option<f64>) -> (f64, f64) {
+        host_measure(text, font, wrap)
+    }
+
+    fn caret(text: &str, font: Font, wrap: Option<f64>, index: usize) -> Rect {
+        host_caret(text, font, wrap, index)
+    }
+
+    fn index_at(text: &str, font: Font, wrap: Option<f64>, x: f64, y: f64) -> usize {
+        host_index_at(text, font, wrap, x, y)
+    }
+}
+
+/// Text in which each character is half as wide as it is high, so that a test finds the same
+/// numbers on every computer. Gives the start of each line, and where the last one ends.
+fn plain_lines(text: &str, font: Font, wrap: Option<f64>) -> Vec<(usize, usize)> {
+    let wide = font.size / 2.0;
+    let room = match wrap {
+        Some(w) => (w / wide + 0.001).floor(),
+        None => 1e9,
+    };
+    let mut out = Vec::new();
+    let (mut start, mut count, mut space) = (0, 0.0, None);
+    for (i, c) in text.char_indices() {
+        if c == '\n' {
+            out.push((start, i));
+            (start, count, space) = (i + 1, 0.0, None);
+            continue;
+        }
+        if c != ' ' && count >= room && i > start {
+            let cut = space.unwrap_or(i);
+            out.push((start, cut));
+            (start, space) = (cut, None);
+            count = text[start..i].chars().count() as f64;
+        }
+        count += 1.0;
+        if c == ' ' {
+            space = Some(i + 1);
+        }
+    }
+    out.push((start, text.len()));
+    out
+}
+
+fn plain_measure(text: &str, font: Font, wrap: Option<f64>) -> (f64, f64) {
+    let lines = plain_lines(text, font, wrap);
+    let mut most: usize = 0;
+    for (a, b) in &lines {
+        most = most.max(text[*a..*b].trim_end().chars().count());
+    }
+    (most as f64 * font.size / 2.0, lines.len() as f64 * font.size * 1.4)
+}
+
+fn plain_caret(text: &str, font: Font, wrap: Option<f64>, index: usize) -> Rect {
+    let lines = plain_lines(text, font, wrap);
+    let n = lines.iter().take_while(|l| l.0 <= index).count() - 1;
+    let x = text[lines[n].0..index].chars().count() as f64 * font.size / 2.0;
+    Rect::new(x, n as f64 * font.size * 1.4, 1.0, font.size * 1.4)
+}
+
+fn plain_index_at(text: &str, font: Font, wrap: Option<f64>, x: f64, y: f64) -> usize {
+    let lines = plain_lines(text, font, wrap);
+    let n = (y / (font.size * 1.4)).max(0.0).floor().min((lines.len() - 1) as f64) as usize;
+    let (start, end) = lines[n];
+    let wanted = (x / (font.size / 2.0) + 0.5).max(0.0).floor() as usize;
+    let found = text[start..end].char_indices().skip(wanted).next();
+    match found {
+        Some((i, _)) => start + i,
+        None => end,
+    }
+}
+
+/// No window at all, for tests. `clipboard` is what `copy` and `paste` use.
+pub layer Screen::fake(clipboard: &Lock<String>) {
+    fn run(window: &Window, handler: &mut dyn FnMut(Event)) {
+        handler(Event::Draw(window.width, window.height));
+    }
+
+    fn quit() {}
+
+    fn redraw() {}
+
+    fn again(ms: u64) {}
+
+    fn wake() {}
+
+    fn show(picture: &Picture) {}
+
+    fn is_dark() -> bool {
+        false
+    }
+
+    fn pointer(look: Pointer) {}
+
+    fn typing(at: Option<Rect>) {}
+
+    fn copy(text: &str) {
+        clipboard.set(text.to_string());
+    }
+
+    fn paste() -> String {
+        clipboard.get()
+    }
+
+    fn measure(text: &str, font: Font, wrap: Option<f64>) -> (f64, f64) {
+        plain_measure(text, font, wrap)
+    }
+
+    fn caret(text: &str, font: Font, wrap: Option<f64>, index: usize) -> Rect {
+        plain_caret(text, font, wrap, index)
+    }
+
+    fn index_at(text: &str, font: Font, wrap: Option<f64>, x: f64, y: f64) -> usize {
+        plain_index_at(text, font, wrap, x, y)
+    }
+}
+
+// Elements
+
+#[derive(Copy, Clone, Eq, Debug)]
+enum Kind {
+    Group,
+    Scroll,
+    Dialog,
+    Text,
+    Title,
+    Button,
+    Check,
+    Field,
+    Line,
+}
+
+#[derive(Copy, Clone, Eq, Debug)]
+enum Align {
+    Start,
+    Center,
+    End,
+    Stretch,
+}
+
+/// How the parts of a row or column spread out.
+#[derive(Copy, Clone, Eq, Debug)]
+enum Spread {
+    Start,
+    Center,
+    End,
+    Between,
+}
+
+#[derive(Copy, Clone, Eq, Debug)]
+enum Mood {
+    Usual,
+    Primary,
+    Danger,
+    /// Without a box until the mouse is there.
+    Quiet,
+}
+
+/// An element with everything in it stands in a list from `self` to before `end`.
+struct Element {
+    kind: Kind,
+    id: u64,
+    parent: usize,
+    end: usize,
+    label: String,
+    value: String,
+    hint: String,
+
+    across: bool,
+    gap: f64,
+    pad_x: f64,
+    pad_y: f64,
+    grow: f64,
+    width: Option<f64>,
+    height: Option<f64>,
+    most: Option<f64>,
+    align: Align,
+    spread: Spread,
+    stretch: bool,
+
+    fill: Option<Color>,
+    edge: Option<Color>,
+    radius: f64,
+    font: Font,
+    color: Option<Color>,
+    mood: Mood,
+
+    off: bool,
+    on: bool,
+    secret: bool,
+    /// Zero for a field with a single line.
+    lines: usize,
+    /// Whether Enter in a field inside sends it.
+    form: bool,
+    start: bool,
+
+    area: Rect,
+    /// What shows of the area.
+    seen: Rect,
+    /// How high everything inside is.
+    content: f64,
+}
+
+/// Changes how the element that was just made looks and how much room it has.
+pub struct Look {
+    e: &mut Element,
+}
+
+impl Look {
+    /// The space between the parts of a row or column.
+    pub fn gap(self, space: f64) -> Look {
+        self.e.gap = space;
+        self
+    }
+
+    /// The space between the edge and what is inside.
+    pub fn pad(self, space: f64) -> Look {
+        self.pad_by(space, space)
+    }
+
+    pub fn pad_by(self, across: f64, down: f64) -> Look {
+        self.e.pad_x = across;
+        self.e.pad_y = down;
+        self
+    }
+
+    /// Takes the room that is left. If several do, they share it.
+    pub fn grow(self) -> Look {
+        self.grow_by(1.0)
+    }
+
+    /// Takes this many parts of the room that is left.
+    pub fn grow_by(self, parts: f64) -> Look {
+        self.e.grow = parts;
+        self
+    }
+
+    pub fn width(self, width: f64) -> Look {
+        self.e.width = Some(width);
+        self
+    }
+
+    pub fn height(self, height: f64) -> Look {
+        self.e.height = Some(height);
+        self
+    }
+
+    /// As wide as it may be, but not wider than this.
+    pub fn at_most(self, width: f64) -> Look {
+        self.e.most = Some(width);
+        self
+    }
+
+    /// As high as the row, or as wide as the column that it is in.
+    pub fn stretch(self) -> Look {
+        self.e.stretch = true;
+        self
+    }
+
+    /// Lines up the parts of a row at its middle, or those of a column.
+    pub fn align_center(self) -> Look {
+        self.e.align = Align::Center;
+        self
+    }
+
+    pub fn align_start(self) -> Look {
+        self.e.align = Align::Start;
+        self
+    }
+
+    pub fn align_end(self) -> Look {
+        self.e.align = Align::End;
+        self
+    }
+
+    /// Moves the parts to the middle of the room that is left.
+    pub fn center(self) -> Look {
+        self.e.spread = Spread::Center;
+        self
+    }
+
+    pub fn end(self) -> Look {
+        self.e.spread = Spread::End;
+        self
+    }
+
+    /// Puts all room that is left between the parts.
+    pub fn apart(self) -> Look {
+        self.e.spread = Spread::Between;
+        self
+    }
+
+    pub fn fill(self, color: Color) -> Look {
+        self.e.fill = Some(color);
+        self
+    }
+
+    pub fn edge(self, color: Color) -> Look {
+        self.e.edge = Some(color);
+        self
+    }
+
+    pub fn round(self, radius: f64) -> Look {
+        self.e.radius = radius;
+        self
+    }
+
+    pub fn size(self, size: f64) -> Look {
+        self.e.font.size = size;
+        self
+    }
+
+    pub fn bold(self) -> Look {
+        self.e.font.weight = 600;
+        self
+    }
+
+    pub fn color(self, color: Color) -> Look {
+        self.e.color = Some(color);
+        self
+    }
+
+    /// The button that most people want.
+    pub fn primary(self) -> Look {
+        self.e.mood = Mood::Primary;
+        self
+    }
+
+    /// For what cannot be undone.
+    pub fn danger(self) -> Look {
+        self.e.mood = Mood::Danger;
+        self
+    }
+
+    /// For buttons that would be too loud otherwise, such as one in every row of a list.
+    pub fn quiet(self) -> Look {
+        self.e.mood = Mood::Quiet;
+        self
+    }
+
+    /// Nobody can use it now if `off` holds.
+    pub fn disabled(self, off: bool) -> Look {
+        self.e.off = off;
+        self
+    }
+
+    /// What a field shows as long as it is empty.
+    pub fn hint(self, text: &str) -> Look {
+        self.e.hint = text.to_string();
+        self
+    }
+
+    /// Gets what is typed as soon as it shows, as long as nothing else does.
+    pub fn focused(self) -> Look {
+        self.e.start = true;
+        self
+    }
+}
+
+/// What the event did that `view` runs for.
+#[derive(Clone, Eq, Debug)]
+enum Fired {
+    Nothing,
+    Click(u64),
+    Text(u64, String),
+    Send(u64),
+    Shortcut(String),
+}
+
+/// Takes what a window shows, element by element. `M` is the type of the messages that they send.
+pub struct View<M> {
+    /// Its colors help to make elements that fit to the others.
+    pub theme: Theme,
+    els: Vec<Element>,
+    at: usize,
+    key: Option<String>,
+    ids: HashMap<u64, u64>,
+    fired: Fired,
+    out: Vec<M>,
+}
+
+const ROOT: u64 = 1;
+
+fn mixed(a: u64, b: u64) -> u64 {
+    let x = (a ^ b).wrapping_mul(0x9e3779b97f4a7c15);
+    (x ^ x >> 29).wrapping_mul(0xbf58476d1ce4e5b9) ^ x >> 32
+}
+
+fn hashed(start: u64, text: &str) -> u64 {
+    let mut out = start;
+    for b in text.bytes() {
+        out = (out ^ b as u64).wrapping_mul(0x100000001b3);
+    }
+    mixed(out, text.len() as u64)
+}
+
+impl<M> View<M> {
+    fn new(theme: Theme, fired: Fired) -> View<M> {
+        let mut v = View {
+            theme,
+            els: Vec::new(),
+            at: 0,
+            key: None,
+            ids: HashMap::new(),
+            fired,
+            out: Vec::new(),
+        };
+        v.add(Kind::Group, "", "").pad(16.0).gap(12.0);
+        v.els[0].id = ROOT;
+        v
+    }
+
+    fn add(&mut self, kind: Kind, label: &str, value: &str) -> Look {
+        let theme = self.theme;
+        let above = if self.els.is_empty() { 0 } else { self.els[self.at].id };
+        // Texts and groups have no name that stays the same, but nothing remembers them either.
+        let name = match (self.key.take(), kind) {
+            (Some(k), _) => k,
+            (None, Kind::Button | Kind::Check | Kind::Field) => label.to_string(),
+            _ => String::new(),
+        };
+        let base = hashed(mixed(above, kind as u64 + 7), &name);
+        let count = self.ids.get(&base).copied().unwrap_or(0);
+        self.ids.insert(base, count + 1);
+        let id = if count == 0 { base } else { mixed(base, count) };
+        let at = self.els.len();
+        self.els.push(Element {
+            kind,
+            id: id.max(2),
+            parent: self.at,
+            end: at + 1,
+            label: label.to_string(),
+            value: value.to_string(),
+            hint: String::new(),
+            across: false,
+            gap: 8.0,
+            pad_x: 0.0,
+            pad_y: 0.0,
+            grow: 0.0,
+            width: None,
+            height: None,
+            most: None,
+            align: Align::Stretch,
+            spread: Spread::Start,
+            stretch: false,
+            fill: None,
+            edge: None,
+            radius: theme.radius,
+            font: Font { size: theme.size, weight: 400 },
+            color: None,
+            mood: Mood::Usual,
+            off: false,
+            on: false,
+            secret: false,
+            lines: 0,
+            form: false,
+            start: false,
+            area: Rect::new(0.0, 0.0, 0.0, 0.0),
+            seen: Rect::new(0.0, 0.0, 0.0, 0.0),
+            content: 0.0,
+        });
+        Look { e: &mut self.els[at] }
+    }
+
+    fn within<F: FnOnce(&mut View<M>)>(&mut self, kind: Kind, f: F) -> Look {
+        self.add(kind, "", "");
+        let (at, before) = (self.els.len() - 1, self.at);
+        self.at = at;
+        f(self);
+        self.at = before;
+        self.els[at].end = self.els.len();
+        Look { e: &mut self.els[at] }
+    }
+
+    fn is_clicked(&self) -> bool {
+        self.fired == Fired::Click(self.els[self.els.len() - 1].id)
+    }
+
+    /// The next element is the one with this name, even if others come before it later. Things
+    /// that can move in a list need one, such as the number of a customer.
+    pub fn key(&mut self, name: &str) {
+        self.key = Some(name.to_string());
+    }
+
+    /// Elements below each other.
+    pub fn column<F: FnOnce(&mut View<M>)>(&mut self, f: F) -> Look {
+        self.within(Kind::Group, f)
+    }
+
+    /// Elements next to each other.
+    pub fn row<F: FnOnce(&mut View<M>)>(&mut self, f: F) -> Look {
+        let look = self.within(Kind::Group, f);
+        look.e.across = true;
+        look.align_center()
+    }
+
+    /// A column on a surface of its own.
+    pub fn card<F: FnOnce(&mut View<M>)>(&mut self, f: F) -> Look {
+        let theme = self.theme;
+        self.within(Kind::Group, f).fill(theme.surface).edge(theme.edge).pad(16.0)
+    }
+
+    /// A column that can be higher than the room it has.
+    pub fn scroll<F: FnOnce(&mut View<M>)>(&mut self, f: F) -> Look {
+        self.within(Kind::Scroll, f).grow()
+    }
+
+    /// A column that covers the rest of the window. `close` is sent when someone presses Escape or
+    /// clicks somewhere else.
+    pub fn dialog<F: FnOnce(&mut View<M>)>(&mut self, close: M, f: F) -> Look {
+        let theme = self.theme;
+        self.within(Kind::Dialog, f);
+        let at = self.last_group();
+        if self.fired == Fired::Click(self.els[at].id) {
+            self.out.push(close);
+        }
+        Look { e: &mut self.els[at] }
+            .fill(theme.surface)
+            .edge(theme.edge)
+            .pad(20.0)
+            .gap(12.0)
+            .at_most(420.0)
+            .round(theme.radius + 5.0)
+    }
+
+    /// A column whose fields belong together. Enter in one of them sends `send`.
+    pub fn form<F: FnOnce(&mut View<M>)>(&mut self, send: M, f: F) -> Look {
+        self.within(Kind::Group, f);
+        let at = self.last_group();
+        if self.fired == Fired::Send(self.els[at].id) {
+            self.out.push(send);
+        }
+        self.els[at].form = true;
+        Look { e: &mut self.els[at] }
+    }
+
+    /// The group that was closed just now.
+    fn last_group(&self) -> usize {
+        let mut i = self.els.len() - 1;
+        while self.els[i].parent != self.at {
+            i = self.els[i].parent;
+        }
+        i
+    }
+
+    pub fn text(&mut self, text: &str) -> Look {
+        self.add(Kind::Text, text, "")
+    }
+
+    /// Text that matters less than the rest.
+    pub fn faint(&mut self, text: &str) -> Look {
+        let color = self.theme.faint;
+        self.add(Kind::Text, text, "").color(color)
+    }
+
+    /// The name of a page or of a part of it.
+    pub fn title(&mut self, text: &str) -> Look {
+        let size = self.theme.size;
+        self.add(Kind::Title, text, "").size(size * 1.45).bold()
+    }
+
+    pub fn button(&mut self, label: &str, message: M) -> Look {
+        self.add(Kind::Button, label, "").pad_by(14.0, 7.0);
+        if self.is_clicked() {
+            self.out.push(message);
+        }
+        self.last()
+    }
+
+    /// A box with a mark in it if `on` holds.
+    pub fn check(&mut self, label: &str, on: bool, message: M) -> Look {
+        self.add(Kind::Check, label, "");
+        if self.is_clicked() {
+            self.out.push(message);
+        }
+        let look = self.last();
+        look.e.on = on;
+        look
+    }
+
+    /// Buttons of which one is chosen, such as the parts of a program.
+    pub fn choice<F: FnOnce(usize) -> M>(&mut self, names: &[&str], chosen: usize, f: F) -> Look {
+        let mut found = None;
+        let look = self.row(|v| {
+            for (i, name) in names.iter().enumerate() {
+                v.add(Kind::Button, *name, "").pad_by(12.0, 5.0);
+                if v.is_clicked() {
+                    found = Some(i);
+                }
+                let e = v.last().e;
+                e.on = i == chosen;
+                e.mood = if e.on { Mood::Usual } else { Mood::Quiet };
+            }
+        });
+        look.gap(4.0);
+        if let Some(i) = found {
+            self.out.push(f(i));
+        }
+        let at = self.last_group();
+        Look { e: &mut self.els[at] }
+    }
+
+    /// A line of text that can be changed. `f` makes a message from the new text.
+    pub fn field<F: FnOnce(String) -> M>(&mut self, label: &str, value: &str, f: F) -> Look {
+        self.add(Kind::Field, label, value).pad_by(10.0, 7.0);
+        let id = self.els[self.els.len() - 1].id;
+        let new = match &self.fired {
+            Fired::Text(to, new) if *to == id => Some(new.clone()),
+            _ => None,
+        };
+        if let Some(new) = new {
+            self.out.push(f(new));
+        }
+        self.last()
+    }
+
+    /// A field whose text cannot be read.
+    pub fn password<F: FnOnce(String) -> M>(&mut self, label: &str, value: &str, f: F) -> Look {
+        let look = self.field(label, value, f);
+        look.e.secret = true;
+        look
+    }
+
+    /// A field with room for several lines.
+    pub fn area<
+        F: FnOnce(String) -> M,
+    >(&mut self, label: &str, value: &str, lines: usize, f: F) -> Look
+        requires lines > 0
+    {
+        let look = self.field(label, value, f);
+        look.e.lines = lines;
+        look
+    }
+
+    /// Takes the room that is left, so that what follows moves to the other side.
+    pub fn space(&mut self) -> Look {
+        self.add(Kind::Group, "", "").grow()
+    }
+
+    /// A thin line between parts.
+    pub fn line(&mut self) -> Look {
+        self.add(Kind::Line, "", "")
+    }
+
+    /// Sends `message` when someone presses a key together with Command or Control.
+    pub fn shortcut(&mut self, key: &str, message: M) {
+        if self.fired == Fired::Shortcut(key.to_ascii_lowercase()) {
+            self.out.push(message);
+        }
+    }
+
+    fn last(&mut self) -> Look {
+        Look { e: self.els.last_mut().unwrap() }
+    }
+}
+
+// Layout
+
+/// How far a label stands above its field.
+const LABEL_GAP: f64 = 5.0;
+const MARK: f64 = 18.0;
+
+struct Tree {
+    els: Vec<Element>,
+}
+
+impl Element {
+    fn has_label(&self) -> bool {
+        self.kind == Kind::Field && !self.label.is_empty()
+    }
+
+    /// What it is called. For a field without a label, that is its hint.
+    fn name(&self) -> &str {
+        if self.label.is_empty() { &self.hint } else { &self.label }
+    }
+
+    fn label_font(&self) -> Font {
+        Font { size: self.font.size * 0.93, weight: 400 }
+    }
+
+    /// Where the text of a field can be.
+    fn inner(&self) -> Rect {
+        let b = self.boxed();
+        Rect::new(
+            b.x + self.pad_x,
+            b.y + self.pad_y,
+            (b.width - 2.0 * self.pad_x).max(0.0),
+            (b.height - 2.0 * self.pad_y).max(0.0),
+        )
+    }
+
+    /// The part of a field that is not the label.
+    fn boxed(&self) -> Rect {
+        let a = self.area;
+        if !self.has_label() {
+            return a;
+        }
+        let top = self.label_font().size * 1.4 + LABEL_GAP;
+        Rect::new(a.x, a.y + top, a.width, a.height - top)
+    }
+
+    /// What a field shows, in which each byte that counts has a place.
+    fn shown(&self) -> String {
+        if self.secret { "•".repeat(self.value.chars().count()) } else { self.value.clone() }
+    }
+
+    /// The place in `shown` for one in the value.
+    fn to_shown(&self, index: usize) -> usize {
+        if self.secret { self.value[..index].chars().count() * '•'.len_utf8() } else { index }
+    }
+
+    fn from_shown(&self, index: usize) -> usize {
+        if !self.secret {
+            return index;
+        }
+        let n = index / '•'.len_utf8();
+        self.value.char_indices().skip(n).next().map(|c| c.0).unwrap_or(self.value.len())
+    }
+
+    fn wrap(&self) -> Option<f64> {
+        if self.lines == 0 { None } else { Some(self.inner().width) }
+    }
+
+    fn can_focus(&self) -> bool {
+        !self.off && matches_kind(self.kind)
+    }
+}
+
+fn matches_kind(kind: Kind) -> bool {
+    match kind {
+        Kind::Button | Kind::Check | Kind::Field => true,
+        _ => false,
+    }
+}
+
+impl Tree {
+    /// The parts of an element, without dialogs, which stand on their own.
+    fn parts(&self, i: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut c = i + 1;
+        while c < self.els[i].end {
+            if self.els[c].kind != Kind::Dialog {
+                out.push(c);
+            }
+            c = self.els[c].end;
+        }
+        out
+    }
+
+    /// Finds the size that an element wants if there is this much room next to each other.
+    fn fit(&mut self, i: usize, room: f64) needs { Screen } {
+        let e = &self.els[i];
+        let mut room = e.width.unwrap_or(room).max(0.0);
+        if let Some(most) = e.most {
+            room = room.min(most);
+        }
+        let (font, pad_x, pad_y) = (e.font, e.pad_x, e.pad_y);
+        let (width, height) = match e.kind {
+            Kind::Text | Kind::Title => Screen::measure(&e.label, font, Some(room)),
+            Kind::Button => {
+                let bold = Font { size: font.size, weight: font.weight.max(500) };
+                let (w, h) = Screen::measure(&e.label, bold, None);
+                (w + 2.0 * pad_x, h + 2.0 * pad_y)
+            }
+            Kind::Check => {
+                let (w, h) = Screen::measure(&e.label, font, Some((room - MARK - 8.0).max(0.0)));
+                (if e.label.is_empty() { MARK } else { w + MARK + 8.0 }, h.max(MARK))
+            }
+            Kind::Field => {
+                let lines = e.lines.max(1) as f64;
+                let mut h = (font.size * 1.4 * lines).round() + 2.0 * pad_y;
+                if e.has_label() {
+                    h += e.label_font().size * 1.4 + LABEL_GAP;
+                }
+                (room.min(240.0), h)
+            }
+            Kind::Line => (0.0, 1.0),
+            Kind::Group | Kind::Scroll | Kind::Dialog => {
+                let inner = (room - 2.0 * pad_x).max(0.0);
+                let (
+                    w,
+                    h,
+                ) = if e.across { self.fit_row(i, inner) } else { self.fit_column(i, inner) };
+                (w + 2.0 * pad_x, h + 2.0 * pad_y)
+            }
+        };
+        let e = &mut self.els[i];
+        e.content = height;
+        e.area.width = e.width.unwrap_or(width);
+        e.area.height = e.height.unwrap_or(height);
+    }
+
+    fn fit_column(&mut self, i: usize, room: f64) -> (f64, f64) needs { Screen } {
+        let gap = self.els[i].gap;
+        let (mut width, mut height) = (0.0, 0.0);
+        for (n, c) in self.parts(i).iter().enumerate() {
+            self.fit(*c, room);
+            let e = &self.els[*c];
+            width = width.max(e.area.width);
+            height += e.area.height + if n > 0 { gap } else { 0.0 };
+        }
+        (width, height)
+    }
+
+    fn fit_row(&mut self, i: usize, room: f64) -> (f64, f64) needs { Screen } {
+        let gap = self.els[i].gap;
+        let parts = self.parts(i);
+        let mut left = room - gap * (parts.len() as f64 - 1.0).max(0.0);
+        let mut grow = 0.0;
+        for c in &parts {
+            if self.els[*c].grow > 0.0 {
+                grow += self.els[*c].grow;
+            } else {
+                self.fit(*c, room);
+                left -= self.els[*c].area.width;
+            }
+        }
+        if left < 0.0 {
+            // The widest part that can have several lines gets less room.
+            let mut widest: Option<usize> = None;
+            for c in &parts {
+                let e = &self.els[*c];
+                let fixed = e.width.is_some() || e.grow > 0.0 || e.kind == Kind::Button;
+                let more = match widest {
+                    Some(w) => e.area.width > self.els[w].area.width,
+                    None => true,
+                };
+                if !fixed && more {
+                    widest = Some(*c);
+                }
+            }
+            if let Some(w) = widest {
+                let before = self.els[w].area.width;
+                self.fit(w, (before + left).max(0.0));
+                left += before - self.els[w].area.width;
+            }
+        }
+        for c in &parts {
+            let share = self.els[*c].grow;
+            if share > 0.0 {
+                let width = (left.max(0.0) * share / grow).floor();
+                self.fit(*c, width);
+                self.els[*c].area.width = match self.els[*c].most {
+                    Some(most) => width.min(most),
+                    None => width,
+                };
+            }
+        }
+        let mut height = 0.0;
+        let mut width = room - left;
+        for c in &parts {
+            height = height.max(self.els[*c].area.height);
+        }
+        if grow > 0.0 {
+            width = room;
+        }
+        (width, height)
+    }
+
+    /// Puts an element with everything in it where it belongs.
+    fn place(&mut self, i: usize, area: Rect, seen: Rect, scrolls: &mut HashMap<u64, f64>) {
+        self.els[i].area = area;
+        self.els[i].seen = area.common(&seen);
+        let parts = self.parts(i);
+        if parts.is_empty() {
+            return;
+        }
+        let e = &self.els[i];
+        let (across, gap, align) = (e.across, e.gap, e.align);
+        let inner = Rect::new(
+            area.x + e.pad_x,
+            area.y + e.pad_y,
+            (area.width - 2.0 * e.pad_x).max(0.0),
+            (area.height - 2.0 * e.pad_y).max(0.0),
+        );
+        let scrolls_here = e.kind == Kind::Scroll;
+        let mut offset = 0.0;
+        if scrolls_here {
+            let most = (e.content - area.height).max(0.0);
+            offset = scrolls.get(&e.id).copied().unwrap_or(0.0).min(most).max(0.0);
+            scrolls.insert(e.id, offset);
+        }
+        let seen = if scrolls_here { self.els[i].seen } else { seen };
+
+        let long = |r: Rect| if across { r.width } else { r.height };
+        let (mut total, mut grow, mut shrink) = (gap * (parts.len() as f64 - 1.0), 0.0, 0.0);
+        for c in &parts {
+            let e = &self.els[*c];
+            total += long(e.area);
+            if e.grow > 0.0 {
+                grow += e.grow;
+                shrink += long(e.area);
+            }
+        }
+        let room = if scrolls_here { total.max(inner.height) } else { long(inner) };
+        let left = room - total;
+        let mut at = if across { inner.x } else { inner.y - offset };
+        let mut between = gap;
+        if left > 0.0 && (grow == 0.0 || across) {
+            match e.spread {
+                Spread::Start => {}
+                Spread::Center => at += (left / 2.0).floor(),
+                Spread::End => at += left,
+                Spread::Between if parts.len() > 1 => between += left / (parts.len() as f64 - 1.0),
+                Spread::Between => {}
+            }
+        }
+        for c in &parts {
+            let e = &self.els[*c];
+            let mut size = long(e.area);
+            if !across && e.grow > 0.0 && left > 0.0 {
+                size += left * e.grow / grow;
+            } else if !across && e.grow > 0.0 && left < 0.0 && shrink > 0.0 {
+                size = (size + left * size / shrink).max(0.0);
+            }
+            let holds = match e.kind {
+                Kind::Group | Kind::Scroll | Kind::Field | Kind::Line | Kind::Text => true,
+                _ => false,
+            };
+            // Without a word about it, what can hold something takes the whole width.
+            let whole = e.stretch
+                || if across {
+                    e.kind == Kind::Scroll
+                        || e.kind == Kind::Line
+                        || e.grow > 0.0 && e.kind == Kind::Group
+                } else {
+                    align == Align::Stretch && holds && e.width.is_none()
+                };
+            let (
+                own,
+                all,
+            ) = if across { (e.area.height, inner.height) } else { (e.area.width, inner.width) };
+            let mut wide = if whole { all } else { own.min(all.max(own)) };
+            if let (Some(most), false) = (e.most, across) {
+                wide = wide.min(most);
+            }
+            let shift = match align {
+                Align::Start | Align::Stretch => 0.0,
+                Align::Center => ((all - wide) / 2.0).floor(),
+                Align::End => all - wide,
+            };
+            let area = if across {
+                Rect::new(at, inner.y + shift, size, wide)
+            } else {
+                Rect::new(inner.x + shift, at, wide, size)
+            };
+            at += size + between;
+            self.place(*c, area, seen, scrolls);
+        }
+    }
+
+    fn lay_out(
+        &mut self,
+        width: f64,
+        height: f64,
+        scrolls: &mut HashMap<u64, f64>,
+    ) needs { Screen } {
+        let whole = Rect::new(0.0, 0.0, width, height);
+        self.fit(0, width);
+        self.place(0, whole, whole, scrolls);
+        for i in 0..self.els.len() {
+            if self.els[i].kind == Kind::Dialog {
+                self.fit(i, width - 32.0);
+                let size = self.els[i].area;
+                let wide = self.els[i].most.unwrap_or(size.width).min(width - 32.0);
+                let high = size.height.min(height - 32.0);
+                let (x, y) = ((width - wide) / 2.0, (height - high) / 2.5);
+                let area = Rect::new(x.floor(), y.max(16.0).floor(), wide, high);
+                self.place(i, area, whole, scrolls);
+            }
+        }
+    }
+
+    /// The part that can be used now: everything, or only the dialog on top.
+    fn top(&self) -> usize {
+        let mut out = 0;
+        for (i, e) in self.els.iter().enumerate() {
+            if e.kind == Kind::Dialog {
+                out = i;
+            }
+        }
+        out
+    }
+
+    fn find(&self, id: u64) -> Option<usize> {
+        self.els.iter().position(|e| e.id == id)
+    }
+
+    /// The last element that fits and shows at a point.
+    fn at<F: Fn(&Element) -> bool>(&self, x: f64, y: f64, fits: F) -> Option<usize> {
+        let top = self.top();
+        for i in (top..self.els[top].end).rev() {
+            if self.els[i].seen.contains(x, y) && fits(&self.els[i]) {
+                return Some(i);
+            }
+        }
+        None
+    }
+}
+
+// Writing
+
+/// Where in the text of a field someone writes. What is between `from` and `to` is selected.
+#[derive(Clone)]
+struct Writing {
+    from: usize,
+    to: usize,
+    /// How far the text of a field moved to the left or up.
+    shift: f64,
+    /// Where the line in front of `to` wants to be while it goes up and down.
+    goal: Option<f64>,
+    /// What to go back to, and what was undone.
+    before: Vec<(String, usize)>,
+    after: Vec<(String, usize)>,
+    /// Whether the last change was a letter, so that a word can be undone at once.
+    letter: bool,
+    /// What the system composes at the moment.
+    part: String,
+}
+
+impl Writing {
+    fn new(at: usize) -> Writing {
+        Writing {
+            from: at,
+            to: at,
+            shift: 0.0,
+            goal: None,
+            before: Vec::new(),
+            after: Vec::new(),
+            letter: false,
+            part: String::new(),
+        }
+    }
+
+    fn range(&self) -> (usize, usize) {
+        (self.from.min(self.to), self.from.max(self.to))
+    }
+
+    fn go(&mut self, to: usize, keep: bool) {
+        self.to = to;
+        if !keep {
+            self.from = to;
+        }
+        self.letter = false;
+    }
+
+    /// The text may have changed on its own.
+    fn fit(&mut self, text: &str) {
+        self.from = boundary(text, self.from);
+        self.to = boundary(text, self.to);
+    }
+}
+
+fn boundary(text: &str, at: usize) -> usize {
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+/// Whether a character only changes the one before it.
+fn joins(c: char) -> bool {
+    let n = c as u32;
+    n >= 0x300 && n < 0x370
+        || n >= 0x20d0 && n < 0x2100
+        || n >= 0xfe00 && n < 0xfe10
+        || n >= 0x1f3fb && n < 0x1f400
+        || n == 0x200d
+}
+
+fn next_char(text: &str, at: usize) -> usize {
+    let mut joined = false;
+    for (i, c) in text[at..].char_indices() {
+        if i > 0 && !joined && !joins(c) {
+            return at + i;
+        }
+        joined = c as u32 == 0x200d;
+    }
+    text.len()
+}
+
+fn char_before(text: &str, at: usize) -> usize {
+    let mut out = 0;
+    while out < at {
+        let next = next_char(text, out);
+        if next >= at {
+            break;
+        }
+        out = next;
+    }
+    out
+}
+
+/// Close enough for going by words: outside of ASCII, only spaces and signs are left out.
+fn is_word(c: char) -> bool {
+    let n = c as u32;
+    match c {
+        'a'..='z' | 'A'..='Z' | '0'..='9' | '_' => true,
+        _ => n >= 0xc0 && !(n >= 0x2000 && n < 0x2070) && !(n >= 0x3000 && n < 0x3040),
+    }
+}
+
+fn word_end(text: &str, at: usize) -> usize {
+    let mut found = false;
+    for (i, c) in text[at..].char_indices() {
+        if is_word(c) {
+            found = true;
+        } else if found {
+            return at + i;
+        }
+    }
+    text.len()
+}
+
+fn word_start(text: &str, at: usize) -> usize {
+    let mut start = 0;
+    let mut inside = false;
+    for (i, c) in text[..at].char_indices() {
+        if is_word(c) && !inside {
+            start = i;
+        }
+        inside = is_word(c);
+    }
+    start
+}
+
+fn line_start(text: &str, at: usize) -> usize {
+    text[..at].rfind("\n").map(|i| i + 1).unwrap_or(0)
+}
+
+fn line_end(text: &str, at: usize) -> usize {
+    text[at..].find("\n").map(|i| at + i).unwrap_or(text.len())
+}
+
+// What a window remembers from one event to the next
+
+struct Stage {
+    tree: Tree,
+    theme: Theme,
+    width: f64,
+    height: f64,
+    mouse: Option<(f64, f64)>,
+    /// The elements under the mouse, and under its button since it went down.
+    hover: u64,
+    down: u64,
+    focus: u64,
+    /// Whether the focus came from the keyboard, so that it has to show.
+    by_key: bool,
+    active: bool,
+    writing: Writing,
+    scrolls: HashMap<u64, f64>,
+    dark_caret: bool,
+    /// Whether something changed that is not drawn yet, and that is not laid out yet.
+    changed: bool,
+    moved: bool,
+}
+
+impl Stage {
+    fn new(theme: Theme, width: f64, height: f64) -> Stage {
+        Stage {
+            tree: Tree { els: Vec::new() },
+            theme,
+            width,
+            height,
+            mouse: None,
+            hover: 0,
+            down: 0,
+            focus: 0,
+            by_key: false,
+            active: true,
+            writing: Writing::new(0),
+            scrolls: HashMap::new(),
+            dark_caret: true,
+            changed: true,
+            moved: false,
+        }
+    }
+
+    /// Asks the program what to show, and lays it out.
+    fn build<S, M, V: Fn(&S, &mut View<M>)>(&mut self, state: &S, view: &V) needs { Screen } {
+        let mut v = View::new(self.theme, Fired::Nothing);
+        view(state, &mut v);
+        v.els[0].end = v.els.len();
+        self.tree = Tree { els: v.els };
+        self.lay_out();
+        let top = self.tree.top();
+        let inside = |t: &Tree, id: u64| match t.find(id) {
+            Some(i) => i >= top && i < t.els[top].end && t.els[i].can_focus(),
+            None => false,
+        };
+        if self.focus != 0 && !inside(&self.tree, self.focus) {
+            self.focus = 0;
+        }
+        if self.focus == 0 {
+            let end = self.tree.els[top].end;
+            for i in top..end {
+                if self.tree.els[i].start && self.tree.els[i].can_focus() {
+                    self.focus_on(i, true);
+                    break;
+                }
+            }
+        }
+        if let Some(i) = self.field() {
+            self.writing.fit(&self.tree.els[i].value);
+        }
+        self.point();
+    }
+
+    fn lay_out(&mut self) needs { Screen } {
+        self.tree.lay_out(self.width, self.height, &mut self.scrolls);
+        self.moved = false;
+    }
+
+    /// What the program says to something that happened.
+    fn answers<S, M, V: Fn(&S, &mut View<M>)>(&self, state: &S, view: &V, fired: Fired) -> Vec<M> {
+        let mut v = View::new(self.theme, fired);
+        view(state, &mut v);
+        v.out
+    }
+
+    /// The field that gets what is typed.
+    fn field(&self) -> Option<usize> {
+        let i = self.tree.find(self.focus)?;
+        if self.tree.els[i].kind == Kind::Field { Some(i) } else { None }
+    }
+
+    fn point(&mut self) needs { Screen } {
+        let found = match self.mouse {
+            Some((x, y)) => self.tree.at(x, y, |e| matches_kind(e.kind)),
+            None => None,
+        };
+        let (id, look) = match found {
+            Some(i) => {
+                let e = &self.tree.els[i];
+                let look = match e.kind {
+                    _ if e.off => Pointer::Arrow,
+                    Kind::Field => Pointer::Text,
+                    _ => Pointer::Hand,
+                };
+                (e.id, look)
+            }
+            None => (0, Pointer::Arrow),
+        };
+        if id != self.hover {
+            self.hover = id;
+            self.changed = true;
+            Screen::pointer(look);
+        }
+    }
+
+    fn focus_on(&mut self, i: usize, by_key: bool) needs { Screen } {
+        let e = &self.tree.els[i];
+        if e.id != self.focus {
+            self.focus = e.id;
+            self.writing = Writing::new(e.value.len());
+            if by_key && e.kind == Kind::Field {
+                self.writing.from = 0;
+            }
+        }
+        self.by_key = by_key;
+        self.dark_caret = true;
+        self.changed = true;
+        self.reveal(i);
+    }
+
+    /// Scrolls until an element shows.
+    fn reveal(&mut self, i: usize) {
+        let area = self.tree.els[i].area;
+        let mut p = i;
+        while p != 0 {
+            p = self.tree.els[p].parent;
+            let s = &self.tree.els[p];
+            if s.kind == Kind::Scroll {
+                let now = self.scrolls.get(&s.id).copied().unwrap_or(0.0);
+                let above = s.area.y - area.y;
+                let below = area.y + area.height - s.area.y - s.area.height;
+                let by = if above > 0.0 {
+                    -above - 8.0
+                } else if below > 0.0 {
+                    below + 8.0
+                } else {
+                    0.0
+                };
+                if by != 0.0 {
+                    self.scrolls.insert(s.id, now + by);
+                    self.moved = true;
+                    self.changed = true;
+                }
+                break;
+            }
+        }
+    }
+
+    fn step_focus(&mut self, back: bool) needs { Screen } {
+        let top = self.tree.top();
+        let mut all = Vec::new();
+        for i in top..self.tree.els[top].end {
+            if self.tree.els[i].can_focus() {
+                all.push(i);
+            }
+        }
+        if all.is_empty() {
+            return;
+        }
+        let now = all.iter().position(|i| self.tree.els[*i].id == self.focus);
+        let next = match now {
+            Some(n) if back => (n + all.len() - 1) % all.len(),
+            Some(n) => (n + 1) % all.len(),
+            None if back => all.len() - 1,
+            None => 0,
+        };
+        self.focus_on(all[next], true);
+    }
+
+    /// What clicking on an element means.
+    fn click(&mut self, i: usize) -> Fired {
+        let e = &self.tree.els[i];
+        if e.off || e.kind == Kind::Field { Fired::Nothing } else { Fired::Click(e.id) }
+    }
+
+    fn handle(&mut self, event: Event) -> Fired needs { Screen } {
+        match event {
+            Event::Move(x, y) => {
+                self.mouse = Some((x, y));
+                self.point();
+                if self.down != 0 && self.down == self.focus {
+                    if let Some(i) = self.field() {
+                        let to = self.index_at(i, x, y);
+                        self.writing.go(to, true);
+                        self.keep_visible(i);
+                    }
+                }
+                Fired::Nothing
+            }
+            Event::Leave => {
+                self.mouse = None;
+                self.point();
+                Fired::Nothing
+            }
+            Event::Down(x, y, count, keys) => self.press(x, y, count, keys),
+            Event::Up(x, y) => {
+                self.mouse = Some((x, y));
+                self.point();
+                let id = replace(&mut self.down, 0);
+                self.changed = true;
+                match self.tree.find(id) {
+                    Some(i) if id == self.hover => self.click(i),
+                    _ => Fired::Nothing,
+                }
+            }
+            Event::Wheel(_, y) => {
+                self.scroll(y);
+                Fired::Nothing
+            }
+            Event::Typed(text) => match self.field() {
+                Some(i) => {
+                    self.writing.part = String::new();
+                    self.insert(i, &text)
+                }
+                None => Fired::Nothing,
+            },
+            Event::Compose(text) => {
+                self.writing.part = text;
+                self.changed = true;
+                Fired::Nothing
+            }
+            Event::Key(name, keys) => self.key(&name, keys),
+            Event::Focus(on) => {
+                self.active = on;
+                self.dark_caret = true;
+                self.changed = true;
+                Fired::Nothing
+            }
+            Event::Tick => {
+                self.dark_caret = !self.dark_caret;
+                self.changed |= self.field().is_some();
+                Fired::Nothing
+            }
+            Event::Click(id) => match self.tree.find(id) {
+                Some(i) => {
+                    if self.tree.els[i].can_focus() {
+                        self.focus_on(i, true);
+                    }
+                    self.click(i)
+                }
+                None => Fired::Nothing,
+            },
+            Event::GoTo(id) => {
+                if let Some(i) = self.tree.find(id) {
+                    if self.tree.els[i].can_focus() {
+                        self.focus_on(i, true);
+                    }
+                }
+                Fired::Nothing
+            }
+            Event::Write(id, text) => match self.tree.find(id) {
+                Some(i) if !self.tree.els[i].off => Fired::Text(id, text),
+                _ => Fired::Nothing,
+            },
+            Event::Draw(..) | Event::Wake | Event::Close => Fired::Nothing,
+        }
+    }
+
+    fn press(&mut self, x: f64, y: f64, count: u32, keys: Keys) -> Fired needs { Screen } {
+        self.mouse = Some((x, y));
+        self.point();
+        self.changed = true;
+        let Some(i) = self.tree.at(x, y, |e| matches_kind(e.kind)) else {
+            self.focus = 0;
+            let top = self.tree.top();
+            let d = &self.tree.els[top];
+            if top > 0 && !d.area.contains(x, y) {
+                return Fired::Click(d.id);
+            }
+            return Fired::Nothing;
+        };
+        if self.tree.els[i].off {
+            return Fired::Nothing;
+        }
+        self.down = self.tree.els[i].id;
+        let same = self.focus == self.down;
+        self.focus_on(i, false);
+        if self.tree.els[i].kind == Kind::Field {
+            let at = self.index_at(i, x, y);
+            let text = &self.tree.els[i].value;
+            match count {
+                0 | 1 => self.writing.go(at, same && keys.shift),
+                2 => {
+                    let end = word_end(text, at);
+                    self.writing.from = word_start(text, end);
+                    self.writing.to = end;
+                }
+                _ => {
+                    self.writing.from = line_start(text, at);
+                    self.writing.to = line_end(text, at);
+                }
+            }
+            self.writing.goal = None;
+        }
+        Fired::Nothing
+    }
+
+    fn scroll(&mut self, by: f64) needs { Screen } {
+        let over = |e: &Element| e.kind == Kind::Scroll && e.content > e.area.height;
+        let found = match self.mouse {
+            Some((x, y)) => self.tree.at(x, y, over),
+            None => None,
+        };
+        let Some(i) = found else { return };
+        let e = &self.tree.els[i];
+        let now = self.scrolls.get(&e.id).copied().unwrap_or(0.0);
+        self.scrolls.insert(e.id, (now - by).max(0.0).min(e.content - e.area.height));
+        self.lay_out();
+        self.point();
+        self.changed = true;
+    }
+
+    // Fields
+
+    /// The place in the text of a field that is the closest to a point of the window.
+    fn index_at(&self, i: usize, x: f64, y: f64) -> usize needs { Screen } {
+        let e = &self.tree.els[i];
+        let r = e.inner();
+        let (mut x, mut y) = (x - r.x, y - r.y);
+        if e.lines == 0 {
+            x += self.writing.shift;
+            y = 1.0;
+        } else {
+            y += self.writing.shift;
+        }
+        e.from_shown(Screen::index_at(&e.shown(), e.font, e.wrap(), x, y))
+    }
+
+    fn caret(&self, i: usize, at: usize) -> Rect needs { Screen } {
+        let e = &self.tree.els[i];
+        Screen::caret(&e.shown(), e.font, e.wrap(), e.to_shown(at))
+    }
+
+    /// Moves the text of a field so that the place where someone writes shows.
+    fn keep_visible(&mut self, i: usize) needs { Screen } {
+        let c = self.caret(i, self.writing.to);
+        let e = &self.tree.els[i];
+        let r = e.inner();
+        let (
+            from,
+            to,
+            room,
+        ) = if e.lines == 0 { (c.x, c.x + 2.0, r.width) } else { (c.y, c.y + c.height, r.height) };
+        let least = (to - room).max(0.0);
+        self.writing.shift = self.writing.shift.min(from).max(least);
+        self.dark_caret = true;
+        self.changed = true;
+    }
+
+    fn selected(&self, i: usize) -> String {
+        let (a, b) = self.writing.range();
+        self.tree.els[i].value[a..b].to_string()
+    }
+
+    /// Puts `text` in the place of what is selected.
+    fn insert(&mut self, i: usize, text: &str) -> Fired {
+        let e = &self.tree.els[i];
+        let text = if e.lines == 0 {
+            text.replace("\r", "").replace("\n", " ")
+        } else {
+            text.replace("\r", "")
+        };
+        let (a, b) = self.writing.range();
+        let old = e.value.clone();
+        let new = "{&old[..a]}{text}{&old[b..]}";
+        let id = e.id;
+        let w = &mut self.writing;
+        let letter = a == b && text.chars().count() == 1 && text != " ";
+        if !(letter && w.letter) {
+            w.before.push((old, w.to));
+        }
+        w.after = Vec::new();
+        w.go(a + text.len(), false);
+        w.letter = letter;
+        w.goal = None;
+        self.dark_caret = true;
+        self.changed = true;
+        Fired::Text(id, new)
+    }
+
+    /// Goes back to an earlier text, or forward again.
+    fn undo(&mut self, i: usize, back: bool) -> Fired {
+        let (value, id) = (self.tree.els[i].value.clone(), self.tree.els[i].id);
+        let w = &mut self.writing;
+        let found = if back { w.before.pop() } else { w.after.pop() };
+        let Some((text, at)) = found else { return Fired::Nothing };
+        let now = (value, w.to);
+        if back {
+            w.after.push(now);
+        } else {
+            w.before.push(now);
+        }
+        w.go(at, false);
+        self.changed = true;
+        Fired::Text(id, text)
+    }
+
+    fn key(&mut self, name: &str, keys: Keys) -> Fired needs { Screen } {
+        match name {
+            "Tab" => {
+                self.step_focus(keys.shift);
+                return Fired::Nothing;
+            }
+            "Escape" => {
+                let top = self.tree.top();
+                if top > 0 {
+                    return Fired::Click(self.tree.els[top].id);
+                }
+                self.focus = 0;
+                self.changed = true;
+                return Fired::Nothing;
+            }
+            _ => {}
+        }
+        if let Some(i) = self.field() {
+            if let Some(out) = self.field_key(i, name, keys) {
+                return out;
+            }
+        }
+        if keys.main && name.chars().count() == 1 {
+            return Fired::Shortcut(name.to_ascii_lowercase());
+        }
+        let Some(i) = self.tree.find(self.focus) else {
+            let page = (self.height - 80.0).max(40.0);
+            match name {
+                "Up" => self.scroll_first(40.0),
+                "Down" => self.scroll_first(-40.0),
+                "PageUp" => self.scroll_first(page),
+                "PageDown" | "Space" => self.scroll_first(-page),
+                "Home" => self.scroll_first(1e9),
+                "End" => self.scroll_first(-1e9),
+                _ => {}
+            }
+            return Fired::Nothing;
+        };
+        match name {
+            "Enter" | "Space" => self.click(i),
+            "Up" | "Left" => {
+                self.step_focus(true);
+                Fired::Nothing
+            }
+            "Down" | "Right" => {
+                self.step_focus(false);
+                Fired::Nothing
+            }
+            _ => Fired::Nothing,
+        }
+    }
+
+    /// Scrolls what is under the mouse, or else the first thing that can.
+    fn scroll_first(&mut self, by: f64) needs { Screen } {
+        let before = self.mouse;
+        let over = |e: &Element| e.kind == Kind::Scroll && e.content > e.area.height;
+        let there = match before {
+            Some((x, y)) => self.tree.at(x, y, over).is_some(),
+            None => false,
+        };
+        if !there {
+            let Some(i) = self.tree.els.iter().position(over) else { return };
+            let a = self.tree.els[i].seen;
+            self.mouse = Some((a.x + a.width / 2.0, a.y + a.height / 2.0));
+        }
+        self.scroll(by);
+        self.mouse = before;
+    }
+
+    /// What a key does in a field, or `None` if it does nothing there.
+    fn field_key(&mut self, i: usize, name: &str, keys: Keys) -> Option<Fired> needs { Screen } {
+        let text = self.tree.els[i].value.clone();
+        let (lines, secret) = (self.tree.els[i].lines, self.tree.els[i].secret);
+        let (a, b) = self.writing.range();
+        let at = self.writing.to;
+        if keys.main {
+            match name {
+                "a" => {
+                    self.writing.from = 0;
+                    self.writing.to = text.len();
+                    self.changed = true;
+                    return Some(Fired::Nothing);
+                }
+                "c" | "x" => {
+                    // What cannot be read cannot be copied either.
+                    if a == b || secret {
+                        return Some(Fired::Nothing);
+                    }
+                    Screen::copy(&self.selected(i));
+                    return Some(if name == "x" { self.insert(i, "") } else { Fired::Nothing });
+                }
+                "v" => return Some(self.insert(i, &Screen::paste())),
+                "z" | "Z" => return Some(self.undo(i, !keys.shift)),
+                "y" => return Some(self.undo(i, false)),
+                _ => {}
+            }
+        }
+        if name != "Up" && name != "Down" {
+            self.writing.goal = None;
+        }
+        let to = match name {
+            "Left" if keys.word => word_start(&text, at),
+            "Right" if keys.word => word_end(&text, at),
+            "Left" if keys.main => line_start(&text, at),
+            "Right" if keys.main => line_end(&text, at),
+            "Left" if a != b && !keys.shift => a,
+            "Right" if a != b && !keys.shift => b,
+            "Left" => char_before(&text, at),
+            "Right" => next_char(&text, at),
+            "Home" => line_start(&text, at),
+            "End" => line_end(&text, at),
+            "Up" if keys.main || lines == 0 => 0,
+            "Down" if keys.main || lines == 0 => text.len(),
+            "Up" | "Down" => {
+                let c = self.caret(i, at);
+                let x = self.writing.goal.unwrap_or(c.x);
+                self.writing.goal = Some(x);
+                let y = c.y + if name == "Up" { -c.height * 0.5 } else { c.height * 1.5 };
+                let e = &self.tree.els[i];
+                let high = Screen::measure(&e.shown(), e.font, e.wrap()).1;
+                if y < 0.0 {
+                    0
+                } else if y > high {
+                    text.len()
+                } else {
+                    e.from_shown(Screen::index_at(&e.shown(), e.font, e.wrap(), x, y))
+                }
+            }
+            "Backspace" | "Delete" => {
+                if a == b {
+                    let other = match name {
+                        "Backspace" if keys.word => word_start(&text, at),
+                        "Backspace" if keys.main => line_start(&text, at),
+                        "Backspace" => char_before(&text, at),
+                        _ if keys.word => word_end(&text, at),
+                        _ => next_char(&text, at),
+                    };
+                    if other == at {
+                        return Some(Fired::Nothing);
+                    }
+                    self.writing.from = other;
+                }
+                return Some(self.insert(i, ""));
+            }
+            "Enter" if lines > 0 && !keys.main => return Some(self.insert(i, "\n")),
+            "Enter" => {
+                let mut p = i;
+                while p != 0 {
+                    p = self.tree.els[p].parent;
+                    if self.tree.els[p].form {
+                        return Some(Fired::Send(self.tree.els[p].id));
+                    }
+                }
+                return Some(Fired::Nothing);
+            }
+            "Space" => return Some(Fired::Nothing),
+            _ => return None,
+        };
+        self.writing.go(to, keys.shift);
+        self.keep_visible(i);
+        Some(Fired::Nothing)
+    }
+
+    // Drawing
+
+    fn paint(&mut self) -> Picture needs { Screen } {
+        if self.moved {
+            self.lay_out();
+        }
+        self.changed = false;
+        if let Some(i) = self.field() {
+            let caret = self.dark_caret;
+            self.keep_visible(i);
+            self.dark_caret = caret;
+            self.changed = false;
+        }
+        let mut p = Picture {
+            background: self.theme.background,
+            shapes: Vec::new(),
+            nodes: Vec::new(),
+        };
+        self.paint_all(0, &mut p);
+        for i in 1..self.tree.els.len() {
+            let e = &self.tree.els[i];
+            if e.kind == Kind::Dialog {
+                let whole = Rect::new(0.0, 0.0, self.width, self.height);
+                p.shapes.push(plain(whole, 0.0, Color::rgb(0, 0, 0).with_alpha(90)));
+                let Rect { x, y, width, height } = e.area;
+                p.shapes.push(shadow(Rect::new(x, y + 8.0, width, height), e.radius, 24.0, 70));
+                self.paint_all(i, &mut p);
+            }
+        }
+        p
+    }
+
+    fn paint_all(&self, i: usize, p: &mut Picture) needs { Screen } {
+        let e = &self.tree.els[i];
+        // What nobody can see costs nothing, but screen readers still hear of it.
+        if e.seen.height > 0.0 && e.seen.width > 0.0 {
+            self.paint_one(e, i, p);
+        }
+        self.describe(e, p);
+        let parts = self.tree.parts(i);
+        if parts.is_empty() {
+            return;
+        }
+        let clips = e.kind == Kind::Scroll;
+        if clips {
+            p.shapes.push(Shape::Clip(e.area));
+        }
+        for c in parts {
+            self.paint_all(c, p);
+        }
+        if clips {
+            if e.content > e.area.height + 1.0 {
+                let a = e.area;
+                let at = self.scrolls.get(&e.id).copied().unwrap_or(0.0);
+                let high = (a.height * a.height / e.content).max(24.0);
+                let y = a.y + (a.height - high) * at / (e.content - a.height);
+                let thumb = Rect::new(a.x + a.width - 7.0, y + 2.0, 5.0, high - 4.0);
+                p.shapes.push(plain(thumb, 2.5, self.theme.text.with_alpha(70)));
+            }
+            p.shapes.push(Shape::Unclip);
+        }
+    }
+
+    fn describe(&self, e: &Element, p: &mut Picture) {
+        let role = match e.kind {
+            _ if e.id == ROOT => Role::Window,
+            Kind::Text => Role::Text,
+            Kind::Title => Role::Title,
+            Kind::Button => Role::Button,
+            Kind::Check => Role::Check,
+            Kind::Field if e.secret => Role::Password,
+            Kind::Field => Role::Field,
+            _ => Role::Group,
+        };
+        p.nodes.push(Node {
+            id: e.id,
+            parent: self.tree.els[e.parent].id,
+            role,
+            area: e.area,
+            label: e.name().to_string(),
+            value: if e.secret { String::new() } else { e.value.clone() },
+            off: e.off,
+            on: e.on,
+            focus: e.id == self.focus,
+        });
+    }
+
+    fn paint_one(&self, e: &Element, i: usize, p: &mut Picture) needs { Screen } {
+        let t = &self.theme;
+        let focus = e.id == self.focus && self.active;
+        let hover = e.id == self.hover && !e.off;
+        let pressed = hover && self.down == e.id;
+        let ring = |p: &mut Picture, a: Rect, radius: f64| {
+            if focus && self.by_key {
+                p.shapes.push(Shape::Box {
+                    area: a.inside(-3.0),
+                    radius: radius + 3.0,
+                    fill: CLEAR,
+                    edge: t.accent.with_alpha(140),
+                    edge_width: 2.0,
+                    soft: 0.0,
+                });
+            }
+        };
+        let text = |a: Rect, text: &str, font: Font, wrap: Option<
+            f64,
+        >, color: Color| Shape::Text { x: a.x, y: a.y, text: text.to_string(), font, wrap, color };
+        let dim = |c: Color| if e.off { c.with_alpha(110) } else { c };
+        match e.kind {
+            Kind::Text | Kind::Title => {
+                let color = e.color.unwrap_or(t.text);
+                p.shapes.push(text(e.area, &e.label, e.font, Some(e.area.width), color));
+            }
+            Kind::Line => p.shapes.push(plain(e.area, 0.0, t.edge)),
+            Kind::Group | Kind::Scroll | Kind::Dialog => {
+                if e.fill.is_some() || e.edge.is_some() {
+                    p.shapes.push(Shape::Box {
+                        area: e.area,
+                        radius: e.radius,
+                        fill: e.fill.unwrap_or(CLEAR),
+                        edge: e.edge.unwrap_or(CLEAR),
+                        edge_width: if e.edge.is_some() { 1.0 } else { 0.0 },
+                        soft: 0.0,
+                    });
+                }
+            }
+            Kind::Button => {
+                let (fill, color, edge) = match e.mood {
+                    Mood::Primary => (t.accent, t.on_accent, CLEAR),
+                    Mood::Danger => (t.danger, t.on_accent, CLEAR),
+                    Mood::Quiet => (t.text.with_alpha(0), t.faint, CLEAR),
+                    Mood::Usual => (t.surface, t.text, t.edge),
+                };
+                let fill = e.fill.unwrap_or(fill);
+                let (more, most) = if pressed {
+                    (12, 40)
+                } else if hover {
+                    (6, 22)
+                } else {
+                    (0, 0)
+                };
+                let fill = match e.mood {
+                    Mood::Quiet => t.text.with_alpha(most as u8),
+                    _ => fill.mix(t.text, more).with_alpha(fill.a),
+                };
+                p.shapes.push(Shape::Box {
+                    area: e.area,
+                    radius: e.radius,
+                    fill: dim(fill),
+                    edge: if edge == CLEAR { CLEAR } else { dim(edge) },
+                    edge_width: if edge == CLEAR { 0.0 } else { 1.0 },
+                    soft: 0.0,
+                });
+                ring(p, e.area, e.radius);
+                let font = Font { size: e.font.size, weight: e.font.weight.max(500) };
+                let (w, h) = Screen::measure(&e.label, font, None);
+                let a = e.area;
+                let x = a.x + ((a.width - w) / 2.0).max(4.0);
+                let place = Rect::new(x, a.y + (a.height - h) / 2.0, w, h);
+                p.shapes.push(text(place, &e.label, font, None, dim(e.color.unwrap_or(color))));
+            }
+            Kind::Check => {
+                let a = e.area;
+                let line = e.font.size * 1.4;
+                let mark = Rect::new(a.x, a.y + ((line - MARK) / 2.0).max(0.0), MARK, MARK);
+                let (fill, edge) = if e.on { (t.accent, t.accent) } else { (t.surface, t.edge) };
+                p.shapes.push(Shape::Box {
+                    area: mark,
+                    radius: 5.0,
+                    fill: dim(fill.mix(t.text, if hover { 6 } else { 0 })),
+                    edge: dim(edge.mix(t.text, if hover { 25 } else { 0 })),
+                    edge_width: 1.0,
+                    soft: 0.0,
+                });
+                ring(p, mark, 5.0);
+                if e.on {
+                    let font = Font { size: 12.0, weight: 700 };
+                    let (w, h) = Screen::measure("✓", font, None);
+                    let x = mark.x + (MARK - w) / 2.0;
+                    let y = mark.y + (MARK - h) / 2.0;
+                    p.shapes.push(text(Rect::new(x, y, w, h), "✓", font, None, dim(t.on_accent)));
+                }
+                let x = a.x + MARK + 8.0;
+                let place = Rect::new(x, a.y + ((MARK - line) / 2.0).max(0.0), a.width, a.height);
+                let color = e.color.unwrap_or(t.text);
+                let wrap = Some(a.width - MARK - 8.0);
+                if !e.label.is_empty() {
+                    p.shapes.push(text(place, &e.label, e.font, wrap, dim(color)));
+                }
+            }
+            Kind::Field => self.paint_field(e, i, focus, p),
+        }
+    }
+
+    fn paint_field(&self, e: &Element, i: usize, focus: bool, p: &mut Picture) needs { Screen } {
+        let t = &self.theme;
+        let dim = |c: Color| if e.off { c.with_alpha(110) } else { c };
+        let text = |x: f64, y: f64, text: String, font: Font, color: Color| Shape::Text {
+            x,
+            y,
+            text,
+            font,
+            wrap: e.wrap(),
+            color,
+        };
+        if e.has_label() {
+            let label = e.label.clone();
+            p.shapes.push(text(e.area.x, e.area.y, label, e.label_font(), dim(t.faint)));
+        }
+        let b = e.boxed();
+        p.shapes.push(Shape::Box {
+            area: b,
+            radius: e.radius,
+            fill: t.surface,
+            edge: if focus {
+                t.accent
+            } else if e.id == self.hover {
+                t.edge.mix(t.text, 25)
+            } else {
+                t.edge
+            },
+            edge_width: if focus { 2.0 } else { 1.0 },
+            soft: 0.0,
+        });
+        let r = e.inner();
+        p.shapes.push(Shape::Clip(Rect::new(r.x - 2.0, r.y - 1.0, r.width + 4.0, r.height + 2.0)));
+        let shift = if e.id == self.focus { self.writing.shift } else { 0.0 };
+        let (x, y) = if e.lines == 0 { (r.x - shift, r.y) } else { (r.x, r.y - shift) };
+        let (from, to) = self.writing.range();
+        if focus && from != to {
+            let (a, z) = (self.caret(i, from), self.caret(i, to));
+            let color = t.accent.with_alpha(70);
+            let mut line = a.y;
+            while line <= z.y + 0.5 {
+                let left = if line == a.y { a.x } else { 0.0 };
+                let right = if line + 0.5 < z.y { r.width } else { z.x };
+                let area = Rect::new(x + left, y + line, right - left, a.height);
+                p.shapes.push(plain(area, 2.0, color));
+                line += a.height;
+            }
+        }
+        if e.value.is_empty() && (!focus || self.writing.part.is_empty()) {
+            p.shapes.push(text(x, y, e.hint.clone(), e.font, t.faint.with_alpha(170)));
+        } else {
+            p.shapes.push(text(x, y, e.shown(), e.font, dim(e.color.unwrap_or(t.text))));
+        }
+        if focus {
+            let c = self.caret(i, self.writing.to);
+            let mut at = x + c.x;
+            if !self.writing.part.is_empty() {
+                // It stands in front of the text until it is finished.
+                let part = &self.writing.part;
+                let (w, h) = Screen::measure(part, e.font, None);
+                p.shapes.push(plain(Rect::new(at, y + c.y, w, h), 0.0, t.surface));
+                p.shapes.push(text(at, y + c.y, part.clone(), e.font, t.text));
+                p.shapes.push(plain(Rect::new(at, y + c.y + h - 2.0, w, 1.0), 0.0, t.text));
+                at += w;
+            }
+            if self.dark_caret && from == to {
+                p.shapes.push(
+                    plain(Rect::new(at, y + c.y + 1.0, 1.5, c.height - 2.0), 0.0, t.text),
+                );
+            }
+        }
+        p.shapes.push(Shape::Unclip);
+    }
+
+    /// Where someone writes, for the system.
+    fn writes_at(&self) -> Option<Rect> needs { Screen } {
+        let i = self.field()?;
+        let (r, c) = (self.tree.els[i].inner(), self.caret(i, self.writing.to));
+        Some(Rect::new(r.x + c.x - self.writing.shift, r.y + c.y, 1.0, c.height))
+    }
+}
+
+const CLEAR: Color = Color { r: 0, g: 0, b: 0, a: 0 };
+
+fn plain(area: Rect, radius: f64, fill: Color) -> Shape {
+    Shape::Box { area, radius, fill, edge: CLEAR, edge_width: 0.0, soft: 0.0 }
+}
+
+fn shadow(area: Rect, radius: f64, soft: f64, alpha: u8) -> Shape {
+    let fill = Color::rgb(0, 0, 0).with_alpha(alpha);
+    Shape::Box { area, radius, fill, edge: CLEAR, edge_width: 0.0, soft }
+}
+
+// Programs
+
+/// Opens a window, and returns when it is closed. `view` says what it shows, and `update` changes
+/// the state when an element sends a message.
+pub fn run<
+    S,
+    M,
+    V: Fn(&S, &mut View<M>),
+    U: FnMut(&mut S, M),
+>(window: Window, state: S, view: V, mut update: U) needs { Screen } {
+    let mut state = state;
+    let mut none = || None;
+    go(&window, &mut state, view, &mut |s, m| update(s, m), &mut none);
+}
+
+/// The same for a program that also does what takes a while, such as asking a server. `update`
+/// gives such jobs, and `work` does them at the same time as everything else. What it returns is
+/// the next message. The program begins with the message `start`.
+pub fn run_with_jobs<
+    S,
+    M,
+    J,
+    V: Fn(&S, &mut View<M>),
+    U: FnMut(&mut S, M) -> Vec<J>,
+    W: Fn(J) -> M,
+>(window: Window, state: S, start: M, view: V, mut update: U, work: W) needs { Screen } {
+    let mut state = state;
+    let (jobs, wanted) = channel::<J>(100000);
+    let (done, results) = channel::<M>(100000);
+    let window_part = || {
+        let mut change = |s: &mut S, m: M| {
+            for job in update(s, m) {
+                let _ = jobs.send(job);
+            }
+        };
+        change(&mut state, start);
+        go(&window, &mut state, view, &mut change, &mut || results.try_recv());
+    };
+    while_running(window_part, || {
+        scope {
+            for _ in 0..8 {
+                spawn(|| while let Some(job) = wanted.recv() {
+                    let _ = done.send(work(job));
+                    Screen::wake();
+                });
+            }
+        }
+    });
+}
+
+/// Closes the window, so that `run` returns.
+pub fn quit() needs { Screen } {
+    Screen::quit();
+}
+
+/// How long the line where someone writes stays, in milliseconds.
+const BLINK: u64 = 530;
+
+fn go<
+    S,
+    M,
+    V: Fn(&S, &mut View<M>),
+>(
+    window: &Window,
+    state: &mut S,
+    view: V,
+    update: &mut dyn FnMut(&mut S, M),
+    waiting: &mut dyn FnMut() -> Option<M>,
+) needs { Screen } {
+    let theme = || match window.theme {
+        Some(t) => t,
+        None if Screen::is_dark() => Theme::dark(),
+        None => Theme::light(),
+    };
+    let mut stage = Stage::new(Theme::light(), window.width, window.height);
+    // Whether what the window shows is older than the state.
+    let mut old = true;
+    let mut blinks = false;
+    Screen::run(
+        window,
+        &mut |event| {
+            let mut messages = Vec::new();
+            match event {
+                Event::Close => {
+                    Screen::quit();
+                    return;
+                }
+                Event::Draw(width, height) => {
+                    stage.width = width;
+                    stage.height = height;
+                    stage.theme = theme();
+                    // A job can be done before there is a window to wake.
+                    while let Some(m) = waiting() {
+                        update(&mut *state, m);
+                    }
+                    stage.build(&*state, &view);
+                    old = false;
+                    Screen::show(&stage.paint());
+                    Screen::typing(stage.writes_at());
+                    if stage.field().is_some() && stage.active && !blinks {
+                        blinks = true;
+                        Screen::again(BLINK);
+                    }
+                    return;
+                }
+                Event::Wake => {
+                    while let Some(m) = waiting() {
+                        messages.push(m);
+                    }
+                }
+                event => {
+                    if old {
+                        stage.build(&*state, &view);
+                        old = false;
+                    }
+                    let tick = event == Event::Tick;
+                    let fired = stage.handle(event);
+                    if tick {
+                        blinks = stage.field().is_some() && stage.active;
+                        if blinks {
+                            Screen::again(BLINK);
+                        }
+                    }
+                    if fired != Fired::Nothing {
+                        messages = stage.answers(&*state, &view, fired);
+                    }
+                }
+            }
+            for m in messages {
+                update(&mut *state, m);
+                old = true;
+            }
+            if old || stage.changed {
+                Screen::redraw();
+            }
+        },
+    );
+}
+
+/// Draws what a window would show into a BMP file, without opening one. `scale` is 2 for a screen
+/// with twice as many points.
+pub fn save_picture<
+    S,
+    M,
+    V: Fn(&S, &mut View<M>),
+>(path: &str, window: &Window, scale: f64, state: &S, view: V) -> bool {
+    if !unsafe { ahom_ui_picture(window.width, window.height, scale) } {
+        return false;
+    }
+    provide { Screen::host() } {
+        let theme = window.theme.unwrap_or(Theme::light());
+        let mut stage = Stage::new(theme, window.width, window.height);
+        stage.build(state, &view);
+        Screen::show(&stage.paint());
+    }
+    unsafe { ahom_ui_save(path.as_ptr(), path.len()) }
+}
+
+// Tests
+
+/// A program without a window, for tests. It does what a person would do with the real one.
+pub struct Tester<S, M, J> {
+    pub state: S,
+    view: Box<dyn Fn(&S, &mut View<M>)>,
+    update: Box<dyn FnMut(&mut S, M) -> Vec<J>>,
+    work: Box<dyn Fn(J) -> M>,
+    stage: Stage,
+    clipboard: Lock<String>,
+}
+
+impl<S, M> Tester<S, M, ()> {
+    pub fn new<
+        V: Fn(&S, &mut View<M>),
+        U: FnMut(&mut S, M),
+    >(state: S, view: V, mut update: U) -> Tester<S, M, ()> {
+        let mut t = Tester {
+            state,
+            view: Box::new(view),
+            update: Box::new(move |s: &mut S, m: M| {
+                update(s, m);
+                Vec::new()
+            }),
+            work: Box::new(|_: ()| panic("there are no jobs")),
+            stage: Stage::new(Theme::light(), 900.0, 640.0),
+            clipboard: Lock::new(String::new()),
+        };
+        t.build();
+        t
+    }
+}
+
+impl<S, M, J> Tester<S, M, J> {
+    /// Jobs are done one after the other, before anything else happens.
+    pub fn with_jobs<
+        V: Fn(&S, &mut View<M>),
+        U: FnMut(&mut S, M) -> Vec<J>,
+        W: Fn(J) -> M,
+    >(state: S, start: M, view: V, update: U, work: W) -> Tester<S, M, J> {
+        let mut t = Tester {
+            state,
+            view: Box::new(view),
+            update: Box::new(update),
+            work: Box::new(work),
+            stage: Stage::new(Theme::light(), 900.0, 640.0),
+            clipboard: Lock::new(String::new()),
+        };
+        t.send(start);
+        t
+    }
+
+    /// Changes the state as if an element had sent this message.
+    pub fn send(&mut self, message: M) {
+        let mut todo = Vec::new();
+        todo.push(message);
+        while !todo.is_empty() {
+            let m = todo.remove(0);
+            for job in (self.update)(&mut self.state, m) {
+                todo.push((self.work)(job));
+            }
+        }
+        self.build();
+    }
+
+    fn build(&mut self) {
+        let clip = &self.clipboard;
+        provide { Screen::fake(clip) } {
+            self.stage.build(&self.state, &self.view);
+        }
+    }
+
+    /// Gives the program an event of the system.
+    pub fn happens(&mut self, event: Event) {
+        let clip = &self.clipboard;
+        let fired = provide { Screen::fake(clip) } {
+            self.stage.handle(event)
+        };
+        if fired != Fired::Nothing {
+            for m in self.stage.answers(&self.state, &self.view, fired) {
+                self.send(m);
+            }
+        }
+        self.build();
+    }
+
+    /// Everything that the window would show now.
+    pub fn picture(&mut self) -> Picture {
+        let clip = &self.clipboard;
+        provide { Screen::fake(clip) } {
+            self.stage.paint()
+        }
+    }
+
+    /// The words of all elements, one element in a line. Fields show as `Name: value`.
+    pub fn text(&self) -> String {
+        let mut out = Vec::new();
+        for e in &self.stage.tree.els {
+            match e.kind {
+                Kind::Field => out.push("{e.name()}: {e.shown()}"),
+                Kind::Check => out.push("[{if e.on { "x" } else { " " }}] {e.label}"),
+                _ if !e.label.is_empty() => out.push(e.label.clone()),
+                _ => {}
+            }
+        }
+        out.join("\n")
+    }
+
+    /// Whether some element has these words.
+    pub fn shows(&self, words: &str) -> bool {
+        self.text().contains(words)
+    }
+
+    /// The first element with this label that someone could use.
+    fn usable(&self, label: &str) -> usize {
+        let top = self.stage.tree.top();
+        for i in top..self.stage.tree.els[top].end {
+            let e = &self.stage.tree.els[i];
+            if matches_kind(e.kind) && e.name() == label {
+                if e.off {
+                    panic("`{label}` cannot be used now");
+                }
+                return i;
+            }
+        }
+        panic("there is nothing to click named `{label}` in:\n{self.text()}")
+    }
+
+    /// Clicks on the element with this label, wherever it is.
+    pub fn click(&mut self, label: &str) {
+        let i = self.usable(label);
+        self.stage.reveal(i);
+        self.build();
+        let a = self.stage.tree.els[self.usable(label)].seen;
+        let (x, y) = (a.x + a.width / 2.0, a.y + a.height - 4.0);
+        self.happens(Event::Move(x, y));
+        self.happens(Event::Down(x, y, 1, Keys::none()));
+        self.happens(Event::Up(x, y));
+    }
+
+    /// Writes into the element that has the focus.
+    pub fn write(&mut self, text: &str) {
+        self.happens(Event::Typed(text.to_string()));
+    }
+
+    /// Replaces what the field with this label holds.
+    pub fn fill(&mut self, label: &str, text: &str) {
+        self.click(label);
+        self.press_with("a", Keys { main: true, ..Keys::none() });
+        self.write(text);
+    }
+
+    /// Presses a key, such as `Enter`, `Tab` or `Backspace`.
+    pub fn press(&mut self, key: &str) {
+        self.press_with(key, Keys::none());
+    }
+
+    pub fn press_with(&mut self, key: &str, keys: Keys) {
+        self.happens(Event::Key(key.to_string(), keys));
+    }
+
+    /// The label of the element that has the focus.
+    pub fn focus(&self) -> Option<&str> from self {
+        let i = self.stage.tree.find(self.stage.focus)?;
+        Some(self.stage.tree.els[i].name())
+    }
+}

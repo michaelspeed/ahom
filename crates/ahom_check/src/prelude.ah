@@ -395,9 +395,36 @@ impl<T> Option<T> {
         old
     }
 
+    /// `None` if `keep` does not hold for the value.
+    pub fn filter<F: FnOnce(&T) -> bool>(self, keep: F) -> Option<T> {
+        match self {
+            Some(x) if keep(&x) => Some(x),
+            _ => None,
+        }
+    }
+
     /// Leaves `None` behind.
     pub fn take(&mut self) -> Option<T> {
         replace(self, None)
+    }
+}
+
+impl<T: Clone> Option<&T> {
+    /// The value itself instead of a reference to it.
+    pub fn cloned(self) -> Option<T> {
+        match self {
+            Some(x) => Some(x.clone()),
+            None => None,
+        }
+    }
+}
+
+impl<T: Copy> Option<&T> {
+    pub fn copied(self) -> Option<T> {
+        match self {
+            Some(x) => Some(*x),
+            None => None,
+        }
     }
 }
 
@@ -822,6 +849,8 @@ pub mod std {
     pub mod text;
 
     pub mod time;
+
+    pub mod ui;
 
     pub mod url;
 }

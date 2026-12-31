@@ -345,3 +345,12 @@ fn finish<T>(tasks: Scope, first: Shared<Outcome<T>>) -> T {
     drop(tasks);
     first.get().value.with(|v| v.take().unwrap())
 }
+
+/// Runs `beside` in a task while `here` runs in this one, and then asks it to stop.
+pub(super) fn while_running<R, F: FnOnce() -> R, G: FnOnce()>(here: F, beside: G) -> R {
+    let tasks = new_scope();
+    start(&tasks, beside, new_race(), 0 as *mut u8);
+    let out = here();
+    unsafe { ahom_sync_group_stop(tasks.group) };
+    out
+}

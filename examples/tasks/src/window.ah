@@ -1,0 +1,432 @@
+//! A window for the service in `main.ah`. While the service runs, start it with
+//!
+//!     ahom run examples/tasks/src/window.ah
+//!
+//! `TASKS_ADDRESS` names a service that is not at `http://localhost:8080`.
+
+mod model;
+
+use model::Task;
+use std::env::Env;
+use std::http::{self, Request, Response};
+use std::json::{self, FromJson, Json, ToJson};
+use std::net::Net;
+use std::ui::{self, Tester, View, Window};
+
+/// What the window shows.
+#[derive(Clone, Debug)]
+struct State {
+    page: Page,
+    /// What went wrong, until the next thing that someone does.
+    problem: Option<String>,
+    /// How many answers of the service are still missing.
+    waiting: i32,
+}
+
+#[derive(Clone, Debug)]
+enum Page {
+    SignIn { name: String, password: String },
+    Tasks { token: String, tasks: Vec<Task>, new: String, filter: usize, remove: Option<i64> },
+}
+
+#[derive(Clone, Debug)]
+enum Msg {
+    Name(String),
+    Password(String),
+    SignIn,
+    SignUp,
+    SignOut,
+    New(String),
+    Add,
+    Toggle(i64, bool),
+    Filter(usize),
+    AskRemove(Option<i64>),
+    Remove(i64),
+    Reload,
+    // Answers
+    SignedIn(String),
+    Got(Vec<Task>),
+    Changed(Task),
+    Removed(i64),
+    Failed(String),
+    Nothing,
+}
+
+/// What takes a while, because the service has to answer.
+#[derive(Clone, Eq, Debug)]
+enum Job {
+    SignUp(String, String),
+    SignIn(String, String),
+    Load(String),
+    Add(String, String),
+    SetDone(String, i64, bool),
+    Remove(String, i64),
+}
+
+fn start() -> State {
+    State { page: sign_in(), problem: None, waiting: 0 }
+}
+
+fn sign_in() -> Page {
+    Page::SignIn { name: String::new(), password: String::new() }
+}
+
+// What the window shows
+
+const FILTERS: [&str; 3] = ["All", "Open", "Done"];
+
+fn view(s: &State, v: &mut View<Msg>) {
+    match &s.page {
+        Page::SignIn { name, password } => {
+            v.space();
+            v.row(|v| {
+                v
+                    .form(Msg::SignIn, |v| {
+                        v.title("Tasks");
+                        v.faint("Sign in, or make an account with a new name.");
+                        v.field("Name", name, Msg::Name).focused();
+                        v.password("Password", password, Msg::Password);
+                        problem(s, v);
+                        v.row(|v| {
+                            let missing = name.trim().is_empty() || password.len() < 8;
+                            let off = missing || s.waiting > 0;
+                            v.button("Sign in", Msg::SignIn).primary().disabled(off);
+                            v.button("Make an account", Msg::SignUp).disabled(off);
+                        });
+                    })
+                    .width(320.0)
+                    .gap(12.0);
+            }).center();
+            v.space().grow_by(2.0);
+        }
+        Page::Tasks { token: _, tasks, new, filter, remove } => {
+            let left = tasks.iter().filter(|t| !t.done).count();
+            v.row(|v| {
+                v.title("Tasks");
+                v.faint(&counted(left));
+                v.space();
+                v.button("Reload", Msg::Reload).quiet();
+                v.button("Sign out", Msg::SignOut).quiet();
+            });
+            v.form(Msg::Add, |v| {
+                v.row(|v| {
+                    v.field("", new, Msg::New).hint("What has to be done?").grow().focused();
+                    v.button("Add", Msg::Add).primary().disabled(new.trim().is_empty());
+                });
+            });
+            problem(s, v);
+            v.choice(&FILTERS, *filter, Msg::Filter);
+            let shown = tasks
+                .iter()
+                .filter(|t| match filter {
+                    1 => !t.done,
+                    2 => t.done,
+                    _ => true,
+                })
+                .collect();
+            v
+                .card(|v| {
+                    if shown.is_empty() {
+                        v.faint(
+                            if tasks.is_empty() { "Nothing to do yet." } else { "Nothing here." },
+                        ).pad(16.0);
+                    }
+                    v.scroll(|v| {
+                        for (i, t) in shown.iter().enumerate() {
+                            if i > 0 {
+                                v.line();
+                            }
+                            v.key("{t.id}");
+                            row(t, v);
+                        }
+                    }).gap(0.0);
+                })
+                .pad(0.0)
+                .grow();
+            if let Some(id) = remove {
+                v.dialog(Msg::AskRemove(None), |v| {
+                    let title = tasks.iter().find(|t| t.id == *id).map(|t| t.title.as_str());
+                    v.title("Remove this task?");
+                    v.text(&"“{title.unwrap_or("")}” will be gone for good.");
+                    v.row(|v| {
+                        v.button("Keep it", Msg::AskRemove(None)).focused();
+                        v.button("Remove", Msg::Remove(*id)).danger();
+                    }).end();
+                });
+            }
+        }
+    }
+    v.shortcut("r", Msg::Reload);
+}
+
+fn row(t: &Task, v: &mut View<Msg>) {
+    let faint = v.theme.faint;
+    let text = v.theme.text;
+    v.row(|v| {
+        v
+            .check(&t.title, t.done, Msg::Toggle(t.id, !t.done))
+            .color(if t.done { faint } else { text })
+            .grow();
+        v.button("Remove", Msg::AskRemove(Some(t.id))).quiet();
+    }).pad_by(16.0, 8.0);
+}
+
+fn problem(s: &State, v: &mut View<Msg>) {
+    if let Some(p) = &s.problem {
+        let danger = v.theme.danger;
+        v.text(p).color(danger);
+    }
+}
+
+fn counted(left: usize) -> String {
+    match left {
+        0 => "all done".to_string(),
+        1 => "1 left".to_string(),
+        n => "{n} left",
+    }
+}
+
+// What happens
+
+/// Changes the state, and says what the service has to do.
+fn update(s: &mut State, m: Msg) -> Vec<Job> {
+    let jobs = change(s, m);
+    s.waiting += jobs.len() as i32;
+    jobs
+}
+
+fn change(s: &mut State, m: Msg) -> Vec<Job> {
+    let mut jobs = Vec::new();
+    match &m {
+        Msg::SignedIn(_) | Msg::Got(_) | Msg::Changed(_) | Msg::Removed(_) => s.waiting -= 1,
+        Msg::Failed(_) => s.waiting -= 1,
+        _ => s.problem = None,
+    }
+    if let Msg::Failed(why) = &m {
+        s.problem = Some(why.clone());
+        return jobs;
+    }
+    match &mut s.page {
+        Page::SignIn { name, password } => match m {
+            Msg::Name(text) => *name = text,
+            Msg::Password(text) => *password = text,
+            Msg::SignIn => jobs.push(Job::SignIn(name.clone(), password.clone())),
+            Msg::SignUp => jobs.push(Job::SignUp(name.clone(), password.clone())),
+            Msg::SignedIn(token) => {
+                jobs.push(Job::Load(token.clone()));
+                s.page = Page::Tasks {
+                    token,
+                    tasks: Vec::new(),
+                    new: String::new(),
+                    filter: 0,
+                    remove: None,
+                };
+            }
+            _ => {}
+        },
+        Page::Tasks { token, tasks, new, filter, remove } => match m {
+            Msg::New(text) => *new = text,
+            Msg::Add => {
+                if !new.trim().is_empty() {
+                    jobs.push(Job::Add(token.clone(), replace(new, String::new())));
+                }
+            }
+            Msg::Toggle(id, done) => {
+                // It shows at once. The service has the last word.
+                if let Some(i) = tasks.iter().position(|t| t.id == id) {
+                    tasks[i].done = done;
+                }
+                jobs.push(Job::SetDone(token.clone(), id, done));
+            }
+            Msg::Filter(i) => *filter = i,
+            Msg::AskRemove(which) => *remove = which,
+            Msg::Remove(id) => {
+                *remove = None;
+                jobs.push(Job::Remove(token.clone(), id));
+            }
+            Msg::Reload => jobs.push(Job::Load(token.clone())),
+            Msg::SignOut => s.page = sign_in(),
+            Msg::Got(all) => *tasks = all,
+            Msg::Changed(task) => match tasks.iter().position(|t| t.id == task.id) {
+                Some(i) => tasks[i] = task,
+                None => tasks.push(task),
+            },
+            Msg::Removed(id) => tasks.retain(|t| t.id != id),
+            _ => {}
+        },
+    }
+    jobs
+}
+
+// The service
+
+#[derive(FromJson)]
+struct Session {
+    token: String,
+}
+
+fn ask(address: &str, job: Job) -> Msg needs { Net } {
+    let done = try { ask_for(address, job)? };
+    match done {
+        Ok(m) => m,
+        Err(why) => Msg::Failed(why),
+    }
+}
+
+fn ask_for(address: &str, job: Job) -> Msg needs { Net } fails { String } {
+    match job {
+        Job::SignUp(name, password) => {
+            call(address, "POST", "/accounts", None, Some(login(&name, &password)))?;
+            ask_for(address, Job::SignIn(name, password))?
+        }
+        Job::SignIn(name, password) => {
+            let r = call(address, "POST", "/sessions", None, Some(login(&name, &password)))?;
+            Msg::SignedIn(read::<Session>(&r)?.token)
+        }
+        Job::Load(token) => Msg::Got(read(&call(address, "GET", "/tasks", Some(&token), None)?)?),
+        Job::Add(token, title) => {
+            let body = object("title", Json::Text(title));
+            Msg::Changed(read(&call(address, "POST", "/tasks", Some(&token), Some(body))?)?)
+        }
+        Job::SetDone(token, id, done) => {
+            let body = object("done", Json::Bool(done));
+            let r = call(address, "PATCH", &"/tasks/{id}", Some(&token), Some(body))?;
+            Msg::Changed(read(&r)?)
+        }
+        Job::Remove(token, id) => {
+            call(address, "DELETE", &"/tasks/{id}", Some(&token), None)?;
+            Msg::Removed(id)
+        }
+    }
+}
+
+fn object(name: &str, value: Json) -> Json {
+    let mut all = HashMap::new();
+    all.insert(name.to_string(), value);
+    Json::Object(all)
+}
+
+fn login(name: &str, password: &str) -> Json {
+    let mut all = HashMap::new();
+    all.insert("name".to_string(), Json::Text(name.to_string()));
+    all.insert("password".to_string(), Json::Text(password.to_string()));
+    Json::Object(all)
+}
+
+fn call(
+    address: &str,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<Json>,
+) -> Response needs { Net } fails { String } {
+    let mut r = Request::new(method, path);
+    if let Some(token) = token {
+        r = r.with_header("Authorization", &"Bearer {token}");
+    }
+    if let Some(body) = body {
+        r = r.with_json(&body);
+    }
+    let answer = http::send(address, &r) catch {
+        _ => fail "The service does not answer.".to_string(),
+    };
+    if answer.status >= 400 {
+        fail explained(&answer);
+    }
+    answer
+}
+
+/// What the service says about a problem.
+fn explained(r: &Response) -> String {
+    if let Ok(said) = try { r.read::<Json>()? } {
+        if let Json::Text(why) = said.get("error") {
+            return "The service says: {why}.";
+        }
+    }
+    "The service says {r.status}."
+}
+
+fn read<T: FromJson>(r: &Response) -> T fails { String } {
+    r.read::<T>() catch {
+        e => fail "The answer of the service makes no sense: {e}",
+    }
+}
+
+fn main() {
+    let address = Env::var("TASKS_ADDRESS").unwrap_or("http://localhost:8080".to_string());
+    let window = Window::new("Tasks").size(560.0, 640.0);
+    ui::run_with_jobs(window, start(), Msg::Nothing, view, update, |job| ask(&address, job));
+}
+
+// Tests
+
+/// A service that is always there, and knows only what a test needs.
+fn answered(job: Job) -> Msg {
+    match job {
+        Job::SignIn(
+            _,
+            password,
+        ) if password
+            != "correct horse" => {
+            Msg::Failed("The service says: the name or the password is wrong.".to_string())
+        }
+        Job::SignIn(..) | Job::SignUp(..) => Msg::SignedIn("t".to_string()),
+        Job::Load(
+            _,
+        ) => { Msg::Got(vec_of(Task { id: 1, title: "Buy tea".to_string(), done: false })) }
+        Job::Add(_, title) => Msg::Changed(Task { id: 2, title, done: false }),
+        Job::SetDone(
+            _,
+            id,
+            done,
+        ) => { Msg::Changed(Task { id, title: "Buy tea".to_string(), done }) }
+        Job::Remove(_, id) => Msg::Removed(id),
+    }
+}
+
+fn vec_of(t: Task) -> Vec<Task> {
+    let mut out = Vec::new();
+    out.push(t);
+    out
+}
+
+fn signed_in() -> Tester<State, Msg, Job> {
+    let mut t = Tester::with_jobs(start(), Msg::Nothing, view, update, answered);
+    t.write("ada");
+    t.press("Tab");
+    t.write("correct horse");
+    t.press("Enter");
+    t
+}
+
+test "a wrong password says so" {
+    let mut t = Tester::with_jobs(start(), Msg::Nothing, view, update, answered);
+    t.fill("Name", "ada");
+    t.fill("Password", "wrong horse");
+    t.click("Sign in");
+    assert(t.shows("the name or the password is wrong"));
+    t.fill("Password", "correct horse");
+    assert(!t.shows("wrong"));
+}
+
+test "tasks can be added, done and removed" {
+    let mut t = signed_in();
+    assert(t.shows("[ ] Buy tea"));
+    assert(t.shows("1 left"));
+    t.write("Water the plants");
+    t.press("Enter");
+    assert(t.shows("[ ] Water the plants"));
+    assert(t.shows("2 left"));
+    t.click("Buy tea");
+    assert(t.shows("[x] Buy tea"));
+    t.click("Open");
+    assert(!t.shows("Buy tea"));
+    t.click("Remove");
+    assert(t.shows("Remove this task?"));
+    t.press("Escape");
+    assert(!t.shows("Remove this task?"));
+    t.click("Remove");
+    t.press("Tab");
+    t.press("Enter");
+    assert(!t.shows("Water the plants"));
+}

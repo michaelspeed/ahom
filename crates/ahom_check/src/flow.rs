@@ -16,6 +16,8 @@ use ahom_syntax::{Diagnostic, Span};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Steps from a place to a part of it. All others are fields.
+pub const NO_VALUE: &str = "this has no value to use here";
+
 pub const UNBOX: usize = usize::MAX;
 pub const DEREF: usize = usize::MAX - 1;
 pub const INDEX: usize = usize::MAX - 2;
@@ -774,7 +776,7 @@ impl<'c, 'a> Flow<'c, 'a> {
             }
             // For what no other check has a message for, such as calling `continue`.
             ExprKind::Error => {
-                let d = Diagnostic::error("E0201", span, "this has no value to use here");
+                let d = Diagnostic::error("E0201", span, NO_VALUE);
                 self.diags.push(d);
                 Vec::new()
             }

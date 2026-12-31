@@ -136,6 +136,15 @@ impl Request {
         Request::new("GET", target)
     }
 
+    /// The path with what follows it, as it is sent.
+    fn target(&self) -> String {
+        let mut out = self.path.clone();
+        for (i, (name, value)) in self.query.iter().enumerate() {
+            out.push_str("{if i == 0 { "?" } else { "&" }}{encode(name)}={encode(value)}");
+        }
+        out
+    }
+
     /// The same request with a value as its body.
     pub fn with_json<T: ToJson>(self, value: &T) -> Request {
         let mut out = self;
@@ -537,8 +546,8 @@ pub fn serve<F: Fn(&Request) -> Response>(listener: &dyn Listener, limits: &Limi
 
 // Requests to others
 
-/// Sends a request to an address such as `http://example.com/a?b=c`, whose path counts instead of
-/// the request's own.
+/// Sends a request to a server such as `http://example.com`. If the address has a path, as in
+/// `http://example.com/a?b=c`, that one counts instead of the request's own.
 pub fn send(address: &str, request: &Request) -> Response needs { Net } fails { HttpError } {
     let Some(rest) = address.strip_prefix("http://") else { fail HttpError::BadAddress };
     let end = rest.find("/").or_else(|| rest.find("?")).unwrap_or(rest.len());
@@ -550,13 +559,17 @@ pub fn send(address: &str, request: &Request) -> Response needs { Net } fails { 
             || address.contains("\n") {
         fail HttpError::BadAddress;
     }
-    let slash = if rest[end..].starts_with("/") { "" } else { "/" };
+    let target = if end == rest.len() { request.target() } else { rest[end..].to_string() };
+    if target.contains(" ") || target.contains("\r") || target.contains("\n") {
+        fail HttpError::BadAddress;
+    }
+    let slash = if target.starts_with("/") { "" } else { "/" };
     let port = if host.contains(":") { "" } else { ":80" };
     let mut stream = Net::connect("{host}{port}") catch {
         e => fail HttpError::Io(e),
     };
     stream.set_patience(30000);
-    let mut head = "{one_line(&request.method)} {slash}{&rest[end..]} HTTP/1.1\r\nHost: {host}\r\n";
+    let mut head = "{one_line(&request.method)} {slash}{target} HTTP/1.1\r\nHost: {host}\r\n";
     for (name, value) in request.headers.iter() {
         head.push_str("{name}: {value}\r\n");
     }

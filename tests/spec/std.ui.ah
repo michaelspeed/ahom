@@ -1,0 +1,424 @@
+//# counter: run
+use std::ui::{Tester, View};
+
+#[derive(Clone)]
+enum Msg {
+    Add,
+    Name(String),
+    Loud,
+}
+
+struct State {
+    count: i32,
+    name: String,
+    loud: bool,
+}
+
+fn view(s: &State, v: &mut View<Msg>) {
+    v.title("Counter");
+    v.row(|v| {
+        v.text("{s.name} clicked {s.count} times{if s.loud { "!" } else { "" }}");
+        v.space();
+        v.button("Add one", Msg::Add).primary().disabled(s.count >= 3);
+    });
+    v.field("Name", &s.name, Msg::Name).hint("Ada");
+    v.check("Loud", s.loud, Msg::Loud);
+}
+
+fn update(s: &mut State, m: Msg) {
+    match m {
+        Msg::Add => s.count += 1,
+        Msg::Name(text) => s.name = text,
+        Msg::Loud => s.loud = !s.loud,
+    }
+}
+
+fn main() {
+    let mut t =
+        Tester::new(State { count: 0, name: "Ada".to_string(), loud: false }, view, update);
+    t.click("Add one");
+    t.click("Add one");
+    t.click("Loud");
+    println(&t.text());
+    t.fill("Name", "Grace");
+    println("{t.shows("Grace clicked 2 times!")} {t.focus():?}");
+    // From the field to the box to the button, and what a key does there.
+    t.press("Tab");
+    t.press("Space");
+    t.press("Tab");
+    println("{t.focus():?}");
+    t.press("Enter");
+    println("{t.state.count} {t.state.loud} {t.focus():?}");
+}
+
+//= Counter
+//= Ada clicked 2 times!
+//= Add one
+//= Name: Ada
+//= [x] Loud
+//= true Some("Name")
+//= Some("Add one")
+//= 3 false None
+
+//# disabled: panic `Add` cannot be used now
+use std::ui::{Tester, View};
+
+fn main() {
+    let view = |s: &i32, v: &mut View<i32>| {
+        v.button("Add", 1).disabled(true);
+    };
+    let mut t = Tester::new(0, view, |s: &mut i32, m: i32| *s += m);
+    t.click("Add");
+}
+
+//# not_there: panic there is nothing to click named `Sub`
+use std::ui::{Tester, View};
+
+fn main() {
+    let view = |s: &i32, v: &mut View<i32>| {
+        v.button("Add", 1);
+    };
+    let mut t = Tester::new(0, view, |s: &mut i32, m: i32| *s += m);
+    t.click("Sub");
+}
+
+//# writing: run
+use std::ui::{Keys, Tester, View};
+
+fn view(s: &String, v: &mut View<String>) {
+    v.field("Text", s, |t| t).focused();
+}
+
+fn main() {
+    let mut t = Tester::new("one two".to_string(), view, |s: &mut String, m: String| *s = m);
+    let main = Keys { main: true, ..Keys::none() };
+    let word = Keys { word: true, ..Keys::none() };
+    let shift = Keys { shift: true, ..Keys::none() };
+    // Everything is selected when the focus comes by itself.
+    t.press("Right");
+    t.write(" thrée");
+    println("{t.state:?}");
+    t.press("Left");
+    t.press("Left");
+    t.press("Backspace");
+    println("{t.state:?}");
+    t.press_with("Left", word);
+    t.write("a");
+    t.write("b");
+    println("{t.state:?}");
+    t.press_with("z", main);
+    println("{t.state:?}");
+    t.press_with("z", Keys { shift: true, ..main });
+    println("{t.state:?}");
+    t.press("Home");
+    t.press_with("Right", Keys { shift: true, ..word });
+    t.press_with("x", main);
+    println("{t.state:?}");
+    t.press("End");
+    t.press_with("v", main);
+    t.press_with("v", main);
+    println("{t.state:?}");
+    t.press_with("Left", shift);
+    t.press_with("Left", shift);
+    t.write("X");
+    println("{t.state:?}");
+    t.press_with("a", main);
+    t.press("Delete");
+    t.write("a\nb");
+    println("{t.state:?}");
+    t.write("👩🏽‍🚀e\u{301}");
+    t.press("Backspace");
+    println("{t.state:?}");
+    t.press("Backspace");
+    println("{t.state:?}");
+}
+
+//= "one two thrée"
+//= "one two thée"
+//= "one two abthée"
+//= "one two thée"
+//= "one two abthée"
+//= " two abthée"
+//= " two abthéeoneone"
+//= " two abthéeoneoX"
+//= "a b"
+//= "a b👩🏽\u{200d}🚀"
+//= "a b"
+
+//# area: run
+use std::ui::{Event, Keys, Tester, View};
+
+fn view(s: &String, v: &mut View<String>) {
+    v.area("Notes", s, 3, |t| t).width(100.0);
+}
+
+fn main() {
+    let mut t = Tester::new(String::new(), view, |s: &mut String, m: String| *s = m);
+    t.click("Notes");
+    t.write("first");
+    t.press("Enter");
+    t.write("second");
+    t.press("Up");
+    t.write("!");
+    t.press("Down");
+    t.write("?");
+    println("{t.state:?}");
+    // A double click selects a word.
+    let a = t.picture().nodes[1].area;
+    t.happens(Event::Down(a.x + 20.0, a.y + 30.0, 2, Keys::none()));
+    t.happens(Event::Up(a.x + 20.0, a.y + 30.0));
+    t.write("one");
+    println("{t.state:?}");
+}
+
+//= "first!\nsecond?"
+//= "one!\nsecond?"
+
+//# password: run
+use std::ui::{Keys, Tester, View};
+
+fn view(s: &String, v: &mut View<String>) {
+    v.password("Password", s, |t| t);
+    v.field("Other", "", |t| t);
+}
+
+fn main() {
+    let mut t = Tester::new(String::new(), view, |s: &mut String, m: String| *s = m);
+    t.fill("Password", "gehéim");
+    t.press("Left");
+    t.write("!");
+    println("{t.text()}\n{t.state}");
+    // Neither the clipboard nor a screen reader gets it.
+    let main = Keys { main: true, ..Keys::none() };
+    t.press_with("a", main);
+    t.press_with("c", main);
+    println("{t.picture().nodes[1].value:?}");
+    t.press("Tab");
+    t.press_with("v", main);
+    println("{t.state:?}");
+}
+
+//= Password: •••••••
+//= Other: 
+//= gehéi!m
+//= ""
+//= ""
+
+//# list: run
+use std::ui::{Tester, View};
+
+enum Msg {
+    Name(i32, String),
+    Up(i32),
+}
+
+fn view(s: &Vec<(i32, String)>, v: &mut View<Msg>) {
+    v.scroll(|v| {
+        for (id, name) in s {
+            v.key("{id}");
+            v.row(|v| {
+                v.field("Name {id}", name, |t| Msg::Name(*id, t)).grow();
+                v.button("Up {id}", Msg::Up(*id));
+            });
+        }
+    });
+}
+
+fn update(s: &mut Vec<(i32, String)>, m: Msg) {
+    match m {
+        Msg::Name(id, text) => {
+            let i = s.iter().position(|p| p.0 == id).unwrap();
+            s[i].1 = text;
+        }
+        Msg::Up(id) => {
+            let i = s.iter().position(|p| p.0 == id).unwrap();
+            let p = s.remove(i);
+            s.insert(0, p);
+        }
+    }
+}
+
+fn main() {
+    let all = (0..50).map(|i| (i, "n{i}")).collect();
+    let mut t = Tester::new(all, view, update);
+    // It is far below what the window shows.
+    t.fill("Name 45", "x");
+    println("{t.focus():?}");
+    t.send(Msg::Up(45));
+    t.write("y");
+    println("{t.state[0]:?} {t.focus():?}");
+}
+
+//= Some("Name 45")
+//= (45, "xy") Some("Name 45")
+
+//# dialog: run
+use std::ui::{Event, Keys, Tester, View};
+
+#[derive(Debug)]
+enum Msg {
+    Ask,
+    Close,
+    Remove,
+}
+
+fn view(s: &(bool, i32), v: &mut View<Msg>) {
+    v.button("Remove", Msg::Ask);
+    if s.0 {
+        v.dialog(Msg::Close, |v| {
+            v.text("Really?");
+            v.button("Remove", Msg::Remove).danger();
+        });
+    }
+}
+
+fn update(s: &mut (bool, i32), m: Msg) needs { Stdio } {
+    print("{m:?} ");
+    match m {
+        Msg::Ask => s.0 = true,
+        Msg::Close => s.0 = false,
+        Msg::Remove => *s = (false, s.1 + 1),
+    }
+}
+
+fn main() {
+    let mut t = Tester::new((false, 0), view, |s, m| update(s, m));
+    t.click("Remove");
+    t.press("Escape");
+    t.click("Remove");
+    // Next to it, where the first button is.
+    t.happens(Event::Down(20.0, 20.0, 1, Keys::none()));
+    t.happens(Event::Up(20.0, 20.0));
+    t.click("Remove");
+    t.click("Remove");
+    println("{t.state:?}");
+}
+
+//= Ask Close Ask Close Ask Remove (false, 1)
+
+//# jobs: run
+use std::ui::{Tester, View};
+
+#[derive(Debug)]
+enum Msg {
+    Start,
+    Load(i32),
+    Got(i32, String),
+}
+
+fn view(s: &Vec<String>, v: &mut View<Msg>) {
+    for line in s {
+        v.text(line);
+    }
+    v.button("More", Msg::Load(3));
+}
+
+fn update(s: &mut Vec<String>, m: Msg) -> Vec<i32> {
+    let mut jobs = Vec::new();
+    match m {
+        Msg::Start => jobs.push(1),
+        Msg::Load(n) => jobs.push(n),
+        Msg::Got(n, text) => {
+            s.push(text);
+            if n < 2 {
+                jobs.push(n + 1);
+            }
+        }
+    }
+    jobs
+}
+
+fn main() {
+    let mut calls = 0;
+    let work = |n: i32| Msg::Got(n, "answer {n}");
+    let mut t = Tester::with_jobs(Vec::new(), Msg::Start, view, update, work);
+    println(&t.text());
+    t.click("More");
+    println("{t.shows("answer 3")}");
+}
+
+//= answer 1
+//= answer 2
+//= More
+//= true
+
+//# form_and_shortcut: run
+use std::ui::{Keys, Tester, View};
+
+#[derive(Debug)]
+enum Msg {
+    Name(String),
+    Send,
+    Find,
+}
+
+fn view(s: &String, v: &mut View<Msg>) {
+    v.form(Msg::Send, |v| {
+        v.field("Name", s, Msg::Name);
+        v.button("Send", Msg::Send);
+    });
+    v.choice(&["One", "Two"], 0, |i| Msg::Name("choice {i}"));
+    v.shortcut("F", Msg::Find);
+}
+
+fn main() {
+    let mut t = Tester::new(String::new(), view, |s, m| {
+        println("{m:?}");
+        if let Msg::Name(text) = m {
+            *s = text;
+        }
+    });
+    t.fill("Name", "a");
+    t.press("Enter");
+    t.press_with("f", Keys { main: true, ..Keys::none() });
+    t.click("Two");
+}
+
+//= Name("a")
+//= Send
+//= Find
+//= Name("choice 1")
+
+//# layout: run
+use std::ui::{Tester, View};
+
+fn view(_: &(), v: &mut View<()>) {
+    v.row(|v| {
+        v.column(|v| {
+            v.text("side");
+        }).width(100.0).stretch();
+        v.column(|v| {
+            v.text("a text that is long enough to need more than one line in the room it has");
+            v.row(|v| {
+                v.button("Left", ());
+                v.space();
+                v.button("Right", ());
+            });
+        }).grow().at_most(300.0);
+    }).grow().gap(20.0).align_start();
+    v.row(|v| {
+        v.text("end");
+    }).end();
+}
+
+fn main() {
+    let mut t = Tester::new((), view, |_, _| {});
+    for n in &t.picture().nodes {
+        let a = n.area;
+        let r = |n: f64| n.round() as i32;
+        println("{n.role:?} {r(a.x)} {r(a.y)} {r(a.width)} {r(a.height)}");
+    }
+}
+
+//= Window 0 0 900 640
+//= Group 16 16 868 576
+//= Group 16 16 100 576
+//= Text 16 16 100 20
+//= Group 136 16 300 576
+//= Text 136 16 300 39
+//= Group 136 63 300 34
+//= Button 136 63 56 34
+//= Group 200 63 165 34
+//= Button 373 63 63 34
+//= Group 16 604 868 20
+//= Text 863 604 21 20
