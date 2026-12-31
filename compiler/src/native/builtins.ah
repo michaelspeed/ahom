@@ -121,15 +121,24 @@ impl Gen {
                 let x = self.operand(&es[1])?;
                 self.glue_site(span);
                 let (first, len, t) = self.list(list);
-                let args = [self.desc(&t), first, len, self.desc(&x.1), self.addr(x.0)];
-                self.rt("has", &args)
+                let (at, own) = self.peel(x);
+                let at = self.addr(at);
+                if own == t {
+                    self.has_equal(&t, first, len, at)
+                } else {
+                    let args = [self.desc(&t), first, len, self.desc(&own), at];
+                    self.rt("has", &args)
+                }
             }
             B::ToVec => {
                 let list = self.operand(&es[0])?;
                 self.glue_site(span);
                 let (first, len, t) = self.list(list);
-                let args = [self.desc(&t), first, len, byte(self, true), self.addr(out)];
-                self.rt("vec_from", &args);
+                let out = self.addr(out);
+                let p = self.copy_items(&t, first, len);
+                self.b.store(p, out, 0);
+                self.b.store(len, out, 8);
+                self.b.store(len, out, 16);
                 return Ok(self.unit(want));
             }
             B::VecFrom => {
