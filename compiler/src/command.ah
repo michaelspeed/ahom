@@ -1,12 +1,14 @@
 //! The commands of `ahom`.
 
-use crate::check::{Checked, Library, Options, Prove, check};
+use crate::check::{Checked, Library, Options, Prove, check, repeat};
 use crate::check::public;
 use crate::check::tir::Program;
 use crate::diag::Diagnostic;
 use crate::doc;
 use crate::format;
+use crate::interp;
 use crate::loader;
+use crate::lsp;
 use crate::native;
 use crate::native::target::{System, Target};
 use crate::package;
@@ -76,6 +78,7 @@ pub fn command(args: &[String]) -> u8 needs { Env, Files, Programs, Random, Stdi
         }
         "doc" => document(rest),
         "update" => one_path(rest, |p| update(p)),
+        "lsp" => serve_editor(),
         "--version" | "-V" => {
             println("ahom {VERSION}");
             0
@@ -350,6 +353,52 @@ fn last_line(text: &str) -> &str {
     text.rsplit_once("\n").map_or(text, |p| p.1)
 }
 
+extern "C" {
+    fn read(file: i32, to: *mut u8, size: usize) -> isize;
+    fn write(file: i32, from: *const u8, size: usize) -> isize;
+}
+
+/// Talks to an editor over standard input and output.
+fn serve_editor() -> u8 needs { Env, Files, Programs, Random, Stdio } {
+    let std = match tools::library() {
+        Ok(std) => std,
+        Err(message) => return failed(&message),
+    };
+    let mut input = || {
+        let mut bytes = repeat(&0u8, 1 << 16);
+        let size = unsafe { read(0, bytes.as_mut_ptr(), bytes.len()) };
+        bytes.truncate(size.max(0) as usize);
+        bytes
+    };
+    let mut output = |text: &str| {
+        let mut sent = 0;
+        while sent < text.len() {
+            let size = unsafe { write(1, text.as_ptr().add(sent), text.len() - sent) };
+            if size <= 0 {
+                return false;
+            }
+            sent += size as usize;
+        }
+        true
+    };
+    lsp::serve(std, &mut input, &mut output)
+}
+
+/// How much stack the interpreter may use. The first thread has 512 MB.
+pub const STACK: usize = 500 << 20;
+
+/// Says how a program ended that the interpreter ran.
+pub fn describe(p: &interp::Panic, map: &SourceMap) -> String {
+    let at = map.position(p.span.file, p.span.lo);
+    let mut out = "panic at {at.file}:{at.line}:{at.column}: {p.message}\n";
+    // `main` is called from nowhere.
+    if let Some((note, span)) = &p.note && *span != Default::default() {
+        let at = map.position(span.file, span.lo);
+        out.push_str("  {note}: {at.file}:{at.line}:{at.column}\n");
+    }
+    out
+}
+
 fn test(args: &[String]) -> u8 needs { Env, Files, Programs, Random, Stdio } {
     let g = match options(args, &["--only", "--seed"]) {
         Ok(g) => g,
@@ -357,6 +406,39 @@ fn test(args: &[String]) -> u8 needs { Env, Files, Programs, Random, Stdio } {
     };
     let Some((mut program, map)) = checked(g.path()) else { return 1 };
     program.examples.retain(|x| x.name.contains(&g.only));
+    let (mut passed, mut lost) = (0, 0);
+    let mut tried = |what: String, trial: Option<interp::Trial>| {
+        let Some(t) = trial else {
+            return println("skipped {what}, because no values can be made for its parameters");
+        };
+        if let Some((args, p)) = t.failure {
+            if p.message == interp::NATIVE {
+                let why = "made-up values only work without native code";
+                return println("skipped {what}, because {why}");
+            }
+            lost += 1;
+            return print("FAILED {what} with {args}\n{describe(&p, &map)}");
+        }
+        if t.ran > 0 {
+            passed += 1;
+        }
+        if t.ran < 20 {
+            let why = if t.cut > 0 { "the others took too long" } else { "few fit its `requires`" };
+            println("note: {what} ran with only {t.ran} inputs, because {why}");
+        }
+    };
+    let mut errors = |text: &str| eprint(text);
+    for s in &program.subjects {
+        let name = &program.fns[s.id].name;
+        if name.contains(&g.only) {
+            let trial = interp::try_function(&program, s, g.seed, &mut errors, STACK);
+            tried("contract of `{name}`", trial);
+        }
+    }
+    for x in program.examples.iter().filter(|x| !x.params.is_empty()) {
+        let trial = interp::try_test(&program, x, g.seed, &mut errors, STACK);
+        tried("test `{x.name}`", trial);
+    }
     let names: Vec<
         String,
     > = program.examples
@@ -371,12 +453,11 @@ fn test(args: &[String]) -> u8 needs { Env, Files, Programs, Random, Stdio } {
             return 70;
         }
     };
-    let (mut passed, mut failed) = (0, 0);
     for (name, r) in names.iter().zip(ran) {
         print(&text_of(&r.out));
         let message = text_of(&r.errors);
         if r.status != 0 {
-            failed += 1;
+            lost += 1;
             let how = if r.status > 255 { "it was stopped by the system\n" } else { "" };
             print("FAILED {name}\n{message}{how}");
             continue;
@@ -394,8 +475,8 @@ fn test(args: &[String]) -> u8 needs { Env, Files, Programs, Random, Stdio } {
             _ => {}
         }
     }
-    println("{passed} passed, {failed} failed");
-    if failed == 0 { 0 } else { 1 }
+    println("{passed} passed, {lost} failed");
+    if lost == 0 { 0 } else { 1 }
 }
 
 /// A number with some digits after the point.

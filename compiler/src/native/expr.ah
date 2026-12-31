@@ -500,7 +500,7 @@ impl Gen {
             let (d, a, t) = (self.desc(ty), self.addr(at), self.addr(to));
             self.rt("dup", &[d, a, t]);
         } else {
-            self.copy(at, to, self.size(ty));
+            self.copy_value(at, to, ty);
         }
         None
     }
@@ -816,7 +816,7 @@ impl Gen {
                 let v = self.operand(value)?;
                 let p = self.place(place)?;
                 let old = self.slot_of(ty);
-                self.copy(p.at, old, self.size(ty));
+                self.copy_value(p.at, old, ty);
                 self.big_op(op, ty, old, v, p.at, span);
                 return Ok(());
             }
@@ -1247,6 +1247,11 @@ impl Gen {
             BinOp::Eq | BinOp::Ne => true,
             _ => false,
         });
+        if eq && a.1 == b.1 {
+            let (x, y) = (self.addr(a.0), self.addr(b.0));
+            let same = self.equal_at(&a.1, x, y);
+            return if op == BinOp::Eq { same } else { self.b.bxor_imm(same, 1) };
+        }
         let o = self.order(&a, &b, eq);
         // 2 stands for no order.
         match op {

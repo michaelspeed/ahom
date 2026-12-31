@@ -4,6 +4,11 @@ use ahom_lsp::json::{Json, map};
 use ahom_lsp::{serve, to_path, to_uri};
 use std::path::{Path, PathBuf};
 
+/// Gets each input with the status and output that it leads to. The tests of `ahom` contain these
+/// ones too, and compare with the server that is written in Ahom there.
+#[allow(dead_code)]
+fn also(_input: &[u8], _status: u8, _output: &[u8]) {}
+
 struct Session {
     dir: PathBuf,
     sent: String,
@@ -76,11 +81,13 @@ impl Session {
         map([("textDocument", self.document(file, "")), ("position", position)])
     }
 
+    /// The server in Ahom has to say the same.
     fn end(mut self) -> Answers {
         self.ask("shutdown", Json::Null);
         self.tell("exit", Json::Null);
         let mut out = Vec::new();
         assert_eq!(serve(self.sent.as_bytes(), &mut out), 0);
+        crate::also(self.sent.as_bytes(), 0, &out);
         std::fs::remove_dir_all(&self.dir).unwrap();
         let mut left = std::str::from_utf8(&out).unwrap();
         let mut all = Vec::new();
@@ -250,7 +257,62 @@ fn json_is_read_and_written() {
 fn strange_input_ends_the_session() {
     for input in ["", "Content-Length: x\r\n\r\n", "Content-Length: 99999999999\r\n\r\n", "\r\n"] {
         assert_eq!(serve(input.as_bytes(), Vec::new()), 1);
+        crate::also(input.as_bytes(), 1, b"");
     }
+}
+
+/// An answer repeats the number of its question, which can be anything.
+#[test]
+fn strange_messages_are_answered() {
+    let deep = |n| format!("{}{}", "[".repeat(n), "]".repeat(n));
+    let ids = [
+        "1.5",
+        "1e21",
+        "1e-7",
+        "123456789012345678901",
+        "-0",
+        "1e400",
+        "5e-324",
+        ".5",
+        "true",
+        r#""\\\"\n\t\u0001\u00e9\ud83d\ude42ü""#,
+        r#"[1, {"a": null, "b": []}, {}]"#,
+        &deep(199),
+    ];
+    let ask = |id: &&str| format!(r#"{{"id":{id},"method":"nö"}}"#);
+    let mut all: Vec<String> = ids.iter().map(ask).collect();
+    // None of these has an answer.
+    let bad = ["", "{", "[1,]", r#"{"id":1,"method":"x"} 2"#, r#"{"id":"\ud83d","method":"x"}"#];
+    all.extend(bad.map(String::from));
+    all.push(ask(&&*deep(201)));
+    all.push(r#"{"method":"exit"}"#.into());
+    let framed = |m: &String| format!("Content-Length: {}\r\n\r\n{m}", m.len());
+    let input: String = all.iter().map(framed).collect();
+    let mut out = Vec::new();
+    assert_eq!(serve(input.as_bytes(), &mut out), 1);
+    let text = String::from_utf8(out).unwrap();
+    assert_eq!(text.matches("Content-Length").count(), ids.len());
+    assert!(text.contains(r#""id":1000000000000000000000,"#));
+    assert!(text.contains(r#""id":0.0000001,"#));
+    crate::also(input.as_bytes(), 1, text.as_bytes());
+}
+
+/// Names of files and texts with letters that take several bytes.
+#[test]
+fn columns_count_like_in_the_editor() {
+    let text = "fn main() {\n    let größe = \"🙂é\"; let s = 3; // 🙂\n    \
+                println(\"{größe} {s}\");\r\n}\n";
+    let file = "ü #%.ah";
+    let mut s = Session::new("columns", &[(file, text)]);
+    s.open(file, text);
+    let hover = s.about("hover", file, text, "s = 3");
+    for (at, _) in text.char_indices() {
+        for method in ["hover", "references", "prepareRename"] {
+            s.at(method, file, text, at);
+        }
+    }
+    let a = s.end();
+    assert_eq!(a.hover(hover), "```ahom\ni32\n```");
 }
 
 const POINT: &str = r#"use std::sync::Lock;

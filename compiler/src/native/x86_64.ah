@@ -1511,7 +1511,7 @@ impl Asm {
             Op::Select(on, a, b) => self.select(*on, *a, *b, t, d),
             Op::StackAddr(slot, at) => self.ins(0, true, false, 0x8d, d, self.slot(*slot, *at)),
             Op::StackLoad(slot, at) => self.load(t, d, self.slot(*slot, *at)),
-            Op::Load(p, at) => {
+            Op::Load(p, at) | Op::Steady(p, at) => {
                 let p = self.int(*p, T1);
                 self.load(t, d, Rm::Mem(p, *at));
             }
@@ -1535,6 +1535,34 @@ impl Asm {
                 self.load(t, d, Rm::Mem(p, 0));
             }
             Op::StackPointer => self.mov(d, SP),
+            Op::Task(first) => {
+                // What `pthread_getspecific` does on macOS. A thread that is no task counts as the
+                // first.
+                self.address(T1, Symbol::Data(*first));
+                self.load(Type::I64, T0, Rm::Mem(T1, 32));
+                // mov rax, gs:[rax * 8]; test rax, rax; cmove rax, rcx
+                for b in [
+                    0x65,
+                    0x48,
+                    0x8b,
+                    0x04,
+                    0xc5,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0x48,
+                    0x85,
+                    0xc0,
+                    0x48,
+                    0x0f,
+                    0x44,
+                    0xc1,
+                ] {
+                    self.byte(b);
+                }
+                self.mov(d, T0);
+            }
             Op::Data(id) => self.address(d, Symbol::Data(*id)),
             Op::Func(id) => self.address(d, Symbol::Func(*id)),
             op => panic("{op:?} gives no value"),

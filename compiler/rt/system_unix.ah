@@ -131,15 +131,15 @@ pub fn begin_with(code: fn(P) -> P) {
 
 /// Prepares the word that each thread has for itself, which is 0 at first.
 pub fn start_word() {
-    unsafe { pthread_key_create(&mut world().key, 0) };
+    unsafe { pthread_key_create(&mut world().first.key, 0) };
 }
 
 pub fn word() -> usize {
-    unsafe { pthread_getspecific(world().key) }
+    unsafe { pthread_getspecific(world().first.key) }
 }
 
 pub fn set_word(value: P) {
-    unsafe { pthread_setspecific(world().key, value) };
+    unsafe { pthread_setspecific(world().first.key, value) };
 }
 
 pub fn stamp(which: i32) -> Time {

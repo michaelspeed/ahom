@@ -1019,7 +1019,7 @@ impl Asm {
             }
             Op::StackAddr(slot, at) => self.add(d, SP, self.slot(*slot, *at)),
             Op::StackLoad(slot, at) => self.memory(false, t, d, SP, self.slot(*slot, *at)),
-            Op::Load(p, at) => {
+            Op::Load(p, at) | Op::Steady(p, at) => {
                 let p = self.base(*p, T1);
                 self.memory(false, t, d, p, *at as i64);
             }
@@ -1036,6 +1036,18 @@ impl Asm {
                 self.op(0xc8df_fc00, d, p, 0);
             }
             Op::StackPointer => self.put(0x9100_03e0 | d),
+            Op::Task(first) => {
+                // What `pthread_getspecific` does. A thread that is no task counts as the first.
+                self.address(T1, Symbol::Data(*first));
+                // ldr x16, [x17, #32]; mrs x8, tpidrro_el0; and x8, x8, #-8
+                self.put(0xf940_1230);
+                self.put(0xd53b_d068);
+                self.put(0x927d_f108);
+                // ldr x16, [x8, x16, lsl #3]; cmp x16, #0; csel d, x17, x16, eq
+                self.put(0xf870_7910);
+                self.put(0xf100_021f);
+                self.put(0x9a90_0220 | d);
+            }
             Op::Data(id) => self.address(d, Symbol::Data(*id)),
             Op::Func(id) => self.address(d, Symbol::Func(*id)),
             op => panic("{op:?} gives no value"),

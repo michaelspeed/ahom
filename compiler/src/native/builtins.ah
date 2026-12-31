@@ -1,5 +1,6 @@
 //! What the compiler does itself: text, lists, numbers and iterators.
 
+use crate::source::Span;
 use crate::check::with_sign;
 use crate::native::low;
 use crate::native::peeled;
@@ -43,8 +44,8 @@ impl Gen {
                 let v = self.operand(&es[0])?;
                 let (at, inner) = self.peel(v);
                 let payload = self.payload(out, ty);
-                let args = [self.desc(&inner), self.addr(at), self.addr(payload), self.loc(span)];
-                let ok = self.rt("range_back", &args);
+                let Ty::Range(t) = &inner else { panic("not a range: {inner:?}") };
+                let ok = self.next_number(at, t, payload, true, span);
                 self.tag(out, ok);
                 return Ok(self.unit(want));
             }
@@ -91,8 +92,8 @@ impl Gen {
                     return Ok(self.read(from, &to, false, want));
                 }
                 self.glue_site(span);
-                let args = [self.desc(&to), self.addr(from), self.addr(out)];
-                self.rt("clone", &args);
+                let (from, out) = (self.addr(from), self.addr(out));
+                self.copy_at(&to, from, out);
                 return Ok(self.unit(want));
             }
             B::ToString => {
@@ -156,8 +157,20 @@ impl Gen {
                 let args = self.consumed(es)?;
                 let list = self.held(es, &args, 0);
                 let (first, len, t) = self.list(list);
-                let args = [self.desc(&t), first, len, args[1], args[2], self.loc(span)];
-                self.rt("swap", &args);
+                let (i, j) = (args[1], args[2]);
+                let past = IntCC::UnsignedGreaterThanOrEqual;
+                let (no, nor) = (self.b.icmp(past, i, len), self.b.icmp(past, j, len));
+                let bad = self.b.bor(no, nor);
+                let all = |g: &mut Gen| {
+                    let args = [g.desc(&t), first, len, i, j, g.loc(span)];
+                    g.rt("swap", &args);
+                };
+                // The runtime says what is wrong.
+                self.guard(bad, all);
+                let (x, y) = (self.item(first, i, &t), self.item(first, j, &t));
+                if !self.exchange(x, y, &t) {
+                    all(self);
+                }
                 return Ok(self.unit(want));
             }
             B::Wrapping(op) => {
@@ -326,13 +339,13 @@ impl Gen {
                 if reg(ty).is_some() {
                     return Ok(self.read(from, ty, false, want));
                 }
-                self.copy(from, out, self.size(ty));
+                self.copy_value(from, out, ty);
                 return Ok(self.unit(want));
             }
             B::PtrWrite => {
                 let args = self.consumed(es)?;
                 let x = self.held(es, &args, 1);
-                self.copy(x.0, At::Mem(args[0], 0), self.size(&x.1));
+                self.copy_value(x.0, At::Mem(args[0], 0), &x.1);
                 return Ok(self.unit(want));
             }
             B::StringNew => {
@@ -406,17 +419,14 @@ impl Gen {
             }
             B::VecPush => {
                 let args = self.consumed(es)?;
-                let x = self.held(es, &args, 1);
-                let args = [self.desc(&x.1), args[0], self.addr(x.0)];
-                self.rt("vec_push", &args);
+                self.push_item(args[0], self.held(es, &args, 1));
                 return Ok(self.unit(want));
             }
             B::Pop => {
                 let v = self.scalar(&es[0], Type::I64)?;
                 let t = self.listed(&es[0].ty);
                 let payload = self.payload(out, ty);
-                let args = [self.desc(&t), v, self.addr(payload)];
-                let ok = self.rt("vec_pop", &args);
+                let ok = self.pop_item(v, &t, payload);
                 self.tag(out, ok);
                 return Ok(self.unit(want));
             }
@@ -532,19 +542,9 @@ impl Gen {
                 let (at, inner) = self.peel(v);
                 let payload = self.payload(out, ty);
                 let ok = match &inner {
-                    Ty::Iter(t) => {
-                        let args = [self.desc(t), self.addr(at), self.addr(payload)];
-                        self.rt("next", &args)
-                    }
-                    _ => {
-                        let args = [
-                            self.desc(&inner),
-                            self.addr(at),
-                            self.addr(payload),
-                            self.loc(span),
-                        ];
-                        self.rt("range_next", &args)
-                    }
+                    Ty::Iter(t) => self.next_item(at, t, payload),
+                    Ty::Range(t) => self.next_number(at, t, payload, false, span),
+                    other => panic("not an iterator: {other:?}"),
                 };
                 self.tag(out, ok);
                 return Ok(self.unit(want));
@@ -629,6 +629,183 @@ impl Gen {
         let zero = self.int(0);
         let stride = self.int(self.size(&self.listed(ty)) as i64);
         self.iter(out, [p, cap, zero, len, stride, zero]);
+    }
+
+    /// Adds an item to the end of a list. Only if there is no room left, the runtime does it.
+    fn push_item(&mut self, list: Value, x: (At, Ty)) {
+        let (at, t) = x;
+        let size = self.size(&t);
+        let (room, full) = (self.b.create_block(), self.b.create_block());
+        let done = self.b.create_block();
+        let len = self.b.load(Type::I64, list, 16);
+        let cap = self.b.load(Type::I64, list, 8);
+        let more = self.b.icmp(IntCC::UnsignedLessThan, len, cap);
+        self.b.brif(more, room, full);
+        self.b.switch_to_block(room);
+        let first = self.b.load(Type::I64, list, 0);
+        let to = self.item(first, len, &t);
+        match reg(&t) {
+            Some(r) => {
+                let v = self.load(at, r);
+                self.store(to, v);
+            }
+            None => self.copy_value(at, to, &t),
+        }
+        let len = self.b.iadd_imm(len, 1);
+        self.b.store(len, list, 16);
+        self.b.jump(done, None);
+        self.b.switch_to_block(full);
+        let args = [self.desc(&t), list, self.addr(at)];
+        self.rt("vec_push", &args);
+        self.b.jump(done, None);
+        self.b.switch_to_block(done);
+    }
+
+    /// Moves the last item of a list to `out`. Gives 0 if there is none.
+    fn pop_item(&mut self, list: Value, t: &Ty, out: At) -> Value {
+        let (some, done) = (self.b.create_block(), self.b.create_block());
+        let len = self.b.load(Type::I64, list, 16);
+        let ok = self.b.icmp_imm(IntCC::NotEqual, len, 0);
+        self.b.brif(ok, some, done);
+        self.b.switch_to_block(some);
+        let len = self.b.iadd_imm(len, -1);
+        self.b.store(len, list, 16);
+        let first = self.b.load(Type::I64, list, 0);
+        let from = self.item(first, len, t);
+        self.copy_value(from, out, t);
+        self.b.jump(done, None);
+        self.b.switch_to_block(done);
+        ok
+    }
+
+    /// Moves the next item of an iterator to `out`. Gives 0 if there is none.
+    pub fn next_item(&mut self, it: At, t: &Ty, out: At) -> Value {
+        let ok = self.b.declare_var(Type::I8);
+        let done = self.b.create_block();
+        let mode = self.load(it.add(40), Type::I64);
+        // Characters, bytes and parts of a text are found on the way.
+        let pieces = match t {
+            Ty::Char | Ty::Int(_) => true,
+            Ty::Ref(_, to) => **to == Ty::Str,
+            _ => false,
+        };
+        if pieces {
+            let (piece, item) = (self.b.create_block(), self.b.create_block());
+            let four = self.int(4);
+            let bit = self.b.band(mode, four);
+            self.b.brif(bit, piece, item);
+            self.b.switch_to_block(piece);
+            let spare = self.slot_of(t);
+            let args = [self.desc(t), self.addr(it), self.addr(spare)];
+            let more = self.rt("next", &args);
+            self.b.def_var(ok, more);
+            self.copy_value(spare, out, t);
+            self.b.jump(done, None);
+            self.b.switch_to_block(item);
+        }
+        let some = self.b.create_block();
+        let (start, end) = (self.load(it.add(16), Type::I64), self.load(it.add(24), Type::I64));
+        let more = self.b.icmp(IntCC::UnsignedLessThan, start, end);
+        self.b.def_var(ok, more);
+        self.b.brif(more, some, done);
+        self.b.switch_to_block(some);
+        let two = self.int(2);
+        let back = self.b.band(mode, two);
+        let (after, before) = (self.b.iadd_imm(start, 1), self.b.iadd_imm(end, -1));
+        let at = self.b.select(back, before, start);
+        let start = self.b.select(back, start, after);
+        let end = self.b.select(back, before, end);
+        self.store(it.add(16), start);
+        self.store(it.add(24), end);
+        let first = self.load(it, Type::I64);
+        let lent = match t {
+            Ty::Ref(_, to) => !is_unsized(to),
+            _ => false,
+        };
+        if lent {
+            // It is the address of the item, or what stands there.
+            let stride = self.load(it.add(32), Type::I64);
+            let far = self.b.imul(at, stride);
+            let p = self.b.iadd(first, far);
+            let item = self.var(Type::I64, p);
+            let (own, there) = (self.b.create_block(), self.b.create_block());
+            let one = self.int(1);
+            let lends = self.b.band(mode, one);
+            self.b.brif(lends, there, own);
+            self.b.switch_to_block(own);
+            let v = self.b.load(Type::I64, p, 0);
+            self.store(item, v);
+            self.b.jump(there, None);
+            self.b.switch_to_block(there);
+            let v = self.load(item, Type::I64);
+            self.store(out, v);
+        } else {
+            let from = self.item(first, at, t);
+            self.copy_value(from, out, t);
+        }
+        self.b.jump(done, None);
+        self.b.switch_to_block(done);
+        self.b.use_var(ok)
+    }
+
+    /// Moves the next number of a range to `out`, or the last one with `back`. Gives 0 if there is
+    /// none. The runtime only does what is not usual.
+    pub fn next_number(&mut self, range: At, t: &Ty, out: At, back: bool, span: Span) -> Value {
+        let ok = self.b.declare_var(Type::I8);
+        let (rare, done) = (self.b.create_block(), self.b.create_block());
+        let size = self.size(t);
+        if let Some(r) = reg(t) {
+            let (usual, over) = (self.b.create_block(), self.b.create_block());
+            let some = self.b.create_block();
+            // Whether it has a start and an end, and whether the end is a part of it.
+            let first = self.load(range.add(2 * size), Type::I8);
+            let last = self.load(range.add(2 * size + 1), Type::I8);
+            let whole = self.load(range.add(2 * size + 2), Type::I8);
+            let both = self.b.band(first, last);
+            self.b.brif(both, usual, rare);
+            self.b.switch_to_block(usual);
+            let (lo, hi) = (self.load(range, r), self.load(range.add(size), r));
+            let signed = (match t {
+                Ty::Int(t) => t.signed(),
+                _ => false,
+            });
+            let less = if signed { IntCC::SignedLessThan } else { IntCC::UnsignedLessThan };
+            let more = self.b.icmp(less, lo, hi);
+            self.b.brif(more, some, over);
+            self.b.switch_to_block(over);
+            self.b.def_var(ok, more);
+            self.b.brif(whole, rare, done);
+            self.b.switch_to_block(some);
+            if back {
+                let plain = self.b.create_block();
+                self.b.brif(whole, rare, plain);
+                self.b.switch_to_block(plain);
+                let hi = self.b.iadd_imm(hi, -1);
+                self.store(range.add(size), hi);
+                self.store(out, hi);
+            } else {
+                let next = self.b.iadd_imm(lo, 1);
+                self.store(range, next);
+                self.store(out, lo);
+            }
+            self.b.def_var(ok, more);
+            self.b.jump(done, None);
+        } else {
+            self.b.jump(rare, None);
+        }
+        self.b.switch_to_block(rare);
+        // These are copies, so that the usual way can do without memory.
+        let ty = Ty::Range(Box::new(t.clone()));
+        let (all, spare) = (self.slot_of(&ty), self.slot_of(t));
+        self.copy_value(range, all, &ty);
+        let args = [self.desc(&ty), self.addr(all), self.addr(spare), self.loc(span)];
+        let more = self.rt(if back { "range_back" } else { "range_next" }, &args);
+        self.b.def_var(ok, more);
+        self.copy_value(all, range, &ty);
+        self.copy_value(spare, out, t);
+        self.b.jump(done, None);
+        self.b.switch_to_block(done);
+        self.b.use_var(ok)
     }
 
     /// Turns a `Vec` that is not needed any more into the iterator over its items.

@@ -230,6 +230,8 @@ pub enum Op {
     StackLoad(StackSlot, i32),
     StackStore(Value, StackSlot, i32),
     Load(Value, i32),
+    /// Reads memory that stays the same as long as the function runs.
+    Steady(Value, i32),
     Store(Value, Value, i32),
     /// The first one, and the second one times this power of two.
     Scaled(Value, Value, u32),
@@ -239,6 +241,9 @@ pub enum Op {
     AtomicLoad(Value),
     AtomicStore(Value, Value),
     StackPointer,
+    /// The record of this task. The data is that of the first one, and has at 32 the number under
+    /// which each thread keeps the address of its own.
+    Task(DataId),
     Data(DataId),
     Func(FuncId),
     Call(FuncId, Vec<Value>),
@@ -262,7 +267,8 @@ impl Step {
     pub fn reads<F: FnMut(Value)>(&self, f: F) {
         let mut f = f;
         match &self.op {
-            Op::One(_, a) | Op::StackStore(a, ..) | Op::Load(a, _) | Op::AtomicLoad(a) => f(*a),
+            Op::One(_, a) | Op::StackStore(a, ..) | Op::Load(a, _) => f(*a),
+            Op::Steady(a, _) | Op::AtomicLoad(a) => f(*a),
             Op::Branch(a, ..) | Op::Return(Some(a)) => f(*a),
             Op::Two(_, a, b) | Op::Int(_, a, b) | Op::Float(_, a, b) | Op::Store(a, b, _) => {
                 f(*a);
@@ -302,6 +308,7 @@ impl Step {
             Op::One(_, a)
             | Op::StackStore(a, ..)
             | Op::Load(a, _)
+            | Op::Steady(a, _)
             | Op::AtomicLoad(a) => *a = f(*a),
             Op::Branch(a, ..) | Op::Return(Some(a)) => *a = f(*a),
             Op::Two(_, a, b) | Op::Int(_, a, b) | Op::Float(_, a, b) | Op::Store(a, b, _) => {
@@ -815,6 +822,11 @@ impl Code {
         self.step(t, Op::Load(p, at))
     }
 
+    /// Loads a word that stays the same as long as the function runs.
+    pub fn steady(&mut self, p: Value, at: i32) -> Value {
+        self.step(Type::I64, Op::Steady(p, at))
+    }
+
     pub fn store(&mut self, v: Value, p: Value, at: i32) {
         self.act(Op::Store(v, p, at));
     }
@@ -825,6 +837,11 @@ impl Code {
 
     pub fn atomic_store(&mut self, v: Value, p: Value) {
         self.act(Op::AtomicStore(v, p));
+    }
+
+    /// The record of this task, when `first` is that of the first one.
+    pub fn task(&mut self, first: DataId) -> Value {
+        self.step(Type::I64, Op::Task(first))
     }
 
     /// How far the stack reaches now.

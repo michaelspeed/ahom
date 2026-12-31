@@ -27,8 +27,11 @@ impl Hasher {
     }
 
     pub fn add(&mut self, n: u64) {
-        let x = (self.state ^ n ^ 0x9e3779b97f4a7c15) as u128 * 0xd6e8feb86659fd93;
-        self.state = (x >> 64) as u64 ^ (x & 0xffffffffffffffff) as u64;
+        // Every bit has to change the lowest ones, which pick the slot.
+        let x = self.state ^ n ^ 0x9e3779b97f4a7c15;
+        let x = (x ^ x >> 32).wrapping_mul(0xd6e8feb86659fd93);
+        let x = (x ^ x >> 32).wrapping_mul(0xd6e8feb86659fd93);
+        self.state = x ^ x >> 32;
     }
 
     pub fn add_text(&mut self, text: &str) {

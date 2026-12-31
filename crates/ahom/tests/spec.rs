@@ -7,11 +7,15 @@
 
 use ahom_syntax::{Diagnostic, SourceMap, parser};
 use std::collections::BTreeSet;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
+
+/// Each session that these tests play goes to the server in Ahom as well, through `also`.
+#[path = "../../ahom_lsp/tests/session.rs"]
+mod both_servers_agree;
 
 const STACK: usize = 256 << 20;
 
@@ -223,7 +227,7 @@ fn temp_file() -> PathBuf {
     std::env::temp_dir().join(name)
 }
 
-/// Does something for each number below `n`, on all processors.
+/// Does something for each number below `n`, on all processors, or as many as `AHOM_JOBS` says.
 fn each<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let next = AtomicUsize::new(0);
     let work = || {
@@ -237,7 +241,9 @@ fn each<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
         }
     };
     let mut all: Vec<(usize, T)> = std::thread::scope(|s| {
-        let count = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let jobs = std::env::var("AHOM_JOBS").ok().and_then(|n| n.parse().ok());
+        let all = || std::thread::available_parallelism().map_or(4, |n| n.get());
+        let count = jobs.unwrap_or_else(all);
         let start = |_| {
             let thread = std::thread::Builder::new().stack_size(STACK + (16 << 20));
             thread.spawn_scoped(s, work).unwrap()
@@ -1267,6 +1273,203 @@ kind "
         wrong.len(),
         wrong.join("\n")
     );
+}
+
+/// As much stack as `ahom` has. Inputs for contracts end after 100000 calls, which fit into this.
+const DEEP: usize = 1 << 30;
+
+/// Runs a program and everything that `ahom test` would, and writes down how it ended, like
+/// `ahomc outcomes` does. `None` if the program has errors.
+fn outcomes(path: &Path) -> Option<String> {
+    let mut l = ahom_syntax::loader::load(path).unwrap();
+    if !l.diags.is_empty() {
+        return None;
+    }
+    let p = ahom_check::check(&mut l.map, &l.root).program?;
+    if p.native {
+        return Some("native\n".into());
+    }
+    let describe = |p: &ahom_interp::Panic| {
+        let at = |span: ahom_syntax::Span| {
+            let at = l.map.position(span.file, span.lo);
+            format!("{}:{}:{}", at.file, at.line, at.column)
+        };
+        let mut out = format!("panic at {}: {}\n", at(p.span), p.message);
+        if let Some((note, span)) = p.note.as_ref().filter(|n| n.1 != Default::default()) {
+            out += &format!("  {note}: {}\n", at(*span));
+        }
+        out
+    };
+    let (out, status, errors) = interpret(&p, &l.map, None);
+    let mut all = format!("main {status} {out:?} {errors:?}\n");
+    let tried = |name: &str, trial: Option<ahom_interp::Trial>| match trial {
+        None => format!("tried {name} never\n"),
+        Some(t) => {
+            let failure = t.failure.map(|f| (f.0, describe(&f.1)));
+            format!("tried {name} {} {} {failure:?} \"\"\n", t.ran, t.cut)
+        }
+    };
+    for x in &p.examples {
+        if !x.params.is_empty() {
+            all += &tried(&x.name, ahom_interp::try_test(&p, x, 0, DEEP));
+            continue;
+        }
+        let mut out = Vec::new();
+        let failure = ahom_interp::run_example(&p, x, &mut out, DEEP).err();
+        let out = String::from_utf8(out).unwrap();
+        let failure = failure.map(|p| describe(&p));
+        all += &format!("example {} {out:?} \"\" {failure:?}\n", x.name);
+    }
+    for s in &p.subjects {
+        let trial = ahom_interp::try_function(&p, s, 0, DEEP);
+        all += &tried(&p.fns[s.id].name, trial);
+    }
+    Some(all)
+}
+
+/// The interpreter in Ahom gives every program the output, the messages and the status that this
+/// one gives it, and finds the same values that break a contract.
+#[test]
+fn both_interpreters_agree() {
+    let f = Folder::new("interpreters");
+    let only = std::env::var("AHOM_CASE").unwrap_or_default();
+    let mut files = Vec::new();
+    for c in all_cases().iter().filter(|c| c.name.contains(&only)) {
+        let name = format!("{}.ah", c.name.replace('/', "-"));
+        f.write(&name, &c.source);
+        files.push(f.0.join(name));
+    }
+    let wanted = each(files.len(), |i| {
+        let file = files[i].clone();
+        let thread = std::thread::Builder::new().stack_size(DEEP + (16 << 20));
+        thread.spawn(move || outcomes(&file)).unwrap().join().unwrap()
+    });
+    let ready: Vec<_> = files.iter().zip(wanted).filter_map(|(f, w)| Some((f, w?))).collect();
+    let jobs: Vec<_> = ready.chunks(10).collect();
+    let wrong: Vec<String> = each(jobs.len(), |j| {
+        let mut c = Command::new(ahomc());
+        c.args(["dev", "outcomes"]).args(jobs[j].iter().map(|p| p.0));
+        c.env("AHOM_STD", root().join("crates/ahom_check/src"));
+        let ran = c.output().unwrap();
+        let out = String::from_utf8_lossy(&ran.stdout).into_owned();
+        let mut wrong = Vec::new();
+        for (path, wanted) in jobs[j] {
+            let start = format!("== {}\n", path.display());
+            let got = out.split_once(&start).map_or("nothing", |x| x.1);
+            let got = got.split_once("\n== ").map_or(got, |x| x.0).trim_end();
+            if got != wanted.trim_end() {
+                let name = path.file_name().unwrap().display();
+                wrong.push(format!("--- {name}\nwanted\n{wanted}\ngot\n{got}"));
+            }
+        }
+        if !ran.status.success() {
+            wrong.push(String::from_utf8_lossy(&ran.stderr).into_owned());
+        }
+        wrong
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    assert!(wrong.is_empty(), "{} of {} differ\n{}", wrong.len(), ready.len(), wrong.join("\n"));
+    let native = ready.iter().filter(|r| r.1 == "native\n").count();
+    println!("{} programs agree, and {native} only work as native ones", ready.len() - native);
+    assert!(!only.is_empty() || ready.len() - native > 300);
+}
+
+/// Gives the server in Ahom what the one in Rust got, and compares what they say.
+fn also(input: &[u8], status: u8, output: &[u8]) {
+    let mut c = Command::new(ahomc());
+    c.arg("lsp").env("AHOM_STD", root().canonicalize().unwrap().join("crates/ahom_check/src"));
+    c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut server = c.spawn().unwrap();
+    let mut to = server.stdin.take().unwrap();
+    let input = input.to_vec();
+    // It can stop before it has read everything.
+    let sent = std::thread::spawn(move || drop(to.write_all(&input)));
+    let ran = server.wait_with_output().unwrap();
+    sent.join().unwrap();
+    let errors = String::from_utf8_lossy(&ran.stderr);
+    let (wanted, got) = (String::from_utf8_lossy(output), String::from_utf8_lossy(&ran.stdout));
+    let mut pairs = wanted.split("Content-Length").zip(got.split("Content-Length"));
+    if let Some((wanted, got)) = pairs.find(|p| p.0 != p.1) {
+        panic!("wanted\n{wanted}\ngot\n{got}\n{errors}");
+    }
+    assert_eq!((got.len(), ran.status.code()), (wanted.len(), Some(status.into())), "{errors}");
+}
+
+/// Both servers say the same about every program, right or wrong, at some places in it.
+#[test]
+fn both_servers_agree_about_all_programs() {
+    use ahom_lsp::json::{Json, map};
+    let f = Folder::new("servers");
+    let only = std::env::var("AHOM_CASE").unwrap_or_default();
+    let all: Vec<_> = all_cases().into_iter().filter(|c| c.name.contains(&only)).collect();
+    let answers = each(all.len(), |i| {
+        let (text, uri) = (&all[i].source, ahom_lsp::to_uri(&f.0.join(format!("{i}.ah"))));
+        let mut sent = String::new();
+        let mut next = 0;
+        let mut ask = |method: &str, mut params: Vec<(&str, Json)>| {
+            let document = [("uri", uri.as_str().into()), ("text", text.as_str().into())];
+            params.push(("textDocument", map(document)));
+            let params = params.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+            let mut m = vec![("method".to_string(), method.into())];
+            m.push(("params".to_string(), Json::Map(params)));
+            // A change is no question. Unlike when a file is opened, nothing is proved then.
+            if method != "textDocument/didChange" && method != "exit" {
+                next += 1;
+                m.push(("id".to_string(), next.into()));
+            }
+            let m = Json::Map(m).to_string();
+            sent += &format!("Content-Length: {}\r\n\r\n{m}", m.len());
+        };
+        let place = |at: usize| {
+            let start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+            let column = text[start..at].encode_utf16().count();
+            map([("line", text[..at].matches('\n').count().into()), ("character", column.into())])
+        };
+        let changes = Json::List(vec![map([("text", text.as_str().into())])]);
+        ask("textDocument/didChange", vec![("contentChanges", changes)]);
+        for what in ["formatting", "documentSymbol", "inlayHint", "semanticTokens/full"] {
+            ask(&format!("textDocument/{what}"), Vec::new());
+        }
+        let whole = map([("start", place(0)), ("end", place(text.len()))]);
+        ask("textDocument/codeAction", vec![("range", whole)]);
+        // Different places in each program.
+        let tokens = ahom_syntax::lexer::lex(ahom_syntax::FileId(0), text).tokens;
+        let word = |t: &&ahom_syntax::lexer::Token| {
+            matches!(&t.tok, ahom_syntax::lexer::Tok::Ident { name, .. }
+                if !ahom_syntax::lexer::RESERVED.contains(&name.as_str()))
+        };
+        let words: Vec<usize> = tokens.iter().filter(word).map(|t| t.span.hi as usize).collect();
+        let open = |t: &&ahom_syntax::lexer::Token| text[..t.span.hi as usize].ends_with('(');
+        let calls: Vec<usize> = tokens.iter().filter(open).map(|t| t.span.hi as usize).collect();
+        for k in 0..words.len().min(6) {
+            let at = place(words[(i * 7 + k * 5) % words.len()]);
+            for what in ["hover", "definition", "references", "documentHighlight", "prepareRename"]
+            {
+                ask(&format!("textDocument/{what}"), vec![("position", at.clone())]);
+            }
+            if k == 0 {
+                ask("textDocument/completion", vec![("position", at.clone())]);
+                let new = ("newName", "fresh".into());
+                ask("textDocument/rename", vec![("position", at), new]);
+            }
+        }
+        if !calls.is_empty() {
+            let at = place(calls[i * 7 % calls.len()]);
+            ask("textDocument/signatureHelp", vec![("position", at)]);
+        }
+        ask("shutdown", Vec::new());
+        ask("exit", Vec::new());
+        let mut out = Vec::new();
+        let status = ahom_lsp::serve(sent.as_bytes(), &mut out);
+        let agreed = std::panic::catch_unwind(|| also(sent.as_bytes(), status, &out));
+        agreed.map(|()| next).map_err(|_| all[i].name.clone())
+    });
+    let wrong: Vec<_> = answers.iter().filter_map(|a| a.as_ref().err()).collect();
+    assert!(wrong.is_empty(), "{} of {} differ: {wrong:?}", wrong.len(), all.len());
+    let count: usize = answers.iter().flatten().sum();
+    println!("{} programs and {count} questions have the same answers", all.len());
 }
 
 /// The compiler in Ahom has to understand every program like this one does.

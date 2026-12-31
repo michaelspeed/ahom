@@ -188,21 +188,21 @@ pub fn begin_with(code: fn(P) -> P) {
 
 /// Prepares the word that each thread has for itself, which is 0 at first.
 pub fn start_word() {
-    world().key = unsafe { TlsAlloc() } as usize;
+    world().first.key = unsafe { TlsAlloc() } as usize;
 }
 
 pub fn word() -> usize {
     unsafe {
         // Asking for it would forget the last error.
         let last = GetLastError();
-        let v = TlsGetValue(world().key as u32);
+        let v = TlsGetValue(world().first.key as u32);
         SetLastError(last);
         v
     }
 }
 
 pub fn set_word(value: P) {
-    unsafe { TlsSetValue(world().key as u32, value) };
+    unsafe { TlsSetValue(world().first.key as u32, value) };
 }
 
 /// Nanoseconds that only go forward.
