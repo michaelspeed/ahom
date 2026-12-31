@@ -220,18 +220,16 @@ impl Loaded {
     ) -> Vec<Item> needs { Files } {
         let flat = path::join(dir, "{name}.ah");
         let nested = path::join(&path::join(dir, name), "mod.ah");
-        let found: Vec<
-            &String,
-        > = [&flat, &nested].into_iter().filter(|p| package::is_file(p)).collect();
-        let path = match found[..] {
-            [one] => one,
-            [] => {
+        let path = match (package::is_file(&flat), package::is_file(&nested)) {
+            (true, false) => &flat,
+            (false, true) => &nested,
+            (false, false) => {
                 let help = "create {flat} or {nested}";
                 let message = "no file for module `{name}`";
                 self.diags.push(Diagnostic::error("E0010", span, message).help(help));
                 return Vec::new();
             }
-            _ => {
+            (true, true) => {
                 let message = "module `{name}` has two files";
                 let help = "keep only one of {flat} and {nested}";
                 self.diags.push(Diagnostic::error("E0010", span, message).help(help));

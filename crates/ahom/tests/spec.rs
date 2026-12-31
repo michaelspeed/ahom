@@ -671,6 +671,110 @@ fn packages_come_from_git() {
     assert_eq!(run().1, "2\n");
 }
 
+/// The compiler in Ahom has to read modules and packages like this one does.
+#[test]
+fn both_loaders_agree() {
+    let f = Folder::new("loaders");
+    let exe = f.0.join(format!("ahomc{}", std::env::consts::EXE_SUFFIX));
+    let (status, _, err) = ahom(&["build", "compiler", "-o", exe.to_str().unwrap()]);
+    assert_eq!((status, err.as_str()), (0, ""));
+    let agree = |path: &Path, lock: Option<&Path>| {
+        let run = || {
+            let mut c = Command::new(&exe);
+            c.arg("load").arg(path).env("AHOM_CACHE", f.0.join("cache"));
+            let out = c.output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let theirs = run();
+        // What it fetched and noted is all that the other one gets.
+        let noted = lock.map(|l| std::fs::read_to_string(l).unwrap());
+        if lock.is_some() {
+            let (status, _, err) = f.ahom(&["check", path.to_str().unwrap()]);
+            assert_eq!((status, err.as_str()), (0, ""));
+        }
+        assert_eq!(noted, lock.map(|l| std::fs::read_to_string(l).unwrap()));
+        let read = |p: &Path| std::fs::read_to_string(p);
+        let ours = match lock {
+            // The cache is a variable of the process, which other tests share.
+            Some(_) => return assert!(theirs.contains("may_system: false"), "{theirs}"),
+            None => ahom_syntax::loader::load_with(path, &read).unwrap(),
+        };
+        let mut text = format!("{:?}\n", ours.root);
+        text.extend(ours.diags.iter().map(|d| d.render(&ours.map)));
+        assert!(theirs == text, "{path:?}: {theirs}\n{text}");
+    };
+    agree(&root().join("compiler/src/main.ah"), None);
+    for dir in ["ok", "missing", "both"] {
+        agree(&root().join(format!("tests/modules/{dir}/main.ah")), None);
+    }
+
+    f.write(
+        "near/ahom.toml",
+        &package("near", "deep = { path = \"../deep\", allow = [\"unsafe\"] }"),
+    );
+    f.write("near/src/lib.ah", "mod pair;\npub fn one() -> i32 { 1 }\n");
+    f.write("near/src/pair.ah", "pub struct Pair {}\n");
+    f.write("deep/ahom.toml", &package("deep", "near = { path = \"../near\" }"));
+    f.write("deep/src/lib.ah", "pub fn seven() -> i32 { 7 }\n");
+    f.write("empty/ahom.toml", &package("empty", ""));
+    let app = f.0.join("app/src/main.ah");
+    f.write("app/src/main.ah", "fn main() {}\n");
+    f.write("app/src/lib.ah", "pub fn name() -> i32 { 1 }\n");
+    let near = "near = { path = \"../near\", allow = [\"unsafe\", \"system\"] } # close";
+    for uses in [
+        near.to_string(),
+        format!("{near}\n{near}"),
+        "near = { path = \"../near\" }".into(),
+        "empty = { path = \"../empty\" }".into(),
+        "b = \"1.0\"".into(),
+        "B = { path = \"..\" }".into(),
+        "b = { path = \"../gone\" }".into(),
+        "b = { path = \"../near\", rev = \"1\" }".into(),
+        "b = { path = \"../near\", how = \"1\" }".into(),
+        "b = { path = \"../near\", allow = [\"all\"] }".into(),
+        "b = { git = \"ext::sh\", rev = \"1\" }".into(),
+        "b = { git = \"https://a\", rev = \"--x\" }".into(),
+        "b = { git = \"https://a\" }".into(),
+        "b = { path = \"a\\n\" }".into(),
+        "b = { path = \"a }".into(),
+        "b = { path = \"a\" ".into(),
+        "b = { allow = [\"é\" \"b\"] }".into(),
+        "[other]".into(),
+        "[package".into(),
+        "= 1".into(),
+    ] {
+        f.write("app/ahom.toml", &package("app", &uses));
+        agree(&app, None);
+        agree(&f.0.join("app/src/lib.ah"), None);
+    }
+    for text in [
+        "",
+        "name = \"a\"",
+        "[package]\nname = \"A b\"",
+        "[package]\nname = \"fn\"",
+        "[package]\nname = \"a\" x",
+        "[package]\nname = \"a\"\nedition = \"9\"",
+        "[package]\nname = \"a\"\nversion = \"1.2.3\"\nedition = \"1\"\n",
+        "[package]\nname = [\"a\"]",
+    ] {
+        f.write("app/ahom.toml", text);
+        agree(&app, None);
+    }
+
+    f.write("far/ahom.toml", &package("far", ""));
+    f.write("far/src/lib.ah", "pub fn age() -> i32 { 1 }\n");
+    f.git(&["init", "-q", "-b", "main"]);
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-qm", "one"]);
+    let far = f.0.join("far").display().to_string().replace('\\', "/");
+    let far = far.trim_start_matches('/');
+    let from = format!("far = {{ git = \"file:///{far}\", rev = \"main\" }}");
+    f.write("app/ahom.toml", &package("app", &from));
+    f.write("app/src/main.ah", "fn main() { println(\"{far::age()}\"); }\n");
+    agree(&app, Some(&f.0.join("app/ahom.lock")));
+}
+
 /// The compiler in Ahom has to understand every program like this one does.
 #[test]
 fn both_compilers_agree() {

@@ -17,15 +17,20 @@ use std::env::Env;
 use std::fs::{Files, read_text};
 use std::io::Stdio;
 use std::os::IoError;
+use std::process::Programs;
+use std::random::Random;
 
 fn main() {
     let args = Env::args();
     if args.len() < 2 {
-        eprintln("usage: ahomc tokens|tree|format|check FILE..");
+        eprintln("usage: ahomc tokens|tree|format|load|check FILE..");
         return;
     }
     if args[0] == "check" {
         return check_files(&args[1..]);
+    }
+    if args[0] == "load" {
+        return load_files(&args[1..]);
     }
     let mut map = SourceMap::new();
     for path in args[1..].iter() {
@@ -75,28 +80,41 @@ fn library() -> check::Library needs { Env, Files } fails { IoError } {
     check::Library { prelude, modules }
 }
 
-/// Checks programs of one file each, and prints what is wrong with them.
-fn check_files(paths: &[String]) needs { Env, Files, Stdio } {
+/// Reads programs with all their modules and packages, and prints them.
+fn load_files(paths: &[String]) needs { Env, Files, Programs, Random, Stdio } {
+    for path in paths {
+        match loader::load(path) {
+            Ok(loaded) => {
+                println("{loaded.root:?}");
+                for d in &loaded.diags {
+                    print(&d.render(&loaded.map));
+                }
+            }
+            Err(e) => eprintln("cannot read {path}: {e:?}"),
+        }
+    }
+}
+
+/// Checks programs, and prints what is wrong with them.
+fn check_files(paths: &[String]) needs { Env, Files, Programs, Random, Stdio } {
     let std = library() catch {
         e: IoError => return eprintln("cannot read the standard library: {e:?}"),
     };
     for path in paths {
-        let text = read_text(path) catch {
-            e: IoError => {
+        let mut loaded = match loader::load(path) {
+            Ok(loaded) => loaded,
+            Err(e) => {
                 eprintln("cannot read {path}: {e:?}");
                 continue;
             }
         };
-        let mut map = SourceMap::new();
-        let id = map.add(path.to_string(), text.clone());
-        let mut parsed = parser::parse(id, &text);
-        let mut diags = replace(&mut parsed.diags, Vec::new());
+        let mut diags = take(&mut loaded.diags);
         if diags.is_empty() {
-            diags = check::check(&std, &mut map, &parsed.file, check::Options::new()).diags;
+            diags = check::check(&std, &mut loaded.map, &loaded.root, check::Options::new()).diags;
         }
         println("== {path}");
         for d in &diags {
-            print(&d.render(&map));
+            print(&d.render(&loaded.map));
         }
     }
 }
