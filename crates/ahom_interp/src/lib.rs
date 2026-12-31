@@ -241,6 +241,12 @@ impl<'p, 'o> Vm<'p, 'o> {
                         TextPart::Text(s) => out.push_str(s),
                         TextPart::Value { expr, debug } => {
                             let v = self.eval(expr, f)?;
+                            if small(&expr.ty)
+                                && let Value::Float(v) = self.look(&v, expr.span)?
+                            {
+                                out.push_str(&format!("{:?}", v as f32));
+                                continue;
+                            }
                             self.text(&v, *debug, &mut out, expr.span)?;
                         }
                     }
@@ -989,4 +995,13 @@ fn slice_parts<'p>(
 ) -> impl Iterator<Item = (usize, &'p Pat)> {
     let b: &[Pat] = back.as_ref().map_or(&[], |(_, b)| b);
     front.iter().enumerate().chain(b.iter().enumerate().map(move |(i, p)| (len - b.len() + i, p)))
+}
+
+/// Whether a type is `f32`, whose values need fewer digits.
+fn small(ty: &Ty) -> bool {
+    match ty {
+        Ty::Float(32) => true,
+        Ty::Ref(_, t) => small(t),
+        _ => false,
+    }
 }

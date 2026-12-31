@@ -137,6 +137,18 @@ impl<F: FnMut(char) -> bool> Pattern for F {
     }
 }
 
+impl<const N: usize> Pattern for [char; N] {
+    fn first_in(&mut self, text: &str) -> Option<(usize, usize)> {
+        let all = &*self;
+        (|x: char| all.contains(&x)).first_in(text)
+    }
+
+    fn last_in(&mut self, text: &str) -> Option<(usize, usize)> {
+        let all = &*self;
+        (|x: char| all.contains(&x)).last_in(text)
+    }
+}
+
 /// The pieces of a text between separators.
 pub struct Split<P> {
     rest: Option<&str>,
@@ -455,6 +467,16 @@ impl str {
 }
 
 impl String {
+    /// Adds characters or texts at the end.
+    pub fn extend<I: IntoIterator>(&mut self, items: I)
+    where
+        I::Item: Piece,
+    {
+        for x in items {
+            x.add_to(self);
+        }
+    }
+
     /// Keeps the first `len` bytes. Does nothing if there are no more.
     pub fn truncate(&mut self, len: usize) {
         if len < self.len() {
@@ -926,5 +948,78 @@ impl Parse for usize {
             out = out.checked_mul(10)?.checked_add(digit)?;
         }
         Some(out)
+    }
+}
+
+/// What a `String` can be extended with.
+pub trait Piece {
+    fn add_to(&self, text: &mut String);
+}
+
+impl Piece for char {
+    fn add_to(&self, text: &mut String) {
+        text.push(*self);
+    }
+}
+
+impl Piece for str {
+    fn add_to(&self, text: &mut String) {
+        text.push_str(self);
+    }
+}
+
+impl Piece for String {
+    fn add_to(&self, text: &mut String) {
+        text.push_str(self);
+    }
+}
+
+impl<T: Piece> Piece for &T {
+    fn add_to(&self, text: &mut String) {
+        (**self).add_to(text);
+    }
+}
+
+/// `contains` with a pattern that is no text.
+pub fn holds<P: Pattern>(text: &str, by: P) -> bool {
+    let mut by = by;
+    by.first_in(text).is_some()
+}
+
+/// `starts_with` with a pattern that is no text.
+pub fn begins<P: Pattern>(text: &str, by: P) -> bool {
+    let mut by = by;
+    by.start_of(text).is_some()
+}
+
+/// `ends_with` with a pattern that is no text.
+pub fn finishes<P: Pattern>(text: &str, by: P) -> bool {
+    let mut by = by;
+    by.end_of(text).is_some()
+}
+
+/// `find` with a pattern that is no text.
+pub fn place_of<P: Pattern>(text: &str, by: P) -> Option<usize> {
+    let mut by = by;
+    by.first_in(text).map(|m| m.0)
+}
+
+/// `a + b` for a `String`.
+pub fn joined(text: String, more: &str) -> String {
+    let mut text = text;
+    text.push_str(more);
+    text
+}
+
+/// `a += b` for a `String`.
+pub fn add_text(text: &mut String, more: &str) {
+    text.push_str(more);
+}
+
+impl<T: Piece> FromIterator<T> for String {
+    fn from_iter<I: Iterator<Item = T>>(items: I) -> String {
+        let mut out = String::new();
+        out.extend(items);
+        out
     }
 }

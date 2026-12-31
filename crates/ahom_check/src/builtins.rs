@@ -89,6 +89,7 @@ impl<'a> Body<'_, 'a> {
                 let has = vec![t.clone(), t.clone(), Ty::Bool, Ty::Bool, Ty::Bool];
                 (vec![Ty::Range(Box::new(t))], Ty::Tuple(has))
             }
+            (Builtin::HostNumber, _) => (vec![self.any(span)], Ty::Bool),
             (Builtin::HostBits, _) => (vec![self.any(span)], self.any(span)),
             (Builtin::Panic, _) => (vec![Ty::str_ref()], Ty::Never),
             (Builtin::Assert, _) => (vec![Ty::Bool], Ty::unit()),

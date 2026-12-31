@@ -32,7 +32,12 @@ impl Gen {
         let byte = |g: &mut Self, v: bool| g.b.iconst(Type::I8, v as i64);
         let word = |g: &mut Self, v: i64| g.b.iconst(Type::I32, v);
         let v = match b {
-            B::Assert => panic("an expression of its own"),
+            B::Assert
+            | B::HostNumber
+            | B::AssertEq
+            | B::AssertNe
+            | B::Todo
+            | B::Unreachable => { panic("something else took its place") }
             B::Print | B::Eprint => {
                 let v = self.operand(&es[0])?;
                 let (p, n) = self.words(v);
@@ -430,6 +435,16 @@ impl Gen {
                 let (p, n) = self.words(v);
                 let out = self.addr(out);
                 self.rt("trim", &[p, n, out]);
+                return Ok(self.unit(want));
+            }
+            B::View => {
+                let v = self.operand(&es[0])?;
+                let (p, n) = self.words(v);
+                self.store(out, p);
+                // Without room of its own, nothing gives it back.
+                let none = self.int(0);
+                self.store(out.add(8), none);
+                self.store(out.add(16), n);
                 return Ok(self.unit(want));
             }
             B::AsStr => {

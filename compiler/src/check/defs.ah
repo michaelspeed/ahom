@@ -1399,10 +1399,15 @@ impl Checker {
                     "host_seed" => Builtin::HostSeed,
                     "host_bits" => Builtin::HostBits,
                     "host_ends" => Builtin::HostEnds,
+                    "host_number" => Builtin::HostNumber,
                     "host_print" => Builtin::Print,
                     "host_eprint" => Builtin::Eprint,
                     "panic" => Builtin::Panic,
                     "assert" => Builtin::Assert,
+                    "assert_eq" => Builtin::AssertEq,
+                    "assert_ne" => Builtin::AssertNe,
+                    "todo" => Builtin::Todo,
+                    "unreachable" => Builtin::Unreachable,
                     "forall" => Builtin::ForAll,
                     "exists" => Builtin::Exists,
                     "replace" => Builtin::Replace,
@@ -1606,6 +1611,21 @@ impl Checker {
         }
         let find = |ns| self.mods[m].items.get(&(ns, name.to_string())).map(|i| i.0);
         find(Ns::Value).or_else(|| find(Ns::Type))
+    }
+
+    /// The number of a trait of the prelude.
+    pub fn known(&self, name: &str) -> TraitId {
+        let here = |t: &TraitDef| t.module == PRELUDE && t.name == name;
+        self.traits.iter().position(here).expect("the prelude has it")
+    }
+
+    /// A function in a module of `std`.
+    pub fn library(&self, module: &str, name: &str) -> FnId {
+        let ns = Ns::Value;
+        match self.resolve_from(PRELUDE, &["std", module, name], false, ns, &mut Vec::new()) {
+            Ok((Def::Fn(id), _)) => id,
+            _ => panic("`std` has no `{module}::{name}`"),
+        }
     }
 
     pub fn resolve(&self, m: ModId, path: &Path, ns: Ns) -> Resolved {
@@ -2586,9 +2606,11 @@ impl Checker {
                 let args = within.generics.iter().enumerate().map(|(i, g)| g.param(i));
                 Ty::Adt(*id, args.collect())
             }
-            TypeKind::FieldOf(id, variant, i) => {
-                self.adts[*id].variants[*variant].fields[*i].ty.clone()
-            }
+            TypeKind::FieldOf(
+                id,
+                variant,
+                i,
+            ) => { self.adts[*id].variants[*variant].fields[*i].ty.clone() }
             TypeKind::PartOf(id, Some(i)) => self.fns[*id].params[*i].clone(),
             TypeKind::PartOf(id, None) => match &self.fns[*id].ret {
                 Ty::Adt(crate::check::builtins::TRIED, args) => args[0].clone(),

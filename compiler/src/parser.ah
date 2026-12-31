@@ -1,6 +1,7 @@
 use crate::ast::*;
+use crate::check::defs::PRELUDE;
 use crate::diag::Diagnostic;
-use crate::lexer::{self, Punct, is, Comment, RESERVED, StrTok, Tok, Token};
+use crate::lexer::{self, Count, Form, Punct, is, Comment, RESERVED, StrTok, Tok, Token};
 use crate::source::{FileId, Span};
 
 pub struct Parsed {
@@ -113,7 +114,7 @@ fn describe(tok: &Tok) -> String {
         Tok::Label(name) => "`'{name}`",
         Tok::Int { .. } | Tok::Float { .. } => "a number".to_string(),
         Tok::Char(_) => "a character".to_string(),
-        Tok::Str(_) | Tok::RawStr(_) => "a string".to_string(),
+        Tok::Str(_) | Tok::RawStr(_) | Tok::Bytes(_) => "a string".to_string(),
         Tok::P(p) => "`{p.text()}`",
         Tok::Eof => "the end".to_string(),
     }
@@ -235,7 +236,10 @@ impl Parser {
 
     fn name_at(&self, n: usize) -> bool {
         (match self.nth(n) {
-            Tok::Ident { name, raw } if *raw || name.len() > 8 || !RESERVED.contains(&name.as_str()) => true,
+            Tok::Ident {
+                name,
+                raw,
+            } if *raw || name.len() > 8 || !RESERVED.contains(&name.as_str()) => true,
             _ => false,
         })
     }
@@ -1042,8 +1046,14 @@ impl Parser {
         let lo = self.span();
         let kind = if self.eat_word("_") {
             PatKind::Wild
-        } else if self.eat("..") {
-            PatKind::Rest
+        } else if self.at("..") || self.at("..=") {
+            let inclusive = self.at("..=");
+            self.bump();
+            if inclusive || self.at_lit() || self.at("-") {
+                PatKind::Range { lo: None, hi: Some(self.pat_lit()?), inclusive }
+            } else {
+                PatKind::Rest
+            }
         } else if self.eat_split("&") {
             let mutable = self.eat_word("mut");
             PatKind::Ref(mutable, Box::new(self.pat_single()?))
@@ -1067,7 +1077,9 @@ impl Parser {
             if self.at("..") || self.at("..=") {
                 let inclusive = self.at("..=");
                 self.bump();
-                PatKind::Range { lo: a, hi: self.pat_lit()?, inclusive }
+                let open = !inclusive && !self.at_lit() && !self.at("-");
+                let hi = if open { None } else { Some(self.pat_lit()?) };
+                PatKind::Range { lo: Some(a), hi, inclusive }
             } else {
                 PatKind::Lit(a)
             }
@@ -1092,6 +1104,16 @@ impl Parser {
                     if self.eat("..") {
                         rest = true;
                         break;
+                    }
+                    if self.at_word("mut") {
+                        let lo = self.bump();
+                        let name = self.ident()?;
+                        let kind = PatKind::Bind { mutable: true, name: name.clone(), sub: None };
+                        fields.push((name, Some(Pat { kind, span: self.from(lo) })));
+                        if !self.eat(",") {
+                            break;
+                        }
+                        continue;
                     }
                     let name = if let Tok::Int { value, suffix: None } = *self.tok() {
                         Ident { name: value.to_string(), span: self.bump() }
@@ -1354,6 +1376,16 @@ impl Parser {
                 lhs = Expr { kind: ExprKind::Cast(Box::new(lhs), ty), span: self.from(lo) };
                 continue;
             }
+            if min < COMPARE && self.at_word("is") {
+                self.bump();
+                let old = self.no_fields;
+                self.no_fields = old || self.no_struct;
+                let pat = self.pat();
+                self.no_fields = old;
+                let kind = ExprKind::Is(Box::new(lhs), Box::new(pat?));
+                lhs = Expr { kind, span: self.from(lo) };
+                continue;
+            }
             let Tok::P(p) = *self.tok() else { return Ok(lhs) };
             let Some((op, level)) = binary(p) else { return Ok(lhs) };
             if level <= min || op == BinOp::And && self.word_at(1, "let") {
@@ -1522,6 +1554,7 @@ impl Parser {
             Tok::Float { text, suffix } => LitKind::Float(text, suffix),
             Tok::Char(c) => LitKind::Char(c),
             Tok::RawStr(s) => LitKind::Str(s),
+            Tok::Bytes(b) => LitKind::Bytes(b),
             Tok::Str(mut parts) => match (parts.len(), parts.pop()) {
                 (0, _) => LitKind::Str(String::new()),
                 (1, Some(StrTok::Text(s))) => LitKind::Str(s),
@@ -1540,7 +1573,7 @@ impl Parser {
         for part in parts {
             out.push(match part {
                 StrTok::Text(s) => StrPart::Text(s),
-                StrTok::Expr { tokens, debug } => {
+                StrTok::Expr { tokens, debug, form } => {
                     let mut inner = Parser::new(tokens);
                     inner.depth = self.depth;
                     let expr = inner.expr();
@@ -1554,7 +1587,10 @@ impl Parser {
                     let failed = !inner.diags.is_empty();
                     self.diags.append(&mut inner.diags);
                     match expr {
-                        Ok(expr) if !failed => StrPart::Expr { expr, debug },
+                        Ok(expr) if !failed => match form {
+                            Some(f) => StrPart::Expr { expr: formed(expr, &f), debug: false },
+                            None => StrPart::Expr { expr, debug },
+                        },
                         _ => return Err(Failed),
                     }
                 }
@@ -1592,12 +1628,20 @@ impl Parser {
                 self.bump();
                 return self.text(parts);
             }
-            Tok::Int { .. } | Tok::Float { .. } | Tok::Char(_) | Tok::Str(_) | Tok::RawStr(_) => {
+            Tok::Int { .. }
+            | Tok::Float { .. }
+            | Tok::Char(_)
+            | Tok::Str(_)
+            | Tok::RawStr(_)
+            | Tok::Bytes(_) => {
                 return Ok(ExprKind::Lit(self.lit()?));
             }
             Tok::Label(name) => {
                 let span = self.bump();
                 self.expect(":")?;
+                if self.at("{{") {
+                    return Ok(ExprKind::Labelled(Ident { name, span }, self.block()?));
+                }
                 return self.loops(Some(Ident { name, span }));
             }
             Tok::P(p) if p.is("(") => {
@@ -1785,4 +1829,77 @@ impl Parser {
         };
         Ok(ExprKind::Closure { is_move, params, ret, body: Box::new(body) })
     }
+}
+
+/// The call that gives a value the form that is written after its `:`.
+fn formed(value: Expr, form: &Form) -> Expr {
+    let span = value.span;
+    let at = |kind: ExprKind| Expr { kind, span };
+    let ident = |name: &str| Ident { name: name.to_string(), span };
+    let path = |names: &[&str], within| {
+        let segments = names
+            .iter()
+            .map(|n| Segment { ident: ident(n), args: Vec::new() })
+            .collect();
+        at(ExprKind::Path(Path { global: false, segments, span, within }))
+    };
+    let call = |name: &str, args: Vec<
+        Expr,
+    >| { at(ExprKind::Call(Box::new(path(&["std", "format", name], Some(PRELUDE))), args)) };
+    let number = |n: usize| {
+        let kind = LitKind::Int(n as u128, Some("usize".to_string()));
+        at(ExprKind::Lit(Lit { kind, span }))
+    };
+    let count = |c: &Count| match c {
+        Count::Given(n) => number(*n),
+        Count::Name(n) => path(&[n.as_str()], None),
+    };
+    // No source can have this name.
+    let shown = || path(&["the value"], None);
+    let mut out = match (form.kind, &form.digits) {
+        ('?', _) => {
+            let text = StrPart::Expr { expr: shown(), debug: true };
+            let text = at(ExprKind::Text(Vec::from([text])));
+            if form.long {
+                call("tall", Vec::from([at(ExprKind::Ref(false, Box::new(text)))]))
+            } else {
+                text
+            }
+        }
+        (' ', None) => {
+            let text = StrPart::Expr { expr: shown(), debug: false };
+            at(ExprKind::Text(Vec::from([text])))
+        }
+        (' ', Some(n)) => call("precise", Vec::from([shown(), count(n)])),
+        ('e', None) => call("scientific", Vec::from([shown()])),
+        ('e', Some(n)) => call("scientific_with", Vec::from([shown(), count(n)])),
+        (kind, _) => {
+            let base = match kind {
+                'x' | 'X' => 16,
+                'o' => 8,
+                _ => 2,
+            };
+            let long = at(ExprKind::Lit(Lit { kind: LitKind::Bool(form.long), span }));
+            let large = at(ExprKind::Lit(Lit { kind: LitKind::Bool(kind == 'X'), span }));
+            call("digits", Vec::from([shown(), number(base), large, long]))
+        }
+    };
+    if form.sign {
+        out = call("signed", Vec::from([out]));
+    }
+    if let Some(w) = &form.width {
+        let c = |c: char| at(ExprKind::Lit(Lit { kind: LitKind::Char(c), span }));
+        out = if form.zeros {
+            call("zeros", Vec::from([out, count(w)]))
+        } else {
+            match form.side {
+                Some(s) => call("aside", Vec::from([out, count(w), c(form.fill), c(s)])),
+                None => call("in_width", Vec::from([shown(), out, count(w)])),
+            }
+        };
+    }
+    let pat = PatKind::Bind { mutable: false, name: ident("the value"), sub: None };
+    let arm = Arm { pat: Pat { kind: pat, span }, ty: None, guard: None, body: out, span };
+    let value = at(ExprKind::Ref(false, Box::new(value)));
+    at(ExprKind::Match(Box::new(value), Vec::from([arm])))
 }

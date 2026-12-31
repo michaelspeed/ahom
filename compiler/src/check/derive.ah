@@ -168,9 +168,8 @@ pub fn put_type(p: &mut Path, var: &str, to: &TypeKind) {
             let GenericArg::Type(t) = a else { continue };
             if let TypeKind::Path(inner) = &mut t.kind {
                 if inner.segments.len() == 1
-                    && inner.segments[0].ident.name == var
-                    && inner.segments[0].args.is_empty()
-                {
+                        && inner.segments[0].ident.name == var
+                        && inner.segments[0].args.is_empty() {
                     t.kind = to.clone();
                 } else {
                     put_type(inner, var, to);
@@ -327,24 +326,26 @@ impl Template {
         let mut stmts = Vec::new();
         for part in 0..self.parts.len() {
             let variant = self.parts[part].name.clone();
-            let names: Vec<String> =
-                fields(&self.parts[part].fields).iter().map(|f| f.name.name.clone()).collect();
+            let names: Vec<
+                String,
+            > = fields(&self.parts[part].fields).iter().map(|f| f.name.name.clone()).collect();
             for (i, f) in names.iter().enumerate() {
                 let ty = TypeKind::FieldOf(self.id, part, i);
                 let mut b = body.clone();
-                walk::block(&mut b, &mut |e| {
-                    if let ExprKind::Path(p) = &mut e.kind {
-                        put_type(p, var, &ty);
-                    }
-                    if let ExprKind::Field(on, what) = &e.kind
-                        && is_name(on, var)
-                        && what.name == "variant"
-                    {
-                        e.kind = ExprKind::Lit(string(&variant, span));
-                        return true;
-                    }
-                    self.field(e, var, f, i, None)
-                });
+                walk::block(
+                    &mut b,
+                    &mut |e| {
+                        if let ExprKind::Path(p) = &mut e.kind {
+                            put_type(p, var, &ty);
+                        }
+                        if let ExprKind::Field(on, what) = &e.kind
+                            && is_name(on, var) && what.name == "variant" {
+                            e.kind = ExprKind::Lit(string(&variant, span));
+                            return true;
+                        }
+                        self.field(e, var, f, i, None)
+                    },
+                );
                 walk::block(&mut b, &mut |e| self.expr(e));
                 let expr = at(ExprKind::Block(b), span);
                 stmts.push(Stmt { kind: StmtKind::Expr { expr, semi: true }, span });

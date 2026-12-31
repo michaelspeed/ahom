@@ -140,6 +140,15 @@ fn stop<T>(message: impl Display, span: Span) -> Res<T> {
 }
 
 /// What `!` or `-` makes of a value.
+/// Whether a type is `f32`, whose values need fewer digits.
+fn small(ty: &Ty) -> bool {
+    match ty {
+        Ty::Float(32) => true,
+        Ty::Ref(_, t) => small(t),
+        _ => false,
+    }
+}
+
 fn changed(op: UnOp, v: Value, span: Span) -> Res<Value> {
     Ok(match (op, v) {
         (UnOp::Not, Value::Bool(b)) => Value::Bool(!b),
@@ -505,6 +514,10 @@ impl Vm {
                 TextPart::Text(s) => out.push_str(s),
                 TextPart::Value { expr, debug } => {
                     let v = self.eval(expr, f)?;
+                    if small(&expr.ty) && let Value::Float(v) = self.look(&v, expr.span)? {
+                        out.push_str(&"{v as f32}");
+                        continue;
+                    }
                     self.text(&v, *debug, &mut out, expr.span)?;
                 }
             }
@@ -1186,7 +1199,7 @@ impl Vm {
                 let v = self.look(&args[0], span)?;
                 self.clone_value(&v, span)
             }
-            Builtin::ToString => {
+            Builtin::View | Builtin::ToString => {
                 let mut out = String::new();
                 self.text(&args[0], false, &mut out, span)?;
                 Ok(Value::String(out))

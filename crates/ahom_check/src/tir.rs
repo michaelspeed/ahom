@@ -440,6 +440,8 @@ pub enum Builtin {
     HostSeed,
     /// The bits of a number as another kind of number: the low ones if there is less room.
     HostBits,
+    /// Whether a type is a number. The answer takes its place before a program is run.
+    HostNumber,
     /// What a range has: start, end, whether there is a start and an end, and whether the end is
     /// included.
     HostEnds,
@@ -541,6 +543,7 @@ impl Builtin {
                 | HostHash
                 | HostSeed
                 | HostBits
+                | HostNumber
                 | HostEnds
         )
     }

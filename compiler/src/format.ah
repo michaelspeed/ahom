@@ -797,7 +797,9 @@ impl Formatter {
             TypeKind::Impl(ts) => cat(Vec::from([text("impl "), self.bounds(ts)])),
             TypeKind::Never => text("!"),
             TypeKind::Infer => text("_"),
-            TypeKind::Known(_) | TypeKind::FieldOf(..) | TypeKind::PartOf(..) => panic("no source has this"),
+            TypeKind::Known(_)
+            | TypeKind::FieldOf(..)
+            | TypeKind::PartOf(..) => panic("no source has this"),
         }
     }
 
@@ -826,17 +828,11 @@ impl Formatter {
                 cat(d)
             }
             PatKind::Lit(l) => self.pat_lit(l),
-            PatKind::Range {
-                lo,
-                hi,
-                inclusive,
-            } => cat(
-                Vec::from([
-                    self.pat_lit(lo),
-                    text(if *inclusive { "..=" } else { ".." }),
-                    self.pat_lit(hi),
-                ]),
-            ),
+            PatKind::Range { lo, hi, inclusive } => {
+                let mut end = |l: &Option<PatLit>| l.as_ref().map_or(text(""), |l| self.pat_lit(l));
+                let (lo, hi) = (end(lo), end(hi));
+                cat(Vec::from([lo, text(if *inclusive { "..=" } else { ".." }), hi]))
+            }
             PatKind::Ref(
                 m,
                 p,
@@ -859,6 +855,11 @@ impl Formatter {
                 let mut rows: Vec<Doc> = fields
                     .iter()
                     .map(|(n, p)| {
+                        // `mut x` stands for `x: mut x`.
+                        if let Some(Pat { kind: PatKind::Bind { name, .. }, .. }) = p
+                            && name.span == n.span {
+                            return cat(Vec::from([text("mut "), self.name(n)]));
+                        }
                         let mut d = Vec::from([self.name(n)]);
                         if let Some(p) = p {
                             d.push(text(": "));
@@ -1200,6 +1201,11 @@ impl Formatter {
                 let b = self.block(b, false);
                 Doc::Group(Vec::from([b]))
             }
+            ExprKind::Labelled(
+                l,
+                b,
+            ) => { cat(Vec::from([self.label(&Some(l.clone())), self.block(b, true)])) }
+            ExprKind::Is(e, p) => cat(Vec::from([self.expr(e), text(" is "), self.pat(p)])),
             ExprKind::Unsafe(b) => self.word_block("unsafe ", b),
             ExprKind::Try(b) => self.word_block("try ", b),
             ExprKind::Scope(b) => self.word_block("scope ", b),

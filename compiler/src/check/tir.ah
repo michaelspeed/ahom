@@ -457,6 +457,15 @@ pub enum Builtin {
     /// What a range has: start, end, whether there is a start and an end, and whether the end is
     /// included.
     HostEnds,
+    /// Whether a type is one of numbers, or of references to them. `mono` answers it.
+    HostNumber,
+    /// A `String` that borrows a text. Nothing frees it, and only `&` reaches it.
+    View,
+    /// These become calls of `panic` as soon as they are checked.
+    AssertEq,
+    AssertNe,
+    Todo,
+    Unreachable,
     Panic,
     /// Turned into its own expression as soon as it is called.
     Assert,
@@ -546,7 +555,16 @@ impl Builtin {
     pub fn is_host(self) -> bool {
         use Builtin::*;
         (match self {
-            Print | Eprint | HostFloat | HostBack | HostText | HostHash | HostSeed | HostBits | HostEnds => true,
+            Print
+            | Eprint
+            | HostFloat
+            | HostBack
+            | HostText
+            | HostHash
+            | HostSeed
+            | HostBits
+            | HostEnds
+            | HostNumber => true,
             _ => false,
         })
     }

@@ -1,0 +1,37 @@
+//# leaving_early: run
+fn main() {
+    let found = 'search: {
+        for i in 2..50 {
+            if i % 2 == 0 {
+                continue;
+            }
+            if i * i > 200 {
+                break 'search Some(i);
+            }
+        }
+        None
+    };
+    println("{found:?}");
+    let mut turns = 0;
+    loop {
+        'step: {
+            turns += 1;
+            if turns < 3 {
+                break 'step;
+            }
+            break;
+        }
+        println("turn {turns}");
+    }
+}
+
+//= Some(15)
+//= turn 1
+//= turn 2
+
+//# continue_needs_a_loop: error E0101 only a loop can go on
+fn main() {
+    'a: {
+        continue 'a;
+    }
+}

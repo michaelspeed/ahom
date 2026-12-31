@@ -77,6 +77,8 @@ pub struct Worker {
 const OVER: usize = 0;
 const WAITS: usize = 1;
 const YIELDS: usize = 2;
+/// A panic ended it.
+const BROKEN: usize = 3;
 
 const BETWEEN: usize = 0;
 const INSIDE: usize = 1;
@@ -405,6 +407,10 @@ fn go_on(w: &mut Worker, l: *mut Link) {
             (*t).link.task = t;
             w.queue.push(&mut (*t).link);
         },
+        BROKEN => {
+            unsafe { stack::empty(&mut *t) };
+            put_away(w, t);
+        }
         _ => put_away(w, t),
     }
 }
@@ -641,11 +647,34 @@ pub fn give_way() {
     }
 }
 
+/// Leaves this task as if it was over, but the next one starts on a new stack.
+pub fn give_up_stack() -> ! {
+    leave(BROKEN);
+    loop {}
+}
+
+/// A task that does not run, for its stack.
+pub fn borrow() -> *mut Local {
+    fresh(unsafe { &mut *me().worker })
+}
+
+pub fn lend_back(t: *mut Local, broke: bool) {
+    if broke {
+        stack::empty(unsafe { &mut *t });
+    }
+    put_away(unsafe { &mut *me().worker }, t);
+}
+
 /// Where each task runs, on a stack of its own. It takes one after the other.
 pub fn live() {
     loop {
-        crate::task::run(me());
-        leave(OVER);
+        let this = me();
+        if this.call.is_null() {
+            crate::task::run(this);
+            leave(OVER);
+        } else {
+            crate::task::inside(this);
+        }
     }
 }
 

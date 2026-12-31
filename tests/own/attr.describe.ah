@@ -712,9 +712,10 @@ struct Refused;
 attribute table() -> Vec<String> {
     let mut out = Vec::new();
     for f in functions(Self) {
-        let mut parts = Vec::new();
+        let mut parts: Vec<String> = Vec::new();
         for p in f.parameters {
-            match p.describe(plain::<p>(p.name)) {
+            let text: Option<String> = p.describe(plain::<p>(p.name));
+            match text {
                 Some(s) => parts.push("{p.index} {s}"),
                 None => parts.push("{p.index} hidden"),
             }

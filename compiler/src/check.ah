@@ -89,8 +89,9 @@ impl Options {
 }
 
 /// The modules that every program needs.
-const ALWAYS: [&str; 9] = [
+const ALWAYS: [&str; 10] = [
     "collections",
+    "format",
     "io",
     "iter",
     "list",

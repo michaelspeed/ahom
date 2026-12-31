@@ -3,11 +3,13 @@
 use crate::memory::{give_back, obtain};
 use crate::order;
 use crate::order::Op;
-use crate::start::stop;
+use crate::start::{end_program, stop};
 use crate::system::{Mutex, now};
 use crate::timers;
 use crate::types::*;
-use crate::workers::{Link, Note, forever, give_way, park, ready_note, ready_task};
+use crate::stack::switch;
+use crate::workers::{Link, Note, borrow, forever, give_up_stack, give_way, lend_back};
+use crate::workers::{park, ready_note, ready_task};
 use crate::world::{Local, add, change, load, me, store, swap, world};
 
 extern "C" {
@@ -50,6 +52,12 @@ pub struct Group {
     inside: *mut Group,
     before: *mut Group,
     after: *mut Group,
+    /// The one that the same task made before.
+    older: *mut Group,
+    /// Whether a panic only ends its tasks, whether there was one, and the message.
+    guards: bool,
+    broken: usize,
+    message: String,
 }
 
 fn name() -> usize {
@@ -67,6 +75,268 @@ pub fn has_stopped(g: *mut Group) -> bool {
         }
     }
     false
+}
+
+/// The group that a panic of this task ends, or null.
+fn guard() -> *mut Group {
+    let mut g = me().group;
+    while !g.is_null() && !unsafe { (*g).guards } {
+        g = unsafe { (*g).parent };
+    }
+    g
+}
+
+/// Whether a panic that was caught ends this task, too.
+fn is_doomed() -> bool {
+    load(&world().breaks) != 0 && !doom().is_null()
+}
+
+/// The outermost group around this task that a panic ended, or null.
+fn doom() -> *mut Group {
+    let mut out = 0 as *mut Group;
+    let mut g = me().group;
+    while !g.is_null() {
+        unsafe {
+            if load(&(*g).broken) != 0 {
+                out = g;
+            }
+            g = (*g).parent;
+        }
+    }
+    out
+}
+
+/// What takes the place of a lock's owner if that one was stopped by a panic.
+const NOBODY: usize = 1;
+
+/// A call that catches panics. It has a stack of its own, which can be left at any time.
+pub struct Call {
+    code: fn(P),
+    data: P,
+    group: *mut Group,
+    /// The task whose stack it borrows. That one does not run meanwhile.
+    lender: *mut Local,
+    /// Where the stack of the caller ends, and what the task had there.
+    back: usize,
+    floor: usize,
+    around: *mut Group,
+    outer: *mut Call,
+    locks: usize,
+    quiet: usize,
+    own: usize,
+    site: usize,
+    counts: [usize; 3],
+    /// The innermost call when a panic ended this one, or null.
+    broke: *mut Call,
+}
+
+/// Calls `code(data)`, as a part of a group that `ahom_sync_guard` marked.
+#[export_name = "ahom_sync_call"]
+fn call(code: fn(P), data: P, group: P) {
+    let this = me();
+    if order::on() {
+        return code(data);
+    }
+    if this.worker.is_null() {
+        // The first task has a stack that is not like the others.
+        spawn(code, data, group);
+        return finish(group);
+    }
+    let lender = borrow();
+    let mut c = Call {
+        code,
+        data,
+        group: group as *mut Group,
+        lender,
+        back: this.sp,
+        floor: this.floor,
+        around: this.group,
+        outer: this.call,
+        locks: this.holds,
+        quiet: this.quiet,
+        own: this.own,
+        site: this.site,
+        counts: [this.witnesses.len(), this.shown.len(), this.measures.len()],
+        broke: 0 as *mut Call,
+    };
+    this.group = c.group;
+    this.call = &mut c;
+    unsafe {
+        this.sp = (*lender).sp;
+        this.floor = (*lender).floor;
+        switch(&mut c.back, (*lender).sp);
+    }
+    this.sp = c.back;
+    this.floor = c.floor;
+    this.group = c.around;
+    this.call = c.outer;
+    if !c.broke.is_null() {
+        (this.quiet, this.own, this.site) = (c.quiet, c.own, c.site);
+        this.witnesses.truncate(c.counts[0]);
+        this.shown.truncate(c.counts[1]);
+        this.measures.truncate(c.counts[2]);
+        // Calls inside of this one borrowed stacks as well, each on that of the one around it.
+        let mut inner = c.broke;
+        while inner as usize != &mut c as *mut Call as usize {
+            let i = unsafe { &*inner };
+            inner = i.outer;
+            lend_back(i.lender, true);
+        }
+    }
+    lend_back(lender, !c.broke.is_null());
+}
+
+/// Runs a call on the stack that it borrowed, and goes back.
+pub fn inside(this: &mut Local) {
+    let c = unsafe { &mut *this.call };
+    let lender = unsafe { &mut *c.lender };
+    lender.floor = this.floor;
+    (c.code)(c.data);
+    switch(&mut lender.sp, c.back);
+}
+
+/// Lets everyone look again at what they wait for.
+fn wake_all() {
+    for i in 0..PLACES {
+        let p = unsafe { &mut *world().places.add(i) };
+        if load(&p.count) == 0 {
+            continue;
+        }
+        p.lock.lock();
+        while !p.first.is_null() {
+            let t = unsafe { &mut *p.first };
+            unlink(p, t);
+            rouse(t);
+        }
+        p.lock.unlock();
+    }
+}
+
+/// Whether somebody catches a panic of this task.
+pub fn is_caught() -> bool {
+    !order::on() && !me().worker.is_null() && !guard().is_null()
+}
+
+/// Ends this task after a panic that somebody catches, together with the others that belong to what
+/// was called there.
+pub fn end_caught(message: &str) {
+    let g = unsafe { &mut *guard() };
+    g.lock.lock();
+    let first = g.broken == 0;
+    if first {
+        g.message = message.to_string();
+        add(&mut world().breaks, 1);
+        store(&mut g.broken, 1);
+        store(&mut g.stopped, 1);
+    }
+    g.lock.unlock();
+    if first {
+        rouse_group(g);
+        wake_all();
+    }
+    give_up();
+}
+
+/// Leaves what a panic ended: a call that catches it, or the whole task. Nothing of what was there
+/// is given back but the stack.
+fn give_up() -> ! {
+    let this = me();
+    let g = doom();
+    let mut c = this.call;
+    while !c.is_null() && unsafe { (*c).group as usize } != g as usize {
+        c = unsafe { (*c).outer };
+    }
+    let last = if c.is_null() { 0 as *mut Group } else { g };
+    // Other tasks may still use what is on this stack.
+    while this.made as usize != last as usize {
+        let g = unsafe { &mut *this.made };
+        let left = &mut g.left as *mut usize;
+        while load(left) != 0 {
+            wait_only(left as usize, false, true, None, &|| load(left) == 0);
+        }
+        end_group(g);
+    }
+    let w = world();
+    if load(&w.maker) == name() {
+        w.making = 0;
+        swap(&mut w.maker, 0);
+        wake(&mut w.maker as *mut usize as usize);
+    }
+    let kept = if c.is_null() { 0 } else { unsafe { (*c).locks } };
+    if this.holds > kept {
+        while this.holds > kept {
+            let p = last_lock(this) as *mut usize;
+            unsafe { swap(&mut *p, NOBODY) };
+        }
+        wake_all();
+    }
+    if !c.is_null() {
+        let c = unsafe { &mut *c };
+        c.broke = this.call;
+        let mut nowhere: usize = 0;
+        switch(&mut nowhere, c.back);
+    }
+    end(this);
+    give_up_stack()
+}
+
+/// Notes that this task holds a lock. Only a task with many of them needs memory for that.
+fn note_lock(p: usize) {
+    let this = me();
+    if this.holds < this.locks.len() {
+        this.locks[this.holds] = p;
+    } else {
+        this.more_locks.push(p);
+    }
+    this.holds += 1;
+}
+
+/// Takes the lock that this task got last out of its notes.
+fn last_lock(this: &mut Local) -> usize {
+    this.holds -= 1;
+    if this.holds < this.locks.len() {
+        return this.locks[this.holds];
+    }
+    let p = this.more_locks.pop().unwrap();
+    if this.more_locks.is_empty() {
+        this.more_locks = Vec::new();
+    }
+    p
+}
+
+/// Most often it is the last one that is given back.
+fn forget_lock(p: usize) {
+    let this = me();
+    let mut wanted = last_lock(this);
+    if wanted == p {
+        return;
+    }
+    let mut above = Vec::from([wanted]);
+    while wanted != p {
+        wanted = last_lock(this);
+        above.push(wanted);
+    }
+    above.pop();
+    while let Some(p) = above.pop() {
+        note_lock(p);
+    }
+}
+
+/// Marks a group as one that a panic ends, instead of the program.
+#[export_name = "ahom_sync_guard"]
+fn guard_group(g: P) {
+    unsafe { (*(g as *mut Group)).guards = true };
+}
+
+/// The message of the panic that ended the tasks of a group.
+#[export_name = "ahom_sync_broken"]
+fn broken(g: P, out: *mut String) -> bool {
+    let g = unsafe { &mut *(g as *mut Group) };
+    if load(&g.broken) == 0 {
+        return false;
+    }
+    unsafe { *out = g.message.clone() };
+    true
 }
 
 pub fn stopped() -> bool {
@@ -166,6 +436,16 @@ fn leave_group(this: &mut Local, g: &mut Group) {
 /// without a reason. With `stops`, it ends when the group stops. A limit in nanoseconds may end it
 /// sooner, and `inner` says that only another task can end it.
 fn wait(at: usize, stops: bool, inner: bool, limit: Option<u64>, ready: &dyn Fn() -> bool) {
+    if !inner {
+        return wait_only(at, stops, inner, limit, ready);
+    }
+    wait_only(at, stops, inner, limit, &|| ready() || is_doomed());
+    if is_doomed() {
+        give_up();
+    }
+}
+
+fn wait_only(at: usize, stops: bool, inner: bool, limit: Option<u64>, ready: &dyn Fn() -> bool) {
     let w = world();
     let this = me();
     let group = this.group;
@@ -182,7 +462,7 @@ fn wait(at: usize, stops: bool, inner: bool, limit: Option<u64>, ready: &dyn Fn(
     let rests = !ready();
     if rests {
         if inner && add(&mut w.running, usize::MAX) == 1 {
-            stop(STUCK, nowhere());
+            end_program(STUCK);
         }
         if is_first(this) {
             first_waits(limit);
@@ -329,17 +609,27 @@ fn enter(p: *mut usize) -> bool {
     loop {
         let was = change(p, 0, mine);
         if was == 0 {
+            note_lock(p as usize);
             return true;
         }
         if was == mine {
             return false;
         }
-        wait(p as usize, false, true, None, &|| load(p) == 0);
+        if was == NOBODY {
+            stop("a panic left what this lock protects unfinished", nowhere());
+        }
+        wait(p as usize, false, true, None, &|| load(p) <= NOBODY);
     }
+}
+
+/// This task does not hold the lock anymore.
+fn lose(p: *mut usize) {
+    forget_lock(p as usize);
 }
 
 #[export_name = "ahom_sync_leave"]
 fn leave(p: *mut usize) {
+    lose(p);
     unsafe {
         add(&mut *p.add(1), 1);
         // This order counts as one with that of `Place::count`, which is looked at next.
@@ -367,6 +657,7 @@ fn changed(p: *mut usize) -> bool {
     let before = load(count);
     let group = me().group;
     unsafe { swap(&mut *p, 0) };
+    lose(p);
     if order::on() {
         let op = Op::write(p as usize, order::LOOKS).or_stop();
         order::step(
@@ -375,6 +666,7 @@ fn changed(p: *mut usize) -> bool {
             &|| { load(p) == 0 && (load(count) != before || has_stopped(group)) },
         );
         store(p, name());
+        note_lock(p as usize);
         return !stopped();
     }
     wake_some(p as usize, true, false);
@@ -418,6 +710,8 @@ fn new_group() -> P {
             around.inside = &mut *to;
             around.lock.unlock();
         }
+        to.older = me().made;
+        me().made = &mut *to;
     }
     g
 }
@@ -453,7 +747,23 @@ fn let_go(g: *mut Group) {
 
 #[export_name = "ahom_sync_group_free"]
 fn group_free(g: P) {
-    let_go(g as *mut Group);
+    end_group(unsafe { &mut *(g as *mut Group) });
+}
+
+fn end_group(g: &mut Group) {
+    let mine = &mut *g as *mut Group as usize;
+    let mut at = &mut me().made as *mut *mut Group;
+    unsafe {
+        while *at as usize != mine {
+            at = &mut (**at).older;
+        }
+        *at = g.older;
+    }
+    if g.broken != 0 {
+        g.message = String::new();
+        add(&mut world().breaks, usize::MAX);
+    }
+    let_go(g);
 }
 
 #[export_name = "ahom_sync_group_stop"]
@@ -485,14 +795,22 @@ fn rouse_group(g: &mut Group) {
 
 /// A task from its start to its end, on its own stack.
 pub fn run(this: &mut Local) {
-    let w = world();
     let from = this.note;
     let (code, data, group) = unsafe { ((*from).code, (*from).data, (*from).group) };
     this.number = unsafe { (*from).number };
     give_back(from as P, size_of::<Note>());
     order::begin_task();
     this.group = group;
-    code(data);
+    if !is_doomed() {
+        code(data);
+    }
+    end(this);
+}
+
+/// What is left to do once the code of a task is done.
+fn end(this: &mut Local) {
+    let w = world();
+    let group = this.group;
     this.group = 0 as *mut Group;
     (this.quiet, this.own, this.site) = (0, 0, 0);
     this.witnesses = Vec::new();
@@ -507,7 +825,7 @@ pub fn run(this: &mut Local) {
         }
     }
     if add(&mut w.running, usize::MAX) == 1 {
-        stop(STUCK, nowhere());
+        end_program(STUCK);
     }
     order::end();
 }
@@ -516,6 +834,9 @@ pub fn run(this: &mut Local) {
 #[export_name = "ahom_sync_spawn"]
 fn spawn(code: fn(P), data: P, group: P) {
     let group = group as *mut Group;
+    if is_doomed() {
+        give_up();
+    }
     add(unsafe { &mut (*group).left }, 1);
     add(&mut world().running, 1);
     let number = order::add();
@@ -566,6 +887,9 @@ fn is_stopped() -> bool {
         order::step(Op::look("looks whether to stop"), None, &|| true);
     }
     if stopped() {
+        if is_doomed() {
+            give_up();
+        }
         return true;
     }
     // Whoever asks may do nothing else.
@@ -587,6 +911,9 @@ pub fn sleep(ms: u64) -> bool {
     }
     loop {
         if stopped() {
+            if is_doomed() {
+                give_up();
+            }
             return false;
         }
         let at = now();

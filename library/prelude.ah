@@ -1864,9 +1864,19 @@ pub fn swap<T>(a: &mut T, b: &mut T) {
 /// `Box<dyn Shape>` can go anywhere, because nothing in it is borrowed.
 pub trait Owned {}
 
+/// A type without `&mut` references, so that nothing which others see is left unfinished if a panic
+/// stops the work on it. Types have it by themselves.
+pub trait Steady {}
+
 // The compiler knows some types by their position, so this comes last.
 pub mod std {
     pub mod app;
+
+    /// What compares values.
+    pub mod cmp {
+        pub use super::super::{Eq, Ord, Ordering};
+        pub use super::collections::Reverse;
+    }
 
     pub mod collections;
 
@@ -1876,6 +1886,7 @@ pub mod std {
 
     pub mod env;
 
+    pub mod format;
     pub mod fs;
 
     pub mod http;
@@ -1893,6 +1904,14 @@ pub mod std {
     pub mod math;
 
     pub mod net;
+
+    /// What the operators mean.
+    pub mod ops {
+        pub use super::super::{Add, BitAnd, BitOr, BitXor, Div, Mul, Neg, Not, Rem, Shl, Shr, Sub};
+        pub use super::super::{AddAssign, BitAndAssign, BitOrAssign, BitXorAssign, DivAssign};
+        pub use super::super::{MulAssign, RemAssign, ShlAssign, ShrAssign, SubAssign};
+        pub use super::super::{Drop, Fn, FnMut, FnOnce, Index, IndexMut};
+    }
 
     pub mod os;
 
@@ -1919,3 +1938,117 @@ pub use std::io::{Stdio, eprint, eprintln, print, println};
 pub use std::number::Whole;
 pub use std::sync::spawn;
 pub use std::text::Parse;
+
+/// What `a[i]` means for a type.
+pub trait Index<I> {
+    type Output;
+
+    fn index(&self, i: I) -> &Self::Output;
+}
+
+/// What `a[i]` means where it is changed.
+pub trait IndexMut<I>: Index<I> {
+    fn index_mut(&mut self, i: I) -> &mut Self::Output;
+}
+
+/// How `collect` makes a value.
+pub trait FromIterator<T> {
+    fn from_iter<I: Iterator<Item = T>>(items: I) -> Self;
+}
+
+/// `A::from(b)`.
+pub trait From<T> {
+    fn from(x: T) -> Self;
+}
+
+/// `b.into()`. Every type has it for what can be made `From` it.
+pub trait Into<T> {
+    fn into(self) -> T;
+}
+
+impl<T, U: From<T>> Into<U> for T {
+    fn into(self) -> U {
+        U::from(self)
+    }
+}
+
+impl<T> FromIterator<T> for Vec<T> {
+    fn from_iter<I: Iterator<Item = T>>(items: I) -> Vec<T> {
+        items.collect()
+    }
+}
+
+impl<T, C: FromIterator<T>> FromIterator<Option<T>> for Option<C> {
+    /// `None` if one of the items is.
+    fn from_iter<I: Iterator<Item = Option<T>>>(items: I) -> Option<C> {
+        let mut out = Vec::new();
+        for x in items {
+            out.push(x?);
+        }
+        Some(C::from_iter(out.into_iter()))
+    }
+}
+
+impl<T, E, C: FromIterator<T>> FromIterator<Result<T, E>> for Result<C, E> {
+    /// The first `Err`, if there is one.
+    fn from_iter<I: Iterator<Item = Result<T, E>>>(items: I) -> Result<C, E> {
+        let mut out = Vec::new();
+        for x in items {
+            match x {
+                Ok(x) => out.push(x),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(C::from_iter(out.into_iter()))
+    }
+}
+
+/// `a += b`. Without it, `a = a + b` is meant.
+pub trait AddAssign<Rhs = Self> {
+    fn add_assign(&mut self, rhs: Rhs);
+}
+
+/// `a -= b`. Without it, `a = a - b` is meant.
+pub trait SubAssign<Rhs = Self> {
+    fn sub_assign(&mut self, rhs: Rhs);
+}
+
+/// `a *= b`. Without it, `a = a * b` is meant.
+pub trait MulAssign<Rhs = Self> {
+    fn mul_assign(&mut self, rhs: Rhs);
+}
+
+/// `a /= b`. Without it, `a = a / b` is meant.
+pub trait DivAssign<Rhs = Self> {
+    fn div_assign(&mut self, rhs: Rhs);
+}
+
+/// `a %= b`. Without it, `a = a % b` is meant.
+pub trait RemAssign<Rhs = Self> {
+    fn rem_assign(&mut self, rhs: Rhs);
+}
+
+/// `a &= b`. Without it, `a = a & b` is meant.
+pub trait BitAndAssign<Rhs = Self> {
+    fn bitand_assign(&mut self, rhs: Rhs);
+}
+
+/// `a |= b`. Without it, `a = a | b` is meant.
+pub trait BitOrAssign<Rhs = Self> {
+    fn bitor_assign(&mut self, rhs: Rhs);
+}
+
+/// `a ^= b`. Without it, `a = a ^ b` is meant.
+pub trait BitXorAssign<Rhs = Self> {
+    fn bitxor_assign(&mut self, rhs: Rhs);
+}
+
+/// `a <<= b`. Without it, `a = a << b` is meant.
+pub trait ShlAssign<Rhs = Self> {
+    fn shl_assign(&mut self, rhs: Rhs);
+}
+
+/// `a >>= b`. Without it, `a = a >> b` is meant.
+pub trait ShrAssign<Rhs = Self> {
+    fn shr_assign(&mut self, rhs: Rhs);
+}

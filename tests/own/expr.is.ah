@@ -1,0 +1,24 @@
+//# inside_conditions: run
+fn small(x: Option<i32>) -> bool {
+    x is Some(..=9)
+}
+
+fn main() {
+    let v = Some(4);
+    println(
+        "{small(v)} {small(None)} {!(v is None)} {if v is Some(4) && 1 < 2 { "four" } else { "other" }}",
+    );
+    let n = [Some(1), None, Some(20)].iter().filter(|x| **x is Some(_)).count();
+    println("{n}");
+}
+
+//= true false true four
+//= 2
+
+//# it_gives_no_names: error E0101 `x` is not found
+fn main() {
+    let v = Some(4);
+    if v is Some(x) {
+        println("{x}");
+    }
+}

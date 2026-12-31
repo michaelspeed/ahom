@@ -28,6 +28,7 @@ pub fn expr(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> bool) {
         | ExprKind::Unary(_, e)
         | ExprKind::Ref(_, e)
         | ExprKind::Cast(e, _)
+        | ExprKind::Is(e, _)
         | ExprKind::Field(e, _)
         | ExprKind::Question(e)
         | ExprKind::Fail(e)
@@ -54,6 +55,7 @@ pub fn expr(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> bool) {
             }
         }
         ExprKind::Block(b)
+        | ExprKind::Labelled(_, b)
         | ExprKind::Unsafe(b)
         | ExprKind::Try(b)
         | ExprKind::Scope(b)

@@ -323,6 +323,10 @@ impl<'a> Checker<'a> {
     }
 
     fn built_in(&self, ty: &Ty, tr: &TraitRef) -> Fit {
+        // The compiler in Ahom looks at what is in the type.
+        if self.traits[tr.id].name == "Steady" && self.is_std(self.traits[tr.id].module) {
+            return Fit::Yes;
+        }
         if self.traits[tr.id].fns.is_empty() && self.owned_trait(tr.id) && {
             let t = &self.traits[tr.id];
             t.name == "Owned" && self.is_std(t.module)

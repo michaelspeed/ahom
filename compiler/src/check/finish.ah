@@ -4,6 +4,7 @@ use crate::check::body::{Body, KindOf, Later, VarKind};
 use crate::check::capture::Uses;
 use crate::check::exhaust::{Cx, P, lower};
 use crate::check::tir::{self, Arm, Bind, Expr, ExprKind, FnKind, Lit, Pat, PatKind, Stmt, TextPart};
+use crate::check::traits::Answer;
 use crate::check::ty::{Cap, FN, FN_MUT, IntTy, Ty};
 use crate::ast::{BinOp, UnOp};
 use crate::diag::Diagnostic;
@@ -58,6 +59,11 @@ impl Body {
     }
 
     pub fn check_kinds(&mut self) {
+        for (ty, tr, span) in take(&mut self.marks) {
+            if let Answer::No = self.ck.solve(&ty, &tr) {
+                self.refused(&ty, &tr, span);
+            }
+        }
         for (id, wanted, span) in take(&mut self.kinds) {
             let c = &self.ck.closures[id];
             let message = match (wanted, c.kind) {
@@ -580,6 +586,20 @@ impl Body {
             }
             PatKind::Lit(l) => self.lit_fits(l, &p.ty, p.span),
             PatKind::Range(a, b, _) => {
+                if let Lit::Bool(_) = a {
+                    *a = match &p.ty {
+                        Ty::Int(t) => Lit::Int(t.min()),
+                        Ty::Char => Lit::Char('\0'),
+                        _ => Lit::Float(-1.0 / 0.0),
+                    };
+                }
+                if let Lit::Bool(_) = b {
+                    *b = match &p.ty {
+                        Ty::Int(t) => Lit::Int(super::with_sign(t.max())),
+                        Ty::Char => Lit::Char('\u{10ffff}'),
+                        _ => Lit::Float(1.0 / 0.0),
+                    };
+                }
                 self.lit_fits(a, &p.ty, p.span);
                 self.lit_fits(b, &p.ty, p.span);
             }

@@ -3137,6 +3137,21 @@ impl<'c, 'a> Body<'c, 'a> {
         out
     }
 
+    /// Whether a type behind references has a method of its own that takes a reference. It comes
+    /// before what traits give to all types.
+    fn has_own(&self, ty: &Ty, name: &str) -> bool {
+        let mut ty = self.at(ty);
+        while let Ty::Ref(_, t) | Ty::Box(t) = ty {
+            ty = self.at(&t);
+        }
+        let by_ref = |f: &FnId| matches!(self.ck.fns[*f].self_kind, Some(SelfKind::Ref(_)));
+        let Some(home) = home(&ty) else { return false };
+        self.ck
+            .impls
+            .get(&home)
+            .is_some_and(|all| all.iter().any(|i| i.fns.get(name).is_some_and(by_ref)))
+    }
+
     fn find_method(
         &mut self,
         recv: &'a ast::Expr,
@@ -3173,7 +3188,8 @@ impl<'c, 'a> Body<'c, 'a> {
             if let Some(e) = self.builtin_method(&place, name, args, span) {
                 return e;
             }
-            let mut found = self.find_trait(&ty, &name.name, true, span);
+            let own = matches!(&ty, Ty::Ref(_, t) if self.has_own(t, &name.name));
+            let mut found = if own { vec![] } else { self.find_trait(&ty, &name.name, true, span) };
             if let (Ty::Ref(_, inner), [tr]) = (&ty, &found[..]) {
                 // `x.next()` with `x: &mut I` is about `I`, although `&mut I` has `next` as well.
                 let id = self.ck.traits[tr.id].fns[&name.name];

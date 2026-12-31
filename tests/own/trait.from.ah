@@ -1,0 +1,48 @@
+//# into_and_dyn: run
+trait Speak {
+    fn say(&self) -> String;
+}
+
+struct Dog;
+
+struct Cat {
+    name: String,
+}
+
+impl Speak for Dog {
+    fn say(&self) -> String {
+        "wuff".to_string()
+    }
+}
+
+impl Speak for Cat {
+    fn say(&self) -> String {
+        "{self.name} says miau"
+    }
+}
+
+struct Celsius(f64);
+
+struct Kelvin(f64);
+
+impl From<Celsius> for Kelvin {
+    fn from(c: Celsius) -> Kelvin {
+        Kelvin(c.0 + 273.15)
+    }
+}
+
+fn warm(k: impl Into<Kelvin>) -> f64 {
+    let k: Kelvin = k.into();
+    k.0
+}
+
+fn main() {
+    let all: Vec<
+        Box<dyn Speak>,
+    > = Vec::from([Box::new(Dog) as Box<dyn Speak>, Box::new(Cat { name: "Mia".to_string() })]);
+    println("{all.iter().map(|s| s.say()).collect::<Vec<_>>().join(", ")}");
+    println("{warm(Celsius(10.0)):.2}");
+}
+
+//= wuff, Mia says miau
+//= 283.15

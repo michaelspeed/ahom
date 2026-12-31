@@ -82,6 +82,8 @@ pub struct LoopCx {
     broken: bool,
     /// How much was deferred before it.
     defers: usize,
+    /// It is a block with a label, which only `break` with that label leaves.
+    once: bool,
 }
 
 /// A condition on a type that may not be known until the end of the body.
@@ -137,6 +139,8 @@ pub struct Body {
     closures: Vec<usize>,
     /// Closures that are used in a way that asks for a certain kind.
     pub kinds: Vec<(usize, KindOf, Span)>,
+    /// Closures with traits such as `Owned`, which depend on what they use.
+    pub marks: Vec<(Ty, TraitRef, Span)>,
     /// Inside a contract, which only looks at values.
     pub pure: bool,
     /// Whether `old(..)` has a meaning here, and the uses of it.
@@ -435,6 +439,7 @@ impl Body {
             goals: Vec::new(),
             closures: Vec::new(),
             kinds: Vec::new(),
+            marks: Vec::new(),
             pure: false,
             derived: false,
             described: false,
@@ -732,6 +737,15 @@ impl Body {
             }
         };
         self.commit(&source, &ty, &tr, span);
+        if self.ck.is_mark(tr.id)
+                && ty.any(
+                    |t| (match t {
+                        Ty::Closure(..) => true,
+                        _ => false,
+                    }),
+                ) {
+            self.marks.push((ty.clone(), tr.clone(), span));
+        }
         if is_call(tr.id) {
             self.sync_closures();
             let mut kind = [FnKind::Fn, FnKind::Mut, FnKind::Once][tr.id - FN];
@@ -843,6 +857,10 @@ impl Body {
             (Ty::Param(_, n), _) => {
                 let name = &self.ck.traits[tr.id].name;
                 d.help("add a bound, such as `{n}: {name}<Output = {n}>`")
+            }
+            _ if self.ck.is_mark(tr.id) => {
+                let what = if shown == "Steady" { "a `&mut` reference" } else { "a reference" };
+                d.help("it uses {what} to something outside")
             }
             (Ty::Adt(..), _) => d.help("implement `{shown}` for it"),
             _ => d,
@@ -964,6 +982,11 @@ impl Body {
                 derefs += 1;
                 place = mk(ExprKind::Deref(Box::new(place)), next.clone(), span);
                 inner = next;
+            }
+            if let (Ty::Str, Ty::String, false) = (&inner, &goal, *m_to) {
+                // A `String` that only refers to the text, for as long as the call takes.
+                let view = mk(ExprKind::Builtin(Builtin::View, Vec::from([e])), Ty::String, span);
+                return mk(ExprKind::Ref(false, Box::new(view)), to.clone(), span);
             }
             let unsized_to = match (&inner, &goal) {
                 (Ty::String, Ty::Str) => Some(Ty::Str),
@@ -1709,9 +1732,9 @@ impl Body {
                     }) => { Some(*t) }
                     _ => None,
                 };
-                let inner = self.expr(inner, w.as_ref());
+                let mut inner = self.expr(inner, w.as_ref());
                 if *m {
-                    self.need_mut(&inner);
+                    self.need_mut(&mut inner);
                 }
                 let ty = Ty::Ref(*m, Box::new(inner.ty.clone()));
                 mk(ExprKind::Ref(*m, Box::new(inner)), ty, span)
@@ -1733,6 +1756,9 @@ impl Body {
             A::Cast(e, t) => {
                 let (to, refined) = self.refined_ty(t);
                 let mut e = self.expr(e, None);
+                if let Ty::Box(t) | Ty::Ref(_, t) = &to && let Ty::Dyn(..) = self.at(t) {
+                    return self.coerce(e, &to);
+                }
                 let pointer = (match to {
                     Ty::Ptr(..) => true,
                     _ => false,
@@ -1773,7 +1799,15 @@ impl Body {
                 self.handled(e)
             }
             A::MethodCall { recv, name, targs, args } => {
-                let e = self.method(recv, name, targs, args, span);
+                let e = match self.gathered(recv, name, targs, args, wanted, span) {
+                    Some(e) => {
+                        if let ExprKind::Call(id, ..) = &e.kind {
+                            self.ck.note_def(name.span, Def::Fn(*id));
+                        }
+                        e
+                    }
+                    None => self.method(recv, name, targs, args, span),
+                };
                 self.handled(e)
             }
             A::Field(e, name) => self.field(e, name, span),
@@ -1800,6 +1834,30 @@ impl Body {
                 mk(kind, ty, span)
             }),
             A::Match(subject, arms) => self.match_expr(subject, arms, wanted, span),
+            A::Is(e, pat) => {
+                let yes = |b: bool| {
+                    let kind = ast::LitKind::Bool(b);
+                    ast::Expr { kind: A::Lit(ast::Lit { kind, span }), span }
+                };
+                let arm = |pat: ast::Pat, b| {
+                    ast::Arm { pat, ty: None, guard: None, body: yes(b), span }
+                };
+                let others = ast::Pat { kind: ast::PatKind::Wild, span };
+                let arms = Vec::from([arm((**pat).clone(), true), arm(others, false)]);
+                self.match_expr(e, &arms, None, span)
+            }
+            A::Labelled(label, body) => {
+                // A loop that ends after its first turn.
+                let value = wanted.cloned().unwrap_or_else(|| self.any(span));
+                let (id, _, body) = self.in_loop(&Some(label.clone()), Some(value.clone()), |s| {
+                    s.loops.last_mut().unwrap().once = true;
+                    let e = s.block(body, Some(&value));
+                    s.coerce(e, &value)
+                });
+                let end = body.span;
+                let last = mk(ExprKind::Break(id, Some(Box::new(body))), Ty::Never, end);
+                mk(ExprKind::Loop(id, Box::new(last)), value, span)
+            }
             A::Loop { label, body } => {
                 let value = wanted.cloned().unwrap_or_else(|| self.any(span));
                 let check = self.loop_check(body);
@@ -1979,6 +2037,14 @@ impl Body {
             LitKind::Bool(b) => (ExprKind::Bool(*b), Ty::Bool),
             LitKind::Char(c) => (ExprKind::Char(*c), Ty::Char),
             LitKind::Str(s) => (ExprKind::Str(s.clone()), Ty::str_ref()),
+            LitKind::Bytes(bytes) => {
+                let byte = Ty::Int(IntTy::U8);
+                let one = |b: &u8| mk(ExprKind::Int(*b as i128), byte.clone(), l.span);
+                let all = ExprKind::Array(bytes.iter().map(one).collect());
+                let ty = Ty::Array(Box::new(byte.clone()), Box::new(Ty::Num(bytes.len() as i128)));
+                let of = ty.clone().shared();
+                (ExprKind::Ref(false, Box::new(mk(all, ty, l.span))), of)
+            }
         };
         mk(kind, ty, l.span)
     }
@@ -2081,7 +2147,7 @@ impl Body {
     ) -> (LoopId, bool, Expr) {
         let (id, defers) = (self.new_loop(), self.defers.len());
         let label = label.as_ref().map(|l| l.name.clone());
-        self.loops.push(LoopCx { label, id, value, broken: false, defers });
+        self.loops.push(LoopCx { label, id, value, broken: false, defers, once: false });
         let body = f(self);
         let cx = self.loops.pop().unwrap();
         (id, cx.broken, body)
@@ -2089,15 +2155,19 @@ impl Body {
 
     fn find_loop(&mut self, label: &Option<Ident>, span: Span, word: &str) -> Option<usize> {
         let Some(l) = label else {
-            if self.loops.is_empty() {
+            let at = last_position(&self.loops, |c| !c.once);
+            if at.is_none() {
                 self.error("E0101", span, "`{word}` outside of a loop");
-                return None;
             }
-            return Some(self.loops.len() - 1);
+            return at;
         };
         let at = last_position(&self.loops, |c| c.label.as_ref() == Some(&l.name));
         if at.is_none() {
             self.error("E0101", l.span, "no loop here has the label `'{l.name}`");
+        }
+        if word == "continue" && at.is_some_and(|i| self.loops[i].once) {
+            self.error("E0101", l.span, "`'{l.name}` is a block, and only a loop can go on");
+            return None;
         }
         at
     }
@@ -2334,6 +2404,12 @@ impl Body {
             };
             return mk(ExprKind::Binary(op, look(a), look(b)), Ty::Bool, span);
         }
+        if op == BinOp::Add && at == Ty::String {
+            let more = self.look(b);
+            let more = self.coerce(more, &Ty::str_ref());
+            let f = self.ck.library("text", "joined");
+            return mk(ExprKind::Call(f, Vec::new(), Vec::from([a, more])), Ty::String, span);
+        }
         if is_user(&at) || is_user(&bt) {
             return self.op_call(op_trait(op), Vec::from([a, b]), span);
         }
@@ -2449,6 +2525,45 @@ impl Body {
         (pat(tir::PatKind::Bind(id, tir::Bind::Move, None), &ty), ty)
     }
 
+    /// `a[i]` for a type with `Index`.
+    fn index_call(&mut self, base: Expr, index: Expr, span: Span) -> Expr {
+        let ty = base.ty.clone().shared();
+        let at = base.span;
+        let mut base = mk(ExprKind::Ref(false, Box::new(base)), ty, at);
+        let f = self.ck.traits[self.ck.known("Index")].function("index");
+        let ExprKind::Ref(_, of) = &base.kind else { panic("unreachable") };
+        let targs = Vec::from([of.ty.clone(), index.ty.clone()]);
+        self.check_fixed(f, span);
+        let (_, ret) = self.signature(f, &targs, span);
+        self.progress();
+        // With keys such as `1`, whose type is still open, the item is certain all the same.
+        let tr = TraitRef { id: self.ck.known("Index"), args: Vec::from([self.full(&index.ty)]) };
+        let on = self.ck.normalize(&self.full(&of.ty));
+        if let Answer::Maybe(found) = self.ck.solve(&on, &tr)
+            && let [Source::Impl(i, args)] = &found[..]
+            && !args.contains(&Ty::Error)
+            && let Some(item) = self.ck.trait_impls[*i].assoc.get(&"Output".to_string()) {
+            let item = item.subst(args);
+            self.unify(&ret, &item.shared());
+        }
+        base.ty = of.ty.clone().shared();
+        let call = mk(ExprKind::Call(f, targs, Vec::from([base, index])), ret.clone(), span);
+        let item = match self.at(&ret) {
+            Ty::Ref(_, t) => *t,
+            _ => return self.err(span),
+        };
+        mk(ExprKind::Deref(Box::new(call)), item, span)
+    }
+
+    /// A reference to a place, or the reference itself.
+    fn look(&self, e: Expr) -> Expr {
+        if let Ty::Ref(..) = self.at(&e.ty) {
+            return e;
+        }
+        let (ty, span) = (e.ty.clone().shared(), e.span);
+        mk(ExprKind::Ref(false, Box::new(e)), ty, span)
+    }
+
     /// A place that can be changed.
     fn target(&mut self, place: &ast::Expr, through: bool) -> Option<Expr> {
         let target = self.expr(place, None);
@@ -2461,14 +2576,14 @@ impl Body {
             }
             return None;
         }
-        let target = if through { self.peel(target) } else { target };
+        let mut target = if through { self.peel(target) } else { target };
         // Whether a late variable gets only one value is checked along with moves.
         let late = (match target.kind {
             ExprKind::Local(id) if self.locals[id].late => true,
             _ => false,
         });
         if through || !late {
-            self.need_mut(&target);
+            self.need_mut(&mut target);
         }
         Some(target)
     }
@@ -2501,7 +2616,37 @@ impl Body {
                 });
                 let value = self.expr(value, if shift { None } else { Some(&ty) });
                 let value = self.peel(value);
+                if op == BinOp::Add && self.at(&ty) == Ty::String {
+                    let more = self.look(value);
+                    let more = self.coerce(more, &Ty::str_ref());
+                    let f = self.ck.library("text", "add_text");
+                    let to = Ty::Ref(true, Box::new(ty));
+                    let to = mk(ExprKind::Ref(true, Box::new(target)), to, place.span);
+                    return mk(
+                        ExprKind::Call(f, Vec::new(), Vec::from([to, more])),
+                        Ty::unit(),
+                        span,
+                    );
+                }
                 if is_user(&self.at(&ty)) {
+                    let changes = self.ck.known(&"{self.ck.traits[op_trait(op)].name}Assign");
+                    let args = Vec::from([self.ck.normalize(&self.full(&value.ty))]);
+                    let on = self.ck.normalize(&self.full(&ty));
+                    let tr = TraitRef { id: changes, args };
+                    if !(match self.ck.solve(&on, &tr) {
+                            Answer::No => true,
+                            _ => false,
+                        }) {
+                        let f = *self.ck.traits[changes].fns.values().next().unwrap();
+                        let targs = Vec::from([ty.clone(), value.ty.clone()]);
+                        self.check_fixed(f, span);
+                        self.signature(f, &targs, span);
+                        self.progress();
+                        let to = Ty::Ref(true, Box::new(ty));
+                        let to = mk(ExprKind::Ref(true, Box::new(target)), to, place.span);
+                        let call = ExprKind::Call(f, targs, Vec::from([to, value]));
+                        return mk(call, Ty::unit(), span);
+                    }
                     // `a += b` means `a = a + b`, with `a` worked out once.
                     let r = Ty::Ref(true, Box::new(ty.clone()));
                     let id = self.local("place", r.clone(), false, place.span);
@@ -2536,9 +2681,36 @@ impl Body {
         mk(ExprKind::Assign(op, Box::new(target), Box::new(value)), Ty::unit(), span)
     }
 
+    /// A place that `index` of a trait gives has to come from `index_mut` instead. Gives whether it
+    /// is such a place.
+    fn index_mut(&mut self, place: &mut Expr) -> bool {
+        let ExprKind::Deref(e) = &mut place.kind else { return false };
+        let ExprKind::Call(id, targs, args) = &mut e.kind else { return false };
+        if self.ck.fns[*id].in_trait != Some(self.ck.known("Index")) {
+            return false;
+        }
+        *id = self.ck.traits[self.ck.known("IndexMut")].function("index_mut");
+        self.check_fixed(*id, e.span);
+        let (_, ret) = self.signature(*id, targs, e.span);
+        e.ty = ret;
+        let of = &mut args[0];
+        if let ExprKind::Ref(false, inner) = &mut of.kind {
+            self.need_mut(inner);
+            of.ty = Ty::Ref(true, Box::new(inner.ty.clone()));
+        }
+        if let ExprKind::Ref(m, _) = &mut of.kind {
+            *m = true;
+        }
+        self.progress();
+        true
+    }
+
     /// Reports a place that cannot be changed.
-    pub fn need_mut(&mut self, place: &Expr) {
-        match &place.kind {
+    pub fn need_mut(&mut self, place: &mut Expr) {
+        if self.index_mut(place) {
+            return;
+        }
+        match &mut place.kind {
             ExprKind::Local(id) => {
                 let l = &self.locals[*id];
                 if l.mutable && !l.refined.is_empty() && !self.assigning {
@@ -2978,6 +3150,9 @@ impl Body {
         self.settle_ty(&base.ty);
         let base = self.deref_until(base, |_| false);
         let index = self.expr(i, None);
+        if is_user(&base.ty) {
+            return self.index_or_not(base, index, span);
+        }
         let index = self.peel(index);
         let usize = Ty::Int(IntTy::Usize);
         if let Ty::Range(t) = self.at(&index.ty) {
@@ -2989,7 +3164,7 @@ impl Body {
                 Ty::String | Ty::Str => Ty::Str,
                 Ty::Error | Ty::Never => return self.err(span),
                 Ty::Infer(_) => return self.unknown(e.span),
-                _ => return self.no_index(&base.ty, span),
+                _ => return self.index_or_not(base, index, span),
             };
             return mk(ExprKind::Slice(Box::new(base), Box::new(index)), ty, span);
         }
@@ -3033,6 +3208,30 @@ impl Body {
         let arms = arms.collect();
         let number = mk(ExprKind::Match(Box::new(e), arms), wide, span);
         mk(ExprKind::Cast(Box::new(number)), to, span)
+    }
+
+    fn index_or_not(&mut self, base: Expr, index: Expr, span: Span) -> Expr {
+        let ty = self.ck.normalize(&self.full(&base.ty));
+        if self.indexed(&ty, &index) {
+            return self.index_call(base, index, span);
+        }
+        // `m["a"]` works for a map with keys of the type `String`.
+        let text = Ty::String.shared();
+        if self.at(&index.ty) == Ty::str_ref() {
+            let index = self.coerce(index, &text);
+            if self.indexed(&ty, &index) {
+                return self.index_call(base, index, span);
+            }
+        }
+        self.no_index(&base.ty, span)
+    }
+
+    fn indexed(&self, ty: &Ty, index: &Expr) -> bool {
+        let args = Vec::from([self.ck.normalize(&self.full(&index.ty))]);
+        !(match self.ck.solve(ty, &TraitRef { id: self.ck.known("Index"), args }) {
+            Answer::No => true,
+            _ => false,
+        })
     }
 
     fn no_index(&mut self, ty: &Ty, span: Span) -> Expr {
@@ -3219,8 +3418,33 @@ impl Body {
                 let Ty::Tuple(params) = self.at(&p.tr.args[0]) else { return None };
                 Some((params, p.assoc.first()?.1.clone()))
             }
+            Goal::Holds(p, _) if self.at(&p.ty) == wanted => self.closure_for(p.tr.id),
             _ => None,
         })
+    }
+
+    /// What a closure looks like that has a trait because of `impl<F: Fn(A) -> B> Trait for F`.
+    fn closure_for(&self, tr: usize) -> Option<(Vec<Ty>, Ty)> {
+        for i in self.ck.impls_by_trait.get(tr)? {
+            let def = &self.ck.trait_impls[*i];
+            let Ty::Param(..) = &def.ty else { continue };
+            let call = def.preds.iter().find(|p| p.ty == def.ty && is_call(p.tr.id));
+            let Some(p) = call else { continue };
+            let Ty::Tuple(params) = &p.tr.args[0] else { continue };
+            let ret = &p.assoc.first()?.1;
+            let certain = |t: &Ty| {
+                !t.any(
+                    |t| (match t {
+                        Ty::Param(..) | Ty::Assoc(..) => true,
+                        _ => false,
+                    }),
+                )
+            };
+            if params.iter().all(certain) && certain(ret) {
+                return Some((params.clone(), ret.clone()));
+            }
+        }
+        None
     }
 
     fn closure(
@@ -3350,6 +3574,87 @@ impl Body {
         out
     }
 
+    /// `collect` for something else than a `Vec`, and `sum` and `product` with a type or over
+    /// references.
+    fn gathered(
+        &mut self,
+        recv: &ast::Expr,
+        name: &Ident,
+        targs: &[ast::GenericArg],
+        args: &[ast::Expr],
+        wanted: Option<&Ty>,
+        span: Span,
+    ) -> Option<Expr> {
+        let word = name.name.as_str();
+        if !["collect", "sum", "product"].contains(&word) || !args.is_empty() || targs.len() > 1 {
+            return None;
+        }
+        let goal = match targs {
+            [t] => Some(self.generic_arg(t, None, span)),
+            _ => wanted.cloned(),
+        };
+        let mut items = self.expr(recv, None);
+        let ty = self.at(&items.ty);
+        let item = match self.is_iterator(&ty) {
+            true => self.iterated(&items),
+            false => return Some(self.method_on(items, name, targs, args, span)),
+        };
+        if word != "collect"
+            && let Ty::Ref(false, of) = self.at(&item)
+            && (match self.at(&of) {
+                Ty::Int(_) | Ty::Float(_) => true,
+                Ty::Infer(v) => self.vars[v].kind != VarKind::Any,
+                _ => false,
+            }) {
+            let copied = Ident { name: "copied".to_string(), span: name.span };
+            items = self.method_on(items, &copied, &[], &[], span);
+        }
+        let on = self.full(&items.ty);
+        let mut out = self.method_on(items, name, &[], &[], span);
+        let Some(goal) = goal else { return Some(out) };
+        if word == "collect"
+            && let ExprKind::Call(_, _, given) = &mut out.kind
+            && given.len() == 1
+                && !(match self.at(&goal) {
+                    Ty::Vec(_) | Ty::Infer(_) | Ty::Error | Ty::Never => true,
+                    _ => false,
+                }) {
+            let to = self.ck.normalize(&self.full(&goal));
+            let from = self.ck.known("FromIterator");
+            let of = self.ck.normalize(&self.full(&item));
+            let tr = TraitRef { id: from, args: Vec::from([of]) };
+            if (match self.ck.solve(&to, &tr) {
+                    Answer::No => false,
+                    _ => true,
+                }) {
+                let f = self.ck.traits[from].function("from_iter");
+                let targs = Vec::from([goal, item, on]);
+                let (_, ret) = self.signature(f, &targs, span);
+                self.progress();
+                let items = Vec::from([given.remove(0)]);
+                return Some(mk(ExprKind::Call(f, targs, items), ret, span));
+            }
+        }
+        if !targs.is_empty() && !self.unify(&goal, &out.ty) {
+            self.mismatch(span, &goal, &out.ty.clone());
+        }
+        Some(out)
+    }
+
+    fn is_iterator(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Range(_) | Ty::Iter(_) => true,
+            Ty::Adt(..) | Ty::Param(..) | Ty::Assoc(..) | Ty::Opaque(..) | Ty::Ref(true, _) => {
+                let tr = TraitRef { id: ITERATOR, args: Vec::new() };
+                !(match self.ck.solve(&self.ck.normalize(&self.full(ty)), &tr) {
+                    Answer::No => true,
+                    _ => false,
+                })
+            }
+            _ => false,
+        }
+    }
+
     fn find_method(
         &mut self,
         recv: &ast::Expr,
@@ -3359,6 +3664,37 @@ impl Body {
         span: Span,
     ) -> Expr {
         let recv = self.expr(recv, None);
+        self.method_on(recv, name, targs, args, span)
+    }
+
+    /// Whether a type behind references has a method of its own that takes a reference. It comes
+    /// before what traits give to all types.
+    fn has_own(&self, ty: &Ty, name: &str) -> bool {
+        let mut ty = self.at(ty);
+        while let Ty::Ref(_, t) | Ty::Box(t) = ty {
+            ty = self.at(&t);
+        }
+        let Some(home) = home(&ty) else { return false };
+        self.ck.impls.get(&home).is_some_and(|all| {
+            all.iter().any(|i| {
+                i.fns.get(&name.to_string()).is_some_and(|f| {
+                    (match self.ck.fns[*f].self_kind {
+                        Some(SelfKind::Ref(_)) => true,
+                        _ => false,
+                    })
+                })
+            })
+        })
+    }
+
+    fn method_on(
+        &mut self,
+        recv: Expr,
+        name: &Ident,
+        targs: &[ast::GenericArg],
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Expr {
         // A number whose type is still open becomes the default one here.
         if let Ty::Infer(v) = self.at(&recv.ty) {
             match self.vars[v].kind {
@@ -3386,7 +3722,15 @@ impl Body {
             if let Some(e) = self.builtin_method(&place, name, args, span) {
                 return e;
             }
-            let mut found = self.find_trait(&ty, &name.name, true, span);
+            let own = (match &ty {
+                Ty::Ref(_, t) => self.has_own(t, &name.name),
+                _ => false,
+            });
+            let mut found = if own {
+                Vec::new()
+            } else {
+                self.find_trait(&ty, &name.name, true, span)
+            };
             if let (Ty::Ref(_, inner), [tr]) = (&ty, &found[..]) {
                 // `x.next()` with `x: &mut I` is about `I`, although `&mut I` has `next` as well.
                 let id = self.ck.traits[tr.id].function(&name.name);
@@ -3418,6 +3762,10 @@ impl Body {
                     continue;
                 }
                 Ty::Error | Ty::Never => return self.err(span),
+                Ty::Infer(v) if self.vars[v].kind != VarKind::Any => {
+                    self.close_number(&ty);
+                    continue;
+                }
                 Ty::Infer(_) => return self.unknown(recv.span),
                 _ => {}
             }
@@ -3514,9 +3862,9 @@ impl Body {
         mk(ExprKind::Call(id, all, out), ret, span)
     }
 
-    pub fn borrow(&mut self, place: Expr, mutable: bool) -> Expr {
+    pub fn borrow(&mut self, mut place: Expr, mutable: bool) -> Expr {
         if mutable {
-            self.need_mut(&place);
+            self.need_mut(&mut place);
         }
         let (ty, span) = (Ty::Ref(mutable, Box::new(place.ty.clone())), place.span);
         mk(ExprKind::Ref(mutable, Box::new(place)), ty, span)

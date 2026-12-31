@@ -406,10 +406,15 @@ impl Eval {
                 LitKind::Bool(b) => Ok(b == v),
                 _ => unsupported(p.span),
             },
-            (PatKind::Range { lo, hi, inclusive }, Val::Int(v, _)) => match (int(lo), int(hi)) {
-                (Some(lo), Some(hi)) => Ok(v >= lo && (v < hi || *inclusive && v == hi)),
-                _ => unsupported(p.span),
-            },
+            (PatKind::Range { lo, hi, inclusive }, Val::Int(v, _)) => {
+                let from = lo.as_ref().map(int);
+                let to = hi.as_ref().map(int);
+                if from == Some(None) || to == Some(None) {
+                    return unsupported(p.span);
+                }
+                let above = from.flatten().is_none_or(|lo| v >= lo);
+                Ok(above && to.flatten().is_none_or(|hi| v < hi || *inclusive && v == hi))
+            }
             (PatKind::Or(ps), _) => {
                 for p in ps {
                     if self.matches(p, v)? {

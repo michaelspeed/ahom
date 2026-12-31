@@ -1,0 +1,44 @@
+//# they_hold: run
+fn half(n: i32) -> i32 {
+    if n % 2 == 0 { n / 2 } else { unreachable("{n} is odd") }
+}
+
+fn main() {
+    assert(half(4) == 2, "half of 4");
+    assert_eq(half(6), 3);
+    assert_ne("a", "b", "letters");
+    println("all hold");
+}
+
+//= all hold
+
+//# unreachable_is_reached: panic 3 is odd
+fn half(n: i32) -> i32 {
+    if n % 2 == 0 { n / 2 } else { unreachable("{n} is odd") }
+}
+
+fn main() {
+    println("{half(4)}");
+    half(3);
+}
+
+//# not_equal: panic sum
+fn main() {
+    let n = 3;
+    assert_eq(n + 1, 5, "sum");
+}
+
+//# not_written_yet: panic
+fn later() -> String {
+    todo()
+}
+
+fn main() {
+    later();
+}
+
+//# a_message: panic n is 3
+fn main() {
+    let n = 3;
+    assert(n > 5, "n is {n}");
+}

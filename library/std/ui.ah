@@ -2779,12 +2779,12 @@ impl<S, M, J> Tester<S, M, J> {
 
     /// Changes the state as if an element had sent this message.
     pub fn send(&mut self, message: M) {
-        let mut todo = Vec::new();
-        todo.push(message);
-        while !todo.is_empty() {
-            let m = todo.remove(0);
+        let mut waiting = Vec::new();
+        waiting.push(message);
+        while !waiting.is_empty() {
+            let m = waiting.remove(0);
             for job in (self.update)(&mut self.state, m) {
-                todo.push((self.work)(job));
+                waiting.push((self.work)(job));
             }
         }
         self.build();

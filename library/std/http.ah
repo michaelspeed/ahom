@@ -3,7 +3,7 @@
 use super::json::{self, FromJson, Json, JsonError, ToJson};
 use super::net::{Listener, Net, Stream};
 use super::os::{IoError, text};
-use super::sync::Lock;
+use super::sync::{Lock, catch_panic};
 use super::time::sleep;
 pub use super::url::{decode, encode};
 
@@ -495,7 +495,9 @@ fn converse<F: Fn(&Request) -> Response>(stream: Box<dyn Stream>, limits: &Limit
     let mut r = Reader { stream, bytes: Vec::new(), at: 0 };
     let done = try {
         while let Some((request, stays)) = r.request(limits)? {
-            let mut answer = handler(&request);
+            // A mistake in the answer to one request is no reason to drop all others.
+            let answer = catch_panic(|| handler(&request));
+            let mut answer = answer.unwrap_or(Response::error(500, reason(500)));
             // Older clients only count on it if the answer says so.
             if stays && request.headers.lists("Connection", "keep-alive") {
                 answer.headers.set("Connection", "keep-alive");
@@ -515,7 +517,8 @@ fn converse<F: Fn(&Request) -> Response>(stream: Box<dyn Stream>, limits: &Limit
     let _ = try { r.respond(&Response::error(status, reason(status)), true, false)? };
 }
 
-/// Answers requests, each connection in a task of its own, until this task has to stop.
+/// Answers requests, each connection in a task of its own, until this task has to stop. If the
+/// handler panics, the client gets the status 500, and the server goes on.
 pub fn serve<F: Fn(&Request) -> Response>(listener: &dyn Listener, limits: &Limits, handler: F) {
     let open = Lock::new(0);
     scope {

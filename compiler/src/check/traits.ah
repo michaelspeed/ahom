@@ -323,28 +323,41 @@ impl Checker {
         false
     }
 
-    /// Whether a type holds no references. `seen` has the types that are being looked at.
-    fn is_owned(&self, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
+    /// Whether types have this trait by themselves, because of what is in them.
+    pub fn is_mark(&self, id: TraitId) -> bool {
+        self.is_marker(id, "Owned") || self.is_marker(id, "Steady")
+    }
+
+    fn is_marker(&self, id: TraitId, name: &str) -> bool {
+        let t = &self.traits[id];
+        t.name == name && self.is_std(t.module)
+    }
+
+    /// Whether a type holds no references, or with `lent` no `&mut` ones. `seen` has the types that
+    /// are being looked at.
+    fn is_owned(&self, ty: &Ty, lent: bool, seen: &mut Vec<Ty>) -> bool {
         match ty {
+            Ty::Ref(false, _) if lent => true,
             Ty::Ref(..) | Ty::Iter(_) | Ty::Opaque(..) => false,
             Ty::Param(..) | Ty::Assoc(..) => {
                 let own = self.own_bounds(ty);
-                self.env.iter().chain(&own).any(|p| p.ty == *ty && self.owned_trait(p.tr.id))
+                let fits = |t: TraitId| self.owned_trait(t) || lent && self.is_marker(t, "Steady");
+                self.env.iter().chain(&own).any(|p| p.ty == *ty && fits(p.tr.id))
             }
             Ty::Dyn(tr, _) => self.owned_trait(tr.id),
-            Ty::Tuple(ts) => ts.iter().all(|t| self.is_owned(t, seen)),
+            Ty::Tuple(ts) => ts.iter().all(|t| self.is_owned(t, lent, seen)),
             Ty::Array(t, _)
             | Ty::Slice(t)
             | Ty::Vec(t)
             | Ty::Box(t)
             | Ty::Range(t)
-            | Ty::Ptr(_, t) => self.is_owned(t, seen),
+            | Ty::Ptr(_, t) => self.is_owned(t, lent, seen),
             Ty::Closure(id, args) => self.closures[*id].captures.iter().all(|(how, t)| {
                 !(match how {
-                    Bind::Ref(_) => true,
+                    Bind::Ref(m) => *m || !lent,
                     _ => false,
                 })
-                    && self.is_owned(&t.subst(args), seen)
+                    && self.is_owned(&t.subst(args), lent, seen)
             }),
             Ty::Adt(id, args) => {
                 if seen.contains(ty) {
@@ -356,20 +369,16 @@ impl Checker {
                 }
                 seen.push(ty.clone());
                 let mut fields = self.adts[*id].variants.iter().flat_map(|v| &v.fields);
-                fields.all(|f| self.is_owned(&self.normalize(&f.ty.subst(args)), seen))
+                fields.all(|f| self.is_owned(&self.normalize(&f.ty.subst(args)), lent, seen))
             }
             _ => true,
         }
     }
 
     fn built_in(&self, ty: &Ty, tr: &TraitRef) -> Fit {
-        if self.traits[tr.id].fns.is_empty()
-                && self.owned_trait(tr.id)
-                && {
-                    let t = &self.traits[tr.id];
-                    t.name == "Owned" && self.is_std(t.module)
-                } {
-            return match (self.is_owned(ty, &mut Vec::new()), ty.is_open()) {
+        let steady = self.is_marker(tr.id, "Steady");
+        if steady || self.is_marker(tr.id, "Owned") {
+            return match (self.is_owned(ty, steady, &mut Vec::new()), ty.is_open()) {
                 (true, false) => Fit::Yes,
                 (true, true) => Fit::Maybe,
                 (false, _) => Fit::No,

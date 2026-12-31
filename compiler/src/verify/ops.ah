@@ -545,7 +545,7 @@ impl<Z: Fn() -> Started> Exec<Z> {
                 }
                 v
             }
-            B::ToString => {
+            B::View | B::ToString => {
                 let of = bare(&of.unwrap()).clone();
                 match &args[0] {
                     v if (match of {
@@ -960,6 +960,11 @@ impl<Z: Fn() -> Started> Exec<Z> {
             | B::HostHash
             | B::HostSeed
             | B::HostBits
+            | B::HostNumber
+            | B::AssertEq
+            | B::AssertNe
+            | B::Todo
+            | B::Unreachable
             | B::HostEnds => { self.any(st, ty, span)? }
             B::HostBack => {
                 let Val::Ref(p) = &args[0] else { return stop(span, "this range") };

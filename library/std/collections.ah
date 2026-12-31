@@ -407,6 +407,37 @@ impl<K: Hash + Eq, V: Default> Place<K, V> {
     }
 }
 
+impl<K: Hash + Eq, V> Index<&K> for HashMap<K, V> {
+    type Output = V;
+
+    fn index(&self, key: &K) -> &V from self {
+        match self.get(key) {
+            Some(v) => v,
+            None => panic("the map does not have this key"),
+        }
+    }
+}
+
+impl<K: Hash + Eq, V> IndexMut<&K> for HashMap<K, V> {
+    /// Changes the value of a key that is there. `insert` adds one.
+    fn index_mut(&mut self, key: &K) -> &mut V from self {
+        match self.get_mut(key) {
+            Some(v) => v,
+            None => panic("the map does not have this key"),
+        }
+    }
+}
+
+impl<K: Hash + Eq, V> FromIterator<(K, V)> for HashMap<K, V> {
+    fn from_iter<I: Iterator<Item = (K, V)>>(items: I) -> HashMap<K, V> {
+        let mut out = HashMap::new();
+        for (k, v) in items {
+            out.insert(k, v);
+        }
+        out
+    }
+}
+
 impl<K, V> Default for HashMap<K, V> {
     fn default() -> HashMap<K, V> {
         HashMap::new()
@@ -637,6 +668,16 @@ impl<T: Hash + Eq> HashSet<T> {
     /// Keeps the values for which `f` holds.
     pub fn retain<F: FnMut(&T) -> bool>(&mut self, mut f: F) {
         self.map.retain(|x, _| f(x));
+    }
+}
+
+impl<T: Hash + Eq> FromIterator<T> for HashSet<T> {
+    fn from_iter<I: Iterator<Item = T>>(items: I) -> HashSet<T> {
+        let mut out = HashSet::new();
+        for x in items {
+            out.insert(x);
+        }
+        out
     }
 }
 
@@ -945,6 +986,37 @@ impl<K: Ord, V: Default> SortedPlace<K, V> {
     }
 }
 
+impl<K: Ord, V> Index<&K> for BTreeMap<K, V> {
+    type Output = V;
+
+    fn index(&self, key: &K) -> &V from self {
+        match self.get(key) {
+            Some(v) => v,
+            None => panic("the map does not have this key"),
+        }
+    }
+}
+
+impl<K: Ord, V> IndexMut<&K> for BTreeMap<K, V> {
+    /// Changes the value of a key that is there. `insert` adds one.
+    fn index_mut(&mut self, key: &K) -> &mut V from self {
+        match self.get_mut(key) {
+            Some(v) => v,
+            None => panic("the map does not have this key"),
+        }
+    }
+}
+
+impl<K: Ord, V> FromIterator<(K, V)> for BTreeMap<K, V> {
+    fn from_iter<I: Iterator<Item = (K, V)>>(items: I) -> BTreeMap<K, V> {
+        let mut out = BTreeMap::new();
+        for (k, v) in items {
+            out.insert(k, v);
+        }
+        out
+    }
+}
+
 impl<K, V> Default for BTreeMap<K, V> {
     fn default() -> BTreeMap<K, V> {
         BTreeMap::new()
@@ -1181,6 +1253,16 @@ impl<T: Ord> BTreeSet<T> {
     /// Keeps the values for which `f` holds.
     pub fn retain<F: FnMut(&T) -> bool>(&mut self, mut f: F) {
         self.map.retain(|x, _| f(x));
+    }
+}
+
+impl<T: Ord> FromIterator<T> for BTreeSet<T> {
+    fn from_iter<I: Iterator<Item = T>>(items: I) -> BTreeSet<T> {
+        let mut out = BTreeSet::new();
+        for x in items {
+            out.insert(x);
+        }
+        out
     }
 }
 
@@ -1432,6 +1514,30 @@ impl<T: Eq> VecDeque<T> {
     }
 }
 
+impl<T> FromIterator<T> for VecDeque<T> {
+    fn from_iter<I: Iterator<Item = T>>(items: I) -> VecDeque<T> {
+        let mut out = VecDeque::new();
+        for x in items {
+            out.push_back(x);
+        }
+        out
+    }
+}
+
+impl<T> Index<usize> for VecDeque<T> {
+    type Output = T;
+
+    fn index(&self, i: usize) -> &T {
+        self.get(i).expect("the position is in the queue")
+    }
+}
+
+impl<T> IndexMut<usize> for VecDeque<T> {
+    fn index_mut(&mut self, i: usize) -> &mut T {
+        self.get_mut(i).expect("the position is in the queue")
+    }
+}
+
 impl<T> Default for VecDeque<T> {
     fn default() -> VecDeque<T> {
         VecDeque::new()
@@ -1576,6 +1682,16 @@ impl<T: Ord> BinaryHeap<T> {
     pub fn into_sorted_vec(self) -> Vec<T> {
         let mut out = self.items;
         out.sort();
+        out
+    }
+}
+
+impl<T: Ord> FromIterator<T> for BinaryHeap<T> {
+    fn from_iter<I: Iterator<Item = T>>(items: I) -> BinaryHeap<T> {
+        let mut out = BinaryHeap::new();
+        for x in items {
+            out.push(x);
+        }
         out
     }
 }

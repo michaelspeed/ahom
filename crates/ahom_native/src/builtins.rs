@@ -75,6 +75,7 @@ impl Gen<'_, '_, '_> {
                 self.expr(&es[0], Want::Mem(out))?;
                 return Ok(self.unit(want));
             }
+            B::HostNumber => unreachable!("it is answered before"),
             B::HostBits => {
                 let (at, from) = self.operand(&es[0])?;
                 return self.bits(at, &from, ty, want);

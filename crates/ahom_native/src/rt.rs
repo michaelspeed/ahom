@@ -847,6 +847,7 @@ unsafe fn write(d: &Desc, p: P, n: usize, debug: bool, out: &mut String) {
         match d.kind {
             UNSIGNED if d.n == 128 => drop(write!(out, "{}", number(d, p) as u128)),
             SIGNED | UNSIGNED => drop(write!(out, "{}", number(d, p))),
+            FLOAT if d.n == 32 => drop(write!(out, "{:?}", *(p as *const f32))),
             FLOAT => drop(write!(out, "{:?}", float(d, p))),
             BOOL => drop(write!(out, "{}", *p != 0)),
             CHAR if debug => drop(write!(out, "{:?}", *(p as *const char))),
@@ -2270,6 +2271,21 @@ mod task {
             threads: Mutex::new(Vec::new()),
             parent,
         }))
+    }
+
+    // Only the runtime in Ahom catches panics. Here, one ends the program.
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ahom_sync_guard(_: *const Group) {}
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ahom_sync_call(code: extern "C" fn(P), data: P, _: *const Group) {
+        code(data)
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ahom_sync_broken(_: *const Group, _: P) -> bool {
+        false
     }
 
     #[unsafe(no_mangle)]

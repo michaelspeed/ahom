@@ -182,10 +182,22 @@ pub fn stop(message: &str, loc: *const Loc) -> ! {
     stop_with(message, loc, "", nowhere())
 }
 
-pub fn stop_with(message: &str, loc: *const Loc, note: &str, at: *const Loc) -> ! {
+/// Stops the program, although somebody may catch panics.
+pub fn end_program(message: &str) -> ! {
+    end_with("panic: {message}\n")
+}
+
+fn end_with(shown: String) -> ! {
     flush();
     // The first panic is the one that counts, if several tasks have one.
     world().ending.lock();
+    let mut out = shown;
+    out.push_str(&order::told());
+    complain(&out);
+    unsafe { exit(101) }
+}
+
+pub fn stop_with(message: &str, loc: *const Loc, note: &str, at: *const Loc) -> ! {
     let mut out = if loc.is_null() {
         "panic: {message}\n"
     } else {
@@ -194,9 +206,12 @@ pub fn stop_with(message: &str, loc: *const Loc, note: &str, at: *const Loc) -> 
     if !note.is_empty() && !at.is_null() {
         out.push_str(&"  {note}: {place(at)}\n");
     }
-    out.push_str(&order::told());
-    complain(&out);
-    unsafe { exit(101) }
+    if crate::task::is_caught() {
+        flush();
+        complain(&out);
+        crate::task::end_caught(message);
+    }
+    end_with(out)
 }
 
 #[export_name = "ahom_panic"]

@@ -29,6 +29,89 @@ fn option(t: Ty) -> Ty {
 }
 
 impl Body {
+    /// `assert` with a message, `assert_eq`, `assert_ne`, `todo` and `unreachable` in simpler words.
+    fn stops(&mut self, b: Builtin, args: &[ast::Expr], span: Span) -> Option<Expr> {
+        use ast::ExprKind as A;
+        let at = |kind: A| ast::Expr { kind, span };
+        let ident = |name: &str| Ident { name: name.to_string(), span };
+        let path = |name: &str| {
+            let segments = Vec::from([ast::Segment { ident: ident(name), args: Vec::new() }]);
+            at(A::Path(ast::Path { global: false, segments, span, within: None }))
+        };
+        let part = |s: &str| ast::StrPart::Text(s.to_string());
+        let shown = |name: &str| ast::StrPart::Expr { expr: path(name), debug: true };
+        let stop = |text: ast::Expr| {
+            let text = at(A::Ref(false, Box::new(text)));
+            at(A::Call(Box::new(path("panic")), Vec::from([text])))
+        };
+        let e = match (b, args) {
+            (Builtin::Assert, [holds, text]) => {
+                let not = at(A::Unary(ast::UnOp::Not, Box::new(holds.clone())));
+                unless(not, at(A::Call(Box::new(path("panic")), Vec::from([text.clone()]))))
+            }
+            (Builtin::AssertEq | Builtin::AssertNe, [a, c, more @ ..]) if more.len() < 2 => {
+                let (
+                    word,
+                    op,
+                ) = if b == Builtin::AssertEq {
+                    (" is not ", BinOp::Ne)
+                } else {
+                    (" is ", BinOp::Eq)
+                };
+                let mut text = Vec::from([shown("the first"), part(word), shown("the second")]);
+                if let [m] = more {
+                    text.insert(0, part(": "));
+                    text.insert(0, ast::StrPart::Expr { expr: m.clone(), debug: false });
+                }
+                let value = |name: &str| {
+                    Box::new(at(A::Unary(ast::UnOp::Deref, Box::new(path(name)))))
+                };
+                let differ = at(A::Binary(op, value("the first"), value("the second")));
+                let name = |name: &str| ast::Pat {
+                    kind: ast::PatKind::Bind { mutable: false, name: ident(name), sub: None },
+                    span,
+                };
+                let both = Vec::from([name("the first"), name("the second")]);
+                let arm = ast::Arm {
+                    pat: ast::Pat { kind: ast::PatKind::Tuple(both), span },
+                    ty: None,
+                    guard: None,
+                    body: unless(differ, stop(at(A::Text(text)))),
+                    span,
+                };
+                let of = |e: &ast::Expr| ast::Expr {
+                    kind: A::Ref(false, Box::new(e.clone())),
+                    span: e.span,
+                };
+                let subject = at(A::Tuple(Vec::from([of(a), of(c)])));
+                at(A::Match(Box::new(subject), Vec::from([arm])))
+            }
+            (Builtin::Todo | Builtin::Unreachable, [] | [_]) => {
+                let text = if b == Builtin::Todo {
+                    "this is not written yet"
+                } else {
+                    "this was not expected to run"
+                };
+                let mut text = Vec::from([part(text)]);
+                if let [m] = args {
+                    text.push(part(": "));
+                    text.push(ast::StrPart::Expr { expr: m.clone(), debug: false });
+                }
+                stop(at(A::Text(text)))
+            }
+            (Builtin::AssertEq | Builtin::AssertNe, _) => {
+                self.error("E0204", span, "expected 2 or 3 arguments, found {args.len()}");
+                return Some(self.err(span));
+            }
+            (Builtin::Todo | Builtin::Unreachable, _) => {
+                self.error("E0204", span, "expected at most 1 argument, found {args.len()}");
+                return Some(self.err(span));
+            }
+            _ => return None,
+        };
+        Some(self.expr(&e, None))
+    }
+
     pub fn builtin_call(
         &mut self,
         b: Builtin,
@@ -40,6 +123,9 @@ impl Body {
         if b == Builtin::Assert && args.len() == 1 {
             let c = self.condition(&args[0], Some(&Ty::Bool));
             return mk(ExprKind::Assert(Box::new(c)), Ty::unit(), span);
+        }
+        if let Some(e) = self.stops(b, args, span) {
+            return e;
         }
         if let (Builtin::ForAll | Builtin::Exists, [items, holds]) = (b, args) {
             let mut items = self.expr(items, None);
@@ -92,6 +178,7 @@ impl Body {
                 let has = Vec::from([t.clone(), t.clone(), Ty::Bool, Ty::Bool, Ty::Bool]);
                 (Vec::from([Ty::Range(Box::new(t))]), Ty::Tuple(has))
             }
+            (Builtin::HostNumber, _) => (Vec::from([self.any(span)]), Ty::Bool),
             (Builtin::HostBits, _) => (Vec::from([self.any(span)]), self.any(span)),
             (Builtin::Panic, _) => (Vec::from([Ty::str_ref()]), Ty::Never),
             (Builtin::Assert, _) => (Vec::from([Ty::Bool]), Ty::unit()),
@@ -177,6 +264,16 @@ impl Body {
             Ty::Vec(t) | Ty::Array(t, _) | Ty::Slice(t) => Some((**t).clone()),
             _ => None,
         };
+        if text && args.len() == 1
+            && let Some(by) = (match n {
+                "contains" => Some("holds"),
+                "starts_with" => Some("begins"),
+                "ends_with" => Some("finishes"),
+                "find" => Some("place_of"),
+                _ => None,
+            }) {
+            return Some(self.search(place, name, by, args, span));
+        }
         let one = |t: &Ty| Vec::from([t.clone().shared()]);
         let (b, by, params, ret, cap) = match (&ty, n) {
             (Ty::Ref(..) | Ty::Infer(_) | Ty::Error | Ty::Never, _) => return None,
@@ -241,20 +338,7 @@ impl Body {
                 _,
                 "split_whitespace",
             ) if text => { (B::Words, Ref, Vec::new(), Ty::Iter(Box::new(Ty::str_ref())), None) }
-            (
-                _,
-                "contains",
-            ) if text => (B::Contains, Ref, Vec::from([Ty::str_ref()]), Ty::Bool, None),
-            (
-                _,
-                "starts_with",
-            ) if text => (B::StartsWith, Ref, Vec::from([Ty::str_ref()]), Ty::Bool, None),
-            (
-                _,
-                "ends_with",
-            ) if text => (B::EndsWith, Ref, Vec::from([Ty::str_ref()]), Ty::Bool, None),
             (_, "trim") if text => (B::Trim, Ref, Vec::new(), Ty::str_ref(), None),
-            (_, "find") if text => (B::Find, Ref, Vec::from([Ty::str_ref()]), option(usize), None),
             (Ty::Vec(t), "push") => (B::VecPush, Mut, Vec::from([(**t).clone()]), Ty::unit(), None),
             (Ty::Vec(t), "pop") => (B::Pop, Mut, Vec::new(), option((**t).clone()), None),
             (
@@ -337,6 +421,60 @@ impl Body {
     }
 }
 
+impl Body {
+    /// Looks for something in a text. For another text there is a builtin, and for characters,
+    /// lists of them and closures a function `by` of the library.
+    fn search(
+        &mut self,
+        place: &Expr,
+        name: &Ident,
+        by: &str,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Expr {
+        let arg = &args[0];
+        let recv = self.borrow(place.clone(), false);
+        let f = self.ck.library("text", by);
+        let closure = (match arg.kind {
+            ast::ExprKind::Closure { .. } => true,
+            _ => false,
+        });
+        if closure {
+            let recv = self.coerce(recv, &Ty::str_ref());
+            let targs = self.fn_args(f, Vec::new(), &[], name.span);
+            let (params, ret) = self.signature(f, &targs, span);
+            let mut out = Vec::from([recv]);
+            out.extend(self.arguments(args, &params[1..], span));
+            self.progress();
+            return mk(ExprKind::Call(f, targs, out), ret, span);
+        }
+        let what = self.expr(arg, Some(&Ty::str_ref()));
+        let mut of = self.at(&what.ty);
+        while let Ty::Ref(_, t) = of {
+            of = self.at(&t);
+        }
+        let as_text = (match of {
+            Ty::Str | Ty::String | Ty::Box(_) | Ty::Infer(_) | Ty::Error | Ty::Never => true,
+            _ => false,
+        });
+        if as_text {
+            let what = self.coerce(what, &Ty::str_ref());
+            let (b, ret) = match by {
+                "holds" => (Builtin::Contains, Ty::Bool),
+                "begins" => (Builtin::StartsWith, Ty::Bool),
+                "finishes" => (Builtin::EndsWith, Ty::Bool),
+                _ => (Builtin::Find, option(Ty::Int(IntTy::Usize))),
+            };
+            return mk(ExprKind::Builtin(b, Vec::from([recv, what])), ret, span);
+        }
+        let recv = self.coerce(recv, &Ty::str_ref());
+        let targs = Vec::from([what.ty.clone()]);
+        let (_, ret) = self.signature(f, &targs, span);
+        self.progress();
+        mk(ExprKind::Call(f, targs, Vec::from([recv, what])), ret, span)
+    }
+}
+
 fn op(name: &str) -> BinOp {
     match name.rsplit_once("_").map_or(name, |p| p.1) {
         "add" => BinOp::Add,
@@ -345,4 +483,13 @@ fn op(name: &str) -> BinOp {
         "div" => BinOp::Div,
         _ => BinOp::Rem,
     }
+}
+
+/// `if c { e; }`.
+fn unless(c: ast::Expr, e: ast::Expr) -> ast::Expr {
+    let span = e.span;
+    let stmt = ast::Stmt { kind: ast::StmtKind::Expr { expr: e, semi: true }, span };
+    let then = ast::Block { stmts: Vec::from([stmt]), tail: None, span };
+    let kind = ast::ExprKind::If { cond: Vec::from([ast::Cond::Expr(c)]), then, els: None };
+    ast::Expr { kind, span }
 }

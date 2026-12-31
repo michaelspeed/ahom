@@ -83,6 +83,7 @@ pub fn call(b: B, mut args: Vec<Value>, ty: &Ty) -> Res {
             let has = [lo.is_some(), hi.is_some(), inclusive].map(Value::Bool);
             Value::Tuple([end(lo), end(hi)].into_iter().chain(has).collect())
         }
+        B::HostNumber => unreachable!("it is answered before"),
         B::HostBits => match (&args[0], ty) {
             (Value::Int(v, _), Ty::Int(t)) => Value::Int(ops::wrap(*v, *t), *t),
             (Value::Float(x), Ty::Int(IntTy::U32)) => {

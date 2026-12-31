@@ -617,6 +617,13 @@ impl Mono<'_, '_> {
         for c in e.children() {
             self.expr(c, args);
         }
+        if let ExprKind::Builtin(Builtin::HostNumber, es) = &e.kind {
+            let mut ty = &es[0].ty;
+            while let Ty::Ref(_, t) = ty {
+                ty = t;
+            }
+            e.kind = ExprKind::Bool(matches!(ty, Ty::Int(_) | Ty::Float(_)));
+        }
         match call {
             Some(Callee::Fn(f, targs)) => {
                 let at = self.function(f, targs);

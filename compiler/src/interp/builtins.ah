@@ -116,6 +116,11 @@ pub fn call(b: B, mut args: Vec<Value>, ty: &Ty) -> Res {
         }
     };
     Ok(match b {
+        B::HostNumber
+        | B::AssertEq
+        | B::AssertNe
+        | B::Todo
+        | B::Unreachable => { panic("nothing calls these") }
         B::SizeOf | B::AsPtr | B::IsNull | B::PtrAdd | B::PtrRead | B::PtrWrite => {
             return Err(super::NATIVE.to_string());
         }
@@ -173,6 +178,7 @@ pub fn call(b: B, mut args: Vec<Value>, ty: &Ty) -> Res {
         | B::ForAll
         | B::Exists
         | B::Clone
+        | B::View
         | B::ToString
         | B::Cmp
         | B::Has

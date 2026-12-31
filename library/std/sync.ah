@@ -14,6 +14,9 @@ extern "C" {
     fn ahom_sync_over(done: *mut usize);
     fn ahom_sync_await(done: *mut usize);
     fn ahom_sync_stopped() -> bool;
+    fn ahom_sync_guard(group: *mut u8);
+    fn ahom_sync_call(code: fn(*mut u8), data: *mut u8, group: *mut u8);
+    fn ahom_sync_broken(group: *mut u8, message: *mut String) -> bool;
     fn ahom_sync_new(size: usize) -> *mut u8;
     fn ahom_sync_delete(at: *mut u8, size: usize);
 }
@@ -337,6 +340,53 @@ pub fn spawn<T, F: FnOnce() -> T>(tasks: &Scope, code: F) -> Task<T> {
     let outcome = Shared::new(Outcome { done: [0], value: Lock::new(None) });
     start(tasks, code, outcome.clone(), 0 as *mut u8);
     Task { outcome }
+}
+
+/// What `catch_panic` gives if there was a panic.
+#[derive(Clone, Eq, Debug)]
+pub struct Panicked {
+    /// What went wrong, without the place.
+    pub message: String,
+}
+
+impl Display for Panicked {
+    fn to_string(&self) -> String {
+        self.message.clone()
+    }
+}
+
+/// Calls `f`, and goes on if it panics. The message is printed as usual, but the program does not
+/// end. Tasks that `f` started stop at the next place where they wait.
+///
+/// This is for work that others do not depend on, such as the answer to one request. A panic is
+/// still a mistake in the program: what `f` had is not given back, and a lock that it held stays
+/// closed, so that whoever wants it panics as well.
+pub fn catch_panic<T, F: FnOnce() -> T + Steady>(f: F) -> Result<T, Panicked> {
+    let tasks = new_scope();
+    unsafe { ahom_sync_guard(tasks.group) };
+    let size = size_of::<Attempt<T, F>>();
+    let at = unsafe { ahom_sync_new(size) } as *mut Attempt<T, F>;
+    unsafe { at.write(Attempt { code: Some(f), out: None }) };
+    unsafe { ahom_sync_call(attempt::<T, F>, at as *mut u8, tasks.group) };
+    let mut message = String::new();
+    let broken = unsafe { ahom_sync_broken(tasks.group, &mut message) };
+    let out = if broken { None } else { unsafe { at.read() }.out };
+    unsafe { ahom_sync_delete(at as *mut u8, size) };
+    match out {
+        Some(out) => Ok(out),
+        None => Err(Panicked { message }),
+    }
+}
+
+struct Attempt<T, F> {
+    code: Option<F>,
+    out: Option<T>,
+}
+
+fn attempt<T, F: FnOnce() -> T>(data: *mut u8) {
+    let at = unsafe { &mut *(data as *mut Attempt<T, F>) };
+    let code = at.code.take().unwrap();
+    at.out = Some(code());
 }
 
 fn new_race<T>() -> Shared<Outcome<T>> {

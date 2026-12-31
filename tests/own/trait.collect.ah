@@ -1,0 +1,5 @@
+//# a_type_without_it: error E0205 `String` does not have `FromIterator<&i32>`
+fn main() {
+    let t: String = [1, 2].iter().collect();
+    println(&t);
+}

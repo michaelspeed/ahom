@@ -422,7 +422,7 @@ fn paint(tokens: &[Token], kinds: &HashMap<(u32, u32), Kind>, out: &mut Vec<(u32
                 }
                 continue;
             }
-            Tok::RawStr(_) | Tok::Char(_) => 1,
+            Tok::RawStr(_) | Tok::Bytes(_) | Tok::Char(_) => 1,
             Tok::Int { .. } | Tok::Float { .. } => 2,
             Tok::Ident { name, raw } => {
                 let next = tokens.get(i + 1).map(|t| &t.tok);

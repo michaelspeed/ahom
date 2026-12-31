@@ -1113,7 +1113,8 @@ fn all_cases() -> Vec<Case> {
     cases_in("tests/spec")
 }
 
-/// Programs for rules that only the compiler in Ahom knows. `proves TEXT` is what `ahom test` says
+/// Programs for rules that only the compiler in Ahom knows. `run` prints what follows `//=`, and
+/// `proves TEXT` is what `ahom test` says
 /// when it has the solver.
 fn own_cases() -> Vec<Case> {
     cases_in("tests/own")
@@ -1140,12 +1141,18 @@ fn judge_own(case: &Case, f: &Folder, runtime: &Path) -> Result<(), String> {
     let exe = f.0.join(format!("{file}.exe"));
     let build = ["build", &file, "-o", exe.to_str().unwrap()];
     let (status, out) = match kind {
-        "panic" => ran(&["run", &file]),
+        "panic" | "run" => ran(&["run", &file]),
         "error" => ran(&["check", &file]),
         _ => ran(&["test", &file]),
     };
+    if kind == "run" {
+        let shown: String = out.split_inclusive('\n').filter(|l| !l.starts_with("panic")).collect();
+        if shown != case.output {
+            return Err(format!("wanted\n{}but got\n{out}", case.output));
+        }
+    }
     let wanted = match kind {
-        "passes" => 0,
+        "passes" | "run" => 0,
         "panic" => 101,
         "proves" => i32::from(out.contains("FAILED")),
         _ => 1,
@@ -1458,10 +1465,16 @@ fn packages_come_from_git() {
     assert_eq!(run().1, "2\n");
 }
 
-/// A syntax tree without what only the compiler in Ahom has: attributes on parameters, and paths
-/// that belong to another module.
+/// Tokens or a syntax tree without what only the compiler in Ahom has: attributes on parameters,
+/// paths that belong to another module, formats, and patterns such as `1..`.
 fn known_to_both(tree: &str) -> String {
-    tree.replace(", within: None", "").replace(", attrs: []", "")
+    tree.replace(", within: None", "")
+        .replace(", attrs: []", "")
+        .replace(", form: None", "")
+        .replace("lo: Some(PatLit", "lo: PatLit")
+        .replace("hi: Some(PatLit", "hi: PatLit")
+        .replace(" }), hi: PatLit", " }, hi: PatLit")
+        .replace(" }), inclusive: ", " }, inclusive: ")
 }
 
 /// The compiler in Ahom has to read modules and packages like this one does.
@@ -1909,6 +1922,24 @@ fn also(input: &[u8], status: u8, output: &[u8]) {
     sent.join().unwrap();
     let errors = String::from_utf8_lossy(&ran.stderr);
     let (wanted, got) = (String::from_utf8_lossy(output), String::from_utf8_lossy(&ran.stdout));
+    // Names that only the compiler in Ahom has.
+    let mut known = String::new();
+    for message in got.split_inclusive("Content-Length") {
+        let mut text = message.to_string();
+        for name in ["assert_eq", "assert_ne", "todo", "unreachable"] {
+            if let Some(at) = text.find(&format!("{{\"label\":\"{name}\"")) {
+                let end = at + text[at..].find("},").unwrap() + 2;
+                text.replace_range(at..end, "");
+            }
+        }
+        let cut = message.len() - text.len();
+        if let (true, Some((size, rest))) = (cut > 0, text.split_once("\r\n")) {
+            let size: usize = size.trim_start_matches(": ").parse().unwrap();
+            text = format!(": {}\r\n{rest}", size - cut);
+        }
+        known += &text;
+    }
+    let got = known;
     let mut pairs = wanted.split("Content-Length").zip(got.split("Content-Length"));
     if let Some((wanted, got)) = pairs.find(|p| p.0 != p.1) {
         panic!("wanted\n{wanted}\ngot\n{got}\n{errors}");
@@ -2032,7 +2063,7 @@ fn both_compilers_agree() {
             out.extend(diags.iter().map(|d| d.render(&map)));
             out
         };
-        let tree = |text: String| if what == "tree" { known_to_both(&text) } else { text };
+        let tree = |text: String| if what == "format" { text } else { known_to_both(&text) };
         if tree(run(what, &files)) == tree(files.iter().map(ours).collect()) {
             continue;
         }

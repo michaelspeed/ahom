@@ -1,0 +1,11 @@
+//# values: run
+fn main() {
+    println("{b'a'} {b'\n'} {b"a\xff\n\"":?} {b"abc".len()} {b"ab" == &[97, 98]}");
+    match b'x' {
+        b'a'..=b'z' => println("letter"),
+        _ => println("other"),
+    }
+}
+
+//= 97 10 [97, 255, 10, 34] 3 true
+//= letter

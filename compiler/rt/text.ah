@@ -186,8 +186,9 @@ pub fn write(d: *const Desc, p: P, n: usize, debug: bool, out: &mut String) {
             }
             UNSIGNED => write_long(number(d, p), out),
             FLOAT => {
-                let v = if (*d).n == 32 { *(p as *const f32) as f64 } else { *(p as *const f64) };
-                write_float(v, out);
+                let small = (*d).n == 32;
+                let v = if small { *(p as *const f32) as f64 } else { *(p as *const f64) };
+                write_float(v, small, out);
             }
             BOOL => out.push_str(if *p != 0 { "true" } else { "false" }),
             CHAR => {

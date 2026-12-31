@@ -387,6 +387,8 @@ pub enum LitKind {
     Bool(bool),
     Char(char),
     Str(String),
+    /// `b"abc"`.
+    Bytes(Vec<u8>),
 }
 
 #[derive(Clone, Debug)]
@@ -407,7 +409,8 @@ pub enum PatKind {
     Rest,
     Bind { mutable: bool, name: Ident, sub: Option<Box<Pat>> },
     Lit(PatLit),
-    Range { lo: PatLit, hi: PatLit, inclusive: bool },
+    /// `1..5`, `1..`, `..5` and those with `=`.
+    Range { lo: Option<PatLit>, hi: Option<PatLit>, inclusive: bool },
     Ref(bool, Box<Pat>),
     Tuple(Vec<Pat>),
     Slice(Vec<Pat>),
@@ -537,6 +540,10 @@ pub enum Cond {
 
 #[derive(Clone, Debug)]
 pub enum ExprKind {
+    /// `x is Some(_)`.
+    Is(Box<Expr>, Box<Pat>),
+    /// `'a: { .. break 'a x; .. }`.
+    Labelled(Ident, Block),
     Lit(Lit),
     /// A string with insertions. Its span covers the whole literal.
     Text(Vec<StrPart>),
@@ -582,6 +589,7 @@ impl ExprKind {
         use ExprKind::*;
         match self {
             ExprKind::Block(_)
+            | ExprKind::Labelled(..)
             | Unsafe(_)
             | If { .. }
             | Match(..)

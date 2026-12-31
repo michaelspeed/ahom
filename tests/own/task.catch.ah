@@ -1,0 +1,157 @@
+//# goes_on_after_a_panic: run
+use std::sync::{Lock, Panicked, catch_panic};
+
+fn half(n: i32) -> i32 {
+    assert(n % 2 == 0, "{n} is odd");
+    n / 2
+}
+
+fn deep(n: usize, list: &[i32]) -> i32 {
+    if n == 0 { list[9] } else { deep(n - 1, list) + 1 }
+}
+
+fn main() {
+    println("{catch_panic(|| half(4)):?} {catch_panic(|| half(3)):?}");
+    let list = Vec::from([1, 2, 3]);
+    println("{catch_panic(|| deep(100, &list)):?} {list:?}");
+    // The other tasks of the same work end, and so do those who wait for them.
+    let out = catch_panic(|| scope {
+        let a = spawn(|| {
+            while !std::sync::stopped() {}
+            1
+        });
+        let b = spawn(|| half(5));
+        a.join() + b.join()
+    });
+    println("{out:?}");
+    // One catches what is inside of it.
+    println(
+        "{catch_panic(|| match catch_panic(|| half(7)) { Ok(n) => n, Err(e) => { println("inner {e}"); half(8) } }):?}",
+    );
+    let lock = Lock::new(5);
+    println("{catch_panic(|| lock.with(|n| { *n = 6; half(9) })):?}");
+    println("{catch_panic(|| lock.with(|n| *n)):?}");
+    let mut bad = 0;
+    for i in 0..200 {
+        if catch_panic(|| half(i)) is Err(_) {
+            bad += 1;
+        }
+    }
+    println("{bad}");
+}
+
+//= Ok(2) Err(Panicked { message: "3 is odd" })
+//= Err(Panicked { message: "index 9 is out of bounds; the length is 3" }) [1, 2, 3]
+//= Err(Panicked { message: "5 is odd" })
+//= inner 7 is odd
+//= Ok(4)
+//= Err(Panicked { message: "9 is odd" })
+//= Err(Panicked { message: "a panic left what this lock protects unfinished" })
+//= 100
+
+//# many_tasks: run
+use std::sync::{Lock, catch_panic, channel, stopped};
+use std::time::sleep;
+
+fn work(i: i32, shared: &Lock<Vec<i32>>) -> i32 {
+    let (tx, rx) = channel::<i32>(1);
+    let more = scope {
+        let a = spawn(move || {
+            for k in 0..5 {
+                if tx.send(k) is Err(_) {
+                    break;
+                }
+            }
+            drop(tx);
+            1
+        });
+        let b = spawn(|| {
+            let mut n = 0;
+            for k in rx {
+                n += k;
+            }
+            if i % 3 == 0 {
+                sleep(1);
+                assert(i % 2 == 1, "work {i}");
+            }
+            n
+        });
+        let c = catch_panic(|| if i % 5 == 0 { panic("inner") } else { 2 });
+        a.join() + b.join() + c.unwrap_or(0)
+    };
+    shared.with(|v| v.push(more));
+    if i % 7 == 0 {
+        panic("last {i}");
+    }
+    more
+}
+
+fn main() {
+    let shared = Lock::new(Vec::new());
+    let (mut good, mut bad) = (0, 0);
+    scope {
+        let mut all = Vec::new();
+        for _ in 0..16 {
+            all.push(
+                spawn(|| {
+                    let (mut g, mut b) = (0, 0);
+                    for i in 0..60 {
+                        match catch_panic(|| work(i, &shared)) {
+                            Ok(_) => g += 1,
+                            Err(_) => b += 1,
+                        }
+                    }
+                    (g, b)
+                }),
+            );
+        }
+        for t in all {
+            let (g, b) = t.join();
+            good += g;
+            bad += b;
+        }
+    }
+    println("{good} {bad} {shared.with(|v| v.len())} {shared.with(|v| v.iter().sum())}");
+}
+
+//= 688 272 800 10080
+
+//# changes_outside_would_be_unfinished: error E0205 `closure` does not have `Steady`
+use std::sync::catch_panic;
+
+fn main() {
+    let mut n = 1;
+    let out = catch_panic(|| {
+        n += 1;
+        n
+    });
+    println("{out:?}");
+}
+
+//# also_in_what_it_takes_along: error E0205 `closure` does not have `Steady`
+use std::sync::catch_panic;
+
+struct Parser {
+    text: String,
+}
+
+fn main() {
+    let mut p = Parser { text: "a".to_string() };
+    let part = &mut p;
+    println("{catch_panic(move || part.text.len()):?}");
+    let q = Parser { text: "b".to_string() };
+    println("{catch_panic(|| q.text.len()):?}");
+}
+
+//# not_caught: panic 3 is odd
+fn half(n: i32) -> i32 {
+    assert(n % 2 == 0, "{n} is odd");
+    n / 2
+}
+
+fn main() {
+    scope {
+        let t = spawn(|| half(3));
+        println("{t.join()}");
+    }
+}

@@ -1,0 +1,432 @@
+//! How values look in a text: what `{x:>8.2}`, `{x:#x}`, `{x:e}` and the like call.
+
+use super::number::Whole;
+
+/// Types with a form of a certain length: `{x:.2}`.
+pub trait Precise {
+    /// With `digits` digits after the point, or with at most that many characters.
+    fn precise(&self, digits: usize) -> String;
+}
+
+/// Types with a form such as `1.5e3`.
+pub trait Scientific {
+    fn scientific(&self) -> String;
+
+    /// With a certain number of digits after the point.
+    fn scientific_with(&self, digits: usize) -> String;
+}
+
+/// Whole numbers, whose bits can be shown.
+pub trait Bits {
+    /// The number with the same bits that has no sign.
+    fn bits(&self) -> u128;
+}
+
+impl Bits for i8 {
+    fn bits(&self) -> u128 {
+        self.wrapping_to::<u8>() as u128
+    }
+}
+
+impl Bits for i16 {
+    fn bits(&self) -> u128 {
+        self.wrapping_to::<u16>() as u128
+    }
+}
+
+impl Bits for i32 {
+    fn bits(&self) -> u128 {
+        self.wrapping_to::<u32>() as u128
+    }
+}
+
+impl Bits for i64 {
+    fn bits(&self) -> u128 {
+        self.wrapping_to::<u64>() as u128
+    }
+}
+
+impl Bits for i128 {
+    fn bits(&self) -> u128 {
+        self.wrapping_to::<u128>()
+    }
+}
+
+impl Bits for isize {
+    fn bits(&self) -> u128 {
+        self.wrapping_to::<usize>() as u128
+    }
+}
+
+impl Bits for u8 {
+    fn bits(&self) -> u128 {
+        *self as u128
+    }
+}
+
+impl Bits for u16 {
+    fn bits(&self) -> u128 {
+        *self as u128
+    }
+}
+
+impl Bits for u32 {
+    fn bits(&self) -> u128 {
+        *self as u128
+    }
+}
+
+impl Bits for u64 {
+    fn bits(&self) -> u128 {
+        *self as u128
+    }
+}
+
+impl Bits for u128 {
+    fn bits(&self) -> u128 {
+        *self
+    }
+}
+
+impl Bits for usize {
+    fn bits(&self) -> u128 {
+        *self as u128
+    }
+}
+
+impl<T: Bits> Bits for &T {
+    fn bits(&self) -> u128 {
+        (**self).bits()
+    }
+}
+
+impl<T: Precise> Precise for &T {
+    fn precise(&self, digits: usize) -> String {
+        (**self).precise(digits)
+    }
+}
+
+impl<T: Scientific> Scientific for &T {
+    fn scientific(&self) -> String {
+        (**self).scientific()
+    }
+
+    fn scientific_with(&self, digits: usize) -> String {
+        (**self).scientific_with(digits)
+    }
+}
+
+impl Precise for str {
+    fn precise(&self, digits: usize) -> String {
+        match self.char_indices().nth(digits) {
+            Some((i, _)) => self[..i].to_string(),
+            None => self.to_string(),
+        }
+    }
+}
+
+impl Precise for String {
+    fn precise(&self, digits: usize) -> String {
+        self.as_str().precise(digits)
+    }
+}
+
+impl Precise for f64 {
+    fn precise(&self, digits: usize) -> String {
+        if !self.is_finite() {
+            return self.to_string();
+        }
+        let (mut all, after) = decimal(*self);
+        if after > digits {
+            all = shorter(&all, after - digits);
+        } else {
+            all.push_str(&"0".repeat(digits - after));
+        }
+        if all.len() <= digits {
+            all = "{"0".repeat(digits + 1 - all.len())}{all}";
+        }
+        if digits > 0 {
+            all.insert(all.len() - digits, '.');
+        }
+        if self.is_sign_negative() { "-{all}" } else { all }
+    }
+}
+
+impl Precise for f32 {
+    fn precise(&self, digits: usize) -> String {
+        (*self as f64).precise(digits)
+    }
+}
+
+impl Scientific for f64 {
+    fn scientific(&self) -> String {
+        if !self.is_finite() {
+            return self.to_string();
+        }
+        // The plain form has the fewest digits that stand for the number.
+        let plain = self.abs().to_string();
+        let (plain, power) = match plain.split_once('e') {
+            Some((a, b)) => (a, b.parse::<isize>().unwrap_or(0)),
+            None => (plain.as_str(), 0),
+        };
+        let (whole, part) = plain.split_once('.').unwrap_or((plain, ""));
+        let all = "{whole}{part}";
+        let digits = all.trim_start_matches('0');
+        if digits.is_empty() {
+            return if self.is_sign_negative() { "-0e0" } else { "0e0" }.to_string();
+        }
+        let first = whole.len() as isize - (all.len() - digits.len()) as isize - 1;
+        exponent(self.is_sign_negative(), digits.trim_end_matches('0'), first + power)
+    }
+
+    fn scientific_with(&self, digits: usize) -> String {
+        if !self.is_finite() {
+            return self.to_string();
+        }
+        if *self == 0.0 {
+            return exponent(self.is_sign_negative(), &"0".repeat(digits + 1), 0);
+        }
+        let (mut all, after) = decimal(*self);
+        let mut power = all.len() as isize - after as isize - 1;
+        if all.len() > digits + 1 {
+            all = shorter(&all, all.len() - digits - 1);
+            if all.len() > digits + 1 {
+                // It was rounded up to the next power of ten.
+                all.pop();
+                power += 1;
+            }
+        } else {
+            all.push_str(&"0".repeat(digits + 1 - all.len()));
+        }
+        exponent(self.is_sign_negative(), &all, power)
+    }
+}
+
+impl Scientific for f32 {
+    fn scientific(&self) -> String {
+        (*self as f64).scientific()
+    }
+
+    fn scientific_with(&self, digits: usize) -> String {
+        (*self as f64).scientific_with(digits)
+    }
+}
+
+/// Puts the parts of a number such as `-1.5e3` together.
+fn exponent(negative: bool, digits: &str, power: isize) -> String {
+    let sign = if negative { "-" } else { "" };
+    let point = if digits.len() > 1 { "." } else { "" };
+    "{sign}{&digits[..1]}{point}{&digits[1..]}e{power}"
+}
+
+/// All digits of the size of a finite number, and how many of them follow the point.
+fn decimal(x: f64) -> (String, usize) {
+    let bits = x.to_bits();
+    let raw = (bits >> 52 & 0x7ff) as i32;
+    let part = bits & 0xf_ffff_ffff_ffff;
+    let (mut m, mut e) = if raw == 0 { (part, -1074) } else { (part | 1 << 52, raw - 1075) };
+    if m == 0 {
+        return ("0".to_string(), 0);
+    }
+    let even = m.trailing_zeros();
+    m >>= even;
+    e += even as i32;
+    // `m * 2^e`, or `m * 5^-e / 10^-e`, in parts of nine digits, the lowest first.
+    let mut parts = Vec::from([m % 1000000000, m / 1000000000 % 1000000000]);
+    let (step, by) = if e >= 0 { (29, 2 as u64) } else { (12, 5) };
+    let mut left = e.unsigned_abs();
+    while left > 0 {
+        let now = left.min(step);
+        let factor = by.pow(now);
+        let mut over = 0;
+        for p in &mut parts {
+            let n = *p * factor + over;
+            *p = n % 1000000000;
+            over = n / 1000000000;
+        }
+        if over > 0 {
+            parts.push(over);
+        }
+        left -= now;
+    }
+    let mut out = String::new();
+    for p in parts.iter().rev() {
+        out.push_str(&zeros(p.to_string(), 9));
+    }
+    (out.trim_start_matches('0').to_string(), if e < 0 { e.unsigned_abs() as usize } else { 0 })
+}
+
+/// Rounds away the last `drop` digits. What is right in the middle goes to the even digit.
+fn shorter(digits: &str, drop: usize) -> String {
+    if drop > digits.len() {
+        return "0".to_string();
+    }
+    let (keep, rest) = digits.split_at(digits.len() - drop);
+    let middle = rest.starts_with("5") && rest[1..].bytes().all(|b| b == 48);
+    let odd = keep.bytes().last().is_some_and(|b| b % 2 == 1);
+    let up = if middle { odd } else { rest.bytes().next().is_some_and(|b| b >= 53) };
+    if !up {
+        return if keep.is_empty() { "0".to_string() } else { keep.to_string() };
+    }
+    let nines = keep.bytes().rev().take_while(|b| *b == 57).count();
+    let (front, _) = keep.split_at(keep.len() - nines);
+    let mut out = String::new();
+    match front.bytes().last() {
+        Some(b) => {
+            out.push_str(&front[..front.len() - 1]);
+            out.push((b + 1) as char);
+        }
+        None => out.push('1'),
+    }
+    out.push_str(&"0".repeat(nines));
+    out
+}
+
+/// `{x:.2}`.
+pub fn precise<T: Precise>(x: T, digits: usize) -> String {
+    x.precise(digits)
+}
+
+/// `{x:e}`.
+pub fn scientific<T: Scientific>(x: T) -> String {
+    x.scientific()
+}
+
+/// `{x:.2e}`.
+pub fn scientific_with<T: Scientific>(x: T, digits: usize) -> String {
+    x.scientific_with(digits)
+}
+
+/// `{x:x}`, `{x:o}` and `{x:b}`. If it is `long`, `0x` and the like come first.
+pub fn digits<T: Bits>(x: T, base: usize, large: bool, long: bool) -> String {
+    let base = base as u128;
+    let mut n = x.bits();
+    let mut out = Vec::new();
+    while n > 0 || out.is_empty() {
+        let d = char::from_digit((n % base) as u32, 16).unwrap();
+        out.push(if large { d.to_ascii_uppercase() } else { d });
+        n /= base;
+    }
+    let mut text = if !long {
+        ""
+    } else if base == 16 {
+        "0x"
+    } else if base == 8 {
+        "0o"
+    } else {
+        "0b"
+    }.to_string();
+    text.extend(out.into_iter().rev());
+    text
+}
+
+/// `{x:+}`: gives a number a sign.
+pub fn signed(number: String) -> String {
+    if number.starts_with("-") { number } else { "+{number}" }
+}
+
+/// `{x:08}`: puts zeros between the sign and the digits.
+pub fn zeros(number: String, width: usize) -> String {
+    let len = number.chars().count();
+    if len >= width {
+        return number;
+    }
+    let sign = if number.starts_with("-") || number.starts_with("+") { 1 } else { 0 };
+    let rest = &number[sign..];
+    let base = ["0x", "0o", "0b"].iter().any(|b| rest.starts_with(b));
+    let (front, rest) = number.split_at(if base { sign + 2 } else { sign });
+    "{front}{"0".repeat(width - len)}{rest}"
+}
+
+/// `{x:*^8}`: fills up a text on one side or both.
+pub fn aside(text: String, width: usize, fill: char, side: char) -> String {
+    let len = text.chars().count();
+    if len >= width {
+        return text;
+    }
+    let missing = width - len;
+    let before = match side {
+        '<' => 0,
+        '>' => missing,
+        _ => missing / 2,
+    };
+    let fill = String::from_chars(once(fill));
+    "{fill.repeat(before)}{text}{fill.repeat(missing - before)}"
+}
+
+/// `{x:8}`: numbers stand at the right, and all else at the left.
+pub fn in_width<T>(x: &T, text: String, width: usize) -> String {
+    aside(text, width, ' ', if host_number(x) { '>' } else { '<' })
+}
+
+/// `{x:#?}`: spreads the form for debugging over several lines.
+pub fn tall(text: &str) -> String {
+    let mut out = String::new();
+    let mut deep = 0;
+    let mut quote = None;
+    let mut last = ' ';
+    let chars = text.chars().collect();
+    let mut i = 0;
+    let line = |out: &mut String, deep: usize| {
+        out.push('\n');
+        out.push_str(&"    ".repeat(deep));
+    };
+    while i < chars.len() {
+        let c = chars[i];
+        i += 1;
+        if quote.is_some() {
+            out.push(c);
+            if c == '\\' && i < chars.len() {
+                out.push(chars[i]);
+                i += 1;
+            } else if quote == Some(c) {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' => quote = Some(c),
+            '\'' if chars.get(i) == Some(&'\\')
+                || chars.get(i + 1) == Some(&'\'') => quote = Some(c),
+            _ => {}
+        }
+        match c {
+            '(' | '[' | '{' => {
+                out.push(c);
+                while chars.get(i) == Some(&' ') {
+                    i += 1;
+                }
+                if let Some(')' | ']' | '}') = chars.get(i) {
+                    out.push(chars[i]);
+                    i += 1;
+                } else {
+                    deep += 1;
+                    line(&mut out, deep);
+                }
+            }
+            ')' | ']' | '}' if deep > 0 => {
+                if out.ends_with(" ") {
+                    out.pop();
+                }
+                if last != ',' {
+                    out.push(',');
+                }
+                deep -= 1;
+                line(&mut out, deep);
+                out.push(c);
+            }
+            ',' if deep > 0 => {
+                out.push(c);
+                while chars.get(i) == Some(&' ') {
+                    i += 1;
+                }
+                if !chars.get(i).is_some_and(|c| *c == ')' || *c == ']' || *c == '}') {
+                    line(&mut out, deep);
+                }
+            }
+            _ => out.push(c),
+        }
+        last = c;
+    }
+    out
+}

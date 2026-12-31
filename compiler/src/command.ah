@@ -331,6 +331,10 @@ fn build(args: &[String]) -> u8 needs { Env, Files, Programs, Random, Stdio } {
     if target.system == System::Windows && !path::name(&out).is_some_and(|n| n.contains(".")) {
         out.push_str(".exe");
     }
+    if g.out.is_none() && Files::is_folder(&out) && package::real(&out).is_some_and(|f| f == full) {
+        // `ahom build hello` puts the program into the folder `hello`.
+        out = path::join(&out, &out);
+    }
     if Files::is_folder(&out) {
         return failed(&"{out} is a folder; choose another name with `-o`");
     }
