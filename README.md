@@ -219,8 +219,14 @@ fn main() {
 
 ## In an editor
 
-`ahom lsp` is a language server. It shows errors while you type, formats files, shows types and
-comments, finds declarations and uses, and lists what a file holds. For Helix, put this into
+`ahom lsp` is a language server. It shows errors while you type, suggests names, fields and methods,
+shows types, comments and the parameters of a call, finds declarations and uses, gives things new
+names in all files, formats, and colours.
+
+For VS Code, [`editors/vscode`](editors/vscode) is an extension. Run `npm install` in it, and link the folder into
+`~/.vscode/extensions`. The setting `ahom.path` says where the `ahom` command is.
+
+For Helix, put this into
 `languages.toml`:
 
 ```toml
@@ -241,6 +247,7 @@ language-servers = ["ahom"]
 | Path | Contents |
 |---|---|
 | [`docs/spec/`](docs/spec/README.md) | the language specification |
+| [`editors/vscode`](editors/vscode) | extension for VS Code |
 | `crates/ahom_syntax` | lexer, parser, syntax tree, error display |
 | `crates/ahom_fmt` | formatter |
 | `crates/ahom_check` | names, types, exhaustive matching |

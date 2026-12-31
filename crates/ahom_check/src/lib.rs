@@ -4,6 +4,7 @@ mod body;
 mod borrow;
 mod builtins;
 mod capture;
+mod choices;
 mod consteval;
 mod contract;
 mod defs;
@@ -24,6 +25,7 @@ pub mod tir;
 mod traits;
 pub mod ty;
 
+pub use choices::{Choice, Kind, MARK, is_builtin_type};
 pub use notes::Notes;
 
 use ahom_syntax::ast::{File, Item, ItemKind};

@@ -1,0 +1,36 @@
+{
+  "name": "ahom",
+  "displayName": "Ahom",
+  "description": "Errors, suggestions, layout and colours for the Ahom language",
+  "version": "0.1.0",
+  "publisher": "ahom",
+  "private": true,
+  "engines": { "vscode": "^1.82.0" },
+  "categories": ["Programming Languages"],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "ahom",
+        "aliases": ["Ahom"],
+        "extensions": [".ah"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      { "language": "ahom", "scopeName": "source.ahom", "path": "./syntaxes/ahom.tmLanguage.json" }
+    ],
+    "configuration": {
+      "title": "Ahom",
+      "properties": {
+        "ahom.path": {
+          "type": "string",
+          "default": "ahom",
+          "scope": "machine",
+          "description": "The `ahom` command to use"
+        }
+      }
+    }
+  },
+  "dependencies": { "vscode-languageclient": "^9.0.1" }
+}

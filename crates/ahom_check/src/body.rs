@@ -1,6 +1,7 @@
 //! Checks one body: infers types, and makes borrows, dereferences and conversions explicit.
 
 use crate::builtins::TRIED;
+use crate::choices::{Kind, marked};
 use crate::contract::Outside;
 use crate::defs::{
     Checker, ClosureDef, Def, Dep, Generic, ModId, Ns, PathError, SelfKind, TyScope,
@@ -353,6 +354,9 @@ impl<'c, 'a> Body<'c, 'a> {
     }
 
     pub fn local(&mut self, name: &str, ty: Ty, mutable: bool, span: Span) -> LocalId {
+        if self.ck.notes.is_some() && self.ck.source(span) == name {
+            self.ck.note_declared(span, Kind::Variable);
+        }
         self.locals.push(Local {
             name: name.into(),
             ty,
@@ -1075,13 +1079,17 @@ impl<'c, 'a> Body<'c, 'a> {
     }
 
     fn lookup(&mut self, p: &ast::Path) -> Value {
+        if self.ck.notes.is_some() && p.segments.last().is_some_and(|s| marked(&s.ident.name)) {
+            let names: Vec<&str> = p.segments.iter().map(|s| s.ident.name.as_str()).collect();
+            self.choose_name(&names);
+        }
         let v = self.find(p);
         if self.ck.notes.is_some()
             && let Some(last) = p.segments.last()
         {
             let from = last.ident.span;
             match v {
-                Value::Local(id) => self.ck.note_link(from, self.locals[id].span),
+                Value::Local(id) => self.ck.note_link(from, self.locals[id].span, Kind::Variable),
                 Value::Fn(id, _) if p.segments.len() > 1 => self.ck.note_def(from, Def::Fn(id)),
                 Value::Const(id, _) if p.segments.len() > 1 => {
                     self.ck.note_def(from, Def::Const(id))
@@ -1326,7 +1334,7 @@ impl<'c, 'a> Body<'c, 'a> {
     }
 
     /// The traits of `ty` that have something named `name`.
-    fn find_trait(&mut self, ty: &Ty, name: &str, method: bool, span: Span) -> Vec<TraitRef> {
+    pub fn find_trait(&mut self, ty: &Ty, name: &str, method: bool, span: Span) -> Vec<TraitRef> {
         let ty = self.ck.normalize(&self.full(ty));
         let has = |s: &Self, id: usize| {
             let t = &s.ck.traits[id];
@@ -2408,6 +2416,8 @@ impl<'c, 'a> Body<'c, 'a> {
                 Some(v) => self.check(v, &fty),
                 None => match self.find_local(&name.name) {
                     Some(id) => {
+                        let at = self.locals[id].span;
+                        self.ck.note_link(name.span, at, Kind::Variable);
                         let e = mk(ExprKind::Local(id), self.locals[id].ty.clone(), name.span);
                         self.coerce(e, &fty)
                     }
@@ -2490,6 +2500,9 @@ impl<'c, 'a> Body<'c, 'a> {
         args: &[Ty],
         name: &Ident,
     ) -> Option<(usize, Ty)> {
+        if marked(&name.name) {
+            self.choose_field(adt, variant);
+        }
         let v = &self.ck.adts[adt].variants[variant];
         let Some(i) = v.fields.iter().position(|f| f.name == name.name) else {
             let message = format!("`{}` has no field `{}`", v.name, name.name);
@@ -2502,7 +2515,7 @@ impl<'c, 'a> Body<'c, 'a> {
             return None;
         };
         let (visible, ty) = (v.fields[i].visible, v.fields[i].ty.clone());
-        self.ck.note_link(name.span, v.fields[i].name_span);
+        self.ck.note_link(name.span, v.fields[i].name_span, Kind::Field);
         self.seen(visible, name);
         Some((i, self.inst(&ty, args, name.span)))
     }
@@ -2545,6 +2558,9 @@ impl<'c, 'a> Body<'c, 'a> {
     fn field(&mut self, e: &'a ast::Expr, name: &Ident, span: Span) -> Expr {
         let base = self.expr(e, None);
         self.settle_ty(&base.ty);
+        if marked(&name.name) {
+            self.choose_member(&base);
+        }
         let base = self.deref_until(base, |_| false);
         match base.ty.clone() {
             Ty::Tuple(ts) => {
@@ -2974,6 +2990,9 @@ impl<'c, 'a> Body<'c, 'a> {
                     true
                 }
             };
+        }
+        if marked(&name.name) {
+            self.choose_member(&recv);
         }
         let mut place = recv.clone();
         loop {

@@ -1,0 +1,81 @@
+{
+  "name": "Ahom",
+  "scopeName": "source.ahom",
+  "patterns": [
+    {
+      "include": "#all"
+    }
+  ],
+  "repository": {
+    "all": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.ahom",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.ahom",
+          "begin": "/\\*",
+          "end": "\\*/"
+        },
+        {
+          "name": "string.quoted.other.ahom",
+          "begin": "r(#*)\"",
+          "end": "\"\\1"
+        },
+        {
+          "include": "#text"
+        },
+        {
+          "name": "string.quoted.single.ahom",
+          "match": "'(\\\\.[^']*|[^\\\\'])'"
+        },
+        {
+          "name": "constant.numeric.ahom",
+          "match": "\\b[0-9][0-9a-zA-Z_]*(\\.[0-9][0-9_]*)?"
+        },
+        {
+          "name": "keyword.control.ahom",
+          "match": "\\b(as|break|catch|const|continue|crate|defer|dyn|else|enum|errdefer|extern|fail|false|fn|for|ghost|if|impl|in|let|loop|match|mod|move|mut|provide|pub|race|return|scope|self|Self|static|struct|super|trait|true|try|type|unsafe|use|where|while)\\b"
+        },
+        {
+          "name": "keyword.other.ahom",
+          "match": "\\b(requires|ensures|modifies|invariant|decreases|example|needs|fails|service|layer|test|linear|derive)\\b(?!\\s*[(:.,=)])"
+        },
+        {
+          "name": "support.type.ahom",
+          "match": "\\b([iu](8|16|32|64|128|size)|f32|f64|bool|char|str)\\b"
+        },
+        {
+          "name": "entity.name.type.ahom",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        },
+        {
+          "name": "entity.name.function.ahom",
+          "match": "\\b[a-z_][A-Za-z0-9_]*(?=\\s*(::<[^>]*>)?\\()"
+        }
+      ]
+    },
+    "text": {
+      "name": "string.quoted.double.ahom",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "name": "constant.character.escape.ahom",
+          "match": "\\\\(u\\{[0-9a-fA-F]+\\}|.)|\\{\\{|\\}\\}"
+        },
+        {
+          "name": "meta.interpolation.ahom",
+          "begin": "\\{",
+          "end": "\\}",
+          "patterns": [
+            {
+              "include": "#all"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

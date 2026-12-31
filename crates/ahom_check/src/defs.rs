@@ -2,6 +2,7 @@
 
 use crate::Checked;
 use crate::body;
+use crate::choices::marked;
 use crate::consteval::Val;
 use crate::contract;
 use crate::derive::{self, Arena};
@@ -433,6 +434,7 @@ impl<'a> Checker<'a> {
             },
             _ => None,
         };
+        self.note_items();
         let notes = self.notes.take().map(|n| n.into_inner()).unwrap_or_default();
         Checked { program, diags: self.diags, notes }
     }
@@ -941,6 +943,23 @@ impl<'a> Checker<'a> {
         for m in first..self.mods.len() {
             let uses = self.mods[m].uses.clone();
             for (i, u) in uses.iter().enumerate() {
+                let names: Vec<&str> = u.path.iter().map(|i| i.name.as_str()).collect();
+                if self.notes.is_some() && names.last().is_some_and(|n| marked(n)) {
+                    self.choose(m, &names, Vec::new());
+                }
+                if self.notes.is_some() {
+                    for (k, part) in u.path.iter().enumerate() {
+                        for ns in [Ns::Type, Ns::Value] {
+                            let to = &names[..k + 1];
+                            let found = self.resolve_from(m, to, u.global, ns, &mut Vec::new());
+                            if let Ok((def, n)) = found
+                                && n == to.len()
+                            {
+                                self.note_def(part.span, def);
+                            }
+                        }
+                    }
+                }
                 if let Some(name) = u.name {
                     let twice = uses[..i].iter().find(|o| {
                         o.name.is_some_and(|n| n.name == name.name)
@@ -1074,7 +1093,7 @@ impl<'a> Checker<'a> {
         adt.variants.iter().position(|v| v.name == name).map(|v| Def::Variant(id, v))
     }
 
-    fn builtin(name: &str, ns: Ns) -> Option<Def> {
+    pub fn builtin(name: &str, ns: Ns) -> Option<Def> {
         if ns == Ns::Value {
             return Some(Def::Builtin(match name {
                 "print" => Builtin::Print,
@@ -1105,6 +1124,43 @@ impl<'a> Checker<'a> {
         })
     }
 
+    /// The names in a module, and what they stand for.
+    pub fn names_in(&self, m: ModId, from: ModId) -> Vec<(String, Def)> {
+        let mut out = Vec::new();
+        for ((_, name), (def, visible, _)) in &self.mods[m].items {
+            if self.can_see(*visible, from) {
+                out.push((name.clone(), *def));
+            }
+        }
+        for u in self.mods[m].uses.iter().filter(|u| self.can_see(u.visible, from)) {
+            let Some(name) = u.name else { continue };
+            for ns in [Ns::Type, Ns::Value] {
+                if let Ok(def) = self.follow(m, u, ns, &mut Vec::new()) {
+                    out.push((name.name.clone(), def));
+                }
+            }
+        }
+        out
+    }
+
+    /// What `use a::*` lines in a module lead to.
+    pub fn globs_in(&self, m: ModId, from: ModId) -> Vec<Def> {
+        let globs = self.mods[m].uses.iter().filter(|u| u.name.is_none());
+        let seen = globs.filter(|u| self.can_see(u.visible, from));
+        seen.filter_map(|u| self.follow(m, u, Ns::Type, &mut Vec::new()).ok()).collect()
+    }
+
+    /// The module around a block.
+    pub fn around(&self, m: ModId) -> Option<ModId> {
+        if self.mods[m].block { self.mods[m].parent } else { None }
+    }
+
+    /// What a whole path leads to.
+    pub fn known_def(&self, m: ModId, path: &[&str]) -> Option<Def> {
+        let (def, n) = self.resolve_from(m, path, false, Ns::Type, &mut Vec::new()).ok()?;
+        (n == path.len()).then_some(def)
+    }
+
     /// Whether a module comes with the compiler.
     pub fn is_std(&self, m: ModId) -> bool {
         m == PRELUDE || self.mods[m].parent.is_some_and(|p| self.is_std(p))
@@ -1126,6 +1182,9 @@ impl<'a> Checker<'a> {
     pub fn resolve(&self, m: ModId, path: &Path, ns: Ns) -> Resolved {
         let names: Vec<&str> = path.segments.iter().map(|s| s.ident.name.as_str()).collect();
         let found = self.resolve_from(m, &names, path.global, ns, &mut Vec::new());
+        if self.notes.is_some() && names.last().is_some_and(|n| marked(n)) {
+            self.choose(m, &names, Vec::new());
+        }
         if self.notes.is_some()
             && let Ok((def, n)) = found
         {

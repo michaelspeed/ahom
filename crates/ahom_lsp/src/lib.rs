@@ -1,7 +1,8 @@
-//! The language server: errors while typing, layout, types and declarations for an editor.
+//! The language server: errors, suggestions, layout, types, names and colours for an editor.
 //!
 //! Every change checks the whole program again, which takes milliseconds.
 
+mod edit;
 pub mod json;
 
 use ahom_check::Notes;
@@ -119,6 +120,34 @@ impl<W: Write> Server<W> {
             "textDocument/hover" => self.at(path, params, Self::hover),
             "textDocument/definition" => self.at(path, params, Self::definition),
             "textDocument/references" => self.at(path, params, Self::references),
+            "textDocument/documentHighlight" => self.at(path, params, Self::highlights),
+            "textDocument/prepareRename" => self.at(path, params, |_, p, file, at| {
+                edit::name_at(p, file, at).map(|s| range(p.map.file(file), s))
+            }),
+            "textDocument/completion" => self.near(path, params, Self::completion),
+            "textDocument/signatureHelp" => self.near(path, params, Self::signature),
+            "textDocument/semanticTokens/full" => {
+                path.and_then(|p| self.colours(&p)).unwrap_or(Json::Null)
+            }
+            "textDocument/rename" => {
+                let place = path.as_deref().and_then(|p| Some((p, self.place(p, params)?)));
+                let new = params.get("newName").str().unwrap_or("");
+                let done = match place {
+                    Some((path, at)) => {
+                        catch_unwind(AssertUnwindSafe(|| self.rename(path, at as u32, new)))
+                            .unwrap_or(Err("the checker failed".into()))
+                    }
+                    None => Err("there is no such place".into()),
+                };
+                match done {
+                    Ok(edits) => edits,
+                    Err(message) => {
+                        let error =
+                            map([("code", Json::Num(-32803.0)), ("message", message.into())]);
+                        return self.send(vec![("id", id), ("error", error)]);
+                    }
+                }
+            }
             _ => {
                 let error = map([
                     ("code", Json::Num(-32601.0)),
@@ -138,8 +167,12 @@ impl<W: Write> Server<W> {
     }
 
     /// The program that a file belongs to. It is its own if no other one names it.
-    fn load(&self, path: &Path) -> Option<loader::Loaded> {
-        let read = |p: &Path| self.text(p);
+    /// `new` has texts that are not in the editor yet.
+    fn load(&self, path: &Path, new: &HashMap<PathBuf, String>) -> Option<loader::Loaded> {
+        let read = |p: &Path| match new.get(p) {
+            Some(t) => Ok(t.clone()),
+            None => self.text(p),
+        };
         for dir in path.ancestors().skip(1) {
             for root in [dir.join("src/main.ah"), dir.join("main.ah")] {
                 if root.is_file()
@@ -153,17 +186,48 @@ impl<W: Write> Server<W> {
         loader::load_with(path, &read).ok()
     }
 
-    fn check(&mut self, path: &Path) -> std::io::Result<()> {
-        let program = catch_unwind(AssertUnwindSafe(|| {
-            let mut l = self.load(path)?;
-            if l.diags.iter().any(Diagnostic::is_error) {
+    /// Checks a program. With `anyway`, this also happens if it does not parse.
+    fn program(
+        &self,
+        path: &Path,
+        new: &HashMap<PathBuf, String>,
+        anyway: bool,
+    ) -> Option<Program> {
+        let check = || {
+            let mut l = self.load(path, new)?;
+            if !anyway && l.diags.iter().any(Diagnostic::is_error) {
                 return Some(Program { map: l.map, diags: l.diags, notes: Notes::default() });
             }
             let checked = ahom_check::inspect(&mut l.map, &l.root);
             Some(Program { map: l.map, diags: checked.diags, notes: checked.notes })
-        }));
+        };
         // A bug in the checker says nothing about the program, and must not end the server.
-        let Ok(Some(program)) = program else { return Ok(()) };
+        catch_unwind(AssertUnwindSafe(check)).ok()?
+    }
+
+    fn place(&self, path: &Path, params: &Json) -> Option<usize> {
+        let line = params.get("position.line").num()?;
+        let column = params.get("position.character").num()?;
+        offset(&self.text(path).ok()?, line, column).map(|o| o as usize)
+    }
+
+    /// Answers a question about a place in a text that is still being written.
+    fn near(
+        &self,
+        path: Option<PathBuf>,
+        params: &Json,
+        f: impl Fn(&Self, &Path, usize) -> Option<Json>,
+    ) -> Json {
+        let find = || {
+            let path = path?;
+            f(self, &path, self.place(&path, params)?)
+        };
+        find().unwrap_or(Json::Null)
+    }
+
+    fn check(&mut self, path: &Path) -> std::io::Result<()> {
+        let program = self.program(path, &HashMap::new(), false);
+        let Some(program) = program else { return Ok(()) };
         let mut all: BTreeMap<PathBuf, Vec<Json>> = BTreeMap::new();
         for (_, f) in program.map.files().filter(|(_, f)| is_real(f)) {
             all.insert(PathBuf::from(&f.name), Vec::new());
@@ -268,10 +332,7 @@ impl<W: Write> Server<W> {
 
     /// Everything that leads to the same declaration, and the declaration itself.
     fn references(&self, p: &Program, file: FileId, at: u32) -> Option<Json> {
-        let to = match link(&p.notes, file, at) {
-            Some(l) => l.1,
-            None => narrowest(p.notes.links.iter().map(|l| (l.1, &())), file, at)?.0,
-        };
+        let to = edit::target(p, file, at)?;
         let mut all: Vec<Span> = p.notes.links.iter().filter(|l| l.1 == to).map(|l| l.0).collect();
         all.push(to);
         all.sort_by_key(|s| (s.file.0, s.lo));
@@ -282,6 +343,10 @@ impl<W: Write> Server<W> {
 
 fn capabilities() -> Json {
     let yes = || Json::Bool(true);
+    let texts = |all: &[&str]| Json::List(all.iter().map(|t| (*t).into()).collect());
+    let legend =
+        map([("tokenTypes", texts(&edit::COLOURS)), ("tokenModifiers", Json::List(Vec::new()))]);
+    let colours = map([("legend", legend), ("full", yes())]);
     let capabilities = map([
         ("textDocumentSync", map([("openClose", yes()), ("change", 1.into()), ("save", yes())])),
         ("documentFormattingProvider", yes()),
@@ -289,6 +354,11 @@ fn capabilities() -> Json {
         ("hoverProvider", yes()),
         ("definitionProvider", yes()),
         ("referencesProvider", yes()),
+        ("documentHighlightProvider", yes()),
+        ("renameProvider", map([("prepareProvider", yes())])),
+        ("completionProvider", map([("triggerCharacters", texts(&[".", ":"]))])),
+        ("signatureHelpProvider", map([("triggerCharacters", texts(&["(", ","]))])),
+        ("semanticTokensProvider", colours),
     ]);
     let version = env!("CARGO_PKG_VERSION").into();
     map([

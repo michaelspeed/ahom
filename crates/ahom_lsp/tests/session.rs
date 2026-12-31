@@ -12,7 +12,10 @@ struct Session {
 
 impl Session {
     fn new(name: &str, files: &[(&str, &str)]) -> Session {
-        let dir = std::env::temp_dir().join(format!("ahom lsp {} {name}", std::process::id()));
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("ahom lsp {} {name} {n}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
         for (file, text) in files {
             let path = dir.join(file);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -57,14 +60,20 @@ impl Session {
 
     /// Asks about the place where `what` starts in `text`.
     fn about(&mut self, method: &str, file: &str, text: &str, what: &str) -> usize {
-        let at = text.find(what).unwrap();
+        self.at(method, file, text, text.find(what).unwrap())
+    }
+
+    fn at(&mut self, method: &str, file: &str, text: &str, at: usize) -> usize {
+        let params = self.position(file, text, at);
+        self.ask(&format!("textDocument/{method}"), params)
+    }
+
+    fn position(&self, file: &str, text: &str, at: usize) -> Json {
         let line = text[..at].matches('\n').count();
         let start = text[..at].rfind('\n').map_or(0, |i| i + 1);
         let column = text[start..at].encode_utf16().count();
         let position = map([("line", line.into()), ("character", column.into())]);
-        let document = self.document(file, "");
-        let params = map([("textDocument", document), ("position", position)]);
-        self.ask(&format!("textDocument/{method}"), params)
+        map([("textDocument", self.document(file, "")), ("position", position)])
     }
 
     fn end(mut self) -> Answers {
@@ -242,4 +251,206 @@ fn strange_input_ends_the_session() {
     for input in ["", "Content-Length: x\r\n\r\n", "Content-Length: 99999999999\r\n\r\n", "\r\n"] {
         assert_eq!(serve(input.as_bytes(), Vec::new()), 1);
     }
+}
+
+const POINT: &str = r#"use std::sync::Lock;
+
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+/// Says hello.
+fn greet(name: &str, times: u32) -> String {
+    "{name} {times}"
+}
+
+impl Point {
+    const ZERO: Point = Point { x: 0, y: 0 };
+
+    fn sum(&self, by: i32) -> i32 {
+        self.x + self.y * by
+    }
+
+    fn at(x: i32) -> Point {
+        Point { x, y: 1 }
+    }
+
+    fn both(self) -> i32 {
+        let Point { x, y } = self;
+        x * y
+    }
+}
+
+enum Colour {
+    Red,
+    Green,
+}
+
+service Store {
+    fn load(key: &str) -> String;
+}
+
+fn main() {
+    let points = Vec::from([Point::at(1)]);
+    for point in &points {
+        // HERE
+    }
+}
+"#;
+
+/// The names that are offered where `|` stands in `line`, which replaces `// HERE`.
+fn offers(line: &str) -> Vec<String> {
+    let text = POINT.replace("// HERE", line);
+    let text = &text.replacen('|', "", 1);
+    let mut s = Session::new("offers", &[("a.ah", text)]);
+    s.open("a.ah", text);
+    let at = POINT.find("// HERE").unwrap() + line.find('|').unwrap();
+    let id = s.at("completion", "a.ah", text, at);
+    let a = s.end();
+    a.to(id).list().iter().map(|c| c.get("label").str().unwrap().to_string()).collect()
+}
+
+fn check_offers(line: &str, wanted: &[&str], unwanted: &[&str]) {
+    let all = offers(line);
+    for w in wanted {
+        assert!(all.iter().any(|a| a == w), "{line}: no {w} in {all:?}");
+    }
+    for w in unwanted {
+        assert!(!all.iter().any(|a| a == w), "{line}: {w} in {all:?}");
+    }
+}
+
+#[test]
+fn members_are_offered() {
+    check_offers("point.|", &["x", "y", "sum"], &["at", "point", "let", "push"]);
+    check_offers("let a = point.s|;", &["x", "sum"], &["greet"]);
+    check_offers("points.|\n        let b = 1;", &["push", "len", "iter"], &["x", "chars"]);
+    check_offers("greet(point.|", &["x", "sum"], &["greet"]);
+    check_offers("if point.| {}", &["x"], &["if"]);
+    check_offers("points.iter().|", &["map", "filter", "enumerate", "rev"], &["x"]);
+    check_offers("Lock::new(1).|", &["with", "when", "set"], &["words", "value", "enter"]);
+    check_offers("println(\"{point.|}\");", &["x", "sum"], &[]);
+}
+
+#[test]
+fn names_are_offered() {
+    check_offers("|", &["point", "points", "greet", "Point", "println", "let", "Lock"], &["x"]);
+    check_offers("let z = gr|", &["greet", "point"], &["load"]);
+    check_offers("let z = Point::|", &["ZERO", "at", "sum"], &["greet"]);
+    check_offers("let z = Colour::|;", &["Red", "Green"], &["greet", "let"]);
+    check_offers("let z: Po|", &["Point", "Colour", "String", "i32"], &["points"]);
+    check_offers("let z = std::sync::|;", &["Lock", "channel", "Shared"], &["Pipe", "greet"]);
+    check_offers("use std::|;", &["sync", "time"], &["Point"]);
+    check_offers("let z = Point { | };", &["x", "y"], &["greet"]);
+    check_offers("Store::|", &["load"], &["greet"]);
+    check_offers("// po|", &[], &["let", "point"]);
+}
+
+#[test]
+fn calls_show_their_parameters() {
+    let ask = |line: &str| {
+        let text = &POINT.replace("// HERE", line);
+        let mut s = Session::new("calls", &[("a.ah", text)]);
+        s.open("a.ah", text);
+        let at = POINT.find("// HERE").unwrap() + line.len();
+        let id = s.at("signatureHelp", "a.ah", text, at);
+        let a = s.end();
+        let r = a.to(id);
+        let one = r.get("signatures").list().first();
+        let label = one.map(|o| o.get("label").str().unwrap().to_string());
+        let params = one.map_or(0, |o| o.get("parameters").list().len());
+        (label.unwrap_or_default(), params, r.get("activeParameter").num().unwrap_or(9))
+    };
+    let greet = "fn greet(name: &str, times: u32) -> String".to_string();
+    assert_eq!(ask("greet("), (greet.clone(), 2, 0));
+    assert_eq!(ask("let a = greet(\"a, b\", "), (greet, 2, 1));
+    assert_eq!(ask("point.sum("), ("fn sum(&self, by: i32) -> i32".to_string(), 1, 0));
+    assert_eq!(ask("let a = 1;"), (String::new(), 0, 9));
+}
+
+fn rename(what: &str, new: &str) -> Result<String, String> {
+    let mut s = Session::new("rename", &[("a.ah", POINT)]);
+    s.open("a.ah", POINT);
+    let mut params = s.position("a.ah", POINT, POINT.find(what).unwrap());
+    if let Json::Map(m) = &mut params {
+        m.push(("newName".into(), new.into()));
+    }
+    let id = s.ask("textDocument/rename", params);
+    let uri = to_uri(&s.dir.join("a.ah"));
+    let a = s.end();
+    let answer = a.all.iter().find(|m| m.get("id").num() == Some(id)).unwrap();
+    if let Some(message) = answer.get("error.message").str() {
+        return Err(message.to_string());
+    }
+    let Json::Map(changes) = answer.get("result.changes") else { panic!("no changes") };
+    let mut text: Vec<String> = POINT.lines().map(str::to_string).collect();
+    for e in changes.iter().find(|c| c.0 == uri).unwrap().1.list() {
+        let at = |p: &str| e.get(&format!("range.{p}")).num().unwrap();
+        let line = &mut text[at("start.line")];
+        line.replace_range(
+            at("start.character")..at("end.character"),
+            e.get("newText").str().unwrap(),
+        );
+    }
+    Ok(text.join("\n") + "\n")
+}
+
+#[test]
+fn names_can_change() {
+    let greeted = rename("greet(", "hail").unwrap();
+    assert_eq!(greeted, POINT.replace("greet", "hail"));
+    let field = rename("x: i32,", "left").unwrap();
+    assert!(field.contains("    left: i32,\n"), "{field}");
+    assert!(field.contains("Point { left: 0, y: 0 }"), "{field}");
+    assert!(field.contains("self.left + self.y"), "{field}");
+    assert!(
+        field.contains("fn at(x: i32)") && field.contains("Point { left: x, y: 1 }"),
+        "{field}"
+    );
+    assert!(field.contains("let Point { left: x, y } = self;\n        x * y"), "{field}");
+    let param = rename("x: i32)", "left").unwrap();
+    assert!(param.contains("fn at(left: i32)") && param.contains("Point { x: left, y: 1 }"));
+    assert!(rename("greet(", "a b").unwrap_err().contains("not a name"));
+    assert!(rename("greet(", "match").unwrap_err().contains("not a name"));
+    assert!(rename("greet(", "main").unwrap_err().contains("change what"));
+    assert!(rename("Lock;", "Door").unwrap_err().contains("belongs to the language"));
+}
+
+#[test]
+fn names_change_in_every_file() {
+    let mut s = Session::new("files", &[("src/main.ah", MAIN), ("src/shapes.ah", SHAPES)]);
+    s.open("src/main.ah", MAIN);
+    let mut params = s.position("src/main.ah", MAIN, MAIN.find("Square::new").unwrap());
+    if let Json::Map(m) = &mut params {
+        m.push(("newName".into(), "Box2".into()));
+    }
+    let id = s.ask("textDocument/rename", params);
+    let a = s.end();
+    let Json::Map(changes) = a.to(id).get("changes") else { panic!("no changes") };
+    let counts: Vec<usize> = changes.iter().map(|c| c.1.list().len()).collect();
+    let uses = |text: &str| text.matches("Square").count();
+    assert_eq!(counts, [uses(MAIN), uses(SHAPES)]);
+}
+
+#[test]
+fn text_has_colours() {
+    let text = "// é\nfn f(a: i32) {\n    \"{a} b\";\n}\n";
+    let mut s = Session::new("colours", &[("a.ah", text)]);
+    s.open("a.ah", text);
+    let id =
+        s.ask("textDocument/semanticTokens/full", map([("textDocument", s.document("a.ah", ""))]));
+    let a = s.end();
+    let data: Vec<usize> = a.to(id).get("data").list().iter().map(|n| n.num().unwrap()).collect();
+    let wanted = [
+        [0, 0, 4, 3, 0], // the comment
+        [1, 0, 2, 0, 0], // `fn`
+        [0, 3, 1, 4, 0], // `f`
+        [0, 2, 1, 7, 0], // `a`
+        [0, 3, 3, 5, 0], // `i32`
+        [1, 4, 2, 1, 0], // `"{`
+        [0, 2, 1, 7, 0], // `a`
+        [0, 1, 4, 1, 0], // `} b"`
+    ];
+    assert_eq!(data, wanted.concat());
 }
