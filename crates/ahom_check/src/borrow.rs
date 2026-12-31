@@ -85,7 +85,7 @@ impl Flow<'_, '_> {
             let d = Diagnostic::error(
                 "E0409",
                 span,
-                "the function given here keeps a reference that only lasts for one call",
+                "what is given here keeps a reference that only lasts for one call",
             )
             .help("let it keep a copy, for example with `.clone()`");
             self.push(d);

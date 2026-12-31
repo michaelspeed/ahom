@@ -129,6 +129,11 @@ pub struct Flow<'c, 'a> {
     /// The ones of the result, and the one that stands for all type parameters.
     pub results: Vec<Region>,
     pub general: Option<Region>,
+    /// In a closure, what belongs to the type parameters of the function around it. That lives
+    /// longer than anything the closure knows of.
+    pub around: Option<Region>,
+    /// How many bounds of an `impl` are being followed.
+    pub depth: usize,
     /// Where a function keeps a reference that ends with the call.
     pub short: Vec<Span>,
     ret: (Regs, Ty),
@@ -196,6 +201,8 @@ impl<'c, 'a> Flow<'c, 'a> {
             allowed: Vec::new(),
             results: Vec::new(),
             general: None,
+            around: None,
+            depth: 0,
             short: Vec::new(),
             ret: (Vec::new(), Ty::unit()),
             unnamed: UNNAMED,
@@ -582,7 +589,7 @@ impl<'c, 'a> Flow<'c, 'a> {
                 // call, because it was chosen before.
                 let long = self.from_params(&ty);
                 for (from, to) in self.through(&f.ty, on, &args.concat(), &out) {
-                    if let Some(general) = self.general
+                    if let Some(general) = self.general.or(self.around)
                         && out.iter().zip(&long).any(|(r, long)| *r == to && *long)
                         && !matches!(f.ty, Ty::Closure(..))
                     {
@@ -830,7 +837,8 @@ impl<'c, 'a> Flow<'c, 'a> {
         for h in held {
             for (i, s) in slots.iter().enumerate() {
                 self.link(*h, *s);
-                if i > 0 || matches!(to, Ty::Ref(true, _)) {
+                // Only what the trait takes can be put in.
+                if i > 0 {
                     self.link(*s, *h);
                 }
             }
@@ -869,6 +877,8 @@ impl<'c, 'a> Flow<'c, 'a> {
         inner.unnamed = self.unnamed + (1 << 20);
         inner.fixed = self.fixed.clone();
         let this = inner.universal();
+        let around = inner.universal();
+        inner.around = Some(around);
         let mut slots: Vec<(Region, Slot)> = Vec::new();
         let mut count = 0;
         for c in captures {
@@ -902,6 +912,7 @@ impl<'c, 'a> Flow<'c, 'a> {
         inner.ret = (regs, ret);
         inner.body(&mut code.params, params, &mut code.body);
         let links = inner.links_between(this, &slots);
+        inner.allowed.extend(slots.iter().map(|s| (around, s.0)));
         self.shared.closures.borrow_mut().insert(id, links);
         let set = self.fixed.clone();
         inner.finish(set, &mut self.diags);

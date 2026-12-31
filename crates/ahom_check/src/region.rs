@@ -472,7 +472,7 @@ impl<'c, 'a> Flow<'c, 'a> {
         {
             let ck = self.ck;
             let def = &ck.trait_impls[i];
-            let mut found = vec![None; args.len()];
+            let mut found = vec![Vec::new(); args.len()];
             let of = def.of_trait.as_ref().unwrap();
             let mut at = 0;
             for (d, t) in [(&def.ty, &known)].into_iter().chain(of.args.iter().zip(&tr_known.args))
@@ -492,7 +492,7 @@ impl<'c, 'a> Flow<'c, 'a> {
             };
             let mut parts = Vec::new();
             for (f, t) in found.into_iter().zip(&args) {
-                parts.push(match f {
+                parts.push(match self.merged(f) {
                     Some(regs) => regs,
                     None => self.slots(t).iter().map(|_| rest(self)).collect(),
                 });
@@ -536,14 +536,14 @@ impl<'c, 'a> Flow<'c, 'a> {
     }
 
     /// Finds the regions of the type parameters in `decl`, which stands for `ty`.
-    fn matching(&self, decl: &Ty, ty: &Ty, regs: &[Region], found: &mut [Option<Regs>]) {
-        let list = |ds: &[Ty], ts: &[Ty], regs: &[Region], found: &mut [Option<Regs>]| {
+    fn matching(&self, decl: &Ty, ty: &Ty, regs: &[Region], found: &mut [Vec<Regs>]) {
+        let list = |ds: &[Ty], ts: &[Ty], regs: &[Region], found: &mut [Vec<Regs>]| {
             for ((d, t), regs) in ds.iter().zip(ts).zip(self.split(ts, regs)) {
                 self.matching(d, t, &regs, found);
             }
         };
         match (decl, ty) {
-            (Ty::Param(i, _), _) => found[*i] = Some(regs.to_vec()),
+            (Ty::Param(i, _), _) => found[*i].push(regs.to_vec()),
             (Ty::Ref(_, d), Ty::Ref(_, t)) | (Ty::Iter(d), Ty::Iter(t)) => {
                 self.matching(d, t, &regs[1..], found)
             }
@@ -653,6 +653,7 @@ impl<'c, 'a> Flow<'c, 'a> {
     fn bound(&mut self, p: &crate::ty::Pred, inst: &mut Inst) {
         let on = self.walk(&p.ty, inst, &mut |s, _| s.region());
         if !(FN..=FN_ONCE).contains(&p.tr.id) {
+            self.tied(p, &on, inst);
             for (_, ty) in &p.assoc {
                 let regs = self.walk(ty, inst, &mut |s, _| s.region());
                 for r in &regs {
@@ -664,6 +665,70 @@ impl<'c, 'a> Flow<'c, 'a> {
         let ty = self.ck.normalize(&p.ty.subst(&inst.tys));
         let ret = p.assoc.first().map_or(Ty::unit(), |a| a.1.clone());
         self.used_as(&ty, &on, &p.tr.args[0], &ret, inst);
+    }
+
+    /// What is given to a trait's functions may stay in the value, if the `impl` uses the same type
+    /// parameter for both, as in `impl<T> Keep<T> for Bag<T>`.
+    fn tied(&mut self, p: &crate::ty::Pred, on: &[Region], inst: &mut Inst) {
+        let mut late = Vec::new();
+        let args: Vec<Regs> =
+            p.tr.args
+                .iter()
+                .map(|t| {
+                    self.walk(t, inst, &mut |s, _| {
+                        late.push(s.region());
+                        *late.last().unwrap()
+                    })
+                })
+                .collect();
+        if args.iter().all(|a| a.is_empty()) || self.depth > 8 {
+            return;
+        }
+        let ty = self.ck.normalize(&p.ty.subst(&inst.tys));
+        let known: Vec<Ty> =
+            p.tr.args.iter().map(|t| self.ck.normalize(&t.subst(&inst.tys))).collect();
+        let first = self.links.len();
+        if let Ty::Dyn(..) = ty {
+            for a in args.iter().flatten() {
+                on.iter().skip(1).for_each(|o| self.same(*a, *o));
+            }
+        } else {
+            let tr = TraitRef { id: p.tr.id, args: known };
+            let Answer::Yes(From::Impl(i, tys)) = self.ck.solve(&ty, &tr) else { return };
+            let ck = self.ck;
+            let def = &ck.trait_impls[i];
+            let mut found = vec![Vec::new(); tys.len()];
+            self.matching(&def.ty, &ty, on, &mut found);
+            let of = def.of_trait.as_ref().unwrap();
+            for ((d, t), regs) in of.args.iter().zip(&tr.args).zip(&args) {
+                self.matching(d, t, regs, &mut found);
+            }
+            let regs = found
+                .into_iter()
+                .zip(&tys)
+                .map(|(f, t)| self.merged(f).unwrap_or_else(|| self.fresh(t)))
+                .collect();
+            let mut inner = self.inst(&tys, regs);
+            self.depth += 1;
+            def.preds.iter().for_each(|p| self.bound(p, &mut inner));
+            self.depth -= 1;
+        }
+        // References in the bound itself only last for one call.
+        if self.links[first..].iter().any(|l| late.contains(&l.0) && on.contains(&l.1)) {
+            self.short.push(self.span);
+        }
+    }
+
+    /// The regions of one type parameter, from all places that have it.
+    fn merged(&mut self, found: Vec<Regs>) -> Option<Regs> {
+        let mut all = found.into_iter();
+        let first = all.next()?;
+        for other in all {
+            for (a, b) in first.iter().zip(&other) {
+                self.same(*a, *b);
+            }
+        }
+        Some(first)
     }
 
     /// A function value of type `ty` is used as `Fn(params) -> ret`. References in `params` only

@@ -300,3 +300,131 @@ fn main() {
 }
 
 //= 6
+
+//# kept_by_a_trait: error E0408 `short` does not live long enough
+trait Keep<T> {
+    fn keep(&mut self, x: T);
+}
+
+struct Bag<T> {
+    all: Vec<T>,
+}
+
+impl<T> Keep<T> for Bag<T> {
+    fn keep(&mut self, x: T) {
+        self.all.push(x);
+    }
+}
+
+fn main() {
+    let mut b: Bag<&String> = Bag { all: Vec::new() };
+    {
+        let short = "a".to_string();
+        let k: &mut dyn Keep<&String> = &mut b;
+        k.keep(&short);
+    }
+    println("{b.all[0]}");
+}
+
+//# kept_two_levels_down: error E0408 `short` does not live long enough
+trait Keep<T> {
+    fn keep(&mut self, x: T);
+}
+
+impl<T> Keep<T> for Vec<T> {
+    fn keep(&mut self, x: T) {
+        self.push(x);
+    }
+}
+
+struct Wrap<B> {
+    b: B,
+}
+
+impl<T, B: Keep<T>> Keep<T> for Wrap<B> {
+    fn keep(&mut self, x: T) {
+        self.b.keep(x);
+    }
+}
+
+fn main() {
+    let mut w: Wrap<Vec<&String>> = Wrap { b: Vec::new() };
+    {
+        let short = "a".to_string();
+        w.keep(&short);
+    }
+    println("{w.b[0]}");
+}
+
+//# kept_behind_a_bound: error E0409 only lasts for one call
+trait Keep<T> {
+    fn keep(&mut self, x: T);
+}
+
+impl<T> Keep<T> for Vec<T> {
+    fn keep(&mut self, x: T) {
+        self.push(x);
+    }
+}
+
+fn put<K: Keep<&String>>(k: &mut K, x: &String) {
+    k.keep(x);
+}
+
+fn main() {
+    let mut all: Vec<&String> = Vec::new();
+    put(&mut all, &"a".to_string());
+}
+
+//# looked_at_by_a_trait: run
+trait Take<T> {
+    fn take(&mut self, x: T);
+}
+
+struct Count {
+    n: usize,
+}
+
+impl Take<&String> for Count {
+    fn take(&mut self, x: &String) {
+        self.n += x.len();
+    }
+}
+
+fn put<K: Take<&String>>(k: &mut K, x: &String) {
+    k.take(x);
+}
+
+fn main() {
+    let mut c = Count { n: 0 };
+    {
+        let short = "abc".to_string();
+        put(&mut c, &short);
+        let k: &mut dyn Take<&String> = &mut c;
+        k.take(&short);
+    }
+    println("{c.n}");
+}
+
+//= 6
+
+//# function_with_everything_of_its_caller: run
+fn each(f: &mut dyn FnMut(i32)) {
+    f(1);
+    f(2);
+}
+
+fn run<S, M, V: Fn(&S, i32) -> M, U: FnMut(&mut S, M)>(state: &mut S, view: V, mut update: U) {
+    each(&mut |x| {
+        let m = view(&*state, x);
+        update(&mut *state, m);
+    });
+}
+
+fn main() {
+    let mut n = 1;
+    run(&mut n, |n, x| *n * 10 + x, |n, m| *n = m);
+    println("{n}");
+}
+
+//= 112
