@@ -622,3 +622,13 @@ fn order(xs: &mut Vec<Odd>) {
 fn main() {
     order(&mut Vec::from([Odd(1), Odd(2)]));
 }
+
+//# size_of: error E0702 raw pointers
+#[verified]
+fn wide() -> usize {
+    size_of::<u64>()
+}
+
+fn main() {
+    println("{wide()}");
+}

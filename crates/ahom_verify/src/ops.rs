@@ -479,6 +479,10 @@ impl<'a> Exec<'a> {
         fr: &mut Frame,
         span: Span,
     ) -> Res {
+        if b == B::SizeOf {
+            // Its operand is only there for its type.
+            return stop(span, "raw pointers");
+        }
         let of = args.first().map(|a| a.ty.clone());
         let args = self.all(args, st, fr)?;
         if st.dead {
