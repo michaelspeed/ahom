@@ -253,6 +253,107 @@ fn main() {
     }
 }
 
+//# many_wait: run
+use std::time::{Clock, sleep};
+
+fn main() {
+    let start = Clock::ticks();
+    let sum = scope {
+        let mut all = Vec::new();
+        for i in 0..300 {
+            all.push(spawn(move || {
+                sleep(100);
+                i
+            }));
+        }
+        all.into_iter().map(|t| t.join()).sum()
+    };
+    let ms = (Clock::ticks() - start) / 1000000;
+    println("{sum} {ms >= 100 && ms < 10000}");
+}
+//= 44850 true
+
+//# many_never_wait: run
+use std::sync::Lock;
+use std::time::sleep;
+
+fn main() {
+    // More tasks than processors look at something again and again, and one still gets its turn.
+    let done = Lock::new(false);
+    scope {
+        for _ in 0..40 {
+            spawn(|| while !done.get() {});
+        }
+        spawn(|| {
+            sleep(20);
+            done.set(true);
+        });
+    }
+    println("done");
+}
+//= done
+
+//# race_that_asks: run
+use std::sync::stopped;
+use std::time::sleep;
+
+fn main() {
+    let who = race {
+        {
+            while !stopped() {}
+            1
+        },
+        {
+            sleep(10);
+            2
+        },
+    };
+    println(&"{who}");
+}
+//= 2
+
+//# races_inside_each_other: run
+use std::sync::channel;
+use std::time::sleep;
+
+fn main() {
+    let sum = scope {
+        let mut all = Vec::new();
+        for i in 0..40 {
+            all.push(spawn(move || race {
+                {
+                    sleep(1 + i % 7);
+                    1
+                },
+                race {
+                    {
+                        sleep(100000);
+                        100
+                    },
+                    {
+                        let (_keeps, waits) = channel::<i32>(1);
+                        waits.recv().unwrap_or(1000)
+                    },
+                },
+            }));
+        }
+        all.into_iter().map(|t| t.join()).sum()
+    };
+    println(&"{sum}");
+}
+//= 40
+
+//# too_deep: panic the stack is full
+fn deep(n: u64) -> u64 {
+    if n == 0 { 0 } else { 1 + deep(n + 1) }
+}
+
+fn main() {
+    scope {
+        spawn(|| deep(1));
+    }
+}
+
 //# too_short: error E0408
 fn main() {
     scope {

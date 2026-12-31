@@ -194,7 +194,7 @@ fn native(exe: &[&Path], number: usize) -> Outcome {
         Command::new(exe[0])
     } else {
         let mut sh = Command::new("sh");
-        sh.args(["-c", "ulimit -t 10; exec \"$0\" \"$@\""]).args(exe);
+        sh.args(["-c", "ulimit -t 10; ulimit -n 4096; exec \"$0\" \"$@\""]).args(exe);
         sh
     };
     let mut child = child
@@ -617,6 +617,104 @@ fn both_command_lines_do_the_same() {
         assert_eq!(a, b);
     }
     assert!(ours.1 == theirs.1, "the files differ");
+}
+
+/// So many tasks can only wait at the same time if none of them holds a thread.
+const MANY_SLEEP: &str = r#"
+use std::time::{Clock, sleep};
+
+fn main() {
+    let start = Clock::ticks();
+    scope {
+        for _ in 0..10000 {
+            spawn(|| sleep(1000));
+        }
+    }
+    let ms = (Clock::ticks() - start) / 1000000;
+    println(&(if ms >= 1000 && ms < 8000 { "in time" } else { "too late" }));
+}
+"#;
+
+/// A server that answers a thousand clients, all of which stay connected.
+const MANY_TALK: &str = r#"
+use std::net::{Net, Stream};
+use std::os::IoError;
+
+fn echo(stream: Box<dyn Stream>) fails { IoError } {
+    let mut s = stream;
+    loop {
+        let bytes = s.read(100)?;
+        if bytes.is_empty() {
+            return;
+        }
+        s.write(&bytes)?;
+    }
+}
+
+fn ask(stream: Box<dyn Stream>, n: u8) -> Box<dyn Stream> {
+    let mut s = stream;
+    let answer = try {
+        s.write(&[n, 1, 2])?;
+        s.read(100)?
+    };
+    assert(answer == Ok(Vec::from([n, 1, 2])));
+    s
+}
+
+fn main() fails { IoError } {
+    let listener = Net::listen("127.0.0.1:0")?;
+    let address = "127.0.0.1:{listener.port()}";
+    scope {
+        spawn(|| scope {
+            for _ in 0..1000 {
+                let s = listener.accept() catch { e => panic("{e:?}") };
+                spawn(move || echo(s) catch { e => panic("{e:?}") });
+            }
+        });
+        let mut open = Vec::new();
+        for i in 0..1000 {
+            let s = Net::connect(&address)?;
+            open.push(spawn(move || ask(s, (i % 256) as u8)));
+        }
+        for turn in 0..3 {
+            let all: Vec<Box<dyn Stream>> = open.into_iter().map(|t| t.join()).collect();
+            assert(all.len() == 1000);
+            open = Vec::new();
+            for s in all {
+                open.push(spawn(move || ask(s, turn)));
+            }
+        }
+    }
+    println("done");
+}
+"#;
+
+#[test]
+fn many_tasks_can_wait() {
+    if !OWN_CODE {
+        return;
+    }
+    let sources = [(0, MANY_SLEEP), (1, MANY_TALK)];
+    let check = |target: &str, got: Vec<Outcome>| {
+        assert_eq!(got.len(), 2);
+        for (got, wanted) in got.iter().zip(["in time\n", "done\n"]) {
+            assert_eq!(*got, (wanted.to_string(), 0, String::new()), "{target}");
+        }
+    };
+    let make = |target| (own_objects(&sources, target, false), own_runtime(true, target));
+    let (objects, runtime) = make(OWN);
+    check(OWN, run_all(&objects, Some(&runtime)));
+    for target in ["x86_64-macos", "arm64-linux", "x86_64-linux", "x86_64-windows"] {
+        if !RUNS_OTHERS
+            || target.starts_with("x86") && !has_rosetta()
+            || !target.contains("macos") && linker().is_none()
+        {
+            println!("{target} was left out, because something for it is missing");
+            continue;
+        }
+        let (objects, runtime) = make(target);
+        check(target, run_all_for(target, &objects, &runtime));
+    }
 }
 
 /// The compiler in Ahom makes itself. What comes out makes exactly the same once more.
