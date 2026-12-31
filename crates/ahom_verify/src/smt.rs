@@ -277,7 +277,14 @@ fn answers(text: &str) -> Option<Vec<String>> {
 /// Cuts a text into its expressions.
 pub fn parts(text: &str) -> Vec<&str> {
     let (mut out, mut depth, mut start) = (Vec::new(), 0, None);
+    // Names can hold anything between two `|`.
+    let mut quoted = false;
     for (i, c) in text.char_indices() {
+        quoted ^= c == '|';
+        if quoted {
+            start.get_or_insert(i);
+            continue;
+        }
         let space = c.is_whitespace();
         if depth == 0 && space {
             if let Some(s) = start.take() {
