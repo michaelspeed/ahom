@@ -107,6 +107,17 @@ pub struct Gen<'a, 'f, 'p> {
     datas: HashMap<DataId, GlobalValue>,
     bytes: u64,
     trusted: MemFlags,
+    /// Holds the address of what the runtime knows about this task, if that is used.
+    task: Option<StackSlot>,
+}
+
+/// What the runtime knows about each task, in the order of its fields.
+#[derive(Clone, Copy)]
+pub enum Known {
+    Quiet,
+    Own,
+    Site,
+    Floor,
 }
 
 impl<'a, 'f, 'p> Gen<'a, 'f, 'p> {
@@ -147,6 +158,7 @@ impl<'a, 'f, 'p> Gen<'a, 'f, 'p> {
             datas: HashMap::new(),
             bytes: 0,
             trusted,
+            task: None,
         }
     }
 
@@ -178,7 +190,7 @@ impl<'a, 'f, 'p> Gen<'a, 'f, 'p> {
         self.jump(done, v);
         self.b.switch_to_block(done);
         if let Some(own) = self.own {
-            self.set_global(self.cx.globals.own, own);
+            self.set_known(Known::Own, own);
         }
         for (slot, size, align) in self.heap.clone() {
             let p = self.b.ins().stack_load(types::I64, slot, 0);
@@ -191,6 +203,10 @@ impl<'a, 'f, 'p> Gen<'a, 'f, 'p> {
 
     pub fn end(mut self) -> Result<(), String> {
         self.b.switch_to_block(self.prologue);
+        if let Some(slot) = self.task {
+            let p = self.rt("task", &[]);
+            self.b.ins().stack_store(p, slot, 0);
+        }
         for (slot, size, align) in std::mem::take(&mut self.heap) {
             let (size, align) = (self.int(size as i64), self.int(align as i64));
             let p = self.rt("alloc", &[size, align]);
@@ -213,9 +229,9 @@ impl<'a, 'f, 'p> Gen<'a, 'f, 'p> {
         self.frame = FrameId::Fn(i);
         self.returns(&f.body.ty);
         if self.cx.has_invariants && self.cx.fns[i] == self.cx.plain[i] {
-            self.own = Some(self.global(self.cx.globals.own));
+            self.own = Some(self.known(Known::Own));
             let none = self.int(0);
-            self.set_global(self.cx.globals.own, none);
+            self.set_known(Known::Own, none);
         }
         let params = std::mem::take(&mut self.params);
         if let Some(symbol) = &f.foreign {
@@ -226,7 +242,7 @@ impl<'a, 'f, 'p> Gen<'a, 'f, 'p> {
         self.enter(&f.params, &params);
         if !f.olds.is_empty() {
             let (go, skip) = (self.b.create_block(), self.b.create_block());
-            let quiet = self.global(self.cx.globals.quiet);
+            let quiet = self.known(Known::Quiet);
             self.b.ins().brif(quiet, skip, &[], go, &[]);
             self.b.switch_to_block(go);
             self.fill_olds(&f.olds)?;
@@ -271,15 +287,34 @@ impl<'a, 'f, 'p> Gen<'a, 'f, 'p> {
         let l = self.cx.layouts.of(ty);
         let (value, ready) = (self.cx.room(l.size, l.align)?, self.cx.room(8, 8)?);
         let (make, done) = (self.b.create_block(), self.b.create_block());
-        let known = self.global(ready);
-        self.b.ins().brif(known, done, &[], make, &[]);
+        let at = self.data(ready);
+        let known = self.b.ins().atomic_load(types::I64, self.trusted, at);
+        if self.cx.has_tasks {
+            // Another task may be about to compute it, or do so while this one waits.
+            let first = self.b.create_block();
+            self.b.ins().brif(known, done, &[], first, &[]);
+            self.b.switch_to_block(first);
+            self.rt("static_enter", &[]);
+            let known = self.global(ready);
+            let late = self.b.create_block();
+            self.b.ins().brif(known, late, &[], make, &[]);
+            self.b.switch_to_block(late);
+            self.rt("static_leave", &[]);
+            self.b.ins().jump(done, &[]);
+        } else {
+            self.b.ins().brif(known, done, &[], make, &[]);
+        }
         self.b.switch_to_block(make);
         let before = self.rt("static_start", &[]);
         let at = At::Mem(self.data(value), 0);
         self.call(self.cx.consts[i], &[], ty, Want::Mem(at));
         self.rt("static_end", &[before]);
         let one = self.int(1);
-        self.set_global(ready, one);
+        let at = self.data(ready);
+        self.b.ins().atomic_store(self.trusted, one, at);
+        if self.cx.has_tasks {
+            self.rt("static_leave", &[]);
+        }
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(done);
         let v = self.data(value);
@@ -332,8 +367,25 @@ impl<'a, 'f, 'p> Gen<'a, 'f, 'p> {
     }
 
     /// What the runtime calls first.
-    pub fn start(&mut self) -> Result<(), String> {
+    pub fn start(&mut self, tests: &[usize]) -> Result<(), String> {
         let main = self.cx.p.main;
+        if !tests.is_empty() {
+            self.returns(&Ty::Int(IntTy::I64));
+            let picked = self.rt("picked", &[]);
+            let zero = self.int(0);
+            for (i, t) in tests.iter().enumerate() {
+                let (this, next) = (self.b.create_block(), self.b.create_block());
+                let here = self.b.ins().icmp_imm(IntCC::Equal, picked, i as i64);
+                self.b.ins().brif(here, this, &[], next, &[]);
+                self.b.switch_to_block(this);
+                let want = Want::Mem(self.slot_of(&Ty::unit()));
+                self.call(self.cx.fns[*t], &[], &Ty::unit(), want);
+                self.b.ins().return_(&[zero]);
+                self.b.switch_to_block(next);
+            }
+            self.finish(Some(zero));
+            return Ok(());
+        }
         let ty = self.cx.p.fns[main].body.ty.clone();
         self.returns(&Ty::Int(IntTy::I64));
         let want = match reg(&ty) {
@@ -692,14 +744,32 @@ impl<'a, 'f, 'p> Gen<'a, 'f, 'p> {
         self.data(id)
     }
 
+    /// Where the record of this task is.
+    fn task(&mut self) -> Value {
+        if !self.cx.has_tasks {
+            return self.data(self.cx.globals.first);
+        }
+        if self.task.is_none() {
+            let data = StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3);
+            self.task = Some(self.b.create_sized_stack_slot(data));
+        }
+        self.b.ins().stack_load(types::I64, self.task.unwrap(), 0)
+    }
+
+    /// What the runtime knows about this task.
+    pub fn known(&mut self, k: Known) -> Value {
+        let p = self.task();
+        self.b.ins().load(types::I64, self.trusted, p, k as i32 * 8)
+    }
+
+    pub fn set_known(&mut self, k: Known, v: Value) {
+        let p = self.task();
+        self.b.ins().store(self.trusted, v, p, k as i32 * 8);
+    }
+
     pub fn global(&mut self, id: DataId) -> Value {
         let p = self.data(id);
         self.b.ins().load(types::I64, self.trusted, p, 0)
-    }
-
-    pub fn set_global(&mut self, id: DataId, v: Value) {
-        let p = self.data(id);
-        self.b.ins().store(self.trusted, v, p, 0);
     }
 
     // Calls
@@ -724,11 +794,11 @@ impl<'a, 'f, 'p> Gen<'a, 'f, 'p> {
     pub fn site(&mut self, span: Span, deep: bool) {
         if self.cx.has_watched {
             let loc = self.loc(span);
-            self.set_global(self.cx.globals.site, loc);
+            self.set_known(Known::Site, loc);
         }
         if deep {
             let sp = self.b.ins().get_stack_pointer(types::I64);
-            let floor = self.global(self.cx.globals.floor);
+            let floor = self.known(Known::Floor);
             let full = self.b.ins().icmp(IntCC::UnsignedLessThan, sp, floor);
             self.panic_if(full, "the stack is full; this recursion is too deep", span);
         }

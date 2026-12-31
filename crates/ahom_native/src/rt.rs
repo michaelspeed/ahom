@@ -7,13 +7,14 @@
 #![allow(clippy::missing_safety_doc)]
 
 use std::alloc::{Layout, alloc, dealloc, realloc};
-use std::cell::{RefCell, UnsafeCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::cmp::Ordering;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::ptr::null_mut;
 #[cfg(count)]
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Mutex, MutexGuard};
 
 #[cfg(not(target_os = "macos"))]
 const STACK: usize = 1 << 30;
@@ -129,7 +130,6 @@ struct Shared<T>(UnsafeCell<T>);
 unsafe impl<T> Sync for Shared<T> {}
 
 struct State {
-    out: Vec<u8>,
     witnesses: Vec<String>,
     shown: Vec<String>,
     measures: Vec<(usize, Vec<(i128, bool)>)>,
@@ -138,7 +138,6 @@ struct State {
 thread_local! {
     static STATE: RefCell<State> = const {
         RefCell::new(State {
-            out: Vec::new(),
             witnesses: Vec::new(),
             shown: Vec::new(),
             measures: Vec::new(),
@@ -146,18 +145,45 @@ thread_local! {
     };
 }
 
-/// Above zero while a contract is checked.
+/// What each task knows about itself. Generated code reads it.
+#[repr(C)]
+pub struct Task {
+    /// Above zero while a contract is checked.
+    quiet: UnsafeCell<usize>,
+    /// The struct with invariants whose function is running, counted from one.
+    own: UnsafeCell<usize>,
+    /// Where the function that starts now was called.
+    site: UnsafeCell<*const Loc>,
+    /// The lowest address that the stack may reach.
+    floor: UnsafeCell<usize>,
+}
+
+impl Task {
+    const fn new(floor: usize) -> Task {
+        Task {
+            quiet: UnsafeCell::new(0),
+            own: UnsafeCell::new(0),
+            site: UnsafeCell::new(std::ptr::null()),
+            floor: UnsafeCell::new(floor),
+        }
+    }
+}
+
+/// The first task. Programs without others use it directly.
 #[unsafe(no_mangle)]
-static ahom_quiet: Shared<usize> = Shared(UnsafeCell::new(0));
-/// The struct with invariants whose function is running, counted from one.
+static ahom_first: Shared<Task> = Shared(UnsafeCell::new(Task::new(0)));
+
+thread_local! {
+    static TASK: Cell<*const Task> = const { Cell::new(ahom_first.0.get()) };
+}
+
 #[unsafe(no_mangle)]
-static ahom_own: Shared<usize> = Shared(UnsafeCell::new(0));
-/// Where the function that starts now was called.
-#[unsafe(no_mangle)]
-static ahom_site: Shared<*const Loc> = Shared(UnsafeCell::new(std::ptr::null()));
-/// The lowest address that the stack may reach.
-#[unsafe(no_mangle)]
-static ahom_floor: Shared<usize> = Shared(UnsafeCell::new(0));
+pub extern "C" fn ahom_task() -> *const Task {
+    TASK.get()
+}
+
+/// What was printed and not written yet.
+static OUT: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
 unsafe extern "C" {
     fn ahom_start() -> i64;
@@ -173,6 +199,12 @@ mod count {
     /// How much of it belongs to statics, which stay until the end.
     pub static KEPT: AtomicIsize = AtomicIsize::new(0);
 
+    thread_local! {
+        /// The same for this task alone.
+        pub static MINE: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+        pub static MY_KEPT: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    }
+
     struct Counted;
 
     #[global_allocator]
@@ -181,11 +213,13 @@ mod count {
     unsafe impl GlobalAlloc for Counted {
         unsafe fn alloc(&self, l: Layout) -> *mut u8 {
             LIVE.fetch_add(1, Relaxed);
+            let _ = MINE.try_with(|m| m.set(m.get() + 1));
             unsafe { System.alloc(l) }
         }
 
         unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
             LIVE.fetch_sub(1, Relaxed);
+            let _ = MINE.try_with(|m| m.set(m.get() - 1));
             unsafe { System.dealloc(p, l) }
         }
 
@@ -198,6 +232,7 @@ mod count {
     pub fn watch(f: impl FnOnce() -> i64) -> i64 {
         // The standard output keeps memory of its own once it is used.
         super::flush();
+        super::task::warm();
         let before = LIVE.load(Relaxed);
         let status = f();
         super::STATE.with_borrow_mut(|s| {
@@ -206,7 +241,7 @@ mod count {
             s.measures = Vec::new();
         });
         super::flush();
-        super::STATE.with_borrow_mut(|s| s.out = Vec::new());
+        *super::lock(&super::OUT) = Vec::new();
         let left = LIVE.load(Relaxed) - before - KEPT.load(Relaxed);
         if left != 0 && std::env::var_os("AHOM_COUNT").is_some() {
             eprintln!("{left} pieces of memory were never given back");
@@ -245,7 +280,7 @@ unsafe extern "C" {
 /// Runs the program on this thread, whose stack ends at `end`.
 fn run(end: usize) -> ! {
         unsafe {
-            *ahom_floor.0.get() = end + (1 << 20);
+            *(*ahom_first.0.get()).floor.get() = end + (1 << 20);
             #[cfg(count)]
             let status = count::watch(|| ahom_start());
             #[cfg(not(count))]
@@ -255,11 +290,17 @@ fn run(end: usize) -> ! {
         }
 }
 
+/// Which test to run.
+#[unsafe(no_mangle)]
+pub extern "C" fn ahom_picked() -> usize {
+    std::env::var("AHOM_TEST").ok().and_then(|n| n.parse().ok()).unwrap_or(usize::MAX)
+}
+
 /// Before and after the value of a `static` is computed.
 #[unsafe(no_mangle)]
 pub extern "C" fn ahom_static_start() -> isize {
     #[cfg(count)]
-    return count::LIVE.load(Relaxed) - count::KEPT.load(Relaxed);
+    return count::MINE.get() - count::MY_KEPT.get();
     #[cfg(not(count))]
     0
 }
@@ -267,16 +308,26 @@ pub extern "C" fn ahom_static_start() -> isize {
 #[unsafe(no_mangle)]
 pub extern "C" fn ahom_static_end(_before: isize) {
     #[cfg(count)]
-    count::KEPT.store(count::LIVE.load(Relaxed) - _before, Relaxed);
+    {
+        let kept = count::MINE.get() - _before;
+        count::KEPT.fetch_add(kept - count::MY_KEPT.replace(kept), Relaxed);
+    }
+}
+
+/// Nothing panics while it holds a lock, because a panic ends the program.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn flush() -> bool {
-    STATE.with_borrow_mut(|s| {
-        let mut out = std::io::stdout().lock();
-        let ok = out.write_all(&s.out).and_then(|()| out.flush()).is_ok();
-        s.out.clear();
-        ok
-    })
+    put_out(&mut lock(&OUT))
+}
+
+fn put_out(text: &mut Vec<u8>) -> bool {
+    let mut out = std::io::stdout().lock();
+    let ok = out.write_all(text).and_then(|()| out.flush()).is_ok();
+    text.clear();
+    ok
 }
 
 unsafe fn text<'a>(ptr: *const u8, len: usize) -> &'a str {
@@ -299,7 +350,13 @@ fn place(loc: *const Loc) -> Option<String> {
 
 fn stop(message: &str, loc: *const Loc, note: Option<(&str, *const Loc)>) -> ! {
     flush();
-    let mut out = format!("panic at {}: {message}\n", place(loc).unwrap_or_default());
+    // The first panic is the one that counts, if several tasks have one.
+    static ENDING: Mutex<()> = Mutex::new(());
+    let _ending = lock(&ENDING);
+    let mut out = match place(loc) {
+        Some(at) => format!("panic at {at}: {message}\n"),
+        None => format!("panic: {message}\n"),
+    };
     if let Some((note, at)) = note
         && let Some(at) = place(at)
     {
@@ -869,14 +926,13 @@ pub unsafe extern "C" fn ahom_push(out: &mut List, c: u32) {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ahom_print(ptr: *const u8, len: usize, line: u8, loc: *const Loc) {
-    let full = STATE.with_borrow_mut(|s| {
-        s.out.extend_from_slice(unsafe { text(ptr, len) }.as_bytes());
-        if line != 0 {
-            s.out.push(b'\n');
-        }
-        s.out.len() > 8192
-    });
-    if full && !flush() {
+    let mut out = lock(&OUT);
+    out.extend_from_slice(unsafe { text(ptr, len) }.as_bytes());
+    if line != 0 {
+        out.push(b'\n');
+    }
+    if out.len() > 8192 && !put_out(&mut out) {
+        drop(out);
         stop("cannot write to standard output", loc, None);
     }
 }
@@ -1796,5 +1852,351 @@ pub unsafe extern "C" fn ahom_keeps(d: &Desc, p: P, own: &Desc, by: &Name, loc: 
             }
             _ => {}
         }
+    }
+}
+
+// Tasks
+
+mod task {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    use std::sync::{Arc, Condvar};
+    use std::time::Duration;
+
+    /// Only the pages that a task touches take memory.
+    const STACK: usize = 16 << 20;
+
+    /// Something that waits for a change at an address.
+    struct Waiter {
+        at: usize,
+        /// Which task it is.
+        who: usize,
+        woken: Arc<(AtomicBool, Condvar)>,
+    }
+
+    struct Waiting {
+        all: Vec<Waiter>,
+        /// How many tasks are neither waiting nor over.
+        running: usize,
+    }
+
+    static WAITING: Mutex<Waiting> = Mutex::new(Waiting { all: Vec::new(), running: 1 });
+    /// The length of the list, for those who only want to know whether anyone waits.
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    /// A group of tasks that can be told to stop. One that is inside another stops with it.
+    pub struct Group {
+        stopped: AtomicBool,
+        /// How many of its tasks still run.
+        left: AtomicUsize,
+        threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+        parent: Option<Arc<Group>>,
+    }
+
+    impl Group {
+        fn stopped(&self) -> bool {
+            self.stopped.load(SeqCst) || self.parent.as_ref().is_some_and(|p| p.stopped())
+        }
+    }
+
+    thread_local! {
+        static GROUP: RefCell<Option<Arc<Group>>> = const { RefCell::new(None) };
+        static WOKEN: Arc<(AtomicBool, Condvar)> = Arc::new((AtomicBool::new(false), Condvar::new()));
+    }
+
+    fn me() -> usize {
+        TASK.get() as usize
+    }
+
+    fn stopped() -> bool {
+        GROUP.with_borrow(|g| g.as_ref().is_some_and(|g| g.stopped()))
+    }
+
+    /// Waits until `wake` is called for the address, unless `ready` holds already.
+    fn wait(at: usize, ready: impl Fn() -> bool, limit: Option<Duration>) {
+        let woken = WOKEN.with(|w| w.clone());
+        let mut w = lock(&WAITING);
+        woken.0.store(false, SeqCst);
+        w.all.push(Waiter { at, who: me(), woken: woken.clone() });
+        COUNT.fetch_add(1, SeqCst);
+        if ready() {
+            w.all.retain(|x| x.who != me());
+            COUNT.fetch_sub(1, SeqCst);
+            return;
+        }
+        if let Some(limit) = limit {
+            // This one goes on by itself, so it still counts as running.
+            w = match woken.1.wait_timeout_while(w, limit, |_| !woken.0.load(SeqCst)) {
+                Ok((w, _)) => w,
+                Err(e) => e.into_inner().0,
+            };
+            if !woken.0.load(SeqCst) {
+                w.all.retain(|x| x.who != me());
+                COUNT.fetch_sub(1, SeqCst);
+            } else {
+                w.running -= 1;
+            }
+            return;
+        }
+        w.running -= 1;
+        if w.running == 0 {
+            drop(w);
+            super::stop("every task waits for another one", std::ptr::null(), None);
+        }
+        while !woken.0.load(SeqCst) {
+            w = woken.1.wait(w).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn wake_all(w: &mut Waiting, which: impl Fn(&Waiter) -> bool) {
+        let mut i = 0;
+        while i < w.all.len() {
+            if which(&w.all[i]) {
+                let one = w.all.swap_remove(i);
+                COUNT.fetch_sub(1, SeqCst);
+                // It counts as running from here on, not only once it notices.
+                w.running += 1;
+                one.woken.0.store(true, SeqCst);
+                one.woken.1.notify_one();
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn wake(at: usize) {
+        if COUNT.load(SeqCst) > 0 {
+            wake_all(&mut lock(&WAITING), |x| x.at == at);
+        }
+    }
+
+    unsafe fn atomic<'a>(p: *mut usize) -> &'a AtomicUsize {
+        unsafe { AtomicUsize::from_ptr(p) }
+    }
+
+    /// A lock is two words: the task that holds it, and how often it was given back.
+    ///
+    /// Gives `false` if this task holds the lock already.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ahom_sync_enter(p: *mut usize) -> bool {
+        let owner = unsafe { atomic(p) };
+        loop {
+            match owner.compare_exchange(0, me(), SeqCst, SeqCst) {
+                Ok(_) => return true,
+                Err(o) if o == me() => return false,
+                Err(_) => wait(p as usize, || owner.load(SeqCst) == 0, None),
+            }
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ahom_sync_leave(p: *mut usize) {
+        unsafe {
+            atomic(p.add(1)).fetch_add(1, SeqCst);
+            atomic(p).store(0, SeqCst);
+        }
+        wake(p as usize);
+        wake(p as usize | 1);
+    }
+
+    /// A layer that is called while this task runs another call of it stops the program itself.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ahom_layer_enter(p: *mut usize) {
+        unsafe { ahom_sync_enter(p) };
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ahom_layer_leave(p: *mut usize) {
+        unsafe { ahom_sync_leave(p) }
+    }
+
+    /// Gives the lock back until another task had it. Gives `false` if this task should stop.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ahom_sync_changed(p: *mut usize) -> bool {
+        let (owner, count) = unsafe { (atomic(p), atomic(p.add(1))) };
+        let before = count.load(SeqCst);
+        owner.store(0, SeqCst);
+        wake(p as usize);
+        // Odd addresses are for waits that a stop ends.
+        wait(p as usize | 1, || count.load(SeqCst) != before || stopped(), None);
+        unsafe { ahom_sync_enter(p) };
+        !stopped()
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ahom_sync_add(p: *mut usize, n: usize) -> usize {
+        unsafe { atomic(p) }.fetch_add(n, SeqCst).wrapping_add(n)
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ahom_sync_load(p: *const usize) -> usize {
+        unsafe { atomic(p as *mut usize) }.load(SeqCst)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn ahom_sync_group() -> *const Group {
+        let parent = GROUP.with_borrow(|g| g.clone());
+        Arc::into_raw(Arc::new(Group {
+            stopped: AtomicBool::new(false),
+            left: AtomicUsize::new(0),
+            threads: Mutex::new(Vec::new()),
+            parent,
+        }))
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ahom_sync_group_free(g: *const Group) {
+        drop(unsafe { Arc::from_raw(g) })
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ahom_sync_group_stop(g: *const Group) {
+        let mut w = lock(&WAITING);
+        unsafe { (*g).stopped.store(true, SeqCst) };
+        // The others only look whether they should stop, and go on waiting. Those that wait for a
+        // lock or for the end of a task do not even look.
+        wake_all(&mut w, |x| x.at % 2 == 1);
+    }
+
+    /// Makes what the system keeps after the first use of tasks.
+    #[cfg(count)]
+    pub fn warm() {
+        drop(MADE.wait_timeout(lock(&MAKER), Duration::from_millis(1)));
+        extern "C" fn nothing(_: P) {
+            ahom_sync_sleep(1);
+        }
+        unsafe {
+            let g = ahom_sync_group();
+            ahom_sync_spawn(nothing, null_mut(), g);
+            ahom_sync_finish(g);
+            ahom_sync_group_free(g);
+        }
+    }
+
+    struct Send<T>(T);
+    unsafe impl<T> std::marker::Send for Send<T> {}
+
+    /// Runs `code(data)` in a new task of the group.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ahom_sync_spawn(code: extern "C" fn(P), data: P, g: *const Group) {
+        let group = unsafe {
+            Arc::increment_strong_count(g);
+            Arc::from_raw(g)
+        };
+        group.left.fetch_add(1, SeqCst);
+        lock(&WAITING).running += 1;
+        let all = Send((code, data, group.clone()));
+        let start = move || {
+            let all = all;
+            let Send((code, data, group)) = all;
+            let marker = 0u8;
+            let task = Task::new(&raw const marker as usize - STACK + (1 << 20));
+            TASK.set(&task);
+            GROUP.set(Some(group.clone()));
+            code(data);
+            GROUP.set(None);
+            let mut w = lock(&WAITING);
+            w.running -= 1;
+            if group.left.fetch_sub(1, SeqCst) == 1 {
+                let at = &raw const group.left as usize;
+                wake_all(&mut w, |x| x.at == at);
+            }
+            if w.running == 0 {
+                drop(w);
+                super::stop("every task waits for another one", std::ptr::null(), None);
+            }
+        };
+        match std::thread::Builder::new().stack_size(STACK).spawn(start) {
+            Ok(t) => {
+                let mut threads = lock(&group.threads);
+                threads.retain(|t| !t.is_finished());
+                threads.push(t);
+            }
+            Err(_) => {
+                super::stop("the system cannot start another task", std::ptr::null(), None);
+            }
+        }
+    }
+
+    /// Waits until all tasks of the group are over.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ahom_sync_finish(g: *const Group) {
+        let g = unsafe { &*g };
+        while g.left.load(SeqCst) != 0 {
+            wait(&raw const g.left as usize, || g.left.load(SeqCst) == 0, None);
+        }
+        let threads = std::mem::take(&mut *lock(&g.threads));
+        for t in threads {
+            let _ = t.join();
+        }
+    }
+
+    /// Says that something is over, for `ahom_sync_await`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ahom_sync_over(done: *mut usize) {
+        unsafe { atomic(done) }.store(1, SeqCst);
+        wake(done as usize);
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ahom_sync_await(done: *mut usize) {
+        let over = unsafe { atomic(done) };
+        while over.load(SeqCst) == 0 {
+            wait(done as usize, || over.load(SeqCst) != 0, None);
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn ahom_sync_stopped() -> bool {
+        stopped()
+    }
+
+    /// Gives `false` if this task should stop, which also ends the sleep early.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn ahom_sync_sleep(ms: u64) -> bool {
+        let end = std::time::Instant::now() + Duration::from_millis(ms);
+        loop {
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            if stopped() {
+                return false;
+            }
+            if left.is_zero() {
+                return true;
+            }
+            wait(1, stopped, Some(left));
+        }
+    }
+
+    /// Lets only one task at a time compute the value of a `static`. One can need another.
+    static MAKER: Mutex<[usize; 2]> = Mutex::new([0; 2]);
+    static MADE: Condvar = Condvar::new();
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn ahom_static_enter() {
+        let mut m = lock(&MAKER);
+        while m[0] != 0 && m[0] != me() {
+            m = MADE.wait(m).unwrap_or_else(|e| e.into_inner());
+        }
+        *m = [me(), m[1] + 1];
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn ahom_static_leave() {
+        let mut m = lock(&MAKER);
+        m[1] -= 1;
+        if m[1] == 0 {
+            m[0] = 0;
+            MADE.notify_all();
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn ahom_sync_new(size: usize) -> P {
+        obtain(size.max(1), 16)
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ahom_sync_delete(p: P, size: usize) {
+        unsafe { give_back(p, size.max(1), 16) }
     }
 }

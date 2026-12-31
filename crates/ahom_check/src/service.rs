@@ -9,7 +9,7 @@ use crate::body::{Body, mk};
 use crate::builtins::OPTION;
 use crate::defs::{Checker, Def, FieldDef, Header, ModId, Ns, PathError, TyScope, VariantDef};
 use crate::tir::{self, Bind, Expr, ExprKind, FnId, Pat, PatKind, Shape, Stmt};
-use crate::ty::{AdtId, TraitId, TraitRef, Ty};
+use crate::ty::{AdtId, IntTy, TraitId, TraitRef, Ty};
 use ahom_syntax::ast::*;
 use ahom_syntax::{Diagnostic, Span, ast};
 
@@ -243,6 +243,7 @@ impl<'a> Checker<'a> {
         for n in needs.iter().filter(|n| **n != STDIO) {
             fields.push(field(&self.services[*n].name, self.service_ty(*n)));
         }
+        fields.push(field("lock", Ty::array(Ty::Int(IntTy::Usize), 2)));
         let name = self.adts[adt].name.clone();
         self.adts[adt].variants = vec![VariantDef { name, shape: Shape::Named, fields }];
         self.layers[id].needs = needs;
@@ -393,6 +394,14 @@ impl<'a> Body<'_, 'a> {
             _ => None,
         });
         let parts: Vec<Expr> = locals.collect();
+        let lock = fields.len() - 1;
+        let turn = |b| {
+            let ty = fields[lock].clone().shared();
+            let at = mk(ExprKind::Ref(false, Box::new(field(lock))), ty, span);
+            mk(ExprKind::Builtin(b, vec![at]), Ty::unit(), span)
+        };
+        stmts.push(Stmt::Expr(turn(tir::Builtin::Enter)));
+        self.later_on(turn(tir::Builtin::Leave), stmts);
         let option = |variant, fields| {
             let kind = ExprKind::Adt { adt: OPTION, variant, fields, base: None };
             mk(kind, fields_ty(&args[0]), span)
@@ -413,10 +422,14 @@ impl<'a> Body<'_, 'a> {
             els: Some(stop),
         });
         let set = ExprKind::Assign(None, Box::new(field(0)), Box::new(back));
+        self.later_on(mk(set, Ty::unit(), span), stmts);
+    }
+
+    fn later_on(&mut self, e: Expr, stmts: &mut Vec<Stmt>) {
         let id = self.next_defer;
         self.next_defer += 1;
         self.defers.push((id, false));
-        stmts.push(Stmt::Defer(id, mk(set, Ty::unit(), span)));
+        stmts.push(Stmt::Defer(id, e));
     }
 
     /// `provide { Store::memory(..) } { .. }`
@@ -488,6 +501,9 @@ impl<'a> Body<'_, 'a> {
         let some = ExprKind::Adt { adt: OPTION, variant: 1, fields: vec![(0, args)], base: None };
         let mut parts = vec![mk(some, fields[0].clone(), e.span)];
         parts.extend(self.given(&needs, e.span));
+        let word = mk(ExprKind::Int(0), Ty::Int(IntTy::Usize), e.span);
+        let words = ExprKind::Array(vec![word.clone(), word]);
+        parts.push(mk(words, Ty::array(Ty::Int(IntTy::Usize), 2), e.span));
         let ty = Ty::Adt(adt, Vec::new());
         let parts = parts.into_iter().enumerate().collect();
         let made = ExprKind::Adt { adt, variant: 0, fields: parts, base: None };

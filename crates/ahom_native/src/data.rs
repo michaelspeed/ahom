@@ -16,6 +16,12 @@ use std::collections::{HashMap, HashSet};
 /// `i` for 32 bits, `b` for 8 bits and `d` for a float.
 const RUNTIME: &[(&str, &str, &str)] = &[
     ("panic", "ppp", ""),
+    ("picked", "", "p"),
+    ("task", "", "p"),
+    ("layer_enter", "p", ""),
+    ("layer_leave", "p", ""),
+    ("static_enter", "", ""),
+    ("static_leave", "", ""),
     ("static_start", "", "p"),
     ("static_end", "p", ""),
     ("fail", "ppppp", ""),
@@ -76,10 +82,8 @@ const RUNTIME: &[(&str, &str, &str)] = &[
 ];
 
 pub struct Globals {
-    pub quiet: DataId,
-    pub own: DataId,
-    pub site: DataId,
-    pub floor: DataId,
+    /// What the runtime knows about the first task.
+    pub first: DataId,
 }
 
 /// A piece of data that is put together from bytes and addresses.
@@ -129,6 +133,8 @@ pub struct Cx<'p> {
     pub has_invariants: bool,
     pub has_watched: bool,
     pub has_glue: bool,
+    /// Whether anything runs at the same time as something else.
+    pub has_tasks: bool,
     texts: HashMap<Vec<u8>, DataId>,
     names: HashMap<String, DataId>,
     foreign: HashMap<String, DataId>,
@@ -163,12 +169,7 @@ impl<'p> Cx<'p> {
     pub fn new(p: &'p Program, map: &'p SourceMap, mut module: ObjectModule, s: Scan) -> Cx<'p> {
         let mut global =
             |name| module.declare_data(name, Linkage::Import, true, false).expect("declared once");
-        let globals = Globals {
-            quiet: global("ahom_quiet"),
-            own: global("ahom_own"),
-            site: global("ahom_site"),
-            floor: global("ahom_floor"),
-        };
+        let globals = Globals { first: global("ahom_first") };
         let groups = circles(&s.calls);
         let mut sizes = HashMap::new();
         groups.iter().for_each(|g| *sizes.entry(*g).or_insert(0) += 1);
@@ -196,6 +197,7 @@ impl<'p> Cx<'p> {
                 .adts
                 .iter()
                 .any(|a| a.destructor.is_some() || a.glue.iter().any(Option::is_some)),
+            has_tasks: p.fns.iter().any(|f| f.foreign.as_deref() == Some("ahom_sync_spawn")),
             texts: HashMap::new(),
             names: HashMap::new(),
             foreign: HashMap::new(),
@@ -238,7 +240,7 @@ impl<'p> Cx<'p> {
     }
 
     /// Makes everything.
-    pub fn program(&mut self, start: &str) -> Result<(), String> {
+    pub fn program(&mut self, start: &str, tests: &[usize]) -> Result<(), String> {
         let p = self.p;
         let ty = |c| match c {
             'p' => types::I64,
@@ -310,7 +312,7 @@ impl<'p> Cx<'p> {
         let mut sig = self.module.make_signature();
         sig.returns.push(AbiParam::new(types::I64));
         let start = self.module.declare_function(start, Linkage::Export, &sig).map_err(fail)?;
-        self.define(start, sig, &mut |g| g.start())?;
+        self.define(start, sig, &mut |g| g.start(tests))?;
 
         // Each of these may need more of the others.
         loop {

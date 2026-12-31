@@ -10,19 +10,30 @@ mod layout;
 mod pattern;
 mod scan;
 
-use ahom_check::tir::{Library, Program};
+use ahom_check::tir::{BinOp, Body, Builtin, Expr, ExprKind, Fn, Library, Program, Stmt};
 use ahom_check::ty::Ty;
 use ahom_syntax::SourceMap;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 static RUNTIME: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libahom_rt.a"));
 
 /// Gives the bytes of an object file, whose function `start` runs the program. The program is only
 /// marked, not changed.
 pub fn object(program: &mut Program, map: &SourceMap, start: &str) -> Result<Vec<u8>, String> {
+    object_for(program, map, start, &[])
+}
+
+/// With `tests`, `start` runs the one of these functions that the runtime names.
+fn object_for(
+    program: &mut Program,
+    map: &SourceMap,
+    start: &str,
+    tests: &[usize],
+) -> Result<Vec<u8>, String> {
     let scan = scan::scan(program);
     let mut flags = settings::builder();
     let mut set = |name, value| flags.set(name, value).map_err(|e| e.to_string());
@@ -44,7 +55,7 @@ pub fn object(program: &mut Program, map: &SourceMap, start: &str) -> Result<Vec
     builder.per_function_section(true);
     let module = ObjectModule::new(builder);
     let mut cx = data::Cx::new(program, map, module, scan);
-    cx.program(start)?;
+    cx.program(start, tests)?;
     let mut made = cx.module.finish();
     if cfg!(target_os = "macos") {
         // The linker wants to know the oldest system that the program is for: macOS 11.
@@ -97,9 +108,74 @@ pub fn run(program: &mut Program, map: &SourceMap) -> Result<i32, String> {
     Ok(status.code().unwrap_or(70))
 }
 
+/// How a test ended: what it printed, its status, and what it said about itself.
+pub type Ending = (Vec<u8>, Option<i32>, String);
+
+/// Runs all examples and tests without parameters, each in a process of its own.
+pub fn test(program: &mut Program, map: &SourceMap) -> Result<Vec<Ending>, String> {
+    let mut tests = Vec::new();
+    for x in program.examples.iter().filter(|x| x.params.is_empty()) {
+        let expr = match (&x.clause, &x.body) {
+            (Some(c), _) => {
+                let span = c.expr.span;
+                let mk = |kind, ty| Expr { kind, ty, span, moves: false };
+                let text = format!("this example of `{}` is false: `{}`", x.name, c.text);
+                let text = mk(ExprKind::Str(text), Ty::Ref(false, Box::new(Ty::Str)));
+                let stop = mk(ExprKind::Builtin(Builtin::Panic, vec![text]), Ty::Never);
+                let either = ExprKind::Binary(BinOp::Or, Box::new(c.expr.clone()), Box::new(stop));
+                let either = Stmt::Expr(mk(either, Ty::Bool));
+                mk(ExprKind::Block(vec![either], None), Ty::unit())
+            }
+            (_, Some(e)) => e.clone(),
+            _ => continue,
+        };
+        tests.push(program.fns.len());
+        program.fns.push(Fn {
+            name: x.name.clone(),
+            params: Vec::new(),
+            body: Body { locals: x.locals, ty: Ty::unit(), expr },
+            olds: Vec::new(),
+            contracts: Vec::new(),
+            own: None,
+            keeps: Vec::new(),
+            foreign: None,
+        });
+    }
+    if tests.is_empty() {
+        return Ok(Vec::new());
+    }
+    let object = object_for(program, map, "ahom_start", &tests)?;
+    let exe = std::env::temp_dir().join(format!("ahom-test-{}-{}", std::process::id(), unique()));
+    link(&[("program.o", &object)], &program.libraries, &exe)?;
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut out = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Relaxed);
+            if i >= tests.len() {
+                return out;
+            }
+            let ran = Command::new(&exe).env("AHOM_TEST", i.to_string()).output();
+            out.push((i, ran));
+        }
+    };
+    let mut all: Vec<_> = std::thread::scope(|s| {
+        let count = std::thread::available_parallelism().map_or(4, |n| n.get()).min(tests.len());
+        let threads: Vec<_> = (0..count).map(|_| s.spawn(work)).collect();
+        threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    let _ = std::fs::remove_file(&exe);
+    all.sort_by_key(|x| x.0);
+    let ending = |ran: std::io::Result<std::process::Output>| {
+        let o = ran.map_err(|e| format!("cannot start the tests: {e}"))?;
+        Ok((o.stdout, o.status.code(), String::from_utf8_lossy(&o.stderr).into_owned()))
+    };
+    all.into_iter().map(|(_, ran)| ending(ran)).collect()
+}
+
 fn unique() -> usize {
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    NEXT.fetch_add(1, Relaxed)
 }
 
 /// Links files with the runtime.

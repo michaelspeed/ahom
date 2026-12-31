@@ -1,0 +1,10 @@
+//! Time.
+
+extern "C" {
+    fn ahom_sync_sleep(ms: u64) -> bool;
+}
+
+/// Waits. Gives `false`, and ends early, if this task belongs to a `race` that is decided.
+pub fn sleep(ms: u64) -> bool {
+    unsafe { ahom_sync_sleep(ms) }
+}

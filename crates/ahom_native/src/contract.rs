@@ -3,7 +3,7 @@
 
 use crate::data::param_types;
 use crate::expr::Res;
-use crate::frame::{At, End, Gen, Want};
+use crate::frame::{At, End, Gen, Known, Want};
 use crate::layout::reg;
 use crate::scan::FrameId;
 use ahom_check::tir::{Bind, Clause, Expr, LocalId, LoopCheck, PatKind};
@@ -14,10 +14,9 @@ use std::collections::HashMap;
 
 impl Gen<'_, '_, '_> {
     fn quieter(&mut self, by: i64) {
-        let id = self.cx.globals.quiet;
-        let v = self.global(id);
+        let v = self.known(Known::Quiet);
         let v = self.b.ins().iadd_imm(v, by);
-        self.set_global(id, v);
+        self.set_known(Known::Quiet, v);
     }
 
     /// Computes a clause. Gives 1 if it is false.
@@ -108,7 +107,7 @@ impl Gen<'_, '_, '_> {
 
     pub fn loop_check(&mut self, c: &LoopCheck) -> Res {
         let (go, done) = (self.b.create_block(), self.b.create_block());
-        let quiet = self.global(self.cx.globals.quiet);
+        let quiet = self.known(Known::Quiet);
         self.b.ins().brif(quiet, done, &[], go, &[]);
         self.b.switch_to_block(go);
         for i in &c.invariants {
@@ -154,13 +153,12 @@ impl Gen<'_, '_, '_> {
         let tys = param_types(f);
         self.returns(&f.body.ty);
         let params = std::mem::take(&mut self.params);
-        let (own_id, site_id) = (self.cx.globals.own, self.cx.globals.site);
-        let site = self.global(site_id);
-        let caller = self.global(own_id);
+        let site = self.known(Known::Site);
+        let caller = self.known(Known::Own);
         self.own = Some(caller);
         let own = self.int(f.own.map_or(0, |a| a as i64 + 1));
-        self.set_global(own_id, own);
-        let quiet = self.global(self.cx.globals.quiet);
+        self.set_known(Known::Own, own);
+        let quiet = self.known(Known::Quiet);
         let (check, skip) = (self.b.create_block(), self.b.create_block());
         self.b.ins().brif(quiet, skip, &[], check, &[]);
         self.b.switch_to_block(skip);
@@ -301,7 +299,7 @@ impl Gen<'_, '_, '_> {
             }
         }
         // The runtime calls functions one after the other from the same place.
-        self.set_global(site_id, site);
+        self.set_known(Known::Site, site);
         let v = match self.ret {
             Want::Reg(r) => Some(self.load(result, r)),
             Want::Mem(_) => None,

@@ -1492,7 +1492,19 @@ impl Parser {
                 "race" => {
                     self.bump();
                     self.expect("{")?;
-                    return Ok(ExprKind::Race(self.list("}", Self::expr)?));
+                    // Each way runs in a task of its own.
+                    let ways = self.list("}", Self::expr)?.into_iter().map(|e| {
+                        let span = e.span;
+                        let body = Box::new(e);
+                        let kind = ExprKind::Closure {
+                            is_move: false,
+                            params: Vec::new(),
+                            ret: None,
+                            body,
+                        };
+                        Expr { kind, span }
+                    });
+                    return Ok(ExprKind::Race(ways.collect()));
                 }
                 "return" => {
                     self.bump();

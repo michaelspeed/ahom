@@ -6,9 +6,11 @@
 
 use ahom_syntax::{Diagnostic, SourceMap, parser};
 use std::collections::BTreeSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 const STACK: usize = 256 << 20;
 
@@ -85,6 +87,13 @@ fn judge(case: &Case) -> Result<(), String> {
     let mut out = Vec::new();
     if kind == "passes" || kind == "fails" {
         let mut failed = None;
+        let tests = program.examples.len();
+        if program.native {
+            for (_, status, message) in ahom_native::test(&mut program, &map)? {
+                failed = failed.or((status != Some(0)).then_some(message));
+            }
+            program.examples.retain(|x| !x.params.is_empty());
+        }
         for x in &program.examples {
             let trial = if x.params.is_empty() {
                 ahom_interp::run_example(&program, x, &mut out, STACK).err().map(|p| p.message)
@@ -97,10 +106,9 @@ fn judge(case: &Case) -> Result<(), String> {
             failed = failed.or(failure(ahom_interp::try_function(&program, s, STACK)));
         }
         return match (kind, failed) {
-            ("passes", None) => expect(
-                !program.examples.is_empty() || !program.subjects.is_empty(),
-                "nothing to test".into(),
-            ),
+            ("passes", None) => {
+                expect(tests > 0 || !program.subjects.is_empty(), "nothing to test".into())
+            }
             ("fails", Some(m)) if m.contains(rest) => Ok(()),
             (_, failed) => Err(format!("ended with {failed:?}")),
         };
@@ -150,16 +158,40 @@ fn interpret(program: &ahom_check::tir::Program, map: &SourceMap, fuel: Option<u
 
 fn native(exe: &Path, number: usize) -> Outcome {
     // A wrong program may never end.
-    let out = Command::new("sh")
+    let mut child = Command::new("sh")
         .args(["-c", "ulimit -t 10; exec \"$0\""])
         .arg(exe)
         // Freed memory is overwritten, and what is never freed is reported.
         .envs([("AHOM_COUNT", "1"), ("MallocScribble", "1"), ("MallocNanoZone", "0")])
         .env("AHOM_PROGRAM", number.to_string())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
-    let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
-    (text(out.stdout), out.status.code().unwrap_or(-2), text(out.stderr))
+    let read = |mut from: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            from.read_to_end(&mut b).unwrap();
+            String::from_utf8_lossy(&b).into_owned()
+        })
+    };
+    let out = read(Box::new(child.stdout.take().unwrap()));
+    let err = read(Box::new(child.stderr.take().unwrap()));
+    let start = Instant::now();
+    let mut pause = Duration::from_micros(200);
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s.code().unwrap_or(-2);
+        }
+        if start.elapsed() > Duration::from_secs(20) {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            break -3;
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(5));
+    };
+    (out.join().unwrap(), status, err.join().unwrap())
 }
 
 fn temp_file() -> PathBuf {
@@ -206,6 +238,9 @@ fn compare(programs: &[(String, String)], fuel: Option<u64>) -> usize {
         }
         // Another test reports programs that should check and do not.
         let mut program = ahom_check::check(&mut map, &parsed.file).program?;
+        if program.native {
+            return None;
+        }
         let wanted = interpret(&program, &map, fuel);
         if fuel.is_some() && wanted.2.contains("too long") {
             return None;
@@ -251,7 +286,9 @@ fn runnable() -> Vec<Case> {
     let mut all = all_cases();
     all.retain(|c| kinds.contains(&c.kind.split(' ').next().unwrap()) && c.name.contains(&only));
     // The interpreter cannot run these, and a change could make them do anything.
-    all.retain(|c| !["unsafe", "impl Drop"].iter().any(|w| c.source.contains(w)));
+    all.retain(|c| {
+        !["unsafe", "impl Drop", "std::", "scope {", "race {"].iter().any(|w| c.source.contains(w))
+    });
     all
 }
 
@@ -310,25 +347,15 @@ fn all_cases() -> Vec<Case> {
 
 #[test]
 fn programs_behave_as_specified() {
-    let run = || {
-        let all = all_cases();
-        assert!(all.len() > 100, "the cases are found");
-        let failed: Vec<String> = all
-            .iter()
-            .filter_map(|c| judge(c).err().map(|e| format!("--- {}\n{e}", c.name)))
-            .collect();
-        assert!(
-            failed.is_empty(),
-            "{} of {} failed\n{}",
-            failed.len(),
-            all.len(),
-            failed.join("\n")
-        );
-    };
-    let thread = std::thread::Builder::new().stack_size(STACK + (16 << 20)).spawn(run).unwrap();
-    if let Err(e) = thread.join() {
-        std::panic::resume_unwind(e);
-    }
+    let all = all_cases();
+    assert!(all.len() > 100, "the cases are found");
+    let results = each(all.len(), |i| judge(&all[i]));
+    let failed: Vec<String> = all
+        .iter()
+        .zip(results)
+        .filter_map(|(c, r)| r.err().map(|e| format!("--- {}\n{e}", c.name)))
+        .collect();
+    assert!(failed.is_empty(), "{} of {} failed\n{}", failed.len(), all.len(), failed.join("\n"));
 }
 
 #[test]

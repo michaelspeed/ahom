@@ -1,0 +1,158 @@
+//# channel: run
+use std::sync::channel;
+
+fn main() {
+    let (tx, rx) = channel(2);
+    let mut got = scope {
+        for i in 0..3 {
+            let tx = tx.clone();
+            spawn(move || for j in 0..10 {
+                assert(tx.send(i * 10 + j).is_ok());
+            });
+        }
+        drop(tx);
+        rx.collect()
+    };
+    got.sort();
+    println("{got.len()} {got[0]} {got[29]}");
+}
+
+//= 30 0 29
+
+//# channel_closes: run
+use std::sync::channel;
+
+fn main() {
+    let (tx, rx) = channel::<String>(1);
+    println("{tx.send("a".to_string()):?} {rx.try_recv():?} {rx.try_recv():?}");
+    drop(rx);
+    println("{tx.send("b".to_string()):?}");
+    let (tx, rx) = channel::<i32>(1);
+    drop(tx);
+    println("{rx.recv():?}");
+}
+
+//= Ok(()) Some("a") None
+//= Err("b")
+//= None
+
+//# shared: run
+use std::sync::{Lock, Shared};
+
+struct Loud {
+    name: String,
+    log: Shared<Lock<Vec<String>>>,
+}
+
+impl Drop for Loud {
+    fn drop(&mut self) {
+        self.log.get().with(|log| log.push("end of {self.name}"));
+    }
+}
+
+fn main() {
+    let log = Shared::new(Lock::new(Vec::new()));
+    let a = Shared::new(Lock::new(Loud { name: "a".to_string(), log: log.clone() }));
+    scope {
+        for i in 0..3 {
+            let a = a.clone();
+            spawn(move || a.get().with(|x| x.name.push('!')));
+        }
+    }
+    let b = a.clone();
+    drop(a);
+    log.get().with(|log| log.push("one left".to_string()));
+    drop(b);
+    println("{log.get().get():?}");
+}
+
+//= ["one left", "end of a!!!"]
+
+//# layers_take_turns: run
+service Counter {
+    fn add() -> i32;
+}
+
+layer Counter::from(mut n: i32) {
+    fn add() -> i32 {
+        n += 1;
+        n
+    }
+}
+
+fn many() needs { Counter } {
+    for _ in 0..500 {
+        Counter::add();
+    }
+}
+
+fn main() {
+    provide { Counter::from(0) } {
+        scope {
+            for _ in 0..4 {
+                spawn(|| many());
+            }
+        }
+        println("{Counter::add()}");
+    }
+}
+
+//= 2001
+
+//# deadlock: panic every task waits for another one
+use std::sync::channel;
+
+fn main() {
+    let (tx, rx) = channel::<i32>(1);
+    scope {
+        spawn(|| rx.recv());
+        rx.recv();
+    }
+    tx.send(1);
+}
+
+//# lock_twice: panic this task holds the lock already
+use std::sync::Lock;
+
+fn main() {
+    let n = Lock::new(0);
+    n.with(|a| n.with(|b| *b = *a));
+}
+
+//# lock_leak: error E0409
+use std::sync::Lock;
+
+fn main() {
+    let v = Lock::new(Vec::from([1]));
+    let inside = v.with(|v| v);
+    inside.push(2);
+}
+
+//# in_tests: passes
+use std::sync::channel;
+
+fn double(xs: &[i32]) -> i32 {
+    let (tx, rx) = channel(1);
+    scope {
+        spawn(|| for x in xs {
+            tx.send(*x * 2);
+        });
+        let mut n = 0;
+        for _ in xs {
+            n += rx.recv().unwrap();
+        }
+        n
+    }
+}
+
+fn half(n: i32) -> i32
+    example half(4) == 2
+{
+    n / 2
+}
+
+test "doubles" {
+    assert(double(&[1, 2, 3]) == 12);
+}
+
+fn main() {}

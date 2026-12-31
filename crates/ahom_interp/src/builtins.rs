@@ -289,5 +289,7 @@ pub fn call(b: B, mut args: Vec<Value>, ty: &Ty) -> Res {
         }
         B::IntMax(t) => Value::Int(t.max() as i128, t),
         B::IntMin(t) => Value::Int(t.min(), t),
+        // Programs with tasks do not run here.
+        B::Enter | B::Leave => Value::unit(),
     })
 }

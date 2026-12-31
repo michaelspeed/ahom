@@ -297,9 +297,9 @@ fn capabilities() -> Json {
     ])
 }
 
-/// The prelude is part of the compiler, so no editor can open it.
+/// The prelude and `std` are part of the compiler, so no editor can open it.
 fn is_real(f: &SourceFile) -> bool {
-    f.name != "<prelude>"
+    !f.name.starts_with('<')
 }
 
 fn one_file(text: &str) -> SourceFile {

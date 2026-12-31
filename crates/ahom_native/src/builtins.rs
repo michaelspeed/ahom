@@ -472,6 +472,14 @@ impl Gen<'_, '_, '_> {
                 self.store(out, p);
                 return Ok(self.unit(want));
             }
+            B::Enter | B::Leave => {
+                let args = self.consumed(es)?;
+                if self.cx.has_tasks {
+                    let name = if b == B::Enter { "layer_enter" } else { "layer_leave" };
+                    self.rt(name, &args[..1]);
+                }
+                return Ok(self.unit(want));
+            }
             B::Replace => {
                 let args = self.consumed(es)?;
                 let x = self.held(es, &args, 1);

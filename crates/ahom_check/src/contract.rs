@@ -320,6 +320,7 @@ pub struct Outside {
     pub loops: Vec<crate::body::LoopCx>,
     pub handlers: Vec<Handler>,
     pub defers: Vec<(usize, bool)>,
+    pub tasks: Vec<crate::tir::LocalId>,
 }
 
 impl<'a> Body<'_, 'a> {
@@ -330,6 +331,7 @@ impl<'a> Body<'_, 'a> {
             loops: std::mem::replace(&mut self.loops, new.loops),
             handlers: std::mem::replace(&mut self.handlers, new.handlers),
             defers: std::mem::replace(&mut self.defers, new.defers),
+            tasks: std::mem::replace(&mut self.tasks, new.tasks),
         }
     }
 

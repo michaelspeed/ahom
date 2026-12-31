@@ -214,7 +214,7 @@ impl Mono<'_, '_> {
                 ck.traits[tr.id].fns.get(&f.name).is_some_and(|w| ck.fns[*w].contract.is_some())
             });
             if f.contract.is_none() && !from_trait
-                || f.module == crate::defs::PRELUDE
+                || ck.is_std(f.module)
                 || f.in_trait.is_some()
                 || !f.needs.is_empty()
                 || f.params.is_empty()

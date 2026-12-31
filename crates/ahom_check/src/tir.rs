@@ -448,6 +448,9 @@ pub enum Builtin {
     Reverse,
     ToVec,
     BoxNew,
+    /// Before and after a call of a layer: other tasks wait. They do nothing where none exist.
+    Enter,
+    Leave,
     /// Puts a value where a reference points and returns the old one.
     Replace,
     /// The next item of an iterator or range that the compiler knows.

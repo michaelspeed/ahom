@@ -1,0 +1,315 @@
+//# spawn: run
+use std::sync::Lock;
+
+fn sum(xs: &[i64]) -> i64 {
+    let mut out = 0;
+    for x in xs {
+        out += *x;
+    }
+    out
+}
+
+fn main() {
+    let xs = (1..=1000).map(|x| x as i64).collect();
+    let total = scope {
+        let a = spawn(|| sum(&xs[..500]));
+        let b = spawn(|| sum(&xs[500..]));
+        a.join() + b.join()
+    };
+    println("{total}");
+    let count = Lock::new(0);
+    scope {
+        for _ in 0..8 {
+            spawn(|| for _ in 0..500 {
+                count.with(|n| *n += 1);
+            });
+        }
+    }
+    println("{count.into_inner()}");
+}
+
+//= 500500
+//= 4000
+
+//# end_waits: run
+use std::time::sleep;
+
+fn work(out: &mut Vec<i32>) -> i32 {
+    scope {
+        spawn(|| {
+            sleep(20);
+            out.push(1);
+        });
+        return 5;
+    }
+}
+
+fn main() {
+    let mut out = Vec::new();
+    println("{work(&mut out)} {out:?}");
+}
+
+//= 5 [1]
+
+//# parts: run
+fn main() {
+    let mut a = [1, 2];
+    let mut b = [3, 4];
+    scope {
+        spawn(|| a[0] = 10);
+        spawn(|| b[1] = 40);
+    }
+    println("{a:?} {b:?}");
+}
+
+//= [10, 2] [3, 40]
+
+//# nested: run
+use std::sync::Lock;
+
+fn count(depth: i32, n: &Lock<i32>) {
+    n.with(|n| *n += 1);
+    if depth > 0 {
+        scope {
+            spawn(|| count(depth - 1, n));
+            spawn(|| count(depth - 1, n));
+        }
+    }
+}
+
+fn main() {
+    let n = Lock::new(0);
+    count(4, &n);
+    println("{n.get()}");
+}
+
+//= 31
+
+//# results: run
+#[derive(Debug)]
+struct Bad {
+    at: i32,
+}
+
+fn check(n: i32) -> i32 fails { Bad } {
+    if n == 2 {
+        fail Bad { at: n };
+    }
+    n * 10
+}
+
+fn main() {
+    let all = scope {
+        let mut tasks = Vec::new();
+        for i in 0..4 {
+            tasks.push(spawn(move || try { check(i)? }));
+        }
+        let mut out = Vec::new();
+        while let Some(t) = tasks.pop() {
+            out.push(t.join());
+        }
+        out
+    };
+    println("{all:?}");
+}
+
+//= [Ok(30), Err(Bad { at: 2 }), Ok(10), Ok(0)]
+
+//# race: run
+use std::sync::{channel, stopped};
+use std::time::sleep;
+
+fn main() {
+    let (tx, rx) = channel::<i32>(1);
+    let first = race {
+        {
+            sleep(60000);
+            "slow"
+        },
+        {
+            sleep(5);
+            "fast"
+        },
+        if rx.recv().is_none() { "stopped" } else { "received" },
+        {
+            while !stopped() {
+                sleep(1);
+            }
+            "looked"
+        },
+    };
+    println(first);
+    tx.send(1);
+    println("{rx.recv():?} {stopped()}");
+}
+
+//= fast
+//= Some(1) false
+
+//# race_ends_inner_scopes: run
+use std::time::sleep;
+
+fn main() {
+    let n = race {
+        scope {
+            let t = spawn(|| sleep(60000));
+            if t.join() { 1 } else { 2 }
+        },
+        3,
+    };
+    println("{n}");
+}
+
+//= 3
+
+//# statics: run
+static TABLE: Vec<i32> = make();
+
+const fn make() -> Vec<i32> {
+    (0..100).collect()
+}
+
+fn main() {
+    let n = scope {
+        let mut all = Vec::new();
+        for i in 0..8 {
+            all.push(spawn(move || TABLE[i * 10]));
+        }
+        let mut n = 0;
+        while let Some(t) = all.pop() {
+            n += t.join();
+        }
+        n
+    };
+    println("{n}");
+}
+
+//= 280
+
+//# contracts: run
+fn half(n: i32) -> i32
+    requires n % 2 == 0
+    ensures result * 2 == n
+{
+    n / 2
+}
+
+fn main() {
+    let n = scope {
+        let mut all = Vec::new();
+        for i in 0..6 {
+            all.push(
+                spawn(move || {
+                    let mut out = 0;
+                    for j in 0..200 {
+                        out += half(i * j * 2);
+                    }
+                    out
+                }),
+            );
+        }
+        all.pop().unwrap().join()
+    };
+    println("{n}");
+}
+
+//= 99500
+
+//# panic: panic index 9 is out of bounds; the length is 1
+fn main() {
+    let xs = [1];
+    let i = 9;
+    scope {
+        spawn(|| xs[i]);
+    }
+    println("not reached");
+}
+
+//# two_writers: error E0407
+fn main() {
+    let mut n = 0;
+    scope {
+        spawn(|| n += 1);
+        spawn(|| n += 1);
+    }
+}
+
+//# writes_while_read: error E0407
+fn main() {
+    let mut n = 0;
+    scope {
+        spawn(|| n + 1);
+        n = 2;
+    }
+}
+
+//# reads_after_join: error E0407
+fn main() {
+    let mut n = 0;
+    scope {
+        let t = spawn(|| n += 1);
+        t.join();
+        println("{n}");
+    }
+}
+
+//# too_short: error E0408
+fn main() {
+    scope {
+        let n = 5;
+        spawn(|| n + 1);
+    }
+}
+
+//# moved: error E0405
+fn main() {
+    let s = "a".to_string();
+    scope {
+        spawn(move || s.len());
+        println(&s);
+    }
+}
+
+//# alone: error E0503 `spawn` belongs in a `scope`
+fn main() {
+    spawn(|| 1);
+}
+
+//# in_closure: error E0503 `spawn` belongs in a `scope`
+fn main() {
+    scope {
+        let f = || spawn(|| 1).join();
+        f();
+    }
+}
+
+//# value: error E0503
+fn main() {
+    scope {
+        let f = spawn;
+    }
+}
+
+//# empty_race: error E0503
+fn main() {
+    race {};
+}
+
+//# race_types: error E0201
+fn main() {
+    let x: i32 = race { 1, "a" };
+}
+
+//# race_writes: error E0407
+fn main() {
+    let mut n = 0;
+    race { n += 1, n += 2 };
+}
+
+//# in_failing_tests: fails assertion failed: n == 2; n = 1
+test "wrong" {
+    let n = scope { spawn(|| 1).join() };
+    assert(n == 2);
+}
+
+fn main() {}

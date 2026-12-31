@@ -270,6 +270,8 @@ pub struct Checker<'a> {
     pub services: Vec<ServiceDef<'a>>,
     pub layers: Vec<LayerDef<'a>>,
     pub new_layers: Vec<usize>,
+    /// The functions that tasks turn into.
+    pub tasks: Vec<FnId>,
     pub notes: crate::notes::Collector,
     pub arena: &'a Arena,
     /// Types that asked for a trait of the program.
@@ -355,6 +357,7 @@ impl<'a> Checker<'a> {
                 layers: Vec::new(),
             }],
             layers: Vec::new(),
+            tasks: Vec::new(),
             new_layers: Vec::new(),
             headers: Vec::new(),
         }
@@ -374,6 +377,7 @@ impl<'a> Checker<'a> {
         self.declare(PRELUDE, &prelude.items);
         variants(&mut self);
         self.headers();
+        self.find_tasks();
         self.declare(ROOT, &root.items);
         self.headers();
         self.check_uses(ROOT);
@@ -1101,6 +1105,24 @@ impl<'a> Checker<'a> {
         })
     }
 
+    /// Whether a module comes with the compiler.
+    pub fn is_std(&self, m: ModId) -> bool {
+        m == PRELUDE || self.mods[m].parent.is_some_and(|p| self.is_std(p))
+    }
+
+    /// Something in a module of `std`, which can be private there.
+    pub fn std_def(&self, module: &str, name: &str) -> Option<Def> {
+        let mut m = PRELUDE;
+        for name in ["std", module] {
+            let Some((Def::Mod(inner), _, _)) = self.mods[m].items.get(&(Ns::Type, name.into()))
+            else {
+                return None;
+            };
+            m = *inner;
+        }
+        self.mods[m].items.get(&(Ns::Value, name.into())).map(|i| i.0)
+    }
+
     pub fn resolve(&self, m: ModId, path: &Path, ns: Ns) -> Resolved {
         let names: Vec<&str> = path.segments.iter().map(|s| s.ident.name.as_str()).collect();
         let found = self.resolve_from(m, &names, path.global, ns, &mut Vec::new());
@@ -1734,7 +1756,7 @@ impl<'a> Checker<'a> {
 
     fn impl_header(&mut self, i: &'a ImplItem, module: ModId, layer: Option<usize>) {
         if i.is_unsafe {
-            self.later(i.ty.span, "`unsafe impl` is", 3);
+            self.error("E0410", i.ty.span, "no trait is unsafe, so no `impl` has to be");
         }
         let generics = self.generics(&i.generics, &[]);
         self.no_defaults(&i.generics);

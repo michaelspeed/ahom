@@ -31,7 +31,7 @@ Ahom is at an early stage, and nothing is stable yet. `ahom run` interprets a pr
 
 1. **Core (done):** the specification, parser, formatter, type checker and interpreter.
 2. **Native and safe (done):** traits, closures, iterators, move and borrow checking, destructors, linear structs, `const fn`, constant type parameters, derives, native code, `unsafe`, C calls and a language server.
-3. **Effects and tests (in progress):** typed failures, `defer`, services with `provide`, contracts and `ahom test` work; next are tasks, and the services of the system.
+3. **Effects and tests (in progress):** typed failures, `defer`, services with `provide`, contracts, `ahom test` and tasks work; next are the services of the system.
 4. **Backend:** the application layer, HTTP, JSON, PostgreSQL.
 5. **UI:** one GPU-drawn interface for macOS, Windows and Linux.
 6. **Proofs:** proving contracts with the Z3 solver, so that they hold for every input.
@@ -127,6 +127,23 @@ fn is_late(due: i64) -> bool needs { Clock } {
 test "late after the due time" {
     provide { Clock::fixed(100) } {
         assert(is_late(99));
+    }
+}
+```
+- **Tasks end where they started:** the end of `scope { .. }` waits for what was spawned in it, and programs in which two tasks could change the same value do not compile. There is no `async`.
+
+```rust
+use std::sync::channel;
+
+fn squares(n: u64) -> u64 {
+    let (send, receive) = channel(16);
+    scope {
+        for i in 0..n {
+            let send = send.clone();
+            spawn(move || send.send(i * i));
+        }
+        drop(send);
+        receive.fold(0, |sum, x| sum + x)
     }
 }
 ```

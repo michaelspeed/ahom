@@ -483,6 +483,10 @@ impl<'c, 'a> Flow<'c, 'a> {
             self.pass(arg, &regs, ty);
             params.push(regs);
         }
+        if ck.joins_scope(id) {
+            let held = params[0][1];
+            params.last().unwrap().clone().into_iter().for_each(|r| self.same(r, held));
+        }
         let sources = match self.shared.source(ck, id) {
             Source::Params(ps) => ps,
             Source::Unclear => (0..params.len()).collect(),

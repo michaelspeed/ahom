@@ -81,6 +81,8 @@ pub struct Body<'c, 'a> {
     pub handlers: Vec<Handler>,
     /// What runs when a block is left, and whether only a failure does that.
     pub defers: Vec<(usize, bool)>,
+    /// The scopes around this place, which new tasks can belong to.
+    pub tasks: Vec<LocalId>,
     pub next_defer: usize,
     pub later: Vec<Later>,
     /// `None` allows every service.
@@ -320,6 +322,7 @@ impl<'c, 'a> Body<'c, 'a> {
             next_loop: 0,
             handlers: Vec::new(),
             defers: Vec::new(),
+            tasks: Vec::new(),
             next_defer: 0,
             later: Vec::new(),
             needs,
@@ -1234,7 +1237,7 @@ impl<'c, 'a> Body<'c, 'a> {
     }
 
     /// Type arguments for a call: those of the `impl`, then the function's own.
-    fn fn_args(
+    pub fn fn_args(
         &mut self,
         f: FnId,
         mut args: Vec<Ty>,
@@ -1712,13 +1715,9 @@ impl<'c, 'a> Body<'c, 'a> {
             A::Try(b) => self.try_expr(b, wanted, span),
             A::Fail(e) => self.fail(e, span),
             A::Provide(layers, b) => self.provide(layers, b, wanted, span),
-            A::Scope(_) | A::Race(_) => self.later(span, "tasks are", 3),
+            A::Scope(b) => self.scope(b, wanted, span),
+            A::Race(ways) => self.race(ways, wanted, span),
         }
-    }
-
-    fn later(&mut self, span: Span, what: &str, step: u32) -> Expr {
-        self.ck.later(span, what, step);
-        self.err(span)
     }
 
     fn item_type(&mut self, wanted: Option<&Ty>, span: Span) -> Ty {
@@ -2335,6 +2334,10 @@ impl<'c, 'a> Body<'c, 'a> {
                 self.ck.diags.push(d);
                 self.err(span)
             }
+            Value::Fn(id, _) if id == self.ck.tasks[1] => {
+                self.error("E0503", span, "`spawn` can only be called, and is not a value");
+                self.err(span)
+            }
             Value::Fn(id, targs) => {
                 let (params, ret) = self.signature(id, &targs, span);
                 let f = &self.ck.fns[id];
@@ -2720,6 +2723,7 @@ impl<'c, 'a> Body<'c, 'a> {
                 let fields = args.into_iter().enumerate().collect();
                 mk(ExprKind::Adt { adt, variant, fields, base: None }, ty, span)
             }
+            Value::Fn(id, targs) if id == self.ck.tasks[1] => self.spawn(targs, args, span),
             Value::Fn(id, targs) => {
                 self.check_fixed(id, span);
                 self.no_drop(id, span);

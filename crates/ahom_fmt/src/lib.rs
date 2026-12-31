@@ -1186,7 +1186,11 @@ impl<'a> Formatter<'a> {
                 cat(vec![text("provide "), head, text(" "), self.block(b, true)])
             }
             ExprKind::Race(es) => {
-                let es = es.iter().map(|e| self.expr(e)).collect();
+                let way = |e: &Expr| match &e.kind {
+                    ExprKind::Closure { body, .. } => self.expr(body),
+                    _ => unreachable!("each way is a closure"),
+                };
+                let es = es.iter().map(way).collect();
                 cat(vec![text("race "), commas("{", es, "}", true)])
             }
         }

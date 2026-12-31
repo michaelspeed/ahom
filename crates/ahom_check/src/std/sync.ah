@@ -1,0 +1,345 @@
+//! Tasks, and what they share: locks, channels and shared values.
+
+extern "C" {
+    fn ahom_sync_enter(lock: *mut usize) -> bool;
+    fn ahom_sync_leave(lock: *mut usize);
+    fn ahom_sync_changed(lock: *mut usize) -> bool;
+    fn ahom_sync_add(n: *mut usize, by: usize) -> usize;
+    fn ahom_sync_load(n: *const usize) -> usize;
+    fn ahom_sync_group() -> *mut u8;
+    fn ahom_sync_group_free(group: *mut u8);
+    fn ahom_sync_group_stop(group: *mut u8);
+    fn ahom_sync_spawn(code: fn(*mut u8), data: *mut u8, group: *mut u8);
+    fn ahom_sync_finish(group: *mut u8);
+    fn ahom_sync_over(done: *mut usize);
+    fn ahom_sync_await(done: *mut usize);
+    fn ahom_sync_stopped() -> bool;
+    fn ahom_sync_new(size: usize) -> *mut u8;
+    fn ahom_sync_delete(at: *mut u8, size: usize);
+}
+
+/// Whether this task belongs to a `race` that is decided. Long work should look now and then.
+pub fn stopped() -> bool {
+    unsafe { ahom_sync_stopped() }
+}
+
+// Shared values
+
+struct Counted<T> {
+    count: usize,
+    value: T,
+}
+
+/// A value with several owners, which can be in different tasks. It ends with the last of them.
+pub struct Shared<T> {
+    at: *mut Counted<T>,
+}
+
+impl<T> Shared<T> {
+    pub fn new(value: T) -> Shared<T> {
+        let at = unsafe { ahom_sync_new(size_of::<Counted<T>>()) } as *mut Counted<T>;
+        unsafe { at.write(Counted { count: 1, value }) };
+        Shared { at }
+    }
+
+    pub fn get(&self) -> &T {
+        unsafe { &(*self.at).value }
+    }
+}
+
+impl<T> Clone for Shared<T> {
+    fn clone(&self) -> Shared<T> {
+        unsafe { ahom_sync_add(&mut (*self.at).count, 1) };
+        Shared { at: self.at }
+    }
+}
+
+impl<T: Debug> Debug for Shared<T> {
+    fn debug(&self) -> String {
+        self.get().debug()
+    }
+}
+
+impl<T> Drop for Shared<T> {
+    fn drop(&mut self) {
+        // Adding the largest number takes one away.
+        if unsafe { ahom_sync_add(&mut (*self.at).count, usize::MAX) } == 0 {
+            drop(unsafe { self.at.read() });
+            unsafe { ahom_sync_delete(self.at as *mut u8, size_of::<Counted<T>>()) };
+        }
+    }
+}
+
+// Locks
+
+/// A value that one task at a time can use.
+pub struct Lock<T> {
+    /// The task that holds it, and how often it was given back.
+    words: [usize; 2],
+    value: T,
+}
+
+impl<T> Lock<T> {
+    pub fn new(value: T) -> Lock<T> {
+        Lock { words: [0, 0], value }
+    }
+
+    /// Waits until no other task uses the value, and gives it to `f`.
+    pub fn with<R, F: FnOnce(&mut T) -> R>(&self, f: F) -> R {
+        let words = self.enter();
+        let value = &self.value as *const T as *mut T;
+        let out = f(unsafe { &mut *value });
+        unsafe { ahom_sync_leave(words) };
+        out
+    }
+
+    /// Waits until `ready` holds, and then gives the value to `f`. The result is `None` if this
+    /// task has to stop before that.
+    pub fn when<R, P: Fn(&T) -> bool, F: FnOnce(&mut T) -> R>(&self, ready: P, f: F) -> Option<R> {
+        let words = self.enter();
+        let value = &self.value as *const T as *mut T;
+        while !ready(unsafe { &*value }) {
+            if !unsafe { ahom_sync_changed(words) } && !ready(unsafe { &*value }) {
+                unsafe { ahom_sync_leave(words) };
+                return None;
+            }
+        }
+        let out = f(unsafe { &mut *value });
+        unsafe { ahom_sync_leave(words) };
+        Some(out)
+    }
+
+    /// A copy of the value.
+    pub fn get(&self) -> T
+    where
+        T: Clone,
+    {
+        self.with(|value| value.clone())
+    }
+
+    pub fn set(&self, value: T) {
+        self.with(|old| *old = value)
+    }
+
+    pub fn into_inner(self) -> T {
+        self.value
+    }
+
+    fn enter(&self) -> *mut usize {
+        let words = self.words.as_ptr() as *mut usize;
+        if !unsafe { ahom_sync_enter(words) } {
+            panic("this task holds the lock already");
+        }
+        words
+    }
+}
+
+// Channels
+
+/// Items in the order they came. `back` holds the newer ones, and `front` the older ones, the
+/// oldest last.
+struct Queue<T> {
+    front: Vec<T>,
+    back: Vec<T>,
+}
+
+impl<T> Queue<T> {
+    fn push(&mut self, x: T) {
+        self.back.push(x);
+    }
+
+    fn pop(&mut self) -> Option<T> {
+        if self.front.is_empty() {
+            self.front = replace(&mut self.back, Vec::new());
+            self.front.reverse();
+        }
+        self.front.pop()
+    }
+
+    fn len(&self) -> usize {
+        self.front.len() + self.back.len()
+    }
+}
+
+struct Pipe<T> {
+    items: Queue<T>,
+    room: usize,
+    senders: usize,
+    receivers: usize,
+}
+
+/// The end of a channel that takes values. It can be cloned.
+pub struct Sender<T> {
+    pipe: Shared<Lock<Pipe<T>>>,
+}
+
+/// The end of a channel that gives values. Each value goes to one receiver.
+pub struct Receiver<T> {
+    pipe: Shared<Lock<Pipe<T>>>,
+}
+
+/// Makes a channel in which at most `room` values wait.
+pub fn channel<T>(room: usize) -> (Sender<T>, Receiver<T>)
+    requires room > 0
+{
+    let items = Queue { front: Vec::new(), back: Vec::new() };
+    let pipe = Shared::new(Lock::new(Pipe { items, room, senders: 1, receivers: 1 }));
+    (Sender { pipe: pipe.clone() }, Receiver { pipe })
+}
+
+impl<T> Sender<T> {
+    /// Waits for room. Gives the value back if all receivers are gone, or this task has to stop.
+    pub fn send(&self, x: T) -> Result<(), T> {
+        let mut x = Some(x);
+        self.pipe.get().when(|p| p.items.len() < p.room || p.receivers == 0, |p| {
+            if p.receivers > 0 {
+                p.items.push(x.take().unwrap());
+            }
+        });
+        match x {
+            None => Ok(()),
+            Some(x) => Err(x),
+        }
+    }
+}
+
+impl<T> Receiver<T> {
+    /// Waits for a value. Gives `None` once all senders are gone and everything was received, or
+    /// if this task has to stop.
+    pub fn recv(&self) -> Option<T> {
+        let ready = |p: &Pipe<T>| p.items.len() > 0 || p.senders == 0;
+        self.pipe.get().when(ready, |p| p.items.pop()).unwrap_or(None)
+    }
+
+    /// Does not wait.
+    pub fn try_recv(&self) -> Option<T> {
+        self.pipe.get().with(|p| p.items.pop())
+    }
+}
+
+impl<T> Iterator for Receiver<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        self.recv()
+    }
+}
+
+impl<T> Clone for Sender<T> {
+    fn clone(&self) -> Sender<T> {
+        self.pipe.get().with(|p| p.senders += 1);
+        Sender { pipe: self.pipe.clone() }
+    }
+}
+
+impl<T> Clone for Receiver<T> {
+    fn clone(&self) -> Receiver<T> {
+        self.pipe.get().with(|p| p.receivers += 1);
+        Receiver { pipe: self.pipe.clone() }
+    }
+}
+
+impl<T> Drop for Sender<T> {
+    fn drop(&mut self) {
+        self.pipe.get().with(|p| p.senders -= 1);
+    }
+}
+
+impl<T> Drop for Receiver<T> {
+    fn drop(&mut self) {
+        self.pipe.get().with(|p| p.receivers -= 1);
+    }
+}
+
+// Tasks. `scope` and `race` turn into calls of these.
+
+/// The tasks of a `scope`. Its end waits for them.
+struct Scope {
+    group: *mut u8,
+    /// Tells the compiler that everything the tasks borrow is in use until the end.
+    _holds: Option<Box<dyn Fn()>>,
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        unsafe { ahom_sync_finish(self.group) };
+        unsafe { ahom_sync_group_free(self.group) };
+    }
+}
+
+fn new_scope() -> Scope {
+    Scope { group: unsafe { ahom_sync_group() }, _holds: None }
+}
+
+struct Outcome<T> {
+    done: [usize; 1],
+    value: Lock<Option<T>>,
+}
+
+/// A task that was started with `spawn`.
+pub struct Task<T> {
+    outcome: Shared<Outcome<T>>,
+}
+
+impl<T> Task<T> {
+    /// Waits for the task to end, and gives its result.
+    pub fn join(self) -> T {
+        let outcome = self.outcome.get();
+        unsafe { ahom_sync_await(outcome.done.as_ptr() as *mut usize) };
+        outcome.value.with(|v| v.take().unwrap())
+    }
+
+    pub fn is_done(&self) -> bool {
+        unsafe { ahom_sync_load(self.outcome.get().done.as_ptr()) == 1 }
+    }
+}
+
+struct Work<T, F> {
+    code: F,
+    outcome: Shared<Outcome<T>>,
+    /// The group to stop once this is done, or null.
+    ends: *mut u8,
+}
+
+fn work<T, F: FnOnce() -> T>(data: *mut u8) {
+    let at = data as *mut Work<T, F>;
+    let Work { code, outcome, ends } = unsafe { at.read() };
+    unsafe { ahom_sync_delete(data, size_of::<Work<T, F>>()) };
+    let result = code();
+    outcome.get().value.with(|v| {
+        if v.is_none() {
+            *v = Some(result);
+        }
+    });
+    if !ends.is_null() {
+        unsafe { ahom_sync_group_stop(ends) };
+    } else {
+        unsafe { ahom_sync_over(outcome.get().done.as_ptr() as *mut usize) };
+    }
+}
+
+fn start<T, F: FnOnce() -> T>(tasks: &Scope, code: F, outcome: Shared<Outcome<T>>, ends: *mut u8) {
+    let data = unsafe { ahom_sync_new(size_of::<Work<T, F>>()) };
+    unsafe { (data as *mut Work<T, F>).write(Work { code, outcome, ends }) };
+    unsafe { ahom_sync_spawn(work::<T, F>, data, tasks.group) };
+}
+
+/// Runs `code` in a new task of the closest `scope`, while the code after it goes on.
+pub fn spawn<T, F: FnOnce() -> T>(tasks: &Scope, code: F) -> Task<T> {
+    let outcome = Shared::new(Outcome { done: [0], value: Lock::new(None) });
+    start(tasks, code, outcome.clone(), 0 as *mut u8);
+    Task { outcome }
+}
+
+fn new_race<T>() -> Shared<Outcome<T>> {
+    Shared::new(Outcome { done: [0], value: Lock::new(None) })
+}
+
+fn run<T, F: FnOnce() -> T>(tasks: &Scope, first: &Shared<Outcome<T>>, code: F) {
+    start(tasks, code, first.clone(), tasks.group);
+}
+
+fn finish<T>(tasks: Scope, first: Shared<Outcome<T>>) -> T {
+    drop(tasks);
+    first.get().value.with(|v| v.take().unwrap())
+}

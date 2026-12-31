@@ -1,7 +1,7 @@
 //! Expressions and statements.
 
 use crate::data::{dyn_call, fail, param_types};
-use crate::frame::{At, End, Gen, Loop, Place, Want};
+use crate::frame::{At, End, Gen, Known, Loop, Place, Want};
 use crate::layout::{is_unsized, reg};
 use ahom_check::tir::{BinOp, Bind, Expr, ExprKind, Stmt, TextPart, UnOp};
 use ahom_check::ty::{IntTy, Ty};
@@ -679,7 +679,7 @@ impl Gen<'_, '_, '_> {
                     self.store(at.add(alive), one);
                 }
                 if let Some(f) = self.cx.invariants[*adt] {
-                    let quiet = self.global(self.cx.globals.quiet);
+                    let quiet = self.known(Known::Quiet);
                     let (go, done) = (self.b.create_block(), self.b.create_block());
                     self.b.ins().brif(quiet, done, &[], go, &[]);
                     self.b.switch_to_block(go);

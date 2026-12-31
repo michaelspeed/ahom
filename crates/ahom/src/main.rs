@@ -48,7 +48,7 @@ fn command(args: &[String]) -> u8 {
         Some("build") => build(rest),
         Some("check") => one_path(rest, |p| if check(p).is_some() { 0 } else { 1 }),
         Some("test") => one_path(rest, |p| match check(p) {
-            Some((program, map)) => test(&program, &map),
+            Some((mut program, map)) => test(&mut program, &map),
             None => 1,
         }),
         Some("fmt") => fmt(rest),
@@ -179,13 +179,17 @@ fn describe(p: &ahom_interp::Panic, map: &SourceMap) -> String {
     out
 }
 
-fn test(program: &ahom_check::tir::Program, map: &SourceMap) -> u8 {
+fn test(program: &mut ahom_check::tir::Program, map: &SourceMap) -> u8 {
     let (mut passed, mut failed) = (0, 0);
     let mut tried = |what: String, trial: Option<ahom_interp::Trial>| {
         let Some(t) = trial else {
             println!("skipped {what}, because no values can be made for its parameters");
             return;
         };
+        if t.failure.as_ref().is_some_and(|f| f.1.message == ahom_interp::NATIVE) {
+            println!("skipped {what}, because made-up values only work without native code");
+            return;
+        }
         if let Some((args, p)) = t.failure {
             failed += 1;
             print!("FAILED {what} with {args}\n{}", describe(&p, map));
@@ -203,6 +207,36 @@ fn test(program: &ahom_check::tir::Program, map: &SourceMap) -> u8 {
     }
     for x in program.examples.iter().filter(|x| !x.params.is_empty()) {
         tried(format!("test `{}`", x.name), ahom_interp::try_test(program, x, STACK));
+    }
+    if program.native {
+        let names: Vec<String> = program
+            .examples
+            .iter()
+            .filter(|x| x.params.is_empty())
+            .map(|x| {
+                let kind = if x.clause.is_some() { "example of" } else { "test" };
+                format!("{kind} `{}`", x.name)
+            })
+            .collect();
+        let ran = match ahom_native::test(program, map) {
+            Ok(r) => r,
+            Err(message) => {
+                eprintln!("error: {message}");
+                return 70;
+            }
+        };
+        for (name, (out, status, message)) in names.iter().zip(ran) {
+            let _ = std::io::stdout().write_all(&out);
+            if status == Some(0) {
+                passed += 1;
+            } else {
+                failed += 1;
+                let how = if status.is_none() { "it was stopped by the system\n" } else { "" };
+                print!("FAILED {name}\n{message}{how}");
+            }
+        }
+        println!("{passed} passed, {failed} failed");
+        return if failed == 0 { 0 } else { 1 };
     }
     for x in program.examples.iter().filter(|x| x.params.is_empty()) {
         let mut out = BufWriter::new(std::io::stdout().lock());
