@@ -12,9 +12,10 @@ Usage: ahom <command> [path]
 Commands:
   new [--lib] PATH        make a folder with a new package, for a program or a library
   run [PATH] [-- ARGS]    check a program and run it, with arguments for `Env::args`
-  build [PATH] [-o FILE] [--debug]
+  build [PATH] [-o FILE] [--debug] [--target NAME]
                           check a program and make a native one; FILE defaults to its name;
-                          --debug adds what a debugger needs, and leaves out optimizations
+                          --debug adds what a debugger needs, and leaves out optimizations;
+                          --target picks another system, such as `x86_64-linux`
   check [PATH]            check a program
   test [PATH] [--only TEXT] [--seed N]
                           check a program and run its examples and tests; --only picks those
@@ -460,6 +461,9 @@ fn build(args: &[String]) -> u8 {
                 None => return usage("`-o` needs a file"),
             },
             "--debug" => debug = true,
+            "--target" => {
+                return Err(failed("only the `ahom` made in Ahom has other targets than this machine"));
+            }
             flag if flag.starts_with('-') => return usage(&format!("unknown option `{flag}`")),
             _ if path.is_some() => return usage("expected one path"),
             _ => path = Some(Path::new(a)),

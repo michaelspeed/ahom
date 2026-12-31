@@ -19,15 +19,19 @@ pub mod pattern;
 pub mod raw;
 pub mod scan;
 pub mod target;
+pub mod trial;
 pub mod x86_64;
 
-use crate::check::tir::{Library, Program};
+use crate::check::tir::Program;
 use crate::check::ty::Ty;
 use crate::source::SourceMap;
 use target::{Processor, System, Target};
+use crate::tools;
 use std::env::Env;
 use std::fs::Files;
+use std::io::Stdio;
 use std::process::{Command, Programs};
+use std::random::Random;
 
 /// Gives the bytes of an object file, whose function `start` runs the program. The program is only
 /// marked, not changed.
@@ -53,59 +57,110 @@ pub fn runtime(program: &mut Program, map: &SourceMap, target: Target) -> Result
     Ok(cx.finish())
 }
 
-/// Puts an object file together with the runtime. This writes a program that can run on its own
-/// to `out`.
-pub fn link(
-    object: &[u8],
-    libraries: &[Library],
+/// Writes a program that can run on its own to `out`.
+pub fn build(
+    program: &mut Program,
+    map: &SourceMap,
     out: &str,
     target: Target,
-) -> Result<(), String> needs { Env, Files, Programs } {
-    let file = "{out}.o";
+) -> Result<(), String> needs { Env, Files, Programs, Random, Stdio } {
+    let object = object(program, map, "ahom_start", target)?;
+    link(&object, program, out, target)
+}
+
+/// Puts an object file together with the runtime.
+pub fn link(
+    object: &[u8],
+    program: &Program,
+    out: &str,
+    target: Target,
+) -> Result<(), String> needs { Env, Files, Programs, Random, Stdio } {
+    let (file, spare) = ("{out}.o", "{out}.rt.o");
     Files::write(&file, object) catch {
-        e => return Err("cannot write {file}: {e:?}"),
+        e => return Err("cannot write {file}: {e}"),
     };
-    let done = link_file(&file, libraries, out, target);
-    Files::remove(&file) catch {
-        _ => {}
-    };
+    let done = link_file(&file, &spare, program, out, target);
+    for f in [&file, &spare] {
+        Files::remove(f) catch {
+            _ => {}
+        };
+    }
     done
 }
+
+/// What the library for windows uses of the system.
+const WINDOW_FRAMEWORKS: [&str; 10] = [
+    "AppKit",
+    "ApplicationServices",
+    "Carbon",
+    "CoreFoundation",
+    "CoreGraphics",
+    "CoreText",
+    "CoreVideo",
+    "Foundation",
+    "Metal",
+    "QuartzCore",
+];
 
 /// Runs the linker of the system, or the one that the variable `AHOM_LINKER` names, which can be
 /// one for another system.
 fn link_file(
     file: &str,
-    libraries: &[Library],
+    spare: &str,
+    program: &Program,
     out: &str,
     target: Target,
-) -> Result<(), String> needs { Env, Programs } {
-    let runtime = Env::var("AHOM_RT").unwrap_or("libahom_rt.a".to_string());
-    let windows = target.system == System::Windows;
-    let name = if windows { "link" } else { "cc" };
-    let linker = Env::var("AHOM_LINKER").unwrap_or(name.to_string());
+) -> Result<(), String> needs { Env, Files, Programs, Random, Stdio } {
+    let windows = program.fns.iter().any(|f| {
+        f.foreign.as_ref().is_some_and(|n| n.starts_with("ahom_ui_"))
+    });
+    // The library for windows has a runtime of its own.
+    let runtime = if windows {
+        if target != Target::own() {
+            return Err("programs with windows can only be made for this machine".to_string());
+        }
+        match tools::own("libahom_ui.a") {
+            Some(path) => path,
+            None => {
+                return Err(
+                    "programs with windows need `libahom_ui.a`, which is not next to `ahom`".to_string(),
+                );
+            }
+        }
+    } else {
+        tools::runtime(spare, target)?
+    };
+    let microsoft = target.system == System::Windows;
+    let usual = if microsoft { "link" } else { "cc" };
+    let linker = Env::var("AHOM_LINKER").unwrap_or(usual.to_string());
     let exe = "/OUT:{out}";
     let mut args: Vec<&str> = Vec::from([file, &runtime]);
-    if windows {
+    if microsoft {
         args.push(&exe)
     } else {
         args.extend(["-o", out])
     }
     let mut names: Vec<String> = Vec::new();
-    for l in libraries {
+    for l in &program.libraries {
         if l.framework && target.system != System::MacOs {
             return Err("`{l.name}` is a framework, which only macOS has");
         }
         if l.framework {
             names.push("-framework".to_string());
             names.push(l.name.clone());
-        } else if windows {
+        } else if microsoft {
             names.push("{l.name}.lib");
         } else {
             names.push("-l{l.name}");
         }
     }
     args.extend(names.iter().map(|n| n.as_str()));
+    if windows {
+        for name in WINDOW_FRAMEWORKS {
+            args.extend(["-framework", name]);
+        }
+        args.extend(["-lobjc", "-liconv"]);
+    }
     match target.system {
         System::MacOs => {
             // The first thread gets 512 MB of stack, which is the most that macOS allows.
@@ -115,7 +170,6 @@ fn link_file(
         System::Linux => args.extend(["-Wl,--gc-sections", "-lpthread", "-ldl", "-lm"]),
         System::Windows => args.extend([
             "/NOLOGO",
-            "/OPT:REF",
             "/SUBSYSTEM:CONSOLE",
             "/DEFAULTLIB:msvcrt",
             "kernel32.lib",
@@ -125,13 +179,13 @@ fn link_file(
         ]),
     }
     let done = Programs::run(&Command::new(&linker, &args)) catch {
-        e => return Err("cannot run the linker `{linker}`: {e:?}"),
+        e => return Err("cannot run the linker `{linker}`: {e}"),
     };
     if done.is_ok() {
         return Ok(());
     }
     // The one of Windows writes about errors to its usual output.
-    let said = if windows { &done.out } else { &done.errors };
+    let said = if microsoft { &done.out } else { &done.errors };
     Err("the linker failed:\n{String::from_utf8(said).unwrap_or("?".to_string())}")
 }
 

@@ -3331,7 +3331,16 @@ mod os {
                 Ok(0)
             }
             27 => start(a, b),
-            28 => Ok(if cfg!(target_arch = "aarch64") { 2 } else { 1 }),
+            28 => {
+                flush();
+                let status = command(a).status().map_err(wrong)?;
+                #[cfg(unix)]
+                if let Some(s) = std::os::unix::process::ExitStatusExt::signal(&status) {
+                    return Ok(256 + s as i64);
+                }
+                Ok(status.code().unwrap_or(256) as i64)
+            }
+            33 => Ok(if cfg!(target_arch = "aarch64") { 2 } else { 1 }),
             30 => {
                 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
                 static ASKED: AtomicBool = AtomicBool::new(false);
@@ -3358,6 +3367,12 @@ mod os {
                 }
                 Ok(0)
             }
+            31 => {
+                let path = std::env::current_exe().map_err(wrong)?;
+                LEFT.set(path.to_string_lossy().into_owned().into_bytes());
+                Ok(0)
+            }
+            32 => Ok(std::thread::available_parallelism().map_or(1, |n| n.get()) as i64),
             40..=42 => {
                 let at = (n.max(0) as usize).min(b.len());
                 let (key, text) = b.split_at(at);

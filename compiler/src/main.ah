@@ -2,7 +2,9 @@
 
 mod ast;
 mod check;
+mod command;
 mod diag;
+mod doc;
 mod format;
 mod lexer;
 mod loader;
@@ -10,6 +12,7 @@ mod native;
 mod package;
 mod parser;
 mod source;
+mod tools;
 mod verify;
 mod walk;
 
@@ -23,21 +26,26 @@ use std::os::IoError;
 use std::process::Programs;
 use std::random::Random;
 
-fn main() {
-    let mut args = Env::args();
-    let mut target = Target::own();
-    if let Some(at) = args.iter().position(|a| a == "--target") {
-        let name = args.get(at + 1).cloned().unwrap_or_default();
-        let Some(named) = Target::named(&name) else {
-            return eprintln("there is no target `{name}`; there is one such as `x86_64-linux`");
-        };
-        target = named;
-        args.remove(at + 1);
-        args.remove(at);
+fn main() -> u8 {
+    let args = Env::args();
+    if args.first().is_some_and(|a| a == "dev") {
+        dev(&args[1..]);
+        return 0;
     }
+    command::command(&args)
+}
+
+/// What the tests of the compiler want to know, about many files at once.
+fn dev(args: &[String]) needs { Env, Files, Programs, Random, Stdio } {
+    let mut target = Target::own();
+    if args.len() > 2 && args[0] == "--target" {
+        let Some(named) = Target::named(&args[1]) else { return eprintln("no such target") };
+        target = named;
+    }
+    let args = if args.len() > 2 && args[0] == "--target" { &args[2..] } else { args };
     if args.len() < 2 {
         eprintln(
-            "usage: ahomc tokens|tree|format|load|check|found|prove FILE.., ahomc build FILE OUT, or ahomc objects FOLDER FILE.., each with --target NAME for another system",
+            "usage: ahom dev tokens|tree|format|load|check|found|prove FILE.., or ahom dev [--target NAME] objects FOLDER FILE..",
         );
         return;
     }
@@ -46,9 +54,6 @@ fn main() {
     }
     if args[0] == "prove" {
         return prove_files(&args[1..]);
-    }
-    if args[0] == "build" && args.len() == 3 {
-        return build_file(&args[1], &args[2], target);
     }
     if args[0] == "objects" {
         for path in args[2..].iter() {
@@ -63,10 +68,11 @@ fn main() {
         return;
     }
     if args[0] == "runtime" {
-        if let Some(bytes) = checked(&args[1], |p, map| native::runtime(p, map, target)) {
-            Files::write(&args[2], &bytes) catch {
-                e => eprintln("cannot write {args[2]}: {e:?}"),
-            };
+        match tools::make_runtime(&args[1], target) {
+            Ok(bytes) => Files::write(&args[2], &bytes) catch {
+                e => eprintln("cannot write {args[2]}: {e}"),
+            },
+            Err(message) => eprintln(&message),
         }
         return;
     }
@@ -105,30 +111,15 @@ fn main() {
     }
 }
 
-/// Where the source of the standard library is.
-fn library() -> check::Library needs { Env, Files } fails { IoError } {
-    let dir = Env::var("AHOM_STD").unwrap_or("crates/ahom_check/src".to_string());
-    let prelude = read_text(&"{dir}/prelude.ah")?;
-    let mut modules = Vec::new();
-    for line in prelude.lines() {
-        // The prelude lists the modules in `pub mod std { .. }`.
-        let name = line.trim().strip_prefix("pub mod ").and_then(|l| l.strip_suffix(";"));
-        if let Some(name) = name {
-            modules.push((name.to_string(), read_text(&"{dir}/std/{name}.ah")?));
-        }
-    }
-    modules.sort();
-    check::Library { prelude, modules }
-}
-
 /// Checks a program, and does something with it if nothing is wrong.
 fn checked<
     T,
     F: FnOnce(&mut check::tir::Program, &SourceMap) -> Result<T, String>,
 >(path: &str, f: F) -> Option<T> needs { Env, Files, Programs, Random, Stdio } {
-    let std = library() catch {
-        e: IoError => {
-            eprintln("cannot read the standard library: {e:?}");
+    let std = match tools::library() {
+        Ok(std) => std,
+        Err(message) => {
+            eprintln(&message);
             return None;
         }
     };
@@ -156,17 +147,6 @@ fn checked<
         eprint(&d.render(&loaded.map));
     }
     out
-}
-
-/// Makes a native program.
-fn build_file(path: &str, out: &str, target: Target) needs { Env, Files, Programs, Random, Stdio } {
-    let made = checked(path, |p, map| {
-        Ok((native::object(p, map, "ahom_start", target)?, take(&mut p.libraries)))
-    });
-    let Some((bytes, libraries)) = made else { return };
-    if let Err(e) = native::link(&bytes, &libraries, out, target) {
-        eprintln(&e);
-    }
 }
 
 /// The object file of a program, whose function `start` runs it.
@@ -217,8 +197,9 @@ fn print_notes(notes: &check::notes::Notes) needs { Stdio } {
 
 /// Checks programs, and prints what is wrong with them, and with `all` also what else was found.
 fn check_files(paths: &[String], all: bool) needs { Env, Files, Programs, Random, Stdio } {
-    let std = library() catch {
-        e: IoError => return eprintln("cannot read the standard library: {e:?}"),
+    let std = match tools::library() {
+        Ok(std) => std,
+        Err(message) => return eprintln(&message),
     };
     for path in paths {
         let mut loaded = match loader::load(path) {
@@ -254,8 +235,9 @@ fn check_files(paths: &[String], all: bool) needs { Env, Files, Programs, Random
 
 /// Proves every function in some programs, and prints all that came out.
 fn prove_files(paths: &[String]) needs { Env, Files, Programs, Random, Stdio } {
-    let std = library() catch {
-        e: IoError => return eprintln("cannot read the standard library: {e:?}"),
+    let std = match tools::library() {
+        Ok(std) => std,
+        Err(message) => return eprintln(&message),
     };
     let z3 = verify::find();
     for path in paths {

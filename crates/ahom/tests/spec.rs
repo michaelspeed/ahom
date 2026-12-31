@@ -347,7 +347,7 @@ fn own_runtime(count: bool) -> Vec<u8> {
         f.write(path.file_name().unwrap().to_str().unwrap(), &text);
     }
     let ran = Command::new(ahomc())
-        .args(["runtime", "main.ah", "rt.o"])
+        .args(["dev", "runtime", "main.ah", "rt.o"])
         .env("AHOM_STD", root().canonicalize().unwrap().join("crates/ahom_check/src"))
         .current_dir(&f.0)
         .output()
@@ -366,7 +366,7 @@ fn own_objects(programs: &[(usize, &str)]) -> Vec<(usize, Vec<u8>)> {
     let jobs: Vec<_> = programs.chunks(12).collect();
     each(jobs.len(), |j| {
         let ran = Command::new(ahomc())
-            .args(["objects", "."])
+            .args(["dev", "objects", "."])
             .args(jobs[j].iter().map(|p| format!("{}.ah", p.0)))
             .env("AHOM_STD", root().canonicalize().unwrap().join("crates/ahom_check/src"))
             .current_dir(&f.0)
@@ -405,6 +405,69 @@ fn both_compilers_make_the_same_programs() {
     assert!(got.len() > 350);
 }
 
+/// The commands of the compiler in Ahom say and write the same.
+#[test]
+fn both_command_lines_do_the_same() {
+    if !OWN_CODE {
+        return;
+    }
+    let f = Folder::new("commands");
+    std::fs::write(f.0.join("rt.o"), own_runtime(false)).unwrap();
+    let all: &[&[&str]] = &[
+        &[],
+        &["nope"],
+        &["help"],
+        &["--version"],
+        &["run", "a", "b"],
+        &["run", "--fast"],
+        &["build", "-o"],
+        &["test", "--seed", "x"],
+        &["fmt"],
+        &["doc", "--std"],
+        &["new", "Bad Name!"],
+        &["new", "my-app"],
+        &["run", "my-app"],
+        &["test", "my-app", "--only", "greets by"],
+        &["build", "my-app", "-o", "my-app"],
+        &["build", "my-app", "-o", "app"],
+        &["check", "my-app"],
+        &["fmt", "--check", "my-app"],
+        &["api", "my-app"],
+        &["bench", "my-app"],
+        &["update", "my-app"],
+        &["new", "--lib", "lib"],
+        &["run", "lib"],
+        &["doc", "lib"],
+        &["api", "lib"],
+        &["api", "check", "lib"],
+    ];
+    let run = |exe: &Path, to: &str| {
+        let dir = f.0.join(to);
+        std::fs::create_dir(&dir).unwrap();
+        let mut said = Vec::new();
+        for args in all {
+            let mut c = Command::new(exe);
+            c.args(*args).current_dir(&dir).env("AHOM_RT", f.0.join("rt.o"));
+            c.env("AHOM_STD", root().canonicalize().unwrap().join("crates/ahom_check/src"));
+            let out = c.output().unwrap();
+            let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+            said.push((args, out.status.code(), text(&out.stdout), text(&out.stderr)));
+        }
+        let read = |name| std::fs::read_to_string(dir.join(name)).unwrap();
+        let files = ["std.html", "lib.html", "lib/api.txt", "my-app/src/main.ah", "lib/ahom.toml"];
+        (said, files.map(read))
+    };
+    let (ours, theirs) = std::thread::scope(|s| {
+        let ours = s.spawn(|| run(Path::new(env!("CARGO_BIN_EXE_ahom")), "a"));
+        let theirs = run(ahomc(), "b");
+        (ours.join().unwrap(), theirs)
+    });
+    for (a, b) in ours.0.iter().zip(&theirs.0) {
+        assert_eq!(a, b);
+    }
+    assert!(ours.1 == theirs.1, "the files differ");
+}
+
 /// The compiler in Ahom makes itself. What comes out makes exactly the same once more.
 #[test]
 fn the_compiler_makes_itself() {
@@ -418,8 +481,9 @@ fn the_compiler_makes_itself() {
         // The name of the file is a part of what the linker writes.
         let out = f.0.join(to).join("ahomc");
         let ran = Command::new(with)
-            .args(["build", "compiler/src/main.ah", out.to_str().unwrap()])
+            .args(["build", "compiler/src/main.ah", "-o", out.to_str().unwrap()])
             .env("AHOM_RT", f.0.join("rt.o"))
+            .env("AHOM_STD", "crates/ahom_check/src")
             .current_dir(root())
             .output()
             .unwrap();
@@ -578,9 +642,14 @@ fn every_rule_has_a_test() {
     assert_eq!(now, tested);
 }
 
+/// The program that is tested. `AHOM_TOOL` can name another one, such as that in Ahom.
+fn tool() -> Command {
+    let own = env!("CARGO_BIN_EXE_ahom").to_string();
+    Command::new(std::env::var("AHOM_TOOL").unwrap_or(own))
+}
+
 fn ahom(args: &[&str]) -> (i32, String, String) {
-    let out =
-        Command::new(env!("CARGO_BIN_EXE_ahom")).args(args).current_dir(root()).output().unwrap();
+    let out = tool().args(args).current_dir(root()).output().unwrap();
     let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
     (out.status.code().unwrap(), text(out.stdout), text(out.stderr))
 }
@@ -613,7 +682,7 @@ impl Folder {
     }
 
     fn ahom(&self, args: &[&str]) -> (i32, String, String) {
-        let mut ahom = Command::new(env!("CARGO_BIN_EXE_ahom"));
+        let mut ahom = tool();
         ahom.args(args).current_dir(&self.0).env("AHOM_CACHE", self.0.join("cache"));
         let out = ahom.output().unwrap();
         let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
@@ -808,7 +877,7 @@ fn both_loaders_agree() {
     let agree = |path: &Path, lock: Option<&Path>| {
         let run = || {
             let mut c = Command::new(&exe);
-            c.arg("load").arg(path).env("AHOM_CACHE", f.0.join("cache"));
+            c.args(["dev", "load"]).arg(path).env("AHOM_CACHE", f.0.join("cache"));
             let out = c.output().unwrap();
             assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
             String::from_utf8(out.stdout).unwrap()
@@ -992,7 +1061,7 @@ fn both_provers_agree() {
         let cache = ahom_verify::Cache::open(Some(ours.join("proofs")));
         let wanted = proof_text(&files[i], &z3, &cache);
         let ran = Command::new(exe)
-            .arg("prove")
+            .args(["dev", "prove"])
             .arg(&files[i])
             .env("AHOM_STD", root().join("crates/ahom_check/src"))
             .env("AHOM_Z3", &z3)
@@ -1072,7 +1141,7 @@ fn both_checkers_agree() {
         while let Some(part) = jobs.get(next.fetch_add(1, Relaxed)) {
             let run = |files: &[PathBuf]| {
                 let mut c = Command::new(&exe);
-                c.arg("found").args(files).env("AHOM_STD", root().join("crates/ahom_check/src"));
+                c.args(["dev", "found"]).args(files).env("AHOM_STD", root().join("crates/ahom_check/src"));
                 let out = c.output().unwrap();
                 String::from_utf8_lossy(&out.stdout).into_owned()
             };
@@ -1125,7 +1194,7 @@ fn both_compilers_agree() {
     files.sort();
     assert!(files.len() > 100);
     let run = |what: &str, files: &[PathBuf]| {
-        let out = Command::new(&exe).arg(what).args(files).output().unwrap();
+        let out = Command::new(&exe).args(["dev", what]).args(files).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8(out.stdout).unwrap()
     };

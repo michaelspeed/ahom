@@ -1,0 +1,732 @@
+//! The commands of `ahom`.
+
+use crate::check::{Checked, Library, Options, Prove, check};
+use crate::check::public;
+use crate::check::tir::Program;
+use crate::diag::Diagnostic;
+use crate::doc;
+use crate::format;
+use crate::loader;
+use crate::native;
+use crate::native::target::{System, Target};
+use crate::package;
+use crate::parser;
+use crate::source::SourceMap;
+use crate::tools;
+use crate::verify;
+use std::env::{Env, system};
+use std::fs::{Files, read_text, write_text};
+use std::io::Stdio;
+use std::os::IoError;
+use std::path;
+use std::process::{Command, Programs};
+use std::random::Random;
+
+pub const VERSION: &str = "0.1.0";
+
+const HELP: &str = "\
+Usage: ahom <command> [path]
+
+Commands:
+  new [--lib] PATH        make a folder with a new package, for a program or a library
+  run [PATH] [-- ARGS]    check a program and run it, with arguments for `Env::args`
+  build [PATH] [-o FILE] [--debug] [--target NAME]
+                          check a program and make a native one; FILE defaults to its name;
+                          --debug adds what a debugger needs, and leaves out optimizations;
+                          --target picks another system, such as `x86_64-linux`
+  check [PATH]            check a program
+  test [PATH] [--only TEXT] [--seed N]
+                          check a program and run its examples and tests; --only picks those
+                          with a text in their name, --seed makes up other values
+  bench [PATH] [--only TEXT]
+                          check a program and measure its tests that are marked `#[bench]`
+  verify [PATH] [--only TEXT] [--all]
+                          prove that contracts hold for all arguments, with the solver Z3;
+                          --all also proves that functions without one do not panic
+  api [PATH]              write down in `api.txt` what a library offers to others
+  api check [PATH]        compare it with `api.txt`, and fail if it can break the code of others
+                          although the version does not allow that
+  doc [PATH] [-o FILE]    make a page about a library; `ahom doc --std` is about `std`
+  fmt [--check] PATH...   rewrite files in the standard layout; --check only lists them
+  update [PATH]           take the newest commits of the packages that a package uses
+  lsp                     talk to an editor over standard input and output
+
+PATH is a source file, or a folder that holds `src/main.ah`, `main.ah` or `src/lib.ah`.
+It defaults to the current folder. `fmt` also takes folders, and formats every `.ah` file inside.
+";
+
+pub fn command(args: &[String]) -> u8 needs { Env, Files, Programs, Random, Stdio } {
+    let rest = if args.is_empty() { args } else { &args[1..] };
+    let Some(name) = args.first() else { return usage("a command is missing") };
+    match name.as_str() {
+        "run" => run(rest),
+        "build" => build(rest),
+        "check" => one_path(rest, |p| if checked(p).is_some() { 0 } else { 1 }),
+        "test" => test(rest),
+        "bench" => bench(rest),
+        "verify" => prove(rest),
+        "fmt" => fmt(rest),
+        "new" => new(rest),
+        "api" => {
+            if rest.first().is_some_and(|a| a == "check") {
+                one_path(&rest[1..], |p| api(p, true))
+            } else {
+                one_path(rest, |p| api(p, false))
+            }
+        }
+        "doc" => document(rest),
+        "update" => one_path(rest, |p| update(p)),
+        "--version" | "-V" => {
+            println("ahom {VERSION}");
+            0
+        }
+        "help" | "--help" | "-h" => {
+            print(HELP);
+            0
+        }
+        other => usage(&"unknown command `{other}`"),
+    }
+}
+
+fn usage(message: &str) -> u8 needs { Stdio } {
+    eprint("error: {message}\n\n{HELP}");
+    2
+}
+
+/// Says what went wrong.
+fn failed(message: &str) -> u8 needs { Stdio } {
+    eprintln("error: {message}");
+    1
+}
+
+fn one_path<F: FnOnce(&str) -> u8>(args: &[String], f: F) -> u8 needs { Stdio } {
+    match args {
+        [] => f("."),
+        [flag] if flag.starts_with("-") => usage(&"unknown option `{flag}`"),
+        [path] => f(path),
+        _ => usage("expected one path"),
+    }
+}
+
+/// What the options of a command say.
+#[derive(Default)]
+struct Given {
+    paths: Vec<String>,
+    only: String,
+    seed: u64,
+    out: Option<String>,
+    debug: bool,
+    target: Option<String>,
+    all: bool,
+    std: bool,
+}
+
+/// Reads options that `known` lists, and paths.
+fn options(args: &[String], known: &[&str]) -> Result<Given, u8> needs { Stdio } {
+    let mut g = Given::default();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        i += 1;
+        if !a.starts_with("-") {
+            g.paths.push(a.to_string());
+            continue;
+        }
+        if !known.contains(&a) {
+            return Err(usage(&"unknown option `{a}`"));
+        }
+        let value = args.get(i).cloned();
+        match (a, value) {
+            ("--only", Some(v)) => g.only = v,
+            ("-o", Some(v)) => g.out = Some(v),
+            ("--target", Some(v)) => g.target = Some(v),
+            ("--seed", Some(v)) => {
+                let Some(n) = v.parse::<u64>() else {
+                    return Err(usage("`--seed` needs a number"));
+                };
+                g.seed = n;
+            }
+            ("--only", None) => return Err(usage("`--only` needs a text")),
+            ("-o", None) => return Err(usage("`-o` needs a file")),
+            ("--target", None) => return Err(usage("`--target` needs a name")),
+            ("--seed", None) => return Err(usage("`--seed` needs a number")),
+            _ => {
+                g.debug |= a == "--debug";
+                g.all |= a == "--all";
+                g.std |= a == "--std";
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if g.paths.len() > 1 {
+        return Err(usage("expected one path"));
+    }
+    Ok(g)
+}
+
+impl Given {
+    fn path(&self) -> &str {
+        self.paths.first().map_or(".", |p| p.as_str())
+    }
+}
+
+fn root_file(path: &str) -> Result<String, String> needs { Files } {
+    if !Files::is_folder(path) {
+        return Ok(path.to_string());
+    }
+    for f in ["src/main.ah", "main.ah", "src/lib.ah"] {
+        let p = path::join(path, f);
+        if package::is_file(&p) {
+            return Ok(p);
+        }
+    }
+    Err("{path} holds none of src/main.ah, main.ah and src/lib.ah")
+}
+
+// Checking
+
+/// A program without errors, and its source.
+type Good = (Program, SourceMap);
+
+fn report(diags: &[Diagnostic], map: &SourceMap) needs { Stdio } {
+    for d in diags {
+        eprintln(&d.render(map));
+    }
+    let errors = diags.iter().filter(|d| d.is_error()).count();
+    if errors > 0 {
+        eprintln("{errors} error{if errors == 1 { "" } else { "s" }}");
+    }
+}
+
+fn checked_with(
+    path: &str,
+    how: Options,
+) -> Option<(Checked, SourceMap)> needs { Env, Files, Programs, Random, Stdio } {
+    let loaded = root_file(
+        path,
+    ).and_then(|p| { loader::load(&p).map_err(|e| "cannot read {p}: {e}") });
+    let mut loaded = match loaded {
+        Ok(l) => l,
+        Err(message) => {
+            failed(&message);
+            return None;
+        }
+    };
+    // Types of a program that does not parse would only add noise.
+    if loaded.diags.iter().any(|d| d.is_error()) {
+        report(&loaded.diags, &loaded.map);
+        return None;
+    }
+    let std = match tools::library() {
+        Ok(std) => std,
+        Err(message) => {
+            failed(&message);
+            return None;
+        }
+    };
+    let found = check(&std, &mut loaded.map, &loaded.root, how);
+    report(&found.diags, &loaded.map);
+    if found.program.is_none() {
+        return None;
+    }
+    Some((found, loaded.map))
+}
+
+/// Checks a program, and proves what its attributes ask for.
+fn checked(path: &str) -> Option<Good> needs { Env, Files, Programs, Random, Stdio } {
+    let (found, map) = checked_with(path, Options::new())?;
+    let program = found.program?;
+    let r = verify::prove_marked(&program);
+    for d in &r.diags {
+        eprintln(&d.render(&map));
+    }
+    if r.diags.is_empty() { Some((program, map)) } else { None }
+}
+
+fn prove(args: &[String]) -> u8 needs { Env, Files, Programs, Random, Stdio } {
+    let g = match options(args, &["--all", "--only"]) {
+        Ok(g) => g,
+        Err(status) => return status,
+    };
+    let mut how = Options::new();
+    how.prove = if g.all { Prove::All } else { Prove::Contracts };
+    let Some((found, map)) = checked_with(g.path(), how) else { return 1 };
+    let mut program = found.program.expect("it was looked at");
+    program.proofs.retain(|p| p.name.contains(&g.only));
+    let r = verify::prove_marked(&program);
+    for d in &r.diags {
+        eprintln(&d.render(&map));
+    }
+    let more = if r.skipped > 0 { ", {r.skipped} not tried" } else { String::new() };
+    println("{r.proved} proved, {r.failed} not proved{more}");
+    if r.diags.is_empty() { 0 } else { 1 }
+}
+
+// Making and running
+
+/// A name for a file that nobody else has.
+fn spare(what: &str) -> String needs { Env, Random } {
+    let dir = Env::var("TMPDIR").or(Env::var("TEMP")).unwrap_or("/tmp".to_string());
+    let end = if system() == "windows" { ".exe" } else { "" };
+    path::join(&dir, &"ahom-{what}-{Random::next()}{end}")
+}
+
+fn remove(path: &str) needs { Files } {
+    Files::remove(path) catch {
+        _ => {}
+    };
+}
+
+fn run(args: &[String]) -> u8 needs { Env, Files, Programs, Random, Stdio } {
+    let at = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let given: Vec<&str> = args.iter().skip(at + 1).map(|a| a.as_str()).collect();
+    one_path(&args[..at], |p| {
+        let Some((mut program, map)) = checked(p) else { return 1 };
+        let exe = spare("run");
+        if let Err(message) = native::build(&mut program, &map, &exe, Target::own()) {
+            failed(&message);
+            return 70;
+        }
+        let ran = try { Programs::join(&Command::new(&exe, &given))? };
+        remove(&exe);
+        match ran {
+            Ok(status) if status < 256 => status as u8,
+            Ok(status) => {
+                failed(&"the program was stopped by signal {status - 256}");
+                70
+            }
+            Err(e) => {
+                failed(&"cannot start the program: {e}");
+                70
+            }
+        }
+    })
+}
+
+fn build(args: &[String]) -> u8 needs { Env, Files, Programs, Random, Stdio } {
+    let g = match options(args, &["-o", "--debug", "--target"]) {
+        Ok(g) => g,
+        Err(status) => return status,
+    };
+    if g.debug {
+        return failed("this `ahom` cannot make programs for debuggers yet");
+    }
+    let mut target = Target::own();
+    if let Some(name) = &g.target {
+        let Some(named) = Target::named(name) else {
+            return failed(&"there is no target `{name}`; one is `x86_64-linux`");
+        };
+        target = named;
+    }
+    let Some((mut program, map)) = checked(g.path()) else { return 1 };
+    // A folder gives its own name to the program.
+    let full = package::real(g.path()).unwrap_or(g.path().to_string());
+    let name = path::name(&full).unwrap_or("main");
+    let name = match name.rsplit_once(".") {
+        Some((start, _)) if !start.is_empty() => start,
+        _ => name,
+    };
+    let mut out = g.out.clone().unwrap_or(name.to_string());
+    if target.system == System::Windows && !path::name(&out).is_some_and(|n| n.contains(".")) {
+        out.push_str(".exe");
+    }
+    if Files::is_folder(&out) {
+        return failed(&"{out} is a folder; choose another name with `-o`");
+    }
+    match native::build(&mut program, &map, &out, target) {
+        Ok(_) => 0,
+        Err(message) => failed(&message),
+    }
+}
+
+/// What a program wrote, even if it is not quite text.
+fn text_of(bytes: &[u8]) -> String {
+    String::from_utf8(bytes).unwrap_or(String::from_chars(bytes.iter().map(|b| *b as char)))
+}
+
+fn last_line(text: &str) -> &str {
+    let text = text.trim_end();
+    text.rsplit_once("\n").map_or(text, |p| p.1)
+}
+
+fn test(args: &[String]) -> u8 needs { Env, Files, Programs, Random, Stdio } {
+    let g = match options(args, &["--only", "--seed"]) {
+        Ok(g) => g,
+        Err(status) => return status,
+    };
+    let Some((mut program, map)) = checked(g.path()) else { return 1 };
+    program.examples.retain(|x| x.name.contains(&g.only));
+    let names: Vec<
+        String,
+    > = program.examples
+        .iter()
+        .filter(|x| x.params.is_empty())
+        .map(|x| "{if x.clause.is_some() { "example of" } else { "test" }} `{x.name}`")
+        .collect();
+    let ran = match native::trial::run(&mut program, &map, false, &spare("test")) {
+        Ok(ran) => ran,
+        Err(message) => {
+            failed(&message);
+            return 70;
+        }
+    };
+    let (mut passed, mut failed) = (0, 0);
+    for (name, r) in names.iter().zip(ran) {
+        print(&text_of(&r.out));
+        let message = text_of(&r.errors);
+        if r.status != 0 {
+            failed += 1;
+            let how = if r.status > 255 { "it was stopped by the system\n" } else { "" };
+            print("FAILED {name}\n{message}{how}");
+            continue;
+        }
+        passed += 1;
+        let words: Vec<&str> = last_line(&message).split(" ").collect();
+        match &words[..] {
+            [first, n, how, ..] if *first == "orders" => {
+                if *how == "all" {
+                    println("{name} passes in all orders of its tasks: {n}");
+                } else {
+                    println("note: {name} has too many orders, and only {n} of them ran");
+                }
+            }
+            _ => {}
+        }
+    }
+    println("{passed} passed, {failed} failed");
+    if failed == 0 { 0 } else { 1 }
+}
+
+/// A number with some digits after the point.
+fn fixed(x: f64, digits: usize) -> String {
+    let mut scale: u64 = 1;
+    for _ in 0..digits {
+        scale *= 10;
+    }
+    let whole = (x * scale as f64).round() as u64;
+    "{whole / scale}.{(whole % scale).to_string().pad_start(digits).replace(" ", "0")}"
+}
+
+fn time(ns: f64) -> String {
+    if ns < 1e3 {
+        "{fixed(ns, 1)} ns"
+    } else if ns < 1e6 {
+        "{fixed(ns / 1e3, 2)} us"
+    } else if ns < 1e9 {
+        "{fixed(ns / 1e6, 2)} ms"
+    } else {
+        "{fixed(ns / 1e9, 2)} s"
+    }
+}
+
+fn bench(args: &[String]) -> u8 needs { Env, Files, Programs, Random, Stdio } {
+    let g = match options(args, &["--only"]) {
+        Ok(g) => g,
+        Err(status) => return status,
+    };
+    let Some((mut program, map)) = checked(g.path()) else { return 1 };
+    program.examples.retain(|x| x.bench && x.name.contains(&g.only));
+    let names: Vec<String> = program.examples.iter().map(|x| x.name.clone()).collect();
+    let ran = match native::trial::run(&mut program, &map, true, &spare("bench")) {
+        Ok(ran) => ran,
+        Err(message) => {
+            failed(&message);
+            return 70;
+        }
+    };
+    let mut status = 0;
+    let width = names.iter().map(|n| n.chars().count()).max().unwrap_or(0);
+    for (name, r) in names.iter().zip(ran) {
+        let message = text_of(&r.errors);
+        let numbers = last_line(&message).split(" ").skip(1).filter_map(|n| n.parse::<f64>());
+        let times: Vec<f64> = numbers.collect();
+        match &times[..] {
+            [usual, least, most] if r.status == 0 => {
+                let usual = time(*usual).pad_start(10);
+                println("{name.pad_end(width)}  {usual}  (from {time(*least)} to {time(*most)})");
+            }
+            _ => {
+                status = 1;
+                print("FAILED {name}\n{message}");
+            }
+        }
+    }
+    if names.is_empty() {
+        println("no test is marked `#[bench]`");
+    }
+    status
+}
+
+// Packages
+
+const PROGRAM: &str = "\
+fn greeting(name: &str) -> String
+    ensures result.contains(name)
+{{
+    \"Hello, {{name}}!\"
+}}
+
+fn main() {{
+    println(&greeting(\"world\"));
+}}
+
+test \"greets by name\" {{
+    assert(greeting(\"Ada\") == \"Hello, Ada!\");
+}}
+";
+
+const LIBRARY: &str = "\
+/// Keeps `x` between `low` and `high`.
+pub fn clamp(x: i64, low: i64, high: i64) -> i64
+    requires low <= high
+    ensures low <= result && result <= high
+    example clamp(12, 0, 10) == 10
+{{
+    if x < low {{
+        low
+    }} else if x > high {{
+        high
+    }} else {{
+        x
+    }}
+}}
+";
+
+/// `ahom new [--lib] PATH`
+fn new(args: &[String]) -> u8 needs { Files, Stdio } {
+    let library = args.iter().any(|a| a == "--lib");
+    if args.iter().any(|a| a.starts_with("-") && a != "--lib") {
+        return usage("`new` only knows `--lib`");
+    }
+    let paths: Vec<&String> = args.iter().filter(|a| !a.starts_with("-")).collect();
+    let [path] = paths[..] else { return usage("`new` needs one path") };
+    let name = path::name(path).map(|n| n.replace("-", "_").to_ascii_lowercase());
+    let Some(name) = name.filter(|n| package::is_name(n)) else {
+        return failed("a package is named with small letters, digits and `_`");
+    };
+    let manifest = "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\
+                    edition = \"{package::EDITION}\"\n\n[dependencies]\n";
+    let (file, text) = if library { ("src/lib.ah", LIBRARY) } else { ("src/main.ah", PROGRAM) };
+    let made = try {
+        // It is an error if the folder is there, so nothing gets lost.
+        if Files::exists(path) {
+            fail IoError::Exists;
+        }
+        if path::parent(path).is_some_and(|p| !p.is_empty() && !Files::is_folder(p)) {
+            fail IoError::NotFound;
+        }
+        Files::make_folder(&path::join(path, "src"))?;
+        write_text(&path::join(path, package::MANIFEST), &manifest)?;
+        write_text(&path::join(path, file), text)?;
+    };
+    match made {
+        Ok(_) => {
+            println("made {path::join(path, file)}; try `ahom test {path}`");
+            0
+        }
+        Err(e) => failed(&"cannot make {path}: {e}"),
+    }
+}
+
+/// What the library in a package offers, with its name and version.
+fn library(
+    path: &str,
+) -> Option<(package::Manifest, Vec<public::Entry>)> needs { Env, Files, Programs, Random, Stdio } {
+    let file = path::join(path, "src/lib.ah");
+    if !package::is_file(&file) {
+        failed(&"{path} is not a library, because it has no src/lib.ah");
+        return None;
+    }
+    let manifest = path::join(path, package::MANIFEST);
+    let text = match try { read_text(&manifest)? } {
+        Ok(t) => t,
+        Err(e) => {
+            failed(&"cannot read {manifest}: {e}");
+            return None;
+        }
+    };
+    let (mut map, mut diags) = (SourceMap::new(), Vec::new());
+    let manifest = package::read(&manifest, text, &mut map, &mut diags);
+    report(&diags, &map);
+    let mut how = Options::new();
+    how.public = Some(false);
+    let (found, _) = checked_with(&file, how)?;
+    Some((manifest?, found.public))
+}
+
+/// `ahom api [check] [PATH]`
+fn api(path: &str, compare: bool) -> u8 needs { Env, Files, Programs, Random, Stdio } {
+    let Some((m, offers)) = library(path) else { return 1 };
+    let file = path::join(path, public::FILE);
+    let new = public::write(&m.name, &m.version, &offers);
+    if !compare {
+        if let Err(e) = try { write_text(&file, &new)? } {
+            return failed(&"cannot write {file}: {e}");
+        }
+        println("wrote {file}");
+        return 0;
+    }
+    let old = match try { read_text(&file)? } {
+        Ok(t) => t,
+        Err(e) => return failed(&"cannot read {file}: {e}; `ahom api` makes it"),
+    };
+    let (old_version, old) = public::parse(&old);
+    let (_, new) = public::parse(&new);
+    let change = public::compare(&old, &new);
+    for b in &change.breaks {
+        println("BREAKS {b}");
+    }
+    for a in &change.adds {
+        println("fine   {a}");
+    }
+    let (breaks, adds) = (change.breaks.len(), change.adds.len());
+    if breaks == 0 {
+        println("nothing breaks, {adds} other changes");
+        return 0;
+    }
+    if public::may_break(&old_version, &m.version) {
+        println("{breaks} changes break others, which version {m.version} may do");
+        return 0;
+    }
+    println(
+        "{breaks} changes can break the code of others, and going from version {old_version} to \
+         {m.version} does not say so",
+    );
+    1
+}
+
+/// What the standard library offers.
+fn standard(std: &Library) -> Vec<public::Entry> {
+    let mut map = SourceMap::new();
+    let text = "fn main() {{}}";
+    let root = parser::parse(map.add("main.ah".to_string(), text.to_string()), text);
+    let mut how = Options::new();
+    how.whole = true;
+    how.public = Some(true);
+    check(std, &mut map, &root.file, how).public
+}
+
+/// `ahom doc [PATH | --std] [-o FILE]`
+fn document(args: &[String]) -> u8 needs { Env, Files, Programs, Random, Stdio } {
+    let g = match options(args, &["--std", "-o"]) {
+        Ok(g) => g,
+        Err(status) => return status,
+    };
+    let (name, version, offers) = if g.std {
+        match tools::library() {
+            Ok(std) => ("std".to_string(), VERSION.to_string(), standard(&std)),
+            Err(message) => return failed(&message),
+        }
+    } else {
+        match library(g.path()) {
+            Some((m, offers)) => (m.name.clone(), m.version.clone(), offers),
+            None => return 1,
+        }
+    };
+    let out = g.out.clone().unwrap_or("{name}.html");
+    if let Err(e) = try { write_text(&out, &doc::page(&name, &version, &offers))? } {
+        return failed(&"cannot write {out}: {e}");
+    }
+    println("wrote {out}");
+    0
+}
+
+/// `ahom update`: forgets the commits that were kept, and looks them up again.
+fn update(path: &str) -> u8 needs { Env, Files, Programs, Random, Stdio } {
+    let home = root_file(path).ok().and_then(|p| package::home(&p));
+    let Some(home) = home else { return failed(&"{path} has no {package::MANIFEST}") };
+    let lock = path::join(&home, package::LOCK);
+    let old = try { read_text(&lock)? }.ok();
+    if old.is_some() {
+        if let Err(e) = try { Files::remove(&lock)? } {
+            return failed(&"cannot remove {lock}: {e}");
+        }
+    }
+    let fine = checked_with(path, Options::new()).is_some();
+    // What does not even arrive leaves everything as it was.
+    if let Some(old) = old && !fine && !package::is_file(&lock) {
+        write_text(&lock, &old) catch {
+            _ => {}
+        };
+    }
+    if fine { 0 } else { 1 }
+}
+
+// Layout
+
+/// Finds the files that end with `.ah` in a folder and those inside.
+fn collect(path: &str, out: &mut Vec<String>) needs { Files } fails { IoError } {
+    if !Files::is_folder(path) {
+        out.push(path.to_string());
+        return;
+    }
+    for name in Files::list(path)? {
+        let p = path::join(path, &name);
+        if name.starts_with(".") {
+            continue;
+        }
+        if Files::is_folder(&p) {
+            // Links could lead around in circles.
+            let same = package::real(path).map(|d| path::join(&d, &name));
+            if package::real(&p) == same {
+                collect(&p, out)?;
+            }
+        } else if name.ends_with(".ah") {
+            out.push(p);
+        }
+    }
+}
+
+fn fmt(args: &[String]) -> u8 needs { Files, Stdio } {
+    let only_check = args.iter().any(|a| a == "--check");
+    let paths: Vec<&String> = args.iter().filter(|a| *a != "--check").collect();
+    if paths.is_empty() {
+        return usage("`fmt` needs a file or a folder");
+    }
+    let mut files = Vec::new();
+    for p in paths {
+        if p.starts_with("-") {
+            return usage(&"unknown option `{p}`");
+        }
+        if let Err(e) = try { collect(p, &mut files)? } {
+            return failed(&"cannot read {p}: {e}");
+        }
+    }
+    let mut status = 0;
+    for file in files {
+        let text = match try { read_text(&file)? } {
+            Ok(t) => t,
+            Err(e) => {
+                status = failed(&"cannot read {file}: {e}");
+                continue;
+            }
+        };
+        let mut map = SourceMap::new();
+        let id = map.add(file.clone(), text.clone());
+        match format::format(id, &text) {
+            Ok(new) => {
+                if new == text {
+                    continue;
+                }
+                if only_check {
+                    println(&file);
+                    status = 1;
+                } else if let Err(e) = try { write_text(&file, &new)? } {
+                    status = failed(&"cannot write {file}: {e}");
+                }
+            }
+            Err(format::Error::Syntax(diags)) => {
+                report(&diags, &map);
+                status = 1;
+            }
+            Err(format::Error::Internal) => {
+                status = failed(
+                    &"{file} was left alone, because formatting it would have changed it; this is a \
+                      bug in `ahom fmt`",
+                );
+            }
+        }
+    }
+    status
+}

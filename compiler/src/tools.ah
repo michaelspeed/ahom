@@ -1,0 +1,111 @@
+//! Finds what belongs to the compiler besides its own file: the standard library and the runtime.
+//! They stand in the folder `lib/ahom`, next to the program or next to its folder.
+
+use crate::check::{Library, Options, check};
+use crate::loader;
+use crate::native;
+use crate::native::target::Target;
+use crate::package::{is_file, real};
+use std::env::Env;
+use std::fs::{Files, read_text};
+use std::io::Stdio;
+use std::os::IoError;
+use std::path;
+use std::process::Programs;
+use std::random::Random;
+
+/// The folders around the program itself, the closest one first.
+fn around() -> Vec<String> needs { Env, Files } {
+    let mut out: Vec<String> = Vec::new();
+    // It may be started through a link.
+    let Some(program) = Env::program().and_then(|p| real(&p)) else { return out };
+    let mut at = path::parent(&program);
+    for _ in 0..2 {
+        let Some(dir) = at else { break };
+        out.push(dir.to_string());
+        at = path::parent(dir);
+    }
+    out
+}
+
+/// A file that comes with the compiler.
+pub fn own(name: &str) -> Option<String> needs { Env, Files } {
+    for dir in around() {
+        for place in [path::join(&dir, name), path::join(&dir, &"lib/{name}")] {
+            if is_file(&place) {
+                return Some(place);
+            }
+        }
+    }
+    None
+}
+
+/// The folder with the sources of the library and the runtime.
+fn folder() -> Option<String> needs { Env, Files } {
+    let prelude = own("ahom/prelude.ah")?;
+    path::parent(&prelude).map(|p| p.to_string())
+}
+
+fn missing(what: &str) -> String {
+    "the {what} is missing; it belongs into `lib/ahom` next to `ahom`"
+}
+
+/// The source of the standard library.
+pub fn library() -> Result<Library, String> needs { Env, Files } {
+    let dir = Env::var("AHOM_STD").or(folder());
+    let Some(dir) = dir else {
+        return Err(missing("standard library"));
+    };
+    let read = try {
+        let prelude = read_text(&"{dir}/prelude.ah")?;
+        let mut modules = Vec::new();
+        for line in prelude.lines() {
+            // The prelude lists the modules in `pub mod std { .. }`.
+            let name = line.trim().strip_prefix("pub mod ").and_then(|l| l.strip_suffix(";"));
+            if let Some(name) = name {
+                modules.push((name.to_string(), read_text(&"{dir}/std/{name}.ah")?));
+            }
+        }
+        modules.sort();
+        Library { prelude, modules }
+    };
+    read.map_err(|e| "cannot read the standard library in {dir}: {e}")
+}
+
+/// The file with the runtime, which is linked to every program. If there is only its source, this
+/// makes it at `spare`. That is always so for other targets than this machine.
+pub fn runtime(
+    spare: &str,
+    target: Target,
+) -> Result<String, String> needs { Env, Files, Programs, Random, Stdio } {
+    let ready = if target == Target::own() { own("ahom/rt.o") } else { None };
+    if let Some(path) = Env::var("AHOM_RT").or(ready) {
+        return Ok(path);
+    }
+    let Some(dir) = folder() else {
+        return Err(missing("runtime"));
+    };
+    let bytes = make_runtime(&"{dir}/rt/main.ah", target)?;
+    Files::write(spare, &bytes) catch {
+        e => return Err("cannot write {spare}: {e}"),
+    };
+    Ok(spare.to_string())
+}
+
+/// The object file of a runtime.
+pub fn make_runtime(
+    path: &str,
+    target: Target,
+) -> Result<Vec<u8>, String> needs { Env, Files, Programs, Random, Stdio } {
+    let std = library()?;
+    let mut loaded = loader::load(path).map_err(|e| "cannot read {path}: {e}")?;
+    if let Some(d) = loaded.diags.first() {
+        return Err("the runtime has errors:\n{d.render(&loaded.map)}");
+    }
+    let found = check(&std, &mut loaded.map, &loaded.root, Options::new());
+    if let Some(d) = found.diags.first() {
+        return Err("the runtime has errors:\n{d.render(&loaded.map)}");
+    }
+    let mut program = found.program.expect("nothing is wrong with it");
+    native::runtime(&mut program, &loaded.map, target)
+}

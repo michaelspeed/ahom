@@ -75,6 +75,10 @@ pub service Programs {
     /// Runs a program, and waits for its end.
     fn run(command: &Command) -> Finished fails { IoError };
 
+    /// Runs a program that reads and writes what this one does, and waits for its end. Gives its
+    /// status, which is 256 and the number of the signal if the system stopped it.
+    fn join(command: &Command) -> i64 fails { IoError };
+
     /// Starts a program, and goes on while it runs. What is written to the stream is what the
     /// program reads, after `input`, and the other way around. Nobody sees its errors. It is ended
     /// together with the stream.
@@ -90,6 +94,10 @@ pub layer Programs::host {
             n += (all[i] as usize) << (i * 8);
         }
         Finished { status, out: all[8..8 + n].to_vec(), errors: all[8 + n..].to_vec() }
+    }
+
+    fn join(command: &Command) -> i64 fails { IoError } {
+        call(28, &command.words()?, &[], 0)?
     }
 
     fn start(command: &Command) -> Box<dyn Stream> fails { IoError } {
