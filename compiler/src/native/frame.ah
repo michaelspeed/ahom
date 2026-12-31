@@ -731,7 +731,9 @@ impl Gen {
             // one after the other. A few at once keep the registers free.
             let all = Gen::pieces(size);
             for i in 0..(all.len() + 3) / 4 {
-                let got: Vec<_> = all[i * 4..all.len().min(i * 4 + 4)]
+                let got: Vec<
+                    _,
+                > = all[i * 4..all.len().min(i * 4 + 4)]
                     .iter()
                     .map(|(o, r)| (*o, self.load(from.add(*o), *r)))
                     .collect();

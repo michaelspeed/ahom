@@ -1,7 +1,8 @@
 //! Decides where each value of a function lives: in a register, or on the stack.
 //!
-//! The blocks are put in a row. Each value then has a stretch of this row from its first write to
-//! its last read. Two values can share a register if their stretches do not touch.
+//! The blocks are put in a row. Each value then has the parts of this row where it is needed, at
+//! most one for each block. Two values can share a register if their parts do not touch. The values
+//! that would cost the most on the stack choose first.
 
 use crate::check::repeat;
 use crate::native::code::{Block, Code, Op, Step, Value};
@@ -119,15 +120,51 @@ fn put(set: &mut [u64], i: usize) {
     set[i / 64] |= 1 << (i % 64);
 }
 
-/// The part of the row where a value is needed. A step reads at an even position, and writes at
-/// the odd one after it.
-#[derive(Copy, Clone, Debug)]
+/// Where a value is needed. A step reads at an even position, and writes at the odd one after it.
 struct Stretch {
     value: usize,
     lo: usize,
     hi: usize,
-    /// How much it costs to keep it on the stack.
-    weight: u64,
+    /// The parts of a value that more than one block uses, in the order of the row.
+    parts: Vec<(usize, usize)>,
+    /// How often it is read and written, where what is in loops counts more.
+    uses: u64,
+}
+
+impl Stretch {
+    /// What a register for it is worth, for each position that it takes.
+    fn worth(&self) -> u64 {
+        let size = if self.parts.is_empty() {
+            self.hi - self.lo
+        } else {
+            self.parts.iter().map(|p| p.1 - p.0).sum()
+        };
+        self.uses * 1024 / (size + 8) as u64
+    }
+
+    fn fits(&self, taken: &[(usize, usize)]) -> bool {
+        let fits = |(lo, hi): (usize, usize)| {
+            let i = taken.partition_point(|t| t.1 < lo);
+            i == taken.len() || taken[i].0 > hi
+        };
+        if self.parts.is_empty() {
+            fits((self.lo, self.hi))
+        } else {
+            self.parts.iter().all(|p| fits(*p))
+        }
+    }
+
+    fn take(&self, taken: &mut Vec<(usize, usize)>) {
+        let mut add = |p: (usize, usize)| {
+            let i = taken.partition_point(|t| t.1 < p.0);
+            taken.insert(i, p);
+        };
+        if self.parts.is_empty() {
+            add((self.lo, self.hi));
+        } else {
+            self.parts.iter().for_each(|p| add(*p));
+        }
+    }
 }
 
 const NEVER: usize = usize::MAX;
@@ -279,55 +316,88 @@ pub fn homes(code: &Code, regs: &Registers) -> Homes {
 
     let mut all: Vec<
         Stretch,
-    > = (0..count).map(|value| Stretch { value, lo: NEVER, hi: 0, weight: 0 }).collect();
+    > = (0..count).map(
+        |value| Stretch { value, lo: NEVER, hi: 0, parts: Vec::new(), uses: 0 },
+    ).collect();
     for (i, b) in order.iter().enumerate() {
         let cost = if ends[i] { 8u64.pow(if depth[i] > 5 { 5 } else { depth[i] }) } else { 0 };
-        for (w, value) in wides.iter().enumerate() {
-            if has(&before[i], w) {
-                grow(&mut all[*value], starts[i]);
-            }
-            if has(&after[i], w) {
-                grow(&mut all[*value], starts[i + 1]);
-            }
-        }
         let mut at = starts[i];
+        let (first, last) = (at, starts[i + 1] - 1);
+        let mut note = |v: Value, at: usize| {
+            let x = &mut all[v.0 as usize];
+            x.uses += cost;
+            x.lo = x.lo.min(at);
+            x.hi = x.hi.max(at);
+            let w = wide[v.0 as usize];
+            if w == NEVER {
+                return;
+            }
+            // This part may still grow, but not into the ones of other blocks.
+            let lo = if has(&before[i], w) { first } else { at };
+            let hi = if has(&after[i], w) { last } else { at };
+            match x.parts.last_mut() {
+                Some(p) if p.1 + 1 >= first => p.1 = p.1.max(hi),
+                _ => x.parts.push((lo, hi)),
+            }
+        };
         for s in &code.blocks[b.0 as usize] {
             s.reads(|v| {
                 if code.known(v).is_none() {
-                    let x = &mut all[v.0 as usize];
-                    grow(x, at);
-                    x.weight += cost;
+                    note(v, at);
                 }
             });
             if let Some(v) = s.out {
-                let x = &mut all[v.0 as usize];
-                grow(x, at + 1);
-                x.weight += cost;
+                note(v, at + 1);
             }
             at += 2;
+        }
+        // Those that only pass through.
+        for w in 0..words {
+            let through = before[i][w] & after[i][w];
+            if through == 0 {
+                continue;
+            }
+            for j in 0..64 {
+                if through >> j & 1 == 1 {
+                    let x = &mut all[wides[w * 64 + j]];
+                    x.lo = x.lo.min(first);
+                    x.hi = x.hi.max(last);
+                    match x.parts.last_mut() {
+                        Some(p) if p.1 + 1 >= first => p.1 = last,
+                        _ => x.parts.push((first, last)),
+                    }
+                }
+            }
         }
     }
     all.retain(|x| x.lo != NEVER);
     for x in all.iter_mut() {
-        x.weight = x.weight * 1024 / (x.hi - x.lo + 8) as u64;
+        if let (Some(a), Some(b)) = (x.parts.first().copied(), x.parts.last().copied()) {
+            (x.lo, x.hi) = (a.0, b.1);
+        }
     }
-    all.sort_by_key(|x| (x.lo, x.value));
+    let mut ranks: Vec<
+        (u64, usize),
+    > = all.iter().enumerate().map(|(i, x)| (x.worth(), i)).collect();
+    ranks.sort_by_key(|r| (u64::MAX - r.0, all[r.1].lo, r.1));
 
     let mut homes = repeat(&Home::Nowhere, count);
-    let mut spilled: Vec<Stretch> = Vec::new();
+    let mut spilled: Vec<usize> = Vec::new();
     let hints = hints(code, &order, count);
     for float in [false, true] {
         let (
             free,
             kept,
         ) = if float { (&regs.floats, &regs.kept_floats) } else { (&regs.ints, &regs.kept_ints) };
-        share(code, &all, &over, &hints, (float, free, kept), &mut homes, &mut spilled);
+        let turns = (&all[..], &ranks[..]);
+        share(code, turns, &over, &hints, (float, free, kept), &mut homes, &mut spilled);
     }
 
     // Values on the stack can share their places, too.
-    spilled.sort_by_key(|x| (x.lo, x.value));
+    spilled.sort_by_key(|i| (all[*i].lo, *i));
     let mut ends: Vec<usize> = Vec::new();
-    for x in &spilled {
+    for i in &spilled {
+        let x = &all[*i];
         let place = match ends.iter().position(|hi| *hi < x.lo) {
             Some(i) => i,
             None => {
@@ -352,15 +422,6 @@ pub fn homes(code: &Code, regs: &Registers) -> Homes {
     Homes { order: code_order, at: homes, spills: ends.len(), kept }
 }
 
-fn grow(x: &mut Stretch, at: usize) {
-    if x.lo == NEVER || at < x.lo {
-        x.lo = at;
-    }
-    if at > x.hi {
-        x.hi = at;
-    }
-}
-
 /// For each value that is a copy, the value that it comes from. A copy costs nothing if both have
 /// the same register.
 fn hints(code: &Code, order: &[Block], count: usize) -> Vec<usize> {
@@ -381,68 +442,48 @@ fn hints(code: &Code, order: &[Block], count: usize) -> Vec<usize> {
 /// Gives registers to all integers, or to all floats.
 fn share(
     code: &Code,
-    all: &[Stretch],
+    turns: (&[Stretch], &[(u64, usize)]),
     over_calls: &[bool],
     hints: &[usize],
     regs: (bool, &[u8], &[u8]),
     homes: &mut [Home],
-    spilled: &mut Vec<Stretch>,
+    spilled: &mut Vec<usize>,
 ) {
+    let (all, ranks) = turns;
     let (float, free, kept) = regs;
-    // Who has each register now.
-    let mut now: Vec<Option<Stretch>> = repeat(&None, 32);
-    for x in all {
+    // Where each register is taken.
+    let mut taken: Vec<Vec<(usize, usize)>> = repeat(&Vec::new(), 32);
+    for (_, i) in ranks {
+        let x = &all[*i];
         if code.types[x.value].is_float() != float {
             continue;
         }
-        for r in now.iter_mut() {
-            if r.is_some_and(|o| o.hi < x.lo) {
-                *r = None;
-            }
-        }
         let over = over_calls[x.value];
+        let fits = |r: u8| x.fits(&taken[r as usize]);
         let mut found: Option<u8> = None;
         let hint = hints[x.value];
-        if hint != NEVER {
-            let r = match homes[hint] {
-                Home::Int(r) | Home::Float(r) => Some(r),
+        if hint != NEVER && code.types[hint].is_float() == float {
+            found = (match homes[hint] {
+                Home::Int(r) | Home::Float(r) if kept.contains(&r) || !over => Some(r),
                 _ => None,
-            };
-            if let Some(r) = r {
-                let fits = kept.contains(&r) || !over;
-                if fits && now[r as usize].is_none() && code.types[hint].is_float() == float {
-                    found = Some(r);
-                }
-            }
+            }).filter(|r| fits(*r));
         }
         if found.is_none() && !over {
-            found = free.iter().copied().find(|r| now[*r as usize].is_none());
+            found = free.iter().copied().find(|r| fits(*r));
         }
         if found.is_none() {
-            found = kept.iter().copied().find(|r| now[*r as usize].is_none());
-        }
-        if found.is_none() {
-            // The one that costs the least goes to the stack.
-            let mut least = x.weight;
-            let others = if over { 0 } else { free.len() };
-            for r in kept.iter().chain(free[..others].iter()) {
-                if let Some(o) = now[*r as usize] {
-                    if o.weight < least {
-                        least = o.weight;
-                        found = Some(*r);
-                    }
-                }
-            }
-            if let Some(r) = found {
-                spilled.push(now[r as usize].expect("it was looked at"));
-            }
+            // The first use of such a register costs saving it and bringing it back.
+            found = kept
+                .iter()
+                .copied()
+                .find(|r| fits(*r) && (x.uses > 2 || !taken[*r as usize].is_empty()));
         }
         match found {
             Some(r) => {
-                now[r as usize] = Some(*x);
+                x.take(&mut taken[r as usize]);
                 homes[x.value] = if float { Home::Float(r) } else { Home::Int(r) };
             }
-            None => spilled.push(*x),
+            None => spilled.push(*i),
         }
     }
 }

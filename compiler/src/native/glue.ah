@@ -316,8 +316,11 @@ impl Gen {
                 self.copy_all(of, from, to, n);
             }
             Ty::Box(of) => {
-                let (q, one) = (self.b.load(Type::I64, from, 0), self.int(1));
-                let p = self.copy_items(of, q, one);
+                let q = self.b.load(Type::I64, from, 0);
+                let l = self.cx.layouts.of(of);
+                let (size, align) = (self.int(l.get().size as i64), self.int(l.get().align as i64));
+                let p = self.rt("alloc", &[size, align]);
+                self.copy_at(of, q, p);
                 self.b.store(p, to, 0);
             }
             Ty::Tuple(tys) => self.copy_fields(ty, 0, tys, from, to),

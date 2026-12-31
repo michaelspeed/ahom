@@ -25,6 +25,7 @@ pub fn improve(code: &mut Code) {
     merge(code);
     settle(code);
     simplify(code);
+    fields(code);
     share(code);
     simplify(code);
     // Some ways are gone now, and with them what held back others.
@@ -804,6 +805,44 @@ fn look(code: &mut Code, steps: &mut [Step], seen: &mut Seen, lasting: &[bool]) 
 }
 
 // Addresses
+
+/// Reads and writes fields by the address of the whole value, so that the addresses of fields do
+/// not have to be kept.
+fn fields(code: &mut Code) {
+    let writes = writes(code);
+    let count = code.types.len();
+    let once = |v: Value| writes[v.0 as usize] <= 1 && !code.changes[v.0 as usize];
+    let mut from: Vec<Option<(Value, i64)>> = repeat(&None, count);
+    for b in &code.blocks {
+        for s in b {
+            if let (Op::Two(Two::Add, a, n), Some(out)) = (&s.op, s.out) {
+                if let Some(n) = code.known(*n) && n < 4096 && once(*a) && once(out) {
+                    from[out.0 as usize] = Some((*a, n as i64));
+                }
+            }
+        }
+    }
+    let whole = |p: Value, at: i32| {
+        let (mut p, mut at) = (p, at as i64);
+        while let Some((q, n)) = from[p.0 as usize] {
+            if at + n >= 4096 {
+                break;
+            }
+            (p, at) = (q, at + n);
+        }
+        (p, at as i32)
+    };
+    for b in code.blocks.iter_mut() {
+        for s in b.iter_mut() {
+            match &mut s.op {
+                Op::Load(p, at) | Op::Steady(p, at) | Op::Store(_, p, at) => {
+                    (*p, *at) = whole(*p, *at);
+                }
+                _ => {}
+            }
+        }
+    }
+}
 
 /// Finds addresses of items in lists, which a processor can work out while it reads.
 fn addresses(code: &mut Code) {
