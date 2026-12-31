@@ -5,6 +5,8 @@ mod check;
 mod diag;
 mod format;
 mod lexer;
+mod loader;
+mod package;
 mod parser;
 mod source;
 mod walk;

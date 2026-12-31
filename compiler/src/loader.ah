@@ -1,0 +1,232 @@
+//! Reads a program's root file and every file that its `mod name;` items name.
+
+use crate::ast::{File, Item, ItemKind, Package};
+use crate::diag::Diagnostic;
+use crate::package::{self, MANIFEST, Manifest, Store};
+use crate::parser::parse;
+use crate::source::{SourceMap, Span};
+use std::env::Env;
+use std::fs::{Files, read_text};
+use std::os::IoError;
+use std::path;
+use std::process::Programs;
+use std::random::Random;
+
+/// How to read a file. An editor holds newer text than the disk.
+pub type Reader = &dyn Fn(&str) -> Result<String, IoError>;
+
+pub struct Loaded {
+    pub map: SourceMap,
+    pub root: File,
+    pub diags: Vec<Diagnostic>,
+}
+
+/// Reads a program from the disk, and fetches the packages that it needs.
+pub fn load(path: &str) -> Result<Loaded, IoError> needs { Files, Env, Programs, Random, Stdio } {
+    load_all(path, &|p: &str| try { read_text(p)? }, true)
+}
+
+pub fn load_with(path: &str, read: Reader) -> Result<Loaded, IoError>
+    needs { Files, Env, Programs, Random, Stdio }
+{
+    load_all(path, read, false)
+}
+
+fn load_all(path: &str, read: Reader, fetch: bool) -> Result<Loaded, IoError>
+    needs { Files, Env, Programs, Random, Stdio }
+{
+    let text = read(path)?;
+    let mut map = SourceMap::new();
+    let id = map.add(path.to_string(), text.clone());
+    let parsed = parse(id, &text);
+    let mut loaded = Loaded { map, root: parsed.file, diags: parsed.diags };
+    let dir = path::parent(path).unwrap_or("").to_string();
+    let mut items = take(&mut loaded.root.items);
+    loaded.modules(&mut items, &dir, read);
+    if is_library(path) {
+        // A library has nothing to run, and everything that is checked needs a `main`.
+        loaded.main(&mut items);
+    }
+    loaded.root.items = items;
+    if let Some(home) = package::home(path) {
+        loaded.packages(&home, path, read, fetch);
+    }
+    Ok(loaded)
+}
+
+/// Whether a root file belongs to a library.
+pub fn is_library(path: &str) -> bool {
+    path::name(path) == Some("lib.ah")
+}
+
+impl Loaded {
+    fn main(&mut self, items: &mut Vec<Item>) {
+        let has = |i: &Item| (match &i.kind { ItemKind::Fn(f) if f.name.name == "main" => true, _ => false });
+        if !items.iter().any(has) {
+            let text = "fn main() {{}}";
+            let id = self.map.add("<library>".to_string(), text.to_string());
+            items.extend(parse(id, text).file.items);
+        }
+    }
+
+    /// Reads all packages that the one in the folder `home` uses, also through others.
+    fn packages(&mut self, home: &str, path: &str, read: Reader, fetch: bool)
+        needs { Files, Env, Programs, Random, Stdio }
+    {
+        let Some(root) = self.manifest(home, None, read) else { return };
+        let mut store = Store::new(home, fetch);
+        // The folder of each package, and what it may do. The first one is the program itself.
+        let mut folders = Vec::from([package::real(&path::join(home, ".")).unwrap_or(home.to_string())]);
+        let mut manifests: Vec<Option<Manifest>> = Vec::from([Some(root)]);
+        let mut rights = Vec::from([[true; 2]]);
+        let mut uses: Vec<Vec<(String, usize)>> = Vec::from([Vec::new()]);
+        let mut at = 0;
+        while at < manifests.len() {
+            let all = manifests[at].as_ref().map_or(Vec::new(), |m| m.dependencies.clone());
+            for d in all {
+                if uses[at].iter().any(|u| u.0 == d.name) {
+                    let message = "`{d.name}` is there twice";
+                    self.diags.push(Diagnostic::error("E0011", d.span, message));
+                    continue;
+                }
+                let folder = match store.folder(&d) {
+                    Ok(f) => f,
+                    Err(message) => {
+                        self.diags.push(Diagnostic::error("E0012", d.span, message));
+                        continue;
+                    }
+                };
+                let to = folders.iter().position(|f| *f == folder).unwrap_or_else(|| {
+                    manifests.push(self.manifest(&folder, Some(d.span), read));
+                    folders.push(folder);
+                    rights.push([false; 2]);
+                    uses.push(Vec::new());
+                    folders.len() - 1
+                });
+                uses[at].push((d.name.clone(), to));
+            }
+            at += 1;
+        }
+        if let Err(e) = try { store.finish()? } {
+            eprintln("warning: cannot write {path::join(home, package::LOCK)}: {e}");
+        }
+        // A package can only pass on what it may do itself.
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (from, m) in manifests.iter().enumerate() {
+                for d in m.iter().flat_map(|m| &m.dependencies) {
+                    let Some((_, to)) = uses[from].iter().find(|u| u.0 == d.name) else { continue };
+                    for (i, right) in package::RIGHTS.iter().enumerate() {
+                        if rights[from][i] && d.allow.iter().any(|a| a == right) && !rights[*to][i]
+                        {
+                            rights[*to][i] = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        // A program next to a library of the same package uses it by its name.
+        let own = path::join(home, "src/lib.ah");
+        let same = |p: &str| package::real(p);
+        let is_own = same(path) == same(&own);
+        let name = manifests[0].as_ref().map_or(String::new(), |m| m.name.clone());
+        let beside = package::is_file(&own) && !is_own;
+        for (i, folder) in folders.iter().enumerate() {
+            let itself = i == 0;
+            let name = manifests[i].as_ref().map_or(String::new(), |m| m.name.clone());
+            let lib = if itself { own.clone() } else { path::join(folder, "src/lib.ah") };
+            let mut items = Vec::new();
+            if !itself || beside {
+                items = self.library(&lib, read);
+            }
+            self.root.packages.push(Package {
+                name,
+                items,
+                uses: uses[i].clone(),
+                may_unsafe: rights[i][0],
+                may_system: rights[i][1],
+            });
+        }
+        self.root.uses = uses.swap_remove(0);
+        if beside {
+            self.root.uses.push((name, 0));
+        }
+    }
+
+    fn manifest(&mut self, dir: &str, from: Option<Span>, read: Reader) -> Option<Manifest> {
+        let path = path::join(dir, MANIFEST);
+        match read(&path) {
+            Ok(text) => package::read(&path, text, &mut self.map, &mut self.diags),
+            Err(e) => {
+                let message = "cannot read {path}: {e}";
+                self.diags.push(Diagnostic::error("E0012", from.unwrap_or_default(), message));
+                None
+            }
+        }
+    }
+
+    fn library(&mut self, path: &str, read: Reader) -> Vec<Item> needs { Files } {
+        let Ok(text) = read(path) else {
+            let message =
+                "this package is not a library, because it has no {path}";
+            self.diags.push(Diagnostic::error("E0012", self.root.span, message));
+            return Vec::new();
+        };
+        let id = self.map.add(path.to_string(), text.clone());
+        let mut parsed = parse(id, &text);
+        self.diags.append(&mut parsed.diags);
+        self.modules(&mut parsed.file.items, path::parent(path).unwrap_or(""), read);
+        parsed.file.items
+    }
+
+    /// `dir` is where the files of these items' modules live.
+    fn modules(&mut self, items: &mut [Item], dir: &str, read: Reader) needs { Files } {
+        for item in items {
+            let ItemKind::Mod(m) = &mut item.kind else { continue };
+            let inner = path::join(dir, &m.name.name);
+            if let Some(items) = &mut m.items {
+                self.modules(items, &inner, read);
+                continue;
+            }
+            let mut items = self.file(dir, &m.name.name, m.name.span, read);
+            self.modules(&mut items, &inner, read);
+            m.items = Some(items);
+        }
+    }
+
+    fn file(&mut self, dir: &str, name: &str, span: Span, read: Reader) -> Vec<Item> needs { Files } {
+        let flat = path::join(dir, "{name}.ah");
+        let nested = path::join(&path::join(dir, name), "mod.ah");
+        let found: Vec<&String> = [&flat, &nested].into_iter().filter(|p| package::is_file(p)).collect();
+        let path = match found[..] {
+            [one] => one,
+            [] => {
+                let help = "create {flat} or {nested}";
+                let message = "no file for module `{name}`";
+                self.diags.push(Diagnostic::error("E0010", span, message).help(help));
+                return Vec::new();
+            }
+            _ => {
+                let message = "module `{name}` has two files";
+                let help = "keep only one of {flat} and {nested}";
+                self.diags.push(Diagnostic::error("E0010", span, message).help(help));
+                return Vec::new();
+            }
+        };
+        match read(path) {
+            Ok(text) => {
+                let id = self.map.add(path.to_string(), text.clone());
+                let mut parsed = parse(id, &text);
+                self.diags.append(&mut parsed.diags);
+                parsed.file.items
+            }
+            Err(e) => {
+                let message = "cannot read {path}: {e}";
+                self.diags.push(Diagnostic::error("E0010", span, message));
+                Vec::new()
+            }
+        }
+    }
+}

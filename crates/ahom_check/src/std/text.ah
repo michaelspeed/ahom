@@ -243,6 +243,22 @@ impl char {
         self >= '0' && self <= '9'
     }
 
+    pub fn is_ascii_lowercase(self) -> bool {
+        self >= 'a' && self <= 'z'
+    }
+
+    pub fn is_ascii_uppercase(self) -> bool {
+        self >= 'A' && self <= 'Z'
+    }
+
+    pub fn is_ascii_alphabetic(self) -> bool {
+        self.is_ascii_lowercase() || self.is_ascii_uppercase()
+    }
+
+    pub fn is_ascii_alphanumeric(self) -> bool {
+        self.is_ascii_alphabetic() || self.is_ascii_digit()
+    }
+
     pub fn is_ascii_hexdigit(self) -> bool {
         self.to_digit(16).is_some()
     }
