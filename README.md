@@ -36,7 +36,7 @@ Ahom is at an early stage, and nothing is stable yet. `ahom run` interprets a pr
 5. **UI (done):** windows with one look everywhere, for macOS, Linux and Windows.
 6. **Proofs (done):** proving contracts with the Z3 solver, so that they hold for every input, and running tests in every order of their tasks.
 7. **Toolchain 1.0 (done):** packages with permissions, API checks, documentation, debugging, benchmarks, and fixes in the editor.
-8. **Self-hosting:** the compiler rewritten in Ahom, in [`compiler`](compiler). On a Mac with an ARM processor, all commands of `ahom` run without any Rust: the checks, the proofs, the interpreter, the language server, a backend that writes the machine code itself, the runtime, and the windows, which Core Graphics draws there. It builds itself, and what comes out builds the same bytes again. The tests compare all of it with the compiler in Rust. Still missing are what debuggers need (`ahom build --debug`), and code for other processors and systems.
+8. **Self-hosting:** the compiler rewritten in Ahom, in [`compiler`](compiler). On a Mac with an ARM processor, all commands of `ahom` run without any Rust: the checks, the proofs, the interpreter, the language server, a backend that writes the machine code itself, the runtime, and the windows, which Core Graphics draws there. It builds itself, and what comes out builds the same bytes again. The tests compare all of it with the compiler in Rust. Its `ahom build --debug` writes what debuggers need itself, too, for macOS and Linux. Still missing is code for other processors and systems.
 
 The parser already accepts the syntax of later steps. The checker refuses it with error `E0900`, which names the step that adds it.
 

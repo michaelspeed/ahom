@@ -8,6 +8,7 @@ pub mod code;
 pub mod coff;
 pub mod contract;
 pub mod data;
+pub mod debug;
 pub mod elf;
 pub mod expr;
 pub mod frame;
@@ -27,6 +28,7 @@ pub mod x86_64;
 
 use crate::check::tir::Program;
 use crate::check::ty::Ty;
+use crate::package::real;
 use crate::source::SourceMap;
 use target::{Processor, System, Target};
 use crate::tools;
@@ -37,15 +39,18 @@ use std::process::{Command, Programs};
 use std::random::Random;
 
 /// Gives the bytes of an object file, whose function `start` runs the program. The program is only
-/// marked, not changed.
+/// marked, not changed. If there is a folder in `debug`, which is the one where the compiler runs, a
+/// debugger can show the source and the variables, and there are fewer optimizations.
 pub fn object(
     program: &mut Program,
     map: &SourceMap,
     start: &str,
     target: Target,
+    debug: Option<String>,
 ) -> Result<Vec<u8>, String> {
     let scan = scan::scan(program);
     let mut cx = data::Cx::new(program, map, target, scan);
+    cx.debug.folder = debug;
     cx.program(start, &[])?;
     Ok(cx.finish())
 }
@@ -60,15 +65,20 @@ pub fn runtime(program: &mut Program, map: &SourceMap, target: Target) -> Result
     Ok(cx.finish())
 }
 
-/// Writes a program that can run on its own to `out`.
+/// Writes a program that can run on its own to `out`, with `debug` for a debugger.
 pub fn build(
     program: &mut Program,
     map: &SourceMap,
     out: &str,
     target: Target,
+    debug: bool,
 ) -> Result<(), String> needs { Env, Files, Programs, Random, Stdio } {
-    let object = object(program, map, "ahom_start", target)?;
-    link(&object, program, out, target)
+    if debug && target.system == System::Windows {
+        return Err("programs for debuggers cannot be made for Windows yet".to_string());
+    }
+    let folder = if debug { Some(real(".").unwrap_or(".".to_string())) } else { None };
+    let object = object(program, map, "ahom_start", target, folder)?;
+    link(&object, program, out, target, debug)
 }
 
 /// Puts an object file together with the runtime.
@@ -77,18 +87,35 @@ pub fn link(
     program: &Program,
     out: &str,
     target: Target,
+    debug: bool,
 ) -> Result<(), String> needs { Env, Files, Programs, Random, Stdio } {
     let (file, spare, spare_ui) = ("{out}.o", "{out}.rt.o", "{out}.ui.o");
     Files::write(&file, object) catch {
         e => return Err("cannot write {file}: {e}"),
     };
-    let done = link_file(&file, &spare, &spare_ui, program, out, target);
+    let mut done = link_file(&file, &spare, &spare_ui, program, out, target);
+    if done.is_ok() && debug && target.system == System::MacOs {
+        // The program only names the files that it was made of, which are about to go.
+        done = collect(out);
+    }
     for f in [&file, &spare, &spare_ui] {
         Files::remove(f) catch {
             _ => {}
         };
     }
     done
+}
+
+/// Puts what debuggers need next to a program for macOS.
+fn collect(out: &str) -> Result<(), String> needs { Programs } {
+    let to = "{out}.dSYM";
+    let done = Programs::run(&Command::new("dsymutil", &[out, "-o", &to])) catch {
+        e => return Err("cannot run `dsymutil`: {e}"),
+    };
+    if done.is_ok() {
+        return Ok(());
+    }
+    Err("`dsymutil` failed:\n{String::from_utf8(&done.errors).unwrap_or("?".to_string())}")
 }
 
 /// What the library for windows in Ahom uses of the system.

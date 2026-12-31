@@ -1,7 +1,18 @@
 //! Writes object files for Linux, in its format ELF.
 
 use crate::native::code::{DataId, FuncId};
-use crate::native::object::{Fill, Module, Reloc, Symbol, Where, pad, push_u16, push_u32, push_u64};
+use crate::native::object::{
+    Fill,
+    Module,
+    Point,
+    Reloc,
+    Symbol,
+    Where,
+    pad,
+    push_u16,
+    push_u32,
+    push_u64,
+};
 use crate::native::target::Processor;
 
 struct Section {
@@ -175,6 +186,15 @@ pub fn write(m: &Module, processor: Processor) -> Vec<u8> {
     let name = e.string(".note.GNU-stack");
     e.section(name, PROGRAM, 0, 1, &[]);
 
+    // Only debuggers read these.
+    let extras: Vec<usize> = m.extras
+        .iter()
+        .map(|x| {
+            let name = e.string(&x.name);
+            e.section(name, PROGRAM, 0, 1, &x.bytes)
+        })
+        .collect();
+
     // Symbols of this file come first.
     let mut funcs: Vec<usize> = Vec::new();
     let mut datas: Vec<usize> = Vec::new();
@@ -186,6 +206,9 @@ pub fn write(m: &Module, processor: Processor) -> Vec<u8> {
     }
     let needed = m.needed();
     e.symbol(0, false, 0, 0, 0, 0);
+    // The sections for debuggers find each other by symbols that stand for them.
+    let first_extra = e.count;
+    extras.iter().for_each(|s| e.symbol(0, false, 3, *s, 0, 0));
     let mut own = 0;
     for public in [false, true] {
         for (i, f) in m.funcs.iter().enumerate() {
@@ -222,7 +245,9 @@ pub fn write(m: &Module, processor: Processor) -> Vec<u8> {
     }
 
     let names = e.string(".rela");
-    let symbols_at = e.sections.len() + filled.iter().filter(|f| !f.2.is_empty()).count();
+    let symbols_at = e.sections.len()
+        + filled.iter().filter(|f| !f.2.is_empty()).count()
+        + m.extras.iter().filter(|x| !x.points.is_empty()).count();
     for (section, start, all) in &filled {
         if all.is_empty() {
             continue;
@@ -237,6 +262,24 @@ pub fn write(m: &Module, processor: Processor) -> Vec<u8> {
             push_u64(&mut bytes, r.at - *start);
             push_u64(&mut bytes, (to as u64) << 32 | kind);
             push_u64(&mut bytes, crate::native::bits_of(more));
+        }
+        let new = e.section(names, RELOCS, INFO, 8, &bytes);
+        let s = &mut e.sections[new];
+        (s.link, s.info, s.entry) = (symbols_at, *section, 24);
+    }
+    for (x, section) in m.extras.iter().zip(&extras) {
+        if x.points.is_empty() {
+            continue;
+        }
+        let mut bytes: Vec<u8> = Vec::new();
+        for (at, to) in &x.points {
+            let (symbol, kind, more) = match to {
+                Point::Func(FuncId(i), more) => (funcs[*i], kind(Fill::Whole, arm).0, *more),
+                Point::Extra(i, more) => (first_extra + *i, if arm { 258 } else { 10 }, *more),
+            };
+            push_u64(&mut bytes, *at);
+            push_u64(&mut bytes, (symbol as u64) << 32 | kind);
+            push_u64(&mut bytes, more);
         }
         let new = e.section(names, RELOCS, INFO, 8, &bytes);
         let s = &mut e.sections[new];

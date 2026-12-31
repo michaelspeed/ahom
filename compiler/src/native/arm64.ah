@@ -21,7 +21,7 @@ use crate::native::code::{
     Type,
     Value,
 };
-use crate::native::object::{Fill, Module, Reloc, Symbol, push_u32};
+use crate::native::object::{Fill, Module, Reloc, Symbol, Written, push_u32};
 use crate::native::target::System;
 
 const T0: u32 = 16;
@@ -103,12 +103,16 @@ struct Asm {
     params: Vec<Arg>,
     /// Whether the function is so long that a short jump may not reach its end.
     long: bool,
+    /// See `Written`.
+    lines: Vec<(u64, u32)>,
+    ends: Vec<u64>,
+    start: u64,
     /// The sum or difference whose flags are there.
     flags: Option<Value>,
 }
 
-/// Writes a function. Gives its bytes, and the addresses that have to be filled in.
-pub fn write(m: &Module, system: System, sig: &Signature, code: &Code) -> (Vec<u8>, Vec<Reloc>) {
+/// Writes a function.
+pub fn write(m: &Module, system: System, sig: &Signature, code: &Code) -> Written {
     let homes = homes(code, &registers(), &[]);
     // The arguments of calls are at the bottom, then values, then the pieces of the stack.
     let mut at = 0;
@@ -154,6 +158,9 @@ pub fn write(m: &Module, system: System, sig: &Signature, code: &Code) -> (Vec<u
         reads,
         params: args_of(system, sig).0,
         long: steps > 20_000,
+        lines: Vec::new(),
+        start: 0,
+        ends: Vec::new(),
         flags: None,
     };
     a.function();
@@ -161,7 +168,17 @@ pub fn write(m: &Module, system: System, sig: &Signature, code: &Code) -> (Vec<u
     for w in &a.words {
         push_u32(&mut bytes, *w);
     }
-    (bytes, a.relocs)
+    Written {
+        bytes,
+        relocs: a.relocs,
+        lines: a.lines,
+        kept: a.homes.kept,
+        saved,
+        start: a.start,
+        frame,
+        slots: a.slots,
+        ends: a.ends,
+    }
 }
 
 /// The number of a condition in an instruction.
@@ -214,6 +231,11 @@ fn double(t: Type) -> u32 {
 impl Asm {
     fn put(&mut self, w: u32) {
         self.words.push(w);
+    }
+
+    /// How many bytes there are.
+    fn here(&self) -> u64 {
+        self.words.len() as u64 * 4
     }
 
     /// An instruction with up to three registers in the usual places.
@@ -462,12 +484,17 @@ impl Asm {
             self.add(SP, SP, 0 - self.frame as i64);
         }
         self.save(true);
+        self.start = self.here();
         for i in 0..self.homes.order.len() {
             let b = self.homes.order[i];
             self.starts[b.0 as usize] = self.words.len();
             let next = self.homes.order.get(i + 1).copied();
             let steps = &self.code.blocks[b.0 as usize];
+            let places = self.code.places.get(b.0 as usize);
             for j in 0..steps.len() {
+                if let Some(all) = places {
+                    self.lines.push((self.here(), all[j]));
+                }
                 // A comparison that only the jump after it reads is a part of that.
                 let joined = j + 2 == steps.len() && self.joins(&steps[j], &steps[j + 1]);
                 if let Some(Op::Over(op, signed, a, b, v)) = steps.get(j + 1).map(|s| &s.op) {
@@ -939,6 +966,7 @@ impl Asm {
                 self.save(false);
                 self.put(0x9100_03bf);
                 self.put(0xa8c1_7bfd);
+                self.ends.push(self.here());
                 return self.put(0xd65f_03c0);
             }
             Op::Trap => return self.put(0x0000_c11f),

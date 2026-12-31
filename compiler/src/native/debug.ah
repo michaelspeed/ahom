@@ -1,0 +1,840 @@
+//! What a debugger wants to know, in the format DWARF: which code belongs to which line, where
+//! variables are, and how their types are laid out. Only functions of the program have it, so a
+//! debugger steps over those of `std`.
+//!
+//! The steps of these functions stay as they are first written, and all their variables are on the
+//! stack. So each step has one place in the source, and each variable has one in memory.
+
+use crate::check::tir::{LocalId, Program};
+use crate::check::ty::{IntTy, Ty};
+use crate::native::alloc::Home;
+use crate::native::code::{FuncId, StackSlot};
+use crate::native::layout::{Layouts, captured, is_unsized};
+use crate::native::object::{Extra, Point, Written, push_u16, push_u32, push_u64};
+use crate::native::target::Processor;
+use crate::source::{SourceMap, Span};
+use std::collections::HashMap;
+
+/// Where a variable is, seen from the frame of its function.
+#[derive(Clone, Copy, Eq, Debug)]
+pub enum Spot {
+    Slot(StackSlot, i32),
+    /// The slot holds the address that this many bytes are added to.
+    Behind(StackSlot, i32),
+}
+
+struct Var {
+    name: String,
+    span: Span,
+    ty: Ty,
+    spot: Spot,
+}
+
+/// A function that people debug.
+struct About {
+    name: String,
+    span: Span,
+    ret: Ty,
+    vars: Vec<Var>,
+}
+
+#[derive(Default)]
+pub struct Debug {
+    /// The folder where the compiler runs, if a debugger should understand the program.
+    pub folder: Option<String>,
+    /// The function that is being written, if it is one that people debug.
+    now: Option<About>,
+    /// The places in the source that steps belong to. The number of each is its position plus one.
+    spans: Vec<Span>,
+    numbers: HashMap<Span, u32>,
+    names: HashMap<LocalId, Span>,
+    spots: Vec<(LocalId, Ty, Spot)>,
+    about: HashMap<FuncId, About>,
+    made: Vec<Made>,
+}
+
+/// The code of a function, without its bytes.
+struct Made {
+    id: FuncId,
+    size: u64,
+    code: Written,
+}
+
+impl Debug {
+    /// Whether the function that is being written is one that people debug.
+    pub fn is_here(&self) -> bool {
+        self.now.is_some()
+    }
+
+    pub fn start(&mut self, name: &str, span: Span, ret: &Ty) {
+        self.now = Some(About { name: name.to_string(), span, ret: ret.clone(), vars: Vec::new() });
+        self.names.clear();
+        self.spots.clear();
+    }
+
+    /// The number that stands for a place in the source.
+    pub fn number(&mut self, span: Span) -> u32 {
+        if let Some(n) = self.numbers.get(&span) {
+            return *n;
+        }
+        self.spans.push(span);
+        let n = self.spans.len() as u32;
+        self.numbers.insert(span, n);
+        n
+    }
+
+    pub fn name(&mut self, id: LocalId, span: Span) {
+        self.names.insert(id, span);
+    }
+
+    pub fn spot(&mut self, id: LocalId, ty: &Ty, spot: Spot) {
+        self.spots.push((id, ty.clone(), spot));
+    }
+
+    /// Keeps what is known about a function once all its steps are there.
+    pub fn end(&mut self, id: FuncId, map: &SourceMap) {
+        let Some(mut about) = self.now.take() else { return };
+        for (local, ty, spot) in take(&mut self.spots) {
+            let Some(span) = self.names.get(&local).copied() else { continue };
+            let text = &map.file(span.file).text[span.lo as usize..span.hi as usize];
+            let text = text.strip_prefix("ref ").unwrap_or(text);
+            let text = text.strip_prefix("mut ").unwrap_or(text);
+            let word = text.chars().take_while(|c| c.is_alphanumeric() || *c == '_');
+            let name: String = String::from_chars(word);
+            if !name.is_empty() {
+                about.vars.push(Var { name, span, ty, spot });
+            }
+        }
+        self.about.insert(id, about);
+    }
+
+    /// Keeps where everything is in the code of a function.
+    pub fn made(&mut self, id: FuncId, code: Written) {
+        let size = code.bytes.len() as u64;
+        let mut code = code;
+        code.bytes = Vec::new();
+        self.made.push(Made { id, size, code });
+    }
+}
+
+// Numbers that take as many bytes as they need, seven bits in each
+
+fn number(to: &mut Vec<u8>, v: u64) {
+    let mut v = v;
+    while v >= 128 {
+        to.push((v & 127) as u8 | 128);
+        v >>= 7;
+    }
+    to.push(v as u8);
+}
+
+fn signed(to: &mut Vec<u8>, v: i64) {
+    let mut v = v;
+    while v < -64 || v >= 64 {
+        to.push((v & 127) as u8 | 128);
+        v >>= 7;
+    }
+    to.push((v & 127) as u8);
+}
+
+fn text(to: &mut Vec<u8>, s: &str) {
+    to.extend_from_slice(&s.bytes().collect());
+    to.push(0);
+}
+
+/// Writes how many bytes follow the four at the start.
+fn set_size(bytes: &mut [u8], at: usize) {
+    let mut size: Vec<u8> = Vec::new();
+    push_u32(&mut size, (bytes.len() - at - 4) as u32);
+    for (i, b) in size.iter().enumerate() {
+        bytes[at + i] = *b;
+    }
+}
+
+// The kinds of entries: each has a number, a tag, whether there are others in it, and attributes
+// with the forms of their values.
+
+const UNIT: u64 = 1;
+const FUNCTION: u64 = 2;
+const NOTHING: u64 = 3;
+const VARIABLE: u64 = 4;
+const BASE: u64 = 5;
+const POINTER: u64 = 6;
+const BYTES: u64 = 7;
+const BLOCK: u64 = 8;
+const MEMBER: u64 = 9;
+const ARRAY: u64 = 10;
+const RANGE: u64 = 11;
+const CHOICE: u64 = 12;
+const CASE: u64 = 13;
+
+const NAME: u8 = 0x03;
+const SIZE: u8 = 0x0b;
+const LOW: u8 = 0x11;
+const TYPE: u8 = 0x49;
+const FILE: u8 = 0x3a;
+const LINE: u8 = 0x3b;
+
+// How values are written.
+const ADDRESS: u8 = 0x01;
+const TWO_BYTES: u8 = 0x05;
+const EIGHT_BYTES: u8 = 0x07;
+const TEXT: u8 = 0x08;
+const BYTE: u8 = 0x0b;
+const NUMBER: u8 = 0x0f;
+const ENTRY: u8 = 0x13;
+const SECTION: u8 = 0x17;
+const PLACE: u8 = 0x18;
+
+fn kinds() -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut kind = |n: u64, tag: u8, more: bool, values: &[(u8, u8)]| {
+        number(&mut out, n);
+        out.extend_from_slice(&[tag, more as u8]);
+        for (what, how) in values {
+            out.extend_from_slice(&[*what, *how]);
+        }
+        out.extend_from_slice(&[0 as u8, 0]);
+    };
+    // The maker, the language, the name, the folder, and where the ranges and the lines are.
+    let unit = [
+        (0x25, TEXT),
+        (0x13, TWO_BYTES),
+        (NAME, TEXT),
+        (0x1b, TEXT),
+        (LOW, ADDRESS),
+        (0x55, SECTION),
+        (0x10, SECTION),
+    ];
+    kind(UNIT, 0x11, true, &unit);
+    // After the address are the size, and what the places of variables are counted from.
+    let function = [
+        (NAME, TEXT),
+        (LOW, ADDRESS),
+        (0x12, EIGHT_BYTES),
+        (0x40, PLACE),
+        (FILE, NUMBER),
+        (LINE, NUMBER),
+        (TYPE, ENTRY),
+    ];
+    kind(FUNCTION, 0x2e, true, &function);
+    // One that gives nothing back.
+    kind(NOTHING, 0x2e, true, &function[..6]);
+    let variable = [(NAME, TEXT), (FILE, NUMBER), (LINE, NUMBER), (TYPE, ENTRY), (0x02, PLACE)];
+    kind(VARIABLE, 0x34, false, &variable);
+    kind(BASE, 0x24, false, &[(NAME, TEXT), (0x3e, BYTE), (SIZE, NUMBER)]);
+    kind(POINTER, 0x0f, false, &[(NAME, TEXT), (SIZE, NUMBER), (TYPE, ENTRY)]);
+    kind(BYTES, 0x0f, false, &[(SIZE, NUMBER), (TYPE, ENTRY)]);
+    kind(BLOCK, 0x13, true, &[(NAME, TEXT), (SIZE, NUMBER)]);
+    kind(MEMBER, 0x0d, false, &[(NAME, TEXT), (TYPE, ENTRY), (0x38, NUMBER)]);
+    kind(ARRAY, 0x01, true, &[(TYPE, ENTRY)]);
+    kind(RANGE, 0x21, false, &[(TYPE, ENTRY), (0x37, NUMBER)]);
+    kind(CHOICE, 0x04, true, &[(SIZE, NUMBER)]);
+    kind(CASE, 0x28, false, &[(NAME, TEXT), (0x1c, NUMBER)]);
+    out.push(0);
+    out
+}
+
+// The numbers of base types.
+const BOOLEAN: u8 = 2;
+const FLOAT: u8 = 4;
+const SIGNED: u8 = 5;
+const UNSIGNED: u8 = 7;
+const LETTER: u8 = 8;
+const UTF: u8 = 16;
+
+/// An entry with everything in it. Where others are is only known once all are there.
+#[derive(Default)]
+struct Part {
+    bytes: Vec<u8>,
+    /// Where the place of an entry belongs, which part has it, and how far into that it is.
+    refs: Vec<(usize, usize, usize)>,
+    /// Where the address of a function belongs.
+    points: Vec<(usize, FuncId)>,
+}
+
+impl Part {
+    fn entry(&mut self, to: usize) {
+        self.refs.push((self.bytes.len(), to, 0));
+        push_u32(&mut self.bytes, 0);
+    }
+
+    fn block(&mut self, name: &str, size: u64) {
+        number(&mut self.bytes, BLOCK);
+        text(&mut self.bytes, name);
+        number(&mut self.bytes, size);
+    }
+
+    fn member(&mut self, name: &str, ty: usize, at: u64) {
+        number(&mut self.bytes, MEMBER);
+        text(&mut self.bytes, name);
+        self.entry(ty);
+        number(&mut self.bytes, at);
+    }
+
+    /// Nothing more belongs to the entry that is open.
+    fn close(&mut self) {
+        self.bytes.push(0);
+    }
+}
+
+struct Types {
+    p: &Program,
+    layouts: &Layouts,
+    parts: Vec<Part>,
+    known: HashMap<Ty, usize>,
+    /// The pointer that texts have.
+    bytes: Option<usize>,
+}
+
+fn pointer(to: &Ty) -> Ty {
+    Ty::Ptr(false, Box::new(to.clone()))
+}
+
+impl Types {
+    fn show_all(&self, tys: &[Ty]) -> String {
+        let all: Vec<String> = tys.iter().map(|t| self.show(t)).collect();
+        all.join(", ")
+    }
+
+    fn show(&self, ty: &Ty) -> String {
+        match ty {
+            Ty::Int(t) => t.name().to_string(),
+            Ty::Float(b) => "f{b}",
+            Ty::Bool => "bool".to_string(),
+            Ty::Char => "char".to_string(),
+            Ty::Str => "str".to_string(),
+            Ty::String => "String".to_string(),
+            Ty::Vec(t) => "Vec<{self.show(t)}>",
+            Ty::Box(t) => "Box<{self.show(t)}>",
+            Ty::Ref(m, t) => "&{if *m { "mut " } else { "" }}{self.show(t)}",
+            Ty::Ptr(m, t) => "*{if *m { "mut" } else { "const" }} {self.show(t)}",
+            Ty::Slice(t) => "[{self.show(t)}]",
+            Ty::Array(t, n) => "[{self.show(t)}; {n.len().unwrap_or(0)}]",
+            Ty::Tuple(ts) => "({self.show_all(ts)})",
+            Ty::Range(t) => "Range<{self.show(t)}>",
+            Ty::Adt(id, args) => {
+                let name = &self.p.adts[*id].name;
+                if args.is_empty() || name.contains("<") {
+                    name.clone()
+                } else {
+                    "{name}<{self.show_all(args)}>"
+                }
+            }
+            Ty::Closure(..) => "closure".to_string(),
+            Ty::Fn(..) => "fn".to_string(),
+            Ty::Dyn(..) => "dyn".to_string(),
+            _ => "value".to_string(),
+        }
+    }
+
+    /// The number of a part that is filled in later, so that others can name it before.
+    fn reserve(&mut self) -> usize {
+        self.parts.push(Part::default());
+        self.parts.len() - 1
+    }
+
+    fn base(&mut self, name: &str, how: u8, size: u64) -> Part {
+        let mut part = Part::default();
+        number(&mut part.bytes, BASE);
+        text(&mut part.bytes, name);
+        part.bytes.push(how);
+        number(&mut part.bytes, size);
+        part
+    }
+
+    /// The part of a type, which is made the first time.
+    fn of(&mut self, ty: &Ty) -> usize {
+        if let Some(id) = self.known.get(ty) {
+            return *id;
+        }
+        let id = self.reserve();
+        self.known.insert(ty.clone(), id);
+        let name = self.show(ty);
+        let part = match ty {
+            Ty::Int(
+                t,
+            ) => {
+                self.base(&name, if t.signed() { SIGNED } else { UNSIGNED }, t.bits() as u64 / 8)
+            }
+            Ty::Float(b) => self.base(&name, FLOAT, *b as u64 / 8),
+            Ty::Bool => self.base(&name, BOOLEAN, 1),
+            Ty::Char => self.base(&name, UTF, 4),
+            Ty::Ref(_, to) | Ty::Ptr(_, to) | Ty::Box(to) if !is_unsized(to) => {
+                let to = self.of(to);
+                let mut part = Part::default();
+                number(&mut part.bytes, POINTER);
+                text(&mut part.bytes, &name);
+                number(&mut part.bytes, 8);
+                part.entry(to);
+                part
+            }
+            Ty::Ref(_, to) | Ty::Box(to) => match &**to {
+                Ty::Str => self.list(&name, None, 16),
+                Ty::Slice(of) => self.list(&name, Some(of), 16),
+                _ => self.whole(&name, 16),
+            },
+            Ty::String => self.list(&name, None, 24),
+            Ty::Vec(of) => self.list(&name, Some(of), 24),
+            Ty::Array(of, n) => {
+                let (of, index) = (self.of(of), self.of(&Ty::Int(IntTy::Usize)));
+                let mut part = Part::default();
+                number(&mut part.bytes, ARRAY);
+                part.entry(of);
+                number(&mut part.bytes, RANGE);
+                part.entry(index);
+                number(&mut part.bytes, n.len().unwrap_or(0));
+                part.close();
+                part
+            }
+            Ty::Tuple(tys) => self.fields(ty, &name, tys),
+            Ty::Closure(c, _) => {
+                let all = self.layouts.captures.get(c).map_or(&[][..], |c| c);
+                let tys: Vec<Ty> = all.iter().map(captured).collect();
+                self.fields(ty, &name, &tys)
+            }
+            Ty::Adt(..) => self.adt(ty, &name),
+            _ => self.whole(&name, self.layouts.of(ty).get().size),
+        };
+        self.parts[id] = part;
+        id
+    }
+
+    /// Something that a debugger cannot look into.
+    fn whole(&mut self, name: &str, size: u64) -> Part {
+        let mut part = Part::default();
+        part.block(name, size);
+        part.close();
+        part
+    }
+
+    /// Fields without names, which get their numbers instead.
+    fn fields(&mut self, ty: &Ty, name: &str, tys: &[Ty]) -> Part {
+        let l = self.layouts.of(ty);
+        let mut part = Part::default();
+        part.block(name, l.get().size);
+        for (i, t) in tys.iter().enumerate() {
+            part.member(&i.to_string(), self.of(t), l.get().fields[0][i]);
+        }
+        part.close();
+        part
+    }
+
+    /// A list, or a text if it has no items. Its length is in the last word.
+    fn list(&mut self, name: &str, of: Option<&Ty>, size: u64) -> Part {
+        let data = match of {
+            Some(of) => self.of(&pointer(of)),
+            None => self.letters(),
+        };
+        let len = self.of(&Ty::Int(IntTy::Usize));
+        let mut part = Part::default();
+        part.block(name, size);
+        part.member("data", data, 0);
+        part.member("len", len, size - 8);
+        part.close();
+        part
+    }
+
+    /// Debuggers show the text behind a pointer to such bytes.
+    fn letters(&mut self) -> usize {
+        if let Some(id) = self.bytes {
+            return id;
+        }
+        let (byte, id) = (self.reserve(), self.reserve());
+        self.parts[byte] = self.base("byte", LETTER, 1);
+        let mut part = Part::default();
+        number(&mut part.bytes, BYTES);
+        number(&mut part.bytes, 8);
+        part.entry(byte);
+        self.parts[id] = part;
+        self.bytes = Some(id);
+        id
+    }
+
+    fn adt(&mut self, ty: &Ty, name: &str) -> Part {
+        let Ty::Adt(id, _) = ty else { panic("only these have variants") };
+        let l = self.layouts.of(ty);
+        let l = l.get();
+        let adt = &self.p.adts[*id];
+        let mut part = Part::default();
+        part.block(name, l.size);
+        if !adt.is_enum {
+            for (i, (name, t)) in adt.variants[0].fields.iter().enumerate() {
+                part.member(name, self.of(t), l.fields[0][i]);
+            }
+            part.close();
+            return part;
+        }
+        // Which variant it is, and then all of them at the same place.
+        let which = part.bytes.len();
+        number(&mut part.bytes, CHOICE);
+        number(&mut part.bytes, 4);
+        for (i, v) in adt.variants.iter().enumerate() {
+            number(&mut part.bytes, CASE);
+            text(&mut part.bytes, &v.name);
+            number(&mut part.bytes, i as u64);
+        }
+        part.close();
+        let own = *self.known.get(ty).expect("it has its number already");
+        part.member("is", own, 0);
+        part.refs.last_mut().unwrap().2 = which;
+        for (i, v) in adt.variants.iter().enumerate() {
+            if v.fields.is_empty() {
+                continue;
+            }
+            let mut inner = Part::default();
+            inner.block(&"{name}::{v.name}", l.size);
+            for (j, (field, t)) in v.fields.iter().enumerate() {
+                inner.member(field, self.of(t), l.fields[i][j]);
+            }
+            inner.close();
+            let block = self.reserve();
+            self.parts[block] = inner;
+            part.member(&v.name, block, 0);
+        }
+        part.close();
+        part
+    }
+}
+
+/// The files that functions come from, in the order of their numbers there, which start at 1.
+struct Sources {
+    map: &SourceMap,
+    files: Vec<u32>,
+}
+
+impl Sources {
+    fn file(&mut self, span: Span) -> u64 {
+        let at = match self.files.iter().position(|f| *f == span.file.0) {
+            Some(at) => at,
+            None => {
+                self.files.push(span.file.0);
+                self.files.len() - 1
+            }
+        };
+        at as u64 + 1
+    }
+
+    /// The line and the column, which start at 1.
+    fn line(&self, span: Span) -> (u64, u64) {
+        let (line, start) = self.map.file(span.file).line(span.lo as usize);
+        (line as u64 + 1, (span.lo as usize - start) as u64 + 1)
+    }
+}
+
+// The positions of the sections in what `write` gives.
+const LINES: usize = 2;
+const RANGES: usize = 3;
+const FRAMES: usize = 4;
+
+/// Writes all sections.
+pub fn write(
+    d: &Debug,
+    p: &Program,
+    layouts: &Layouts,
+    map: &SourceMap,
+    processor: Processor,
+) -> Vec<Extra> {
+    let mut sources = Sources { map, files: Vec::new() };
+    let mut types = Types { p, layouts, parts: Vec::new(), known: HashMap::new(), bytes: None };
+    let mut funcs: Vec<Part> = Vec::new();
+    let mut main = "";
+    // The rows of the table of lines.
+    let mut rows = Part::default();
+    let mut ranges = Extra {
+        name: ".debug_ranges".to_string(),
+        bytes: Vec::new(),
+        points: Vec::new(),
+    };
+    for m in &d.made {
+        let Some(about) = d.about.get(&m.id) else { continue };
+        if funcs.is_empty() {
+            main = map.file(about.span.file).name.as_str();
+        }
+        funcs.push(function(about, m, &mut types, &mut sources, processor));
+        write_rows(d, about, m, &mut rows, &mut sources);
+        for end in [0, m.size] {
+            ranges.points.push((ranges.bytes.len() as u64, Point::Func(m.id, end)));
+            push_u64(&mut ranges.bytes, 0);
+        }
+    }
+    push_u64(&mut ranges.bytes, 0);
+    push_u64(&mut ranges.bytes, 0);
+
+    let mut info = Extra { name: ".debug_info".to_string(), bytes: Vec::new(), points: Vec::new() };
+    push_u32(&mut info.bytes, 0);
+    push_u16(&mut info.bytes, 4);
+    info.points.push((6, Point::Extra(0, 0)));
+    push_u32(&mut info.bytes, 0);
+    info.bytes.push(8);
+    number(&mut info.bytes, UNIT);
+    text(&mut info.bytes, &"ahom {crate::command::VERSION}");
+    // Debuggers know how to show these layouts from C++, here that of 2011.
+    push_u16(&mut info.bytes, 0x1a);
+    text(&mut info.bytes, main);
+    text(&mut info.bytes, d.folder.as_deref().unwrap_or(""));
+    push_u64(&mut info.bytes, 0);
+    for to in [RANGES, LINES] {
+        info.points.push((info.bytes.len() as u64, Point::Extra(to, 0)));
+        push_u32(&mut info.bytes, 0);
+    }
+    let all: Vec<&Part> = types.parts.iter().chain(&funcs).collect();
+    let mut at = info.bytes.len();
+    let mut starts: Vec<usize> = Vec::new();
+    for part in &all {
+        starts.push(at);
+        at += part.bytes.len();
+    }
+    for part in &all {
+        let start = info.bytes.len();
+        info.bytes.extend_from_slice(&part.bytes);
+        for (at, to, more) in &part.refs {
+            let mut place: Vec<u8> = Vec::new();
+            push_u32(&mut place, (starts[*to] + *more) as u32);
+            for (i, b) in place.iter().enumerate() {
+                info.bytes[start + *at + i] = *b;
+            }
+        }
+        for (at, f) in &part.points {
+            info.points.push(((start + *at) as u64, Point::Func(*f, 0)));
+        }
+    }
+    info.bytes.push(0);
+    set_size(&mut info.bytes, 0);
+
+    Vec::from([
+        Extra { name: ".debug_abbrev".to_string(), bytes: kinds(), points: Vec::new() },
+        info,
+        lines(&rows, &sources),
+        ranges,
+        frames(d, processor),
+    ])
+}
+
+fn function(
+    about: &About,
+    m: &Made,
+    types: &mut Types,
+    sources: &mut Sources,
+    processor: Processor,
+) -> Part {
+    let mut part = Part::default();
+    let ret = if about.ret.is_unit() || about.ret == Ty::Never {
+        None
+    } else {
+        Some(types.of(&about.ret))
+    };
+    number(&mut part.bytes, if ret.is_some() { FUNCTION } else { NOTHING });
+    text(&mut part.bytes, &about.name);
+    part.points.push((part.bytes.len(), m.id));
+    push_u64(&mut part.bytes, 0);
+    push_u64(&mut part.bytes, m.size);
+    // The frame pointer, by its register.
+    let base: u8 = if processor == Processor::Arm64 { 0x50 + 29 } else { 0x50 + 6 };
+    part.bytes.extend_from_slice(&[1 as u8, base]);
+    number(&mut part.bytes, sources.file(about.span));
+    number(&mut part.bytes, sources.line(about.span).0);
+    if let Some(ty) = ret {
+        part.entry(ty);
+    }
+    // The last one with a name is most often the one that hides the others.
+    for v in about.vars.iter().rev() {
+        number(&mut part.bytes, VARIABLE);
+        text(&mut part.bytes, &v.name);
+        number(&mut part.bytes, sources.file(v.span));
+        number(&mut part.bytes, sources.line(v.span).0);
+        part.entry(types.of(&v.ty));
+        let (slot, more, behind) = match v.spot {
+            Spot::Slot(s, o) => (s, o as i64, None),
+            Spot::Behind(s, o) => (s, 0, Some(o as u64)),
+        };
+        // From the frame pointer.
+        let mut place = Vec::from([0x91 as u8]);
+        let at = m.code.slots[slot.0 as usize] as i64 - m.code.frame as i64;
+        signed(&mut place, at + more);
+        if let Some(n) = behind {
+            // Reads the address there, and adds to it.
+            place.push(0x06);
+            if n != 0 {
+                place.push(0x23);
+                number(&mut place, n);
+            }
+        }
+        number(&mut part.bytes, place.len() as u64);
+        part.bytes.extend_from_slice(&place);
+    }
+    part.close();
+    part
+}
+
+/// Writes which code belongs to which line, as instructions that go through the code and the source
+/// at the same time.
+fn write_rows(d: &Debug, about: &About, m: &Made, rows: &mut Part, sources: &mut Sources) {
+    let to = &mut rows.bytes;
+    // The address that it starts with.
+    to.extend_from_slice(&[0 as u8, 9, 2]);
+    rows.points.push((to.len(), m.id));
+    push_u64(to, 0);
+    let (mut at, mut file, mut line) = (0 as u64, 1 as u64, 1 as u64);
+    let mut last: Option<Span> = None;
+    let mut inside = false;
+    for (i, (start, place)) in [(0, 0)].iter().chain(&m.code.lines).enumerate() {
+        // Only the last one of those at the same address counts.
+        if m.code.lines.get(i).is_some_and(|next| next.0 == *start) {
+            continue;
+        }
+        let span = if *place == 0 { about.span } else { d.spans[*place as usize - 1] };
+        if last == Some(span) {
+            continue;
+        }
+        last = Some(span);
+        if *start > at {
+            to.push(2);
+            number(to, *start - at);
+            at = *start;
+        }
+        let new = sources.file(span);
+        if new != file {
+            to.push(4);
+            number(to, new);
+            file = new;
+        }
+        let (new, column) = sources.line(span);
+        to.push(5);
+        number(to, column);
+        if new != line {
+            to.push(3);
+            signed(to, new as i64 - line as i64);
+            line = new;
+        }
+        if *place != 0 && !inside {
+            // The arguments are in their places here.
+            to.push(10);
+            inside = true;
+        }
+        to.push(1);
+    }
+    to.push(2);
+    number(to, m.size - at);
+    to.extend_from_slice(&[0 as u8, 1, 1]);
+}
+
+fn lines(rows: &Part, sources: &Sources) -> Extra {
+    let mut out = Extra { name: ".debug_line".to_string(), bytes: Vec::new(), points: Vec::new() };
+    let to = &mut out.bytes;
+    push_u32(to, 0);
+    push_u16(to, 4);
+    let head = to.len();
+    push_u32(to, 0);
+    // Addresses are counted in bytes, and each row is a good place to stop at. Then what the short
+    // instructions mean, which are not used here, and how many numbers the others have.
+    to.extend_from_slice(&[1 as u8, 1, 1, 0xfb, 14, 13]);
+    to.extend_from_slice(&[0 as u8, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1]);
+    // No other folders.
+    to.push(0);
+    for f in &sources.files {
+        text(to, &sources.map.file(crate::source::FileId(*f)).name);
+        to.extend_from_slice(&[0 as u8, 0, 0]);
+    }
+    to.push(0);
+    set_size(to, head);
+    let start = to.len();
+    to.extend_from_slice(&rows.bytes);
+    set_size(to, 0);
+    for (at, f) in &rows.points {
+        out.points.push(((start + *at) as u64, Point::Func(*f, 0)));
+    }
+    out
+}
+
+/// Fills up the last entry of the table of frames, and writes its size.
+fn close_frame(to: &mut Vec<u8>, start: usize) {
+    while (to.len() - start) % 8 != 0 {
+        to.push(0);
+    }
+    set_size(to, start);
+}
+
+/// Goes on with the code that many bytes further.
+fn advance(to: &mut Vec<u8>, by: u64) {
+    if by > 0 {
+        to.push(4);
+        push_u32(to, by as u32);
+    }
+}
+
+/// How a debugger gets from a function to the one that called it. All functions have this.
+fn frames(d: &Debug, processor: Processor) -> Extra {
+    let arm = processor == Processor::Arm64;
+    // The stack pointer, the frame pointer, and where the function goes back to.
+    let (sp, fp, back): (u8, u8, u8) = if arm { (31, 29, 30) } else { (7, 6, 16) };
+    // How far the stack is from the frame of the caller at the start.
+    let first: u8 = if arm { 0 } else { 8 };
+    let mut out = Extra { name: ".debug_frame".to_string(), bytes: Vec::new(), points: Vec::new() };
+    let to = &mut out.bytes;
+    push_u32(to, 0);
+    push_u32(to, 0xffff_ffff);
+    // Addresses are counted in bytes, and places on the stack in steps of -8.
+    to.extend_from_slice(&[4 as u8, 0, 8, 0, 1, 0x78, back]);
+    to.extend_from_slice(&[0x0c as u8, sp, first]);
+    if !arm {
+        to.extend_from_slice(&[0x80 | back, 1]);
+    }
+    close_frame(to, 0);
+    for m in &d.made {
+        let c = &m.code;
+        let start = to.len();
+        push_u32(to, 0);
+        out.points.push((to.len() as u64, Point::Extra(FRAMES, 0)));
+        push_u32(to, 0);
+        out.points.push((to.len() as u64, Point::Func(m.id, 0)));
+        push_u64(to, 0);
+        push_u64(to, m.size);
+        // The first instruction saves the frame pointer, and on ARM also the way back. The next one
+        // sets the new frame pointer.
+        let (save, set) = if arm { (4 as u64, 4 as u64) } else { (1, 3) };
+        advance(to, save);
+        to.extend_from_slice(&[0x0e as u8, 16, 0x80 | fp, 2]);
+        if arm {
+            to.extend_from_slice(&[0x80 | back, 1]);
+        }
+        advance(to, set);
+        to.extend_from_slice(&[0x0d as u8, fp]);
+        if !c.kept.is_empty() {
+            advance(to, c.start - save - set);
+        }
+        let mut at = if c.kept.is_empty() { save + set } else { c.start };
+        let mut regs: Vec<u64> = Vec::new();
+        for (i, home) in c.kept.iter().enumerate() {
+            let r = match home {
+                Home::Int(r) => *r as u64,
+                Home::Float(r) => *r as u64 + 64,
+                _ => continue,
+            };
+            regs.push(r);
+            to.push(5);
+            number(to, r);
+            // Behind the memory of the function are the old frame pointer and the way back.
+            number(to, (c.frame + 16 - c.saved) / 8 - i as u64);
+        }
+        for end in &c.ends {
+            // Everything is as at the start for one instruction.
+            advance(to, *end - at);
+            to.push(0x0a);
+            to.extend_from_slice(&[0x0c as u8, sp, first, 0xc0 | fp]);
+            if arm {
+                to.push(0xc0 | back);
+            }
+            for r in &regs {
+                to.push(6);
+                number(to, *r);
+            }
+            let size = if arm { 4 } else { 1 };
+            advance(to, size);
+            to.push(0x0b);
+            at = *end + size;
+        }
+        close_frame(to, start);
+    }
+    out
+}

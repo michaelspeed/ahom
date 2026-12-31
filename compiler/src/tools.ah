@@ -162,7 +162,7 @@ pub fn make_library(
     target: Target,
 ) -> Result<Vec<u8>, String> needs { Env, Files, Programs, Random, Stdio } {
     let (mut program, map) = load(path, "library", target)?;
-    native::object(&mut program, &map, "ahom_library_unused", target)
+    native::object(&mut program, &map, "ahom_library_unused", target, None)
 }
 
 fn load(

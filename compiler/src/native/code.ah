@@ -371,6 +371,11 @@ pub struct Code {
     dead: Vec<Block>,
     now: Block,
     params: Vec<Value>,
+    /// For debuggers: the number of the place in the source for each step, or 0. This is empty for
+    /// all other code, which may change its steps.
+    pub places: Vec<Vec<u32>>,
+    /// That of the steps that come now.
+    pub place: u32,
 }
 
 impl Code {
@@ -385,6 +390,8 @@ impl Code {
             dead: Vec::new(),
             now: Block(0),
             params: Vec::new(),
+            places: Vec::new(),
+            place: 0,
         };
         out.create_block();
         for (i, p) in sig.params.iter().enumerate() {
@@ -414,8 +421,16 @@ impl Code {
         Value(self.types.len() as u32 - 1)
     }
 
+    /// Remembers from now on which place each step belongs to.
+    pub fn keep_places(&mut self) {
+        self.places = self.blocks.iter().map(|b| repeat(&(0 as u32), b.len())).collect();
+    }
+
     fn add(&mut self, op: Op, out: Option<Value>) {
         self.blocks[self.now.0 as usize].push(Step { op, out });
+        if !self.places.is_empty() {
+            self.places[self.now.0 as usize].push(self.place);
+        }
     }
 
     /// A step that gives a value.
@@ -666,6 +681,9 @@ impl Code {
 
     pub fn create_block(&mut self) -> Block {
         self.blocks.push(Vec::new());
+        if !self.places.is_empty() {
+            self.places.push(Vec::new());
+        }
         self.given.push(None);
         Block(self.blocks.len() as u32 - 1)
     }
@@ -736,6 +754,11 @@ impl Code {
 
     pub fn f32const(&mut self, v: f32) -> Value {
         self.constant(Type::F32, unsafe { *(&v as *const f32 as *const u32) } as u64)
+    }
+
+    /// The same value, but one that a step gives.
+    pub fn step_for(&mut self, v: Value) -> Value {
+        if self.known(v).is_some() { self.one(One::Copy, v) } else { v }
     }
 
     fn two(&mut self, op: Two, a: Value, b: Value) -> Value {
