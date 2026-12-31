@@ -1,0 +1,361 @@
+//! More functions of whole numbers.
+
+impl i8 {
+    /// The nearest number to the sum that fits.
+    pub fn saturating_add(self, rhs: i8) -> i8 {
+        self.checked_add(rhs).unwrap_or(if rhs < 0 { i8::MIN } else { i8::MAX })
+    }
+
+    /// The nearest number to the difference that fits.
+    pub fn saturating_sub(self, rhs: i8) -> i8 {
+        self.checked_sub(rhs).unwrap_or(if rhs > 0 { i8::MIN } else { i8::MAX })
+    }
+
+    /// The nearest number to the product that fits.
+    pub fn saturating_mul(self, rhs: i8) -> i8 {
+        self.checked_mul(rhs).unwrap_or(if (self < 0) == (rhs < 0) { i8::MAX } else { i8::MIN })
+    }
+
+    /// The number that digits of a system with `base` digits stand for, up to 36.
+    pub fn from_digits(text: &str, base: u32) -> Option<i8> {
+        if text.is_empty() {
+            return None;
+        }
+        let mut out: i8 = 0;
+        for c in text.chars() {
+            let digit = c.to_digit(base)?;
+            out = out.checked_mul(base as i8)?.checked_add(digit as i8)?;
+        }
+        Some(out)
+    }
+}
+
+impl i16 {
+    /// The nearest number to the sum that fits.
+    pub fn saturating_add(self, rhs: i16) -> i16 {
+        self.checked_add(rhs).unwrap_or(if rhs < 0 { i16::MIN } else { i16::MAX })
+    }
+
+    /// The nearest number to the difference that fits.
+    pub fn saturating_sub(self, rhs: i16) -> i16 {
+        self.checked_sub(rhs).unwrap_or(if rhs > 0 { i16::MIN } else { i16::MAX })
+    }
+
+    /// The nearest number to the product that fits.
+    pub fn saturating_mul(self, rhs: i16) -> i16 {
+        self.checked_mul(rhs).unwrap_or(if (self < 0) == (rhs < 0) { i16::MAX } else { i16::MIN })
+    }
+
+    /// The number that digits of a system with `base` digits stand for, up to 36.
+    pub fn from_digits(text: &str, base: u32) -> Option<i16> {
+        if text.is_empty() {
+            return None;
+        }
+        let mut out: i16 = 0;
+        for c in text.chars() {
+            let digit = c.to_digit(base)?;
+            out = out.checked_mul(base as i16)?.checked_add(digit as i16)?;
+        }
+        Some(out)
+    }
+}
+
+impl i32 {
+    /// The nearest number to the sum that fits.
+    pub fn saturating_add(self, rhs: i32) -> i32 {
+        self.checked_add(rhs).unwrap_or(if rhs < 0 { i32::MIN } else { i32::MAX })
+    }
+
+    /// The nearest number to the difference that fits.
+    pub fn saturating_sub(self, rhs: i32) -> i32 {
+        self.checked_sub(rhs).unwrap_or(if rhs > 0 { i32::MIN } else { i32::MAX })
+    }
+
+    /// The nearest number to the product that fits.
+    pub fn saturating_mul(self, rhs: i32) -> i32 {
+        self.checked_mul(rhs).unwrap_or(if (self < 0) == (rhs < 0) { i32::MAX } else { i32::MIN })
+    }
+
+    /// The number that digits of a system with `base` digits stand for, up to 36.
+    pub fn from_digits(text: &str, base: u32) -> Option<i32> {
+        if text.is_empty() {
+            return None;
+        }
+        let mut out: i32 = 0;
+        for c in text.chars() {
+            let digit = c.to_digit(base)?;
+            out = out.checked_mul(base as i32)?.checked_add(digit as i32)?;
+        }
+        Some(out)
+    }
+}
+
+impl i64 {
+    /// The nearest number to the sum that fits.
+    pub fn saturating_add(self, rhs: i64) -> i64 {
+        self.checked_add(rhs).unwrap_or(if rhs < 0 { i64::MIN } else { i64::MAX })
+    }
+
+    /// The nearest number to the difference that fits.
+    pub fn saturating_sub(self, rhs: i64) -> i64 {
+        self.checked_sub(rhs).unwrap_or(if rhs > 0 { i64::MIN } else { i64::MAX })
+    }
+
+    /// The nearest number to the product that fits.
+    pub fn saturating_mul(self, rhs: i64) -> i64 {
+        self.checked_mul(rhs).unwrap_or(if (self < 0) == (rhs < 0) { i64::MAX } else { i64::MIN })
+    }
+
+    /// The number that digits of a system with `base` digits stand for, up to 36.
+    pub fn from_digits(text: &str, base: u32) -> Option<i64> {
+        if text.is_empty() {
+            return None;
+        }
+        let mut out: i64 = 0;
+        for c in text.chars() {
+            let digit = c.to_digit(base)?;
+            out = out.checked_mul(base as i64)?.checked_add(digit as i64)?;
+        }
+        Some(out)
+    }
+}
+
+impl i128 {
+    /// The nearest number to the sum that fits.
+    pub fn saturating_add(self, rhs: i128) -> i128 {
+        self.checked_add(rhs).unwrap_or(if rhs < 0 { i128::MIN } else { i128::MAX })
+    }
+
+    /// The nearest number to the difference that fits.
+    pub fn saturating_sub(self, rhs: i128) -> i128 {
+        self.checked_sub(rhs).unwrap_or(if rhs > 0 { i128::MIN } else { i128::MAX })
+    }
+
+    /// The nearest number to the product that fits.
+    pub fn saturating_mul(self, rhs: i128) -> i128 {
+        self.checked_mul(rhs).unwrap_or(if (self < 0) == (rhs < 0) { i128::MAX } else { i128::MIN })
+    }
+
+    /// The number that digits of a system with `base` digits stand for, up to 36.
+    pub fn from_digits(text: &str, base: u32) -> Option<i128> {
+        if text.is_empty() {
+            return None;
+        }
+        let mut out: i128 = 0;
+        for c in text.chars() {
+            let digit = c.to_digit(base)?;
+            out = out.checked_mul(base as i128)?.checked_add(digit as i128)?;
+        }
+        Some(out)
+    }
+}
+
+impl isize {
+    /// The nearest number to the sum that fits.
+    pub fn saturating_add(self, rhs: isize) -> isize {
+        self.checked_add(rhs).unwrap_or(if rhs < 0 { isize::MIN } else { isize::MAX })
+    }
+
+    /// The nearest number to the difference that fits.
+    pub fn saturating_sub(self, rhs: isize) -> isize {
+        self.checked_sub(rhs).unwrap_or(if rhs > 0 { isize::MIN } else { isize::MAX })
+    }
+
+    /// The nearest number to the product that fits.
+    pub fn saturating_mul(self, rhs: isize) -> isize {
+        self.checked_mul(rhs).unwrap_or(if (self < 0) == (rhs < 0) { isize::MAX } else { isize::MIN })
+    }
+
+    /// The number that digits of a system with `base` digits stand for, up to 36.
+    pub fn from_digits(text: &str, base: u32) -> Option<isize> {
+        if text.is_empty() {
+            return None;
+        }
+        let mut out: isize = 0;
+        for c in text.chars() {
+            let digit = c.to_digit(base)?;
+            out = out.checked_mul(base as isize)?.checked_add(digit as isize)?;
+        }
+        Some(out)
+    }
+}
+
+impl u8 {
+    /// The nearest number to the sum that fits.
+    pub fn saturating_add(self, rhs: u8) -> u8 {
+        self.checked_add(rhs).unwrap_or(u8::MAX)
+    }
+
+    /// The nearest number to the difference that fits.
+    pub fn saturating_sub(self, rhs: u8) -> u8 {
+        self.checked_sub(rhs).unwrap_or(u8::MIN)
+    }
+
+    /// The nearest number to the product that fits.
+    pub fn saturating_mul(self, rhs: u8) -> u8 {
+        self.checked_mul(rhs).unwrap_or(u8::MAX)
+    }
+
+    /// The number that digits of a system with `base` digits stand for, up to 36.
+    pub fn from_digits(text: &str, base: u32) -> Option<u8> {
+        if text.is_empty() {
+            return None;
+        }
+        let mut out: u8 = 0;
+        for c in text.chars() {
+            let digit = c.to_digit(base)?;
+            out = out.checked_mul(base as u8)?.checked_add(digit as u8)?;
+        }
+        Some(out)
+    }
+}
+
+impl u16 {
+    /// The nearest number to the sum that fits.
+    pub fn saturating_add(self, rhs: u16) -> u16 {
+        self.checked_add(rhs).unwrap_or(u16::MAX)
+    }
+
+    /// The nearest number to the difference that fits.
+    pub fn saturating_sub(self, rhs: u16) -> u16 {
+        self.checked_sub(rhs).unwrap_or(u16::MIN)
+    }
+
+    /// The nearest number to the product that fits.
+    pub fn saturating_mul(self, rhs: u16) -> u16 {
+        self.checked_mul(rhs).unwrap_or(u16::MAX)
+    }
+
+    /// The number that digits of a system with `base` digits stand for, up to 36.
+    pub fn from_digits(text: &str, base: u32) -> Option<u16> {
+        if text.is_empty() {
+            return None;
+        }
+        let mut out: u16 = 0;
+        for c in text.chars() {
+            let digit = c.to_digit(base)?;
+            out = out.checked_mul(base as u16)?.checked_add(digit as u16)?;
+        }
+        Some(out)
+    }
+}
+
+impl u32 {
+    /// The nearest number to the sum that fits.
+    pub fn saturating_add(self, rhs: u32) -> u32 {
+        self.checked_add(rhs).unwrap_or(u32::MAX)
+    }
+
+    /// The nearest number to the difference that fits.
+    pub fn saturating_sub(self, rhs: u32) -> u32 {
+        self.checked_sub(rhs).unwrap_or(u32::MIN)
+    }
+
+    /// The nearest number to the product that fits.
+    pub fn saturating_mul(self, rhs: u32) -> u32 {
+        self.checked_mul(rhs).unwrap_or(u32::MAX)
+    }
+
+    /// The number that digits of a system with `base` digits stand for, up to 36.
+    pub fn from_digits(text: &str, base: u32) -> Option<u32> {
+        if text.is_empty() {
+            return None;
+        }
+        let mut out: u32 = 0;
+        for c in text.chars() {
+            let digit = c.to_digit(base)?;
+            out = out.checked_mul(base as u32)?.checked_add(digit as u32)?;
+        }
+        Some(out)
+    }
+}
+
+impl u64 {
+    /// The nearest number to the sum that fits.
+    pub fn saturating_add(self, rhs: u64) -> u64 {
+        self.checked_add(rhs).unwrap_or(u64::MAX)
+    }
+
+    /// The nearest number to the difference that fits.
+    pub fn saturating_sub(self, rhs: u64) -> u64 {
+        self.checked_sub(rhs).unwrap_or(u64::MIN)
+    }
+
+    /// The nearest number to the product that fits.
+    pub fn saturating_mul(self, rhs: u64) -> u64 {
+        self.checked_mul(rhs).unwrap_or(u64::MAX)
+    }
+
+    /// The number that digits of a system with `base` digits stand for, up to 36.
+    pub fn from_digits(text: &str, base: u32) -> Option<u64> {
+        if text.is_empty() {
+            return None;
+        }
+        let mut out: u64 = 0;
+        for c in text.chars() {
+            let digit = c.to_digit(base)?;
+            out = out.checked_mul(base as u64)?.checked_add(digit as u64)?;
+        }
+        Some(out)
+    }
+}
+
+impl u128 {
+    /// The nearest number to the sum that fits.
+    pub fn saturating_add(self, rhs: u128) -> u128 {
+        self.checked_add(rhs).unwrap_or(u128::MAX)
+    }
+
+    /// The nearest number to the difference that fits.
+    pub fn saturating_sub(self, rhs: u128) -> u128 {
+        self.checked_sub(rhs).unwrap_or(u128::MIN)
+    }
+
+    /// The nearest number to the product that fits.
+    pub fn saturating_mul(self, rhs: u128) -> u128 {
+        self.checked_mul(rhs).unwrap_or(u128::MAX)
+    }
+
+    /// The number that digits of a system with `base` digits stand for, up to 36.
+    pub fn from_digits(text: &str, base: u32) -> Option<u128> {
+        if text.is_empty() {
+            return None;
+        }
+        let mut out: u128 = 0;
+        for c in text.chars() {
+            let digit = c.to_digit(base)?;
+            out = out.checked_mul(base as u128)?.checked_add(digit as u128)?;
+        }
+        Some(out)
+    }
+}
+
+impl usize {
+    /// The nearest number to the sum that fits.
+    pub fn saturating_add(self, rhs: usize) -> usize {
+        self.checked_add(rhs).unwrap_or(usize::MAX)
+    }
+
+    /// The nearest number to the difference that fits.
+    pub fn saturating_sub(self, rhs: usize) -> usize {
+        self.checked_sub(rhs).unwrap_or(usize::MIN)
+    }
+
+    /// The nearest number to the product that fits.
+    pub fn saturating_mul(self, rhs: usize) -> usize {
+        self.checked_mul(rhs).unwrap_or(usize::MAX)
+    }
+
+    /// The number that digits of a system with `base` digits stand for, up to 36.
+    pub fn from_digits(text: &str, base: u32) -> Option<usize> {
+        if text.is_empty() {
+            return None;
+        }
+        let mut out: usize = 0;
+        for c in text.chars() {
+            let digit = c.to_digit(base)?;
+            out = out.checked_mul(base as usize)?.checked_add(digit as usize)?;
+        }
+        Some(out)
+    }
+}

@@ -1,0 +1,23 @@
+//# saturating: run
+fn main() {
+    println("{250u8.saturating_add(10)} {3u8.saturating_sub(4)} {100u8.saturating_mul(3)}");
+    println("{100i8.saturating_add(100)} {(-100i8).saturating_add(-100)}");
+    println("{100i8.saturating_sub(-100)} {(-100i8).saturating_sub(100)}");
+    println("{100i8.saturating_mul(-2)} {(-100i8).saturating_mul(-2)} {5i8.saturating_mul(-2)}");
+}
+
+//= 255 0 255
+//= 127 -128
+//= 127 -128
+//= -128 127 -10
+
+//# digits: run
+fn main() {
+    println("{u8::from_digits("ff", 16):?} {u8::from_digits("100", 16):?}");
+    println("{i32::from_digits("", 10):?} {i32::from_digits("12", 2):?}");
+    println("{u128::from_digits("zz", 36):?}");
+}
+
+//= Some(255) None
+//= None None
+//= Some(1295)

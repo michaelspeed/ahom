@@ -214,3 +214,37 @@ fn main() {
     let mut t = Texts { all: Vec::new() };
     t.put("abc");
 }
+
+//# more_adapters: run
+fn main() {
+    let words = ["one", "three", "five", "six"];
+    println("{words.iter().filter_map(|w| w.find("e")).collect():?}");
+    println("{words.iter().find_map(|w| w.find("i")):?} {words.iter().nth(2):?} {(0..3).nth(3):?}");
+    println("{words.iter().min_by_key(|w| w.len()):?} {words.iter().max_by_key(|w| w.len()):?}");
+    println("{[1, 1, 5, 1].iter().skip_while(|x| **x < 3).collect():?}");
+    println("{String::from_chars("a-b".chars().filter(|c| c.is_alphanumeric()))}");
+}
+
+//= [2, 3, 3]
+//= Some(1) Some("five") None
+//= Some("one") Some("three")
+//= [5, 1]
+//= ab
+
+//# options_and_results: run
+fn half(x: i32) -> Result<i32, String> {
+    if x % 2 == 0 { Ok(x / 2) } else { Err("{x} is odd") }
+}
+
+fn main() {
+    let (a, b): (Option<i32>, Option<i32>) = (Some(3), None);
+    println("{a.map_or(0, |x| x + 1)} {b.map_or(0, |x| x + 1)}");
+    println("{a.is_some_and(|x| x > 2)} {b.is_some_and(|x| x > 2)} {b.is_none_or(|x| x > 2)}");
+    println("{half(8).and_then(half).map(|x| x + 1):?} {half(6).and_then(half):?}");
+    println("{half(3).map_err(|e| e.len()):?} {half(3).unwrap_or_else(|e| e.len() as i32)}");
+}
+
+//= 4 0
+//= true false true
+//= Ok(3) Err("3 is odd")
+//= Err(8) 8

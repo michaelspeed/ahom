@@ -1,0 +1,589 @@
+//! Splits a text into names, numbers, texts and punctuation.
+
+use crate::diag::Diagnostic;
+use crate::source::{FileId, Span};
+
+#[derive(Clone, Debug)]
+pub enum Tok {
+    /// A name or a reserved word. `raw` marks `r#name`, which is never a reserved word.
+    Ident { name: String, raw: bool },
+    Label(String),
+    Int { value: u128, suffix: Option<String> },
+    Float { text: String, suffix: Option<String> },
+    Char(char),
+    Str(Vec<StrTok>),
+    RawStr(String),
+    /// Punctuation. Multi-character operators are single tokens.
+    P(Punct),
+    Eof,
+}
+
+/// A mark such as `{` or `==>`, by its place in `PUNCT`.
+#[derive(Clone, Copy, Eq)]
+pub struct Punct {
+    at: u8,
+}
+
+impl Punct {
+    /// Only for marks that exist.
+    pub fn of(text: &str) -> Punct {
+        Punct { at: PUNCT.iter().position(|p| *p == text).unwrap() as u8 }
+    }
+
+    pub fn text(&self) -> &str {
+        PUNCT[self.at as usize]
+    }
+
+    pub fn is(&self, text: &str) -> bool {
+        self.text() == text
+    }
+}
+
+/// Whether a token is a certain mark.
+pub fn is(tok: &Tok, mark: &str) -> bool {
+    match tok {
+        Tok::P(p) => p.is(mark),
+        _ => false,
+    }
+}
+
+impl Debug for Punct {
+    fn debug(&self) -> String {
+        "{self.text():?}"
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum StrTok {
+    Text(String),
+    Expr { tokens: Vec<Token>, debug: bool },
+}
+
+#[derive(Clone, Debug)]
+pub struct Token {
+    pub tok: Tok,
+    pub span: Span,
+    /// No space between this token and the next one.
+    pub joint: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Comment {
+    pub text: String,
+    pub span: Span,
+}
+
+pub static RESERVED: [&str; 44] = [
+    "as",
+    "break",
+    "catch",
+    "const",
+    "continue",
+    "crate",
+    "defer",
+    "dyn",
+    "else",
+    "enum",
+    "errdefer",
+    "extern",
+    "fail",
+    "false",
+    "fn",
+    "for",
+    "ghost",
+    "if",
+    "impl",
+    "in",
+    "let",
+    "loop",
+    "match",
+    "mod",
+    "move",
+    "mut",
+    "provide",
+    "pub",
+    "race",
+    "return",
+    "scope",
+    "self",
+    "Self",
+    "static",
+    "struct",
+    "super",
+    "trait",
+    "true",
+    "try",
+    "type",
+    "unsafe",
+    "use",
+    "where",
+    "while",
+];
+
+/// Longest first, so that the first match is the right one.
+static PUNCT: [&str; 49] = [
+    "==>",
+    "<<=",
+    ">>=",
+    "..=",
+    "::",
+    "->",
+    "=>",
+    "==",
+    "!=",
+    "<=",
+    ">=",
+    "&&",
+    "||",
+    "<<",
+    ">>",
+    "+=",
+    "-=",
+    "*=",
+    "/=",
+    "%=",
+    "&=",
+    "|=",
+    "^=",
+    "..",
+    "{{",
+    "}}",
+    "(",
+    ")",
+    "[",
+    "]",
+    "<",
+    ">",
+    "=",
+    "+",
+    "-",
+    "*",
+    "/",
+    "%",
+    "&",
+    "|",
+    "^",
+    "!",
+    "?",
+    ".",
+    ",",
+    ";",
+    ":",
+    "#",
+    "@",
+];
+
+pub struct Lexed {
+    pub tokens: Vec<Token>,
+    pub comments: Vec<Comment>,
+    pub diags: Vec<Diagnostic>,
+}
+
+pub fn lex(file: FileId, text: &str) -> Lexed {
+    let mut lx = Lexer { file, text, pos: 0, comments: Vec::new(), diags: Vec::new() };
+    let mut tokens = Vec::new();
+    while let Some(t) = lx.next() {
+        tokens.push(t);
+    }
+    let end = text.len();
+    tokens.push(Token { tok: Tok::Eof, span: Span::new(file, end, end), joint: false });
+    Lexed { tokens, comments: lx.comments, diags: lx.diags }
+}
+
+struct Lexer {
+    file: FileId,
+    text: &str,
+    pos: usize,
+    comments: Vec<Comment>,
+    diags: Vec<Diagnostic>,
+}
+
+fn ident_start(c: char) -> bool {
+    c == '_' || c.is_alphabetic()
+}
+
+fn ident_part(c: char) -> bool {
+    c == '_' || c.is_alphanumeric()
+}
+
+impl Lexer {
+    fn rest(&self) -> &str {
+        &self.text[self.pos..]
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
+
+    fn peek2(&self) -> Option<char> {
+        self.rest().chars().nth(1)
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.pos += c.len_utf8();
+        Some(c)
+    }
+
+    fn span(&self, lo: usize) -> Span {
+        Span::new(self.file, lo, self.pos)
+    }
+
+    fn error(&mut self, lo: usize, message: &str) {
+        let span = self.span(lo);
+        self.diags.push(Diagnostic::error("E0001", span, message));
+    }
+
+    /// Goes on as long as `f` holds.
+    fn pass<F: Fn(char) -> bool>(&mut self, f: F) {
+        while let Some(c) = self.peek() {
+            if !f(c) {
+                return;
+            }
+            self.pos += c.len_utf8();
+        }
+    }
+
+    fn take_while<F: Fn(char) -> bool>(&mut self, f: F) -> String {
+        let lo = self.pos;
+        self.pass(f);
+        self.text[lo..self.pos].to_string()
+    }
+
+    fn skip_trivia(&mut self) {
+        loop {
+            self.pass(|c| c.is_whitespace());
+            let lo = self.pos;
+            if self.rest().starts_with("//") {
+                let line = self.take_while(|c| c != '\n').trim_end();
+                self.comments.push(Comment {
+                    text: line.to_string(),
+                    span: Span::new(self.file, lo, lo + line.len()),
+                });
+            } else if self.rest().starts_with("/*") {
+                let mut depth = 0usize;
+                loop {
+                    if self.rest().starts_with("/*") {
+                        depth += 1;
+                        self.pos += 2;
+                    } else if self.rest().starts_with("*/") {
+                        depth -= 1;
+                        self.pos += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else if self.bump().is_none() {
+                        self.error(lo, "this comment is never closed");
+                        break;
+                    }
+                }
+                self.comments.push(Comment {
+                    text: self.text[lo..self.pos].to_string(),
+                    span: self.span(lo),
+                });
+            } else {
+                return;
+            }
+        }
+    }
+
+    fn next(&mut self) -> Option<Token> {
+        loop {
+            self.skip_trivia();
+            let lo = self.pos;
+            let c = self.peek()?;
+            if let Some(tok) = self.token(c) {
+                let span = self.span(lo);
+                let joint = self.peek().is_some_and(|c| !c.is_whitespace());
+                return Some(Token { tok, span, joint });
+            }
+        }
+    }
+
+    /// `None` means that an error was reported and the text skipped.
+    fn token(&mut self, c: char) -> Option<Tok> {
+        let lo = self.pos;
+        if c == 'r' {
+            let hashes = self.rest()[1..].chars().take_while(|&c| c == '#').count();
+            let after = self.rest()[1 + hashes..].chars().next();
+            if after == Some('"') {
+                self.pos += 2 + hashes;
+                let close = "\"{"#".repeat(hashes)}";
+                return Some(match self.rest().find(&close) {
+                    Some(end) => {
+                        let body = self.rest()[..end].to_string();
+                        self.pos += end + close.len();
+                        Tok::RawStr(body)
+                    }
+                    None => {
+                        self.pos = self.text.len();
+                        self.error(lo, "this raw string is never closed");
+                        Tok::RawStr(String::new())
+                    }
+                });
+            }
+            if hashes == 1 && after.is_some_and(ident_start) {
+                self.pos += 2;
+                let name = self.take_while(ident_part);
+                return Some(Tok::Ident { name, raw: true });
+            }
+        }
+        if ident_start(c) {
+            let name = self.take_while(ident_part);
+            return Some(Tok::Ident { name, raw: false });
+        }
+        if c.is_ascii_digit() {
+            return Some(self.number());
+        }
+        if c == '"' {
+            self.bump();
+            return Some(self.string(lo));
+        }
+        if c == '\'' {
+            return self.char_or_label(lo);
+        }
+        for p in PUNCT {
+            if self.rest().starts_with(p) {
+                self.pos += p.len();
+                return Some(Tok::P(Punct::of(p)));
+            }
+        }
+        self.bump();
+        let shown = "{c:?}";
+        self.error(lo, "`{shown[1..shown.len() - 1]}` is not used in Ahom");
+        None
+    }
+
+    fn number(&mut self) -> Tok {
+        let lo = self.pos;
+        let radix = match self.rest() {
+            r if r.starts_with("0x") => 16,
+            r if r.starts_with("0o") => 8,
+            r if r.starts_with("0b") => 2,
+            _ => 10,
+        };
+        if radix != 10 {
+            self.pos += 2;
+            let digits = self.take_while(|c| c.is_digit(radix) || c == '_').replace("_", "");
+            let value = self.int_value(lo, &digits, radix);
+            return Tok::Int { value, suffix: self.suffix(lo) };
+        }
+        let digit = |c: char| c.is_ascii_digit() || c == '_';
+        self.pass(digit);
+        let mut float = false;
+        // `1..2` is a range and `1.max(2)` a call, so a dot needs a digit after it.
+        if self.peek() == Some('.') && self.peek2().is_some_and(|c| c.is_ascii_digit()) {
+            float = true;
+            self.bump();
+            self.pass(digit);
+        }
+        if (match self.peek() {
+                Some('e' | 'E') => true,
+                _ => false,
+            }) {
+            let after = &self.rest()[1..];
+            let after = after
+                .strip_prefix("+")
+                .or_else(|| after.strip_prefix("-"))
+                .unwrap_or(after);
+            if after.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                float = true;
+                self.pos = self.text.len() - after.len();
+                self.pass(digit);
+            }
+        }
+        let text = self.text[lo..self.pos].replace("_", "");
+        let suffix = self.suffix(lo);
+        if float || suffix.as_ref().is_some_and(|s| s == "f32" || s == "f64") {
+            return Tok::Float { text, suffix };
+        }
+        Tok::Int { value: self.int_value(lo, &text, 10), suffix }
+    }
+
+    fn int_value(&mut self, lo: usize, digits: &str, radix: u32) -> u128 {
+        match u128::from_digits(digits, radix) {
+            Some(v) => v,
+            None if digits.is_empty() => {
+                self.error(lo, "this number has no digits");
+                0
+            }
+            None => {
+                self.error(lo, "this number does not fit in 128 bits");
+                0
+            }
+        }
+    }
+
+    fn suffix(&mut self, lo: usize) -> Option<String> {
+        let s = self.take_while(ident_part);
+        if s.is_empty() {
+            return None;
+        }
+        static OK: [&str; 14] = [
+            "i8",
+            "i16",
+            "i32",
+            "i64",
+            "i128",
+            "isize",
+            "u8",
+            "u16",
+            "u32",
+            "u64",
+            "u128",
+            "usize",
+            "f32",
+            "f64",
+        ];
+        if !OK.iter().any(|o| *o == s) {
+            self.error(lo, "`{s}` is not a number type");
+            return None;
+        }
+        Some(s.to_string())
+    }
+
+    fn char_or_label(&mut self, lo: usize) -> Option<Tok> {
+        self.bump();
+        let c = self.peek();
+        let next = self.peek2();
+        if c.is_some_and(ident_start) && next != Some('\'') {
+            return Some(Tok::Label(self.take_while(ident_part)));
+        }
+        let value = match self.bump() {
+            Some('\\') => self.escape(),
+            Some(c) if c != '\'' && c != '\n' => c,
+            _ => {
+                self.error(lo, "a character literal holds exactly one character");
+                return None;
+            }
+        };
+        if self.peek() == Some('\'') {
+            self.bump();
+        } else {
+            self.error(lo, "this character literal is never closed");
+        }
+        Some(Tok::Char(value))
+    }
+
+    /// Reads the part of an escape after its backslash.
+    fn escape(&mut self) -> char {
+        let lo = self.pos - 1;
+        match self.bump() {
+            Some('n') => '\n',
+            Some('r') => '\r',
+            Some('t') => '\t',
+            Some('0') => '\0',
+            Some('\\') => '\\',
+            Some('"') => '"',
+            Some('\'') => '\'',
+            Some('x') => {
+                let hex = String::from_chars(self.rest().chars().take(2));
+                let hex = if hex.len() == 2 { u8::from_digits(&hex, 16) } else { None };
+                match hex {
+                    Some(v) if v < 0x80 => {
+                        self.pos += 2;
+                        v as char
+                    }
+                    _ => {
+                        self.error(lo, "`\\x` needs two hex digits, up to `7f`");
+                        '\0'
+                    }
+                }
+            }
+            Some('u') if self.peek() == Some('{') => {
+                self.bump();
+                let hex = self.take_while(|c| c.is_ascii_hexdigit());
+                let c = u32::from_digits(&hex, 16).and_then(|n| char::from_u32(n));
+                if self.peek() == Some('}') {
+                    self.bump();
+                }
+                c.unwrap_or_else(|| {
+                    self.error(lo, "this is not a Unicode character");
+                    '\0'
+                })
+            }
+            _ => {
+                self.error(lo, "unknown escape");
+                '\0'
+            }
+        }
+    }
+
+    fn string(&mut self, lo: usize) -> Tok {
+        let mut parts = Vec::new();
+        let mut text = String::new();
+        loop {
+            let at = self.pos;
+            match self.bump() {
+                None => {
+                    self.error(lo, "this string is never closed");
+                    break;
+                }
+                Some('"') => break,
+                Some('\\') if self.peek() == Some('\n') => {
+                    self.pass(|c| c.is_whitespace());
+                }
+                Some('\\') => text.push(self.escape()),
+                Some(c @ ('{' | '}')) if self.peek() == Some(c) => {
+                    self.bump();
+                    text.push(c);
+                }
+                Some('}') => {
+                    self.error(at, "a lone `}}` in a string; write `}}}}` for a plain brace");
+                }
+                Some('{') => {
+                    if !text.is_empty() {
+                        parts.push(StrTok::Text(replace(&mut text, String::new())));
+                    }
+                    if let Some(part) = self.insertion(at) {
+                        parts.push(part);
+                    }
+                }
+                Some(c) => text.push(c),
+            }
+        }
+        if !text.is_empty() {
+            parts.push(StrTok::Text(text));
+        }
+        Tok::Str(parts)
+    }
+
+    fn insertion(&mut self, lo: usize) -> Option<StrTok> {
+        let mut tokens = Vec::new();
+        let mut depth = 0usize;
+        let mut debug = false;
+        loop {
+            let Some(t) = self.next() else {
+                self.error(lo, "this insertion is never closed; write `{{{{` for a plain brace");
+                return None;
+            };
+            match t.tok {
+                Tok::P(p) if p.is("{{") || p.is("(") || p.is("[") => depth += 1,
+                Tok::P(p) if p.is("}}") && depth == 0 => {
+                    let end = Token { tok: Tok::Eof, span: t.span, joint: false };
+                    tokens.push(end);
+                    break;
+                }
+                Tok::P(
+                    p,
+                ) if p.is("}}") || p.is(")") || p.is("]") => depth = depth.saturating_sub(1),
+                Tok::P(p) if p.is(":") && depth == 0 => {
+                    if self.rest().starts_with("?}}") {
+                        self.bump();
+                        debug = true;
+                        continue;
+                    }
+                    self.error(t.span.lo as usize, "the only format here is `:?`");
+                    continue;
+                }
+                _ => {}
+            }
+            tokens.push(t);
+        }
+        if tokens.len() == 1 {
+            self.error(lo, "empty insertion; write `{{{{}}}}` for plain braces");
+            return None;
+        }
+        Some(StrTok::Expr { tokens, debug })
+    }
+}

@@ -1,0 +1,45 @@
+//! The compiler of Ahom, written in Ahom.
+
+mod ast;
+mod diag;
+mod lexer;
+mod parser;
+mod source;
+
+use diag::Diagnostic;
+use source::SourceMap;
+use std::env::Env;
+use std::fs::read_text;
+use std::os::IoError;
+
+fn main() {
+    let args = Env::args();
+    if args.len() < 2 {
+        eprintln("usage: ahomc tokens|tree FILE");
+        return;
+    }
+    let mut map = SourceMap::new();
+    for path in args[1..].iter() {
+        let text = read_text(path) catch {
+            e: IoError => {
+                eprintln("cannot read {path}: {e:?}");
+                continue;
+            }
+        };
+        let id = map.add(path.to_string(), text.clone());
+        let mut diags = Vec::new();
+        if args[0] == "tokens" {
+            let lexed = lexer::lex(id, &text);
+            println("{lexed.tokens:?}");
+            println("{lexed.comments:?}");
+            diags = lexed.diags;
+        } else {
+            let parsed = parser::parse(id, &text);
+            println("{parsed.file:?}");
+            diags = parsed.diags;
+        }
+        for d in &diags {
+            print(&d.render(&map));
+        }
+    }
+}

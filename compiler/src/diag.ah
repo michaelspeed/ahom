@@ -1,0 +1,99 @@
+//! Messages about mistakes, and how they are shown.
+
+use crate::source::{SourceMap, Span};
+
+#[derive(Clone, Copy, Eq, Debug)]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+#[derive(Clone, Debug)]
+pub struct Diagnostic {
+    pub severity: Severity,
+    pub code: String,
+    pub message: String,
+    pub span: Span,
+    pub label: String,
+    pub notes: Vec<(Option<Span>, String)>,
+}
+
+impl Diagnostic {
+    pub fn error(code: &str, span: Span, message: &str) -> Diagnostic {
+        Diagnostic {
+            severity: Severity::Error,
+            code: code.to_string(),
+            message: message.to_string(),
+            span,
+            label: String::new(),
+            notes: Vec::new(),
+        }
+    }
+
+    pub fn warning(code: &str, span: Span, message: &str) -> Diagnostic {
+        Diagnostic { severity: Severity::Warning, ..Diagnostic::error(code, span, message) }
+    }
+
+    pub fn label(mut self, label: &str) -> Diagnostic {
+        self.label = label.to_string();
+        self
+    }
+
+    pub fn help(mut self, text: &str) -> Diagnostic {
+        self.notes.push((None, text.to_string()));
+        self
+    }
+
+    pub fn see(mut self, span: Span, text: &str) -> Diagnostic {
+        self.notes.push((Some(span), text.to_string()));
+        self
+    }
+
+    pub fn is_error(&self) -> bool {
+        self.severity == Severity::Error
+    }
+
+    pub fn render(&self, map: &SourceMap) -> String {
+        let mut out = String::new();
+        let kind = match self.severity {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+        };
+        out.push_str(&"{kind}[{self.code}]: {self.message}\n");
+        snippet(&mut out, map, self.span, &self.label);
+        for (span, text) in &self.notes {
+            match span {
+                Some(span) => {
+                    out.push_str(&"  note: {text}\n");
+                    snippet(&mut out, map, *span, "");
+                }
+                None => {
+                    out.push_str(&"  help: {text}\n");
+                }
+            }
+        }
+        out
+    }
+}
+
+fn snippet(out: &mut String, map: &SourceMap, span: Span, label: &str) {
+    let p = map.position(span.file, span.lo);
+    out.push_str(&"  --> {p.file}:{p.line}:{p.column}\n");
+    let number = p.line.to_string();
+    let pad = " ".repeat(number.len());
+    // Tabs are kept so that the marks line up in any terminal.
+    let lead = p.text.chars().take(p.column - 1).map(|c| if c == '\t' { '\t' } else { ' ' });
+    let lead = String::from_chars(lead);
+    let end = map.position(span.file, span.hi);
+    let width = if end.line == p.line {
+        end.column.saturating_sub(p.column)
+    } else {
+        p.text.chars().count() + 1 - p.column.min(p.text.chars().count() + 1)
+    };
+    out.push_str(&" {pad} |\n");
+    out.push_str(&" {number} | {p.text}\n");
+    let marks = "^".repeat(if width == 0 { 1 } else { width });
+    let line = " {pad} | {lead}{marks} {label}";
+    out.push_str(line.trim_end());
+    out.push('\n');
+}

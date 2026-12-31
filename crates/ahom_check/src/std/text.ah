@@ -159,6 +159,15 @@ impl str {
 }
 
 impl String {
+    /// Text out of characters.
+    pub fn from_chars<I: Iterator<Item = char>>(items: I) -> String {
+        let mut out = String::new();
+        for c in items {
+            out.push(c);
+        }
+        out
+    }
+
     /// The text that UTF-8 bytes stand for, or `None` if they are something else.
     pub fn from_utf8(bytes: &[u8]) -> Option<String> {
         host_text(bytes)
@@ -218,6 +227,19 @@ impl char {
 
     pub fn is_ascii_digit(self) -> bool {
         self >= '0' && self <= '9'
+    }
+
+    pub fn is_ascii_hexdigit(self) -> bool {
+        self.to_digit(16).is_some()
+    }
+
+    /// Whether it is a digit in a system with `base` digits, up to 36.
+    pub fn is_digit(self, base: u32) -> bool {
+        self.to_digit(base).is_some()
+    }
+
+    pub fn is_alphanumeric(self) -> bool {
+        self.is_alphabetic() || self.is_numeric()
     }
 
     /// The value of a digit in a system with `base` digits, up to 36.

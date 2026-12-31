@@ -91,6 +91,7 @@ pub(crate) const STD: &[(&str, &str)] = &[
     ("list", include_str!("std/list.ah")),
     ("log", include_str!("std/log.ah")),
     ("net", include_str!("std/net.ah")),
+    ("number", include_str!("std/number.ah")),
     ("os", include_str!("std/os.ah")),
     ("random", include_str!("std/random.ah")),
     ("sync", include_str!("std/sync.ah")),
@@ -101,7 +102,7 @@ pub(crate) const STD: &[(&str, &str)] = &[
 ];
 
 /// The modules that every program needs.
-const ALWAYS: [&str; 5] = ["collections", "io", "list", "sync", "text"];
+const ALWAYS: [&str; 6] = ["collections", "io", "list", "number", "sync", "text"];
 
 /// The modules of `std` that a program can reach. To get at any other one, it would have to have
 /// its name somewhere.

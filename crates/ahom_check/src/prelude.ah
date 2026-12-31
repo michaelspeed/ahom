@@ -188,6 +188,66 @@ pub trait Iterator {
         out
     }
 
+    /// The item after `n` others, which are left out.
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        for _ in 0..n {
+            self.next()?;
+        }
+        self.next()
+    }
+
+    /// Applies `f`, and leaves out what becomes `None`.
+    fn filter_map<B, F: FnMut(Self::Item) -> Option<B>>(self, f: F) -> FilterMap<Self, F, B> {
+        FilterMap { items: self, f }
+    }
+
+    /// The first result of `f` that is not `None`.
+    fn find_map<B, F: FnMut(Self::Item) -> Option<B>>(&mut self, f: F) -> Option<B> {
+        let mut f = f;
+        while let Some(x) = self.next() {
+            if let Some(y) = f(x) {
+                return Some(y);
+            }
+        }
+        None
+    }
+
+    fn skip_while<F: FnMut(&Self::Item) -> bool>(self, f: F) -> SkipWhile<Self, F> {
+        SkipWhile { items: self, f, done: false }
+    }
+
+    /// The item with the smallest key. If there are several, the first of them.
+    fn min_by_key<K: Ord, F: FnMut(&Self::Item) -> K>(self, f: F) -> Option<Self::Item> {
+        let mut items = self;
+        let mut f = f;
+        let mut out = items.next()?;
+        let mut least = f(&out);
+        while let Some(x) = items.next() {
+            let key = f(&x);
+            if key < least {
+                least = key;
+                out = x;
+            }
+        }
+        Some(out)
+    }
+
+    /// The item with the largest key. If there are several, the last of them.
+    fn max_by_key<K: Ord, F: FnMut(&Self::Item) -> K>(self, f: F) -> Option<Self::Item> {
+        let mut items = self;
+        let mut f = f;
+        let mut out = items.next()?;
+        let mut most = f(&out);
+        while let Some(x) = items.next() {
+            let key = f(&x);
+            if key >= most {
+                most = key;
+                out = x;
+            }
+        }
+        Some(out)
+    }
+
     fn count(self) -> usize {
         let mut items = self;
         let mut n = 0;
@@ -375,6 +435,28 @@ impl<T> Option<T> {
         }
     }
 
+    /// What `f` makes of the value, or `other` without one.
+    pub fn map_or<U, F: FnOnce(T) -> U>(self, other: U, f: F) -> U {
+        match self {
+            Some(x) => f(x),
+            None => other,
+        }
+    }
+
+    pub fn is_some_and<F: FnOnce(T) -> bool>(self, f: F) -> bool {
+        match self {
+            Some(x) => f(x),
+            None => false,
+        }
+    }
+
+    pub fn is_none_or<F: FnOnce(T) -> bool>(self, f: F) -> bool {
+        match self {
+            Some(x) => f(x),
+            None => true,
+        }
+    }
+
     pub fn as_ref(&self) -> Option<&T> {
         match self {
             Some(value) => Some(value),
@@ -448,6 +530,34 @@ enum Tried<T, A, B, C, D, E, F, G, H> {
 }
 
 impl<T, E> Result<T, E> {
+    pub fn map<U, F: FnOnce(T) -> U>(self, f: F) -> Result<U, E> {
+        match self {
+            Ok(value) => Ok(f(value)),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn map_err<U, F: FnOnce(E) -> U>(self, f: F) -> Result<T, U> {
+        match self {
+            Ok(value) => Ok(value),
+            Err(error) => Err(f(error)),
+        }
+    }
+
+    pub fn and_then<U, F: FnOnce(T) -> Result<U, E>>(self, f: F) -> Result<U, E> {
+        match self {
+            Ok(value) => f(value),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn unwrap_or_else<F: FnOnce(E) -> T>(self, f: F) -> T {
+        match self {
+            Ok(value) => value,
+            Err(error) => f(error),
+        }
+    }
+
     pub fn is_ok(&self) -> bool {
         match self {
             Ok(_) => true,
@@ -493,6 +603,44 @@ impl<I: Iterator> Iterator for &mut I {
 
     fn next(&mut self) -> Option<I::Item> {
         (**self).next()
+    }
+}
+
+pub struct FilterMap<I, F, B> {
+    items: I,
+    f: F,
+}
+
+impl<B, I: Iterator, F: FnMut(I::Item) -> Option<B>> Iterator for FilterMap<I, F, B> {
+    type Item = B;
+
+    fn next(&mut self) -> Option<B> {
+        while let Some(x) = self.items.next() {
+            if let Some(y) = (self.f)(x) {
+                return Some(y);
+            }
+        }
+        None
+    }
+}
+
+pub struct SkipWhile<I, F> {
+    items: I,
+    f: F,
+    done: bool,
+}
+
+impl<I: Iterator, F: FnMut(&I::Item) -> bool> Iterator for SkipWhile<I, F> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<I::Item> {
+        while let Some(x) = self.items.next() {
+            if self.done || !(self.f)(&x) {
+                self.done = true;
+                return Some(x);
+            }
+        }
+        None
     }
 }
 
@@ -847,6 +995,7 @@ pub mod std {
     pub mod sync;
 
     pub mod text;
+    pub mod number;
 
     pub mod time;
 
