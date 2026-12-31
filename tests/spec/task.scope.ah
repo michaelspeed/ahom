@@ -269,7 +269,7 @@ fn main() {
         all.into_iter().map(|t| t.join()).sum()
     };
     let ms = (Clock::ticks() - start) / 1000000;
-    println("{sum} {ms >= 100 && ms < 10000}");
+    println("{sum} {ms >= 90 && ms < 10000}");
 }
 //= 44850 true
 

@@ -231,6 +231,11 @@ const WORDS: &[&str] = &[
     "test",
     "linear",
     "derive",
+    "module",
+    "attribute",
+    "imports",
+    "exports",
+    "controllers",
 ];
 
 fn in_comment(text: &str, at: usize) -> bool {

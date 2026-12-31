@@ -381,6 +381,14 @@ impl Mono {
     }
 
     /// The functions that promise something and need nothing from outside.
+    /// Whether a function belongs to a layer. Nobody can make up what a layer holds.
+    fn of_layer(&self, id: FnId) -> bool {
+        match &self.ck.fns[id].self_ty {
+            Some(Ty::Adt(own, _)) => self.ck.layers.iter().any(|l| l.adt == *own),
+            _ => false,
+        }
+    }
+
     fn subjects(&mut self) -> Vec<Subject> {
         let ck = self.ck;
         let mut out = Vec::new();
@@ -388,7 +396,8 @@ impl Mono {
             if !self.has_contract(id)
                     || f.in_trait.is_some()
                     || !f.needs.is_empty()
-                    || f.params.is_empty() {
+                    || f.params.is_empty()
+                    || self.of_layer(id) {
                 continue;
             }
             let Some(args) = self.stand_in(id) else { continue };
@@ -424,7 +433,7 @@ impl Mono {
         }
         let mut out = Vec::new();
         for (id, f) in ck.fns.iter().enumerate() {
-            if !ck.is_own(f.module) || f.in_trait.is_some() || id == main {
+            if !ck.is_own(f.module) || f.in_trait.is_some() || id == main || self.of_layer(id) {
                 continue;
             }
             let mut edges = Vec::new();

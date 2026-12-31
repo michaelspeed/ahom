@@ -608,7 +608,9 @@ impl<'a> Body<'_, 'a> {
         }
         if let Some(id) = root(e) {
             let callable = matches!(e.ty, Ty::Closure(..) | Ty::Fn(..));
-            if (!own.contains(&id) || olds.contains(&id)) && !callable {
+            // `result` as it is inside: a value or a failure. The condition itself is about the value.
+            let inner = matches!(self.at(&e.ty), Ty::Adt(TRIED, _));
+            if (!own.contains(&id) || olds.contains(&id)) && !callable && !inner {
                 let text = self.text(e.span);
                 if !out.iter().any(|(t, _)| *t == text) {
                     out.push((text, Expr { moves: false, ..e.clone() }));

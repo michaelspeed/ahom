@@ -1,0 +1,355 @@
+//# made_once: passes
+service Count {
+    fn next() -> i64;
+}
+
+layer Count::from(mut n: i64) {
+    fn next() -> i64 {
+        n += 1;
+        n
+    }
+}
+
+service One {
+    fn get() -> i64;
+}
+
+layer One::real() needs { Count } {
+    fn get() -> i64 {
+        Count::next()
+    }
+}
+
+service Two {
+    fn get() -> i64;
+}
+
+layer Two::real() needs { Count } {
+    fn get() -> i64 {
+        Count::next()
+    }
+}
+
+module Counting {
+    provide { Count::from(0) }
+    exports { Count }
+}
+
+module Ones {
+    imports { Counting }
+    provide { One::real() }
+    exports { One }
+}
+
+module Twos {
+    imports { Counting }
+    provide { Two::real() }
+    exports { Two }
+}
+
+module App {
+    imports { Ones, Twos }
+    exports { One, Two }
+}
+
+test "both importers use the same layer" {
+    provide { App } {
+        assert(One::get() == 1);
+        assert(Two::get() == 2);
+        assert(One::get() == 3);
+    }
+}
+
+fn main() {}
+
+//# the_own_layer_counts: passes
+service Name {
+    fn get() -> String;
+}
+
+layer Name::fixed(name: String) {
+    fn get() -> String {
+        name.clone()
+    }
+}
+
+service Hello {
+    fn say() -> String;
+}
+
+layer Hello::real() needs { Name } {
+    fn say() -> String {
+        "hello {Name::get()}"
+    }
+}
+
+module First {
+    provide { Name::fixed("first".to_string()) }
+    exports { Name }
+}
+
+module Second {
+    provide { Name::fixed("second".to_string()), Hello::real() }
+    exports { Hello }
+}
+
+module Third {
+    imports { First, Second }
+    exports { Name, Hello }
+}
+
+test "a layer that is not exported changes nothing for others" {
+    provide { Third } {
+        assert(Hello::say() == "hello second");
+        assert(Name::get() == "first");
+    }
+}
+
+fn main() {}
+
+//# settings_come_from_outside: passes
+#[derive(Debug)]
+struct NoSuchPlace {
+    at: String,
+}
+
+service Settings {
+    fn place() -> String;
+}
+
+layer Settings::fixed(place: String) {
+    fn place() -> String {
+        place.clone()
+    }
+}
+
+service Store {
+    fn place() -> String;
+}
+
+layer Store::at(place: String) {
+    fn place() -> String {
+        place.clone()
+    }
+}
+
+fn check(place: String) -> String fails { NoSuchPlace } {
+    if place.is_empty() {
+        fail NoSuchPlace { at: place };
+    }
+    place
+}
+
+module Storing needs { Settings } fails { NoSuchPlace } {
+    provide { Store::at(check(Settings::place())?) }
+    exports { Store }
+}
+
+module App {
+    imports { Storing }
+    exports { Store }
+}
+
+fn start(place: &str) -> String fails { NoSuchPlace } {
+    provide { Settings::fixed(place.to_string()), App? } {
+        Store::place()
+    }
+}
+
+test "the program decides about settings, and hears about failures" {
+    assert(try { start("here")? }.is_ok());
+    assert(try { start("")? }.is_err());
+}
+
+fn main() {}
+
+//# not_exported: error E0501 `Secrets` has one, but does not list it in `exports`
+service Key {
+    fn get() -> i64;
+}
+
+layer Key::fixed(n: i64) {
+    fn get() -> i64 {
+        n
+    }
+}
+
+service Lock {
+    fn opens() -> bool;
+}
+
+layer Lock::real() needs { Key } {
+    fn opens() -> bool {
+        Key::get() == 7
+    }
+}
+
+module Secrets {
+    provide { Key::fixed(7) }
+}
+
+module App {
+    imports { Secrets }
+    provide { Lock::real() }
+}
+
+fn main() {}
+
+//# nobody_has_it: error E0501 `Lock::real` needs `Key`, which the module `App` does not have
+service Key {
+    fn get() -> i64;
+}
+
+service Lock {
+    fn opens() -> bool;
+}
+
+layer Lock::real() needs { Key } {
+    fn opens() -> bool {
+        Key::get() == 7
+    }
+}
+
+module App {
+    provide { Lock::real() }
+}
+
+fn main() {}
+
+//# exports_nothing: error E0501 `App` has no `Key` to export
+service Key {
+    fn get() -> i64;
+}
+
+module App {
+    exports { Key }
+}
+
+fn main() {}
+
+//# circle: error E0503 already imports
+module One {
+    imports { Two }
+}
+
+module Two {
+    imports { Three }
+}
+
+module Three {
+    imports { One }
+}
+
+fn main() {}
+
+//# imports_itself: error E0503 `One` imports itself
+module One {
+    imports { One }
+}
+
+fn main() {}
+
+//# two_of_them: error E0503 `One` and `Two` both export `Key`
+service Key {
+    fn get() -> i64;
+}
+
+layer Key::fixed(n: i64) {
+    fn get() -> i64 {
+        n
+    }
+}
+
+module One {
+    provide { Key::fixed(1) }
+    exports { Key }
+}
+
+module Two {
+    provide { Key::fixed(2) }
+    exports { Key }
+}
+
+module App {
+    imports { One, Two }
+}
+
+fn main() {}
+
+//# failure_is_visible: error E0502 making `App` can fail with `Broken`
+struct Broken;
+
+service Key {
+    fn get() -> i64;
+}
+
+layer Key::fixed(n: i64) {
+    fn get() -> i64 {
+        n
+    }
+}
+
+fn read() -> i64 fails { Broken } {
+    fail Broken
+}
+
+module App fails { Broken } {
+    provide { Key::fixed(read()?) }
+}
+
+fn main() {
+    provide { App } {}
+}
+
+//# failure_is_listed: error E0502 this can fail with `Broken`
+struct Broken;
+
+service Key {
+    fn get() -> i64;
+}
+
+layer Key::fixed(n: i64) {
+    fn get() -> i64 {
+        n
+    }
+}
+
+fn read() -> i64 fails { Broken } {
+    fail Broken
+}
+
+module App {
+    provide { Key::fixed(read()?) }
+}
+
+fn main() {}
+
+//# inside_stays_inside: error E0501 needs `Key`, which nothing provides here
+service Key {
+    fn get() -> i64;
+}
+
+layer Key::fixed(n: i64) {
+    fn get() -> i64 {
+        n
+    }
+}
+
+module App {
+    provide { Key::fixed(1) }
+}
+
+fn main() {
+    provide { App } {
+        println("{Key::get()}");
+    }
+}
+
+//# only_modules: error E0101 this is not a `module` with layers
+fn one() {}
+
+module App {
+    imports { one }
+}
+
+fn main() {}

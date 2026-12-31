@@ -101,6 +101,8 @@ impl Checker {
             Def::Trait(id) => self.traits[id].ast.name.span,
             Def::Service(id) => self.services[id].span,
             Def::Layer(id) => self.layers[id].ast.path.span,
+            Def::Group(id) => self.groups[id].ast.name.span,
+            Def::Attribute(id) => self.attributes[id].ast.name.span,
             Def::Fn(id) => self.fns[id].ast.name.span,
             Def::Const(id) => self.consts[id].ast.name.span,
             Def::Variant(id, v) => self.variant_span(id, v),

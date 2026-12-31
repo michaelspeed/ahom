@@ -172,6 +172,23 @@ impl Walk {
                 self.adts.insert(id, path.clone());
                 self.adt(id, path, docs);
             }
+            Def::Group(id) => {
+                let g = &ck.groups[id];
+                let mut e = entry("module", &path, "", docs);
+                e.facts = g.ast.clauses.iter().flat_map(|c| self.clause(c)).collect();
+                for (s, _) in &g.exports {
+                    e.facts.push("exports {ck.services[*s].name}");
+                }
+                self.out.push(e);
+            }
+            Def::Attribute(id) => {
+                let a = ck.attributes[id].ast;
+                let params: Vec<
+                    _,
+                > = a.params.iter().map(|p| one_line(&ck.source(p.span))).collect();
+                let rest = "({params.join(", ")}) -> {one_line(&ck.source(a.ret.span))}";
+                self.out.push(entry("attribute", &path, &rest, docs));
+            }
             Def::Service(id) => {
                 let s = ck.service_item(id);
                 self.service(s, path.clone(), docs);
@@ -472,7 +489,7 @@ fn key(head: &str) -> String {
     if head.starts_with("impl ") {
         return head.to_string();
     }
-    const KINDS: [&str; 12] = [
+    const KINDS: [&str; 14] = [
         "fn",
         "struct",
         "enum",
@@ -484,6 +501,8 @@ fn key(head: &str) -> String {
         "use",
         "service",
         "layer",
+        "module",
+        "attribute",
         "unsafe",
     ];
     let words: Vec<&str> = head.split(" ").collect();
@@ -492,7 +511,7 @@ fn key(head: &str) -> String {
     let path = words[at..].join(" ");
     let end = find_char(&path, |c| !c.is_alphanumeric() && c != '_' && c != ':');
     let path = trim_end_matches(&path[..end.unwrap_or(path.len())], |c| c == ':');
-    let values = ["fn", "const", "static"];
+    let values = ["fn", "const", "static", "module", "attribute"];
     // Types and values have separate names.
     let space = if values.contains(&words[at.max(1) - 1]) { "value" } else { "type" };
     "{space} {path}"

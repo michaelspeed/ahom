@@ -105,6 +105,8 @@ pub struct Body {
     pub self_ty: Option<Ty>,
     /// Derived code can use every field of the type.
     pub derived: bool,
+    /// Whether it is what an attribute of a package writes.
+    pub described: bool,
     pub ret: Option<Ty>,
     pub loops: Vec<LoopCx>,
     next_loop: LoopId,
@@ -435,6 +437,7 @@ impl Body {
             kinds: Vec::new(),
             pure: false,
             derived: false,
+            described: false,
             can_old: false,
             olds: Vec::new(),
             entry: 0,
@@ -1278,7 +1281,7 @@ impl Body {
 
     fn find(&mut self, p: &ast::Path) -> Value {
         if let [one] = &p.segments[..]
-            && !p.global && one.args.is_empty()
+            && !p.global && one.args.is_empty() && p.within.is_none()
             && let Some(id) = self.find_local(&one.ident.name) {
             return Value::Local(id);
         }
@@ -1346,6 +1349,10 @@ impl Body {
                         Value::Fn(f, args)
                     }
                     Def::Layer(_) => self.lone_layer(p.span),
+                    Def::Group(_) | Def::Attribute(_) => {
+                        self.error("E0101", p.span, "this is not a value");
+                        Value::Error
+                    }
                     Def::Const(c) => Value::Const(c, Vec::new()),
                     Def::Builtin(Builtin::SizeOf) => match &args[..] {
                         [ast::GenericArg::Type(t)] => {
@@ -3446,6 +3453,9 @@ impl Body {
                 |v| v.fields.iter().any(|f| f.name == name.name),
             ) {
             d = d.help("a field has that name; leave out the parentheses");
+        } else if self.described && let Some(of) = self.ck.trait_with(self.module, &name.name) {
+            // The one who reads this did not write the call, and knows the trait at most by name.
+            d = d.help("write `impl {of} for {self.show(&place.ty)}`");
         } else if !marked(&name.name) {
             let all = self.members(&place);
             let mut names: Vec<

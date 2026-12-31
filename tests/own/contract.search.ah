@@ -1,0 +1,38 @@
+//# layers_are_left_alone: passes
+service Stock {
+    fn take(n: i64) -> i64
+        requires n > 0
+        ensures result >= 0;
+}
+
+layer Stock::memory(mut left: i64) {
+    fn take(n: i64) -> i64 {
+        left = if n > left { 0 } else { left - n };
+        left
+    }
+}
+
+test "the contract of a service holds" {
+    provide { Stock::memory(3) } {
+        assert(Stock::take(2) == 1);
+        assert(Stock::take(2) == 0);
+    }
+}
+
+fn main() {}
+
+//# only_the_value_is_shown: panic `low` did not ensure `result >= 0`; result = -1
+struct Odd;
+
+fn low(n: i64) -> i64 fails { Odd }
+    ensures result >= 0
+{
+    if n == 0 {
+        fail Odd;
+    }
+    n
+}
+
+fn main() {
+    println("{try { low(-1)? }.is_ok()}");
+}

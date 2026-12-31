@@ -424,7 +424,7 @@ impl Eval {
 
     fn resolve_name(&mut self, name: &Ident) -> Result<(Def, usize), ()> {
         let segments = Vec::from([Segment { ident: name.clone(), args: Vec::new() }]);
-        let p = Path { global: false, segments, span: name.span };
+        let p = Path { global: false, segments, span: name.span, within: None };
         self.ck.resolve(self.module, &p, Ns::Value).map_err(|_| ())
     }
 

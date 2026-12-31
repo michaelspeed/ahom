@@ -1,0 +1,658 @@
+//# describes: passes
+struct Entry {
+    name: String,
+    word: String,
+    run: Box<dyn Fn(&str) -> String>,
+}
+
+trait Answer {
+    fn answer(self) -> String;
+}
+
+impl Answer for String {
+    fn answer(self) -> String {
+        self
+    }
+}
+
+impl Answer for i64 {
+    fn answer(self) -> String {
+        "{self}"
+    }
+}
+
+struct Bad {
+    text: String,
+}
+
+impl Answer for Bad {
+    fn answer(self) -> String {
+        "bad {self.text}"
+    }
+}
+
+trait Take {
+    fn take(text: &str) -> Self fails { Bad };
+}
+
+impl Take for i64 {
+    fn take(text: &str) -> i64 fails { Bad } {
+        match text.parse() {
+            Some(n) => n,
+            None => fail Bad { text: text.to_string() },
+        }
+    }
+}
+
+fn take<T: Take>(text: &str) -> T fails { Bad } {
+    T::take(text)?
+}
+
+fn word(word: &str) -> String {
+    word.to_string()
+}
+
+attribute table(prefix: &str) -> Vec<Entry> {
+    let mut out: Vec<Entry> = Vec::new();
+    for f in functions(Self) {
+        let mut e = Entry {
+            name: "{prefix}{f.name}",
+            word: String::new(),
+            run: Box::new(|text: &str| {
+                try { f.call(|p| take(text)?).answer() } catch {
+                    e => e.answer(),
+                }
+            }),
+        };
+        for a in f.attributes {
+            e.word.push_str(&a);
+        }
+        out.push(e);
+    }
+    out
+}
+
+service Store {
+    fn add(n: i64) -> i64;
+}
+
+layer Store::memory(mut sum: i64) {
+    fn add(n: i64) -> i64 {
+        sum += n;
+        sum
+    }
+}
+
+struct TooLarge;
+
+impl Answer for TooLarge {
+    fn answer(self) -> String {
+        "too large".to_string()
+    }
+}
+
+struct User {
+    id: i64,
+}
+
+fn user(text: &str, most: i64) -> User needs { Store } fails { Bad, TooLarge } {
+    let id: i64 = take(text)?;
+    if id > most {
+        fail TooLarge;
+    }
+    User { id: Store::add(0) + id }
+}
+
+struct Numbers;
+
+#[table("numbers.")]
+impl Numbers {
+    #[word("plus")]
+    #[word("!")]
+    fn add(n: i64) -> i64 needs { Store } fails { TooLarge } {
+        if n > 100 {
+            fail TooLarge;
+        }
+        Store::add(n)
+    }
+
+    #[word("who")]
+    fn who(#[user(5)] user: User) -> String {
+        Numbers::show(user.id)
+    }
+
+    #[word("none")]
+    fn none() -> i64 {
+        0
+    }
+
+    fn show(n: i64) -> String {
+        "user {n}"
+    }
+}
+
+module App {
+    provide { Store::memory(0) }
+    controllers { Numbers }
+}
+
+test "functions become entries" {
+    provide { all = App } {
+        let all = &all[0];
+        let names: Vec<String> = all.iter().map(|e| "{e.name} {e.word}").collect();
+        assert(names.join(", ") == "numbers.add plus!, numbers.who who, numbers.none none");
+        let add = &all[0].run;
+        assert(add("2") == "2");
+        assert(add("3") == "5");
+        assert(add("x") == "bad x");
+        assert(add("101") == "too large");
+        let who = &all[1].run;
+        assert(who("1") == "user 6");
+        assert(who("6") == "too large");
+        assert(who("") == "bad ");
+        assert((all[2].run)("") == "0");
+    }
+}
+
+fn main() {}
+
+//# unknown_failure: error E0207 write `impl Answer for Odd`
+struct Entry {
+    name: String,
+    word: String,
+    run: Box<dyn Fn(&str) -> String>,
+}
+
+trait Answer {
+    fn answer(self) -> String;
+}
+
+impl Answer for String {
+    fn answer(self) -> String {
+        self
+    }
+}
+
+impl Answer for i64 {
+    fn answer(self) -> String {
+        "{self}"
+    }
+}
+
+struct Bad {
+    text: String,
+}
+
+impl Answer for Bad {
+    fn answer(self) -> String {
+        "bad {self.text}"
+    }
+}
+
+trait Take {
+    fn take(text: &str) -> Self fails { Bad };
+}
+
+impl Take for i64 {
+    fn take(text: &str) -> i64 fails { Bad } {
+        match text.parse() {
+            Some(n) => n,
+            None => fail Bad { text: text.to_string() },
+        }
+    }
+}
+
+fn take<T: Take>(text: &str) -> T fails { Bad } {
+    T::take(text)?
+}
+
+fn word(word: &str) -> String {
+    word.to_string()
+}
+
+attribute table(prefix: &str) -> Vec<Entry> {
+    let mut out: Vec<Entry> = Vec::new();
+    for f in functions(Self) {
+        let mut e = Entry {
+            name: "{prefix}{f.name}",
+            word: String::new(),
+            run: Box::new(|text: &str| {
+                try { f.call(|p| take(text)?).answer() } catch {
+                    e => e.answer(),
+                }
+            }),
+        };
+        for a in f.attributes {
+            e.word.push_str(&a);
+        }
+        out.push(e);
+    }
+    out
+}
+
+struct Odd;
+
+struct Numbers;
+
+#[table("")]
+impl Numbers {
+    #[word("")]
+    fn half(n: i64) -> i64 fails { Odd } {
+        if n % 2 == 1 {
+            fail Odd;
+        }
+        n / 2
+    }
+}
+
+module App {
+    controllers { Numbers }
+}
+
+fn main() {}
+
+//# unknown_service: error E0501 `half` needs `Store`, which the module `App` does not have
+struct Entry {
+    name: String,
+    word: String,
+    run: Box<dyn Fn(&str) -> String>,
+}
+
+trait Answer {
+    fn answer(self) -> String;
+}
+
+impl Answer for String {
+    fn answer(self) -> String {
+        self
+    }
+}
+
+impl Answer for i64 {
+    fn answer(self) -> String {
+        "{self}"
+    }
+}
+
+struct Bad {
+    text: String,
+}
+
+impl Answer for Bad {
+    fn answer(self) -> String {
+        "bad {self.text}"
+    }
+}
+
+trait Take {
+    fn take(text: &str) -> Self fails { Bad };
+}
+
+impl Take for i64 {
+    fn take(text: &str) -> i64 fails { Bad } {
+        match text.parse() {
+            Some(n) => n,
+            None => fail Bad { text: text.to_string() },
+        }
+    }
+}
+
+fn take<T: Take>(text: &str) -> T fails { Bad } {
+    T::take(text)?
+}
+
+fn word(word: &str) -> String {
+    word.to_string()
+}
+
+attribute table(prefix: &str) -> Vec<Entry> {
+    let mut out: Vec<Entry> = Vec::new();
+    for f in functions(Self) {
+        let mut e = Entry {
+            name: "{prefix}{f.name}",
+            word: String::new(),
+            run: Box::new(|text: &str| {
+                try { f.call(|p| take(text)?).answer() } catch {
+                    e => e.answer(),
+                }
+            }),
+        };
+        for a in f.attributes {
+            e.word.push_str(&a);
+        }
+        out.push(e);
+    }
+    out
+}
+
+service Store {
+    fn get() -> i64;
+}
+
+struct Numbers;
+
+#[table("")]
+impl Numbers {
+    #[word("")]
+    fn half() -> i64 needs { Store } {
+        Store::get()
+    }
+}
+
+module App {
+    controllers { Numbers }
+}
+
+fn main() {}
+
+//# no_such_function: error E0101 wrod
+struct Entry {
+    name: String,
+    word: String,
+    run: Box<dyn Fn(&str) -> String>,
+}
+
+trait Answer {
+    fn answer(self) -> String;
+}
+
+impl Answer for String {
+    fn answer(self) -> String {
+        self
+    }
+}
+
+impl Answer for i64 {
+    fn answer(self) -> String {
+        "{self}"
+    }
+}
+
+struct Bad {
+    text: String,
+}
+
+impl Answer for Bad {
+    fn answer(self) -> String {
+        "bad {self.text}"
+    }
+}
+
+trait Take {
+    fn take(text: &str) -> Self fails { Bad };
+}
+
+impl Take for i64 {
+    fn take(text: &str) -> i64 fails { Bad } {
+        match text.parse() {
+            Some(n) => n,
+            None => fail Bad { text: text.to_string() },
+        }
+    }
+}
+
+fn take<T: Take>(text: &str) -> T fails { Bad } {
+    T::take(text)?
+}
+
+fn word(word: &str) -> String {
+    word.to_string()
+}
+
+attribute table(prefix: &str) -> Vec<Entry> {
+    let mut out: Vec<Entry> = Vec::new();
+    for f in functions(Self) {
+        let mut e = Entry {
+            name: "{prefix}{f.name}",
+            word: String::new(),
+            run: Box::new(|text: &str| {
+                try { f.call(|p| take(text)?).answer() } catch {
+                    e => e.answer(),
+                }
+            }),
+        };
+        for a in f.attributes {
+            e.word.push_str(&a);
+        }
+        out.push(e);
+    }
+    out
+}
+
+struct Numbers;
+
+#[table("")]
+impl Numbers {
+    #[wrod("")]
+    fn half() -> i64 {
+        1
+    }
+}
+
+fn main() {}
+
+//# no_self: error E0101 has no `self`
+struct Entry {
+    name: String,
+    word: String,
+    run: Box<dyn Fn(&str) -> String>,
+}
+
+trait Answer {
+    fn answer(self) -> String;
+}
+
+impl Answer for String {
+    fn answer(self) -> String {
+        self
+    }
+}
+
+impl Answer for i64 {
+    fn answer(self) -> String {
+        "{self}"
+    }
+}
+
+struct Bad {
+    text: String,
+}
+
+impl Answer for Bad {
+    fn answer(self) -> String {
+        "bad {self.text}"
+    }
+}
+
+trait Take {
+    fn take(text: &str) -> Self fails { Bad };
+}
+
+impl Take for i64 {
+    fn take(text: &str) -> i64 fails { Bad } {
+        match text.parse() {
+            Some(n) => n,
+            None => fail Bad { text: text.to_string() },
+        }
+    }
+}
+
+fn take<T: Take>(text: &str) -> T fails { Bad } {
+    T::take(text)?
+}
+
+fn word(word: &str) -> String {
+    word.to_string()
+}
+
+attribute table(prefix: &str) -> Vec<Entry> {
+    let mut out: Vec<Entry> = Vec::new();
+    for f in functions(Self) {
+        let mut e = Entry {
+            name: "{prefix}{f.name}",
+            word: String::new(),
+            run: Box::new(|text: &str| {
+                try { f.call(|p| take(text)?).answer() } catch {
+                    e => e.answer(),
+                }
+            }),
+        };
+        for a in f.attributes {
+            e.word.push_str(&a);
+        }
+        out.push(e);
+    }
+    out
+}
+
+struct Numbers;
+
+#[table("")]
+impl Numbers {
+    #[word("")]
+    fn half(&self) -> i64 {
+        1
+    }
+}
+
+fn main() {}
+
+//# arguments: error E0204 `table` takes 1 arguments, not 0
+struct Entry {
+    name: String,
+    word: String,
+    run: Box<dyn Fn(&str) -> String>,
+}
+
+trait Answer {
+    fn answer(self) -> String;
+}
+
+impl Answer for String {
+    fn answer(self) -> String {
+        self
+    }
+}
+
+impl Answer for i64 {
+    fn answer(self) -> String {
+        "{self}"
+    }
+}
+
+struct Bad {
+    text: String,
+}
+
+impl Answer for Bad {
+    fn answer(self) -> String {
+        "bad {self.text}"
+    }
+}
+
+trait Take {
+    fn take(text: &str) -> Self fails { Bad };
+}
+
+impl Take for i64 {
+    fn take(text: &str) -> i64 fails { Bad } {
+        match text.parse() {
+            Some(n) => n,
+            None => fail Bad { text: text.to_string() },
+        }
+    }
+}
+
+fn take<T: Take>(text: &str) -> T fails { Bad } {
+    T::take(text)?
+}
+
+fn word(word: &str) -> String {
+    word.to_string()
+}
+
+attribute table(prefix: &str) -> Vec<Entry> {
+    let mut out: Vec<Entry> = Vec::new();
+    for f in functions(Self) {
+        let mut e = Entry {
+            name: "{prefix}{f.name}",
+            word: String::new(),
+            run: Box::new(|text: &str| {
+                try { f.call(|p| take(text)?).answer() } catch {
+                    e => e.answer(),
+                }
+            }),
+        };
+        for a in f.attributes {
+            e.word.push_str(&a);
+        }
+        out.push(e);
+    }
+    out
+}
+
+struct Numbers;
+
+#[table]
+impl Numbers {
+    #[word("")]
+    fn half() -> i64 {
+        1
+    }
+}
+
+module App {
+    controllers { Numbers }
+}
+
+fn main() {}
+
+//# nobody_describes: error E0101 no attribute describes `Numbers`
+struct Numbers;
+
+module App {
+    controllers { Numbers }
+}
+
+fn main() {}
+
+//# no_attribute: error E0101 this attribute has no meaning here
+struct Numbers;
+
+#[tabel]
+impl Numbers {}
+
+fn main() {}
+
+//# plain_parameter: error E0101 this attribute has no meaning here
+fn f(#[word] n: i64) -> i64 {
+    n
+}
+
+fn main() {}
+
+//# no_way_out: error E0002 `return` leads nowhere
+attribute table() -> i64 {
+    return 1;
+}
+
+fn main() {}
+
+//# left_early: error E0413 cannot be left early
+attribute table() -> i64 {
+    for f in functions(Self) {
+        break;
+    }
+    1
+}
+
+struct Numbers;
+
+#[table]
+impl Numbers {}
+
+module App {
+    controllers { Numbers }
+}
+
+fn main() {}

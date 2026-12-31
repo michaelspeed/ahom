@@ -55,7 +55,12 @@ impl Body {
                         return wild;
                     }
                     let segment = ast::Segment { ident: name.clone(), args: Vec::new() };
-                    let path = ast::Path { global: false, segments: Vec::from([segment]), span };
+                    let path = ast::Path {
+                        global: false,
+                        segments: Vec::from([segment]),
+                        span,
+                        within: None,
+                    };
                     return self.path_pat(&path, &ty, span);
                 }
                 if names.iter().any(|(n, _)| *n == name.name) {
@@ -359,7 +364,7 @@ impl Body {
     pub fn is_constructor(&self, name: &str) -> bool {
         let ident = ast::Ident { name: name.to_string(), span: Span::default() };
         let segments = Vec::from([ast::Segment { ident, args: Vec::new() }]);
-        let path = ast::Path { global: false, segments, span: Span::default() };
+        let path = ast::Path { global: false, segments, span: Span::default(), within: None };
         match self.ck.resolve(self.module, &path, Ns::Value) {
             Ok((Def::Variant(..) | Def::Const(_), _)) => return true,
             Ok(_) => return false,
@@ -380,7 +385,7 @@ impl Body {
             ast::PatKind::Path(path) => self.ck.resolve(self.module, path, Ns::Value),
             ast::PatKind::Bind { name, .. } => {
                 let segments = Vec::from([ast::Segment { ident: name.clone(), args: Vec::new() }]);
-                let path = ast::Path { global: false, segments, span: p.span };
+                let path = ast::Path { global: false, segments, span: p.span, within: None };
                 self.ck.resolve(self.module, &path, Ns::Value)
             }
             _ => return false,

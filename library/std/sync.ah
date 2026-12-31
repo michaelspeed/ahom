@@ -265,7 +265,7 @@ impl<T> Drop for Receiver<T> {
 struct Scope {
     group: *mut u8,
     /// Tells the compiler that everything the tasks borrow is in use until the end.
-    _holds: Option<Box<dyn Fn()>>,
+    _holds: Option<*mut Box<dyn Fn()>>,
 }
 
 impl Drop for Scope {

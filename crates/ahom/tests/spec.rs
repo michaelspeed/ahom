@@ -439,19 +439,40 @@ fn has_rosetta() -> bool {
 }
 
 /// The compiler in Ahom, as the one in Rust makes it.
+fn made_by_itself(first: &Path) -> Result<PathBuf, String> {
+    let f = Folder::new("made-by-itself");
+    let runtime = f.0.join("rt.o");
+    std::fs::write(&runtime, runtime_by(first, false, OWN)).unwrap();
+    let exe = temp_file();
+    let mut c = Command::new(first);
+    c.args(["build", "compiler/src/main.ah", "-o", exe.to_str().unwrap()]);
+    c.env("AHOM_RT", &runtime).env("AHOM_STD", "library").current_dir(root());
+    let out = c.output().unwrap();
+    let text = String::from_utf8_lossy(&out.stderr).into_owned();
+    if out.status.success() && text.is_empty() { Ok(exe) } else { Err(text) }
+}
+
 fn ahomc() -> &'static Path {
     // One failure is enough to know, because this takes long.
     static MADE: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
     let made = MADE.get_or_init(|| {
         let exe = temp_file();
         let (status, _, err) = ahom(&["build", "compiler", "-o", exe.to_str().unwrap()]);
-        if status == 0 && err.is_empty() { Ok(exe) } else { Err(format!("{status}: {err}")) }
+        if status != 0 || !err.is_empty() {
+            return Err(format!("{status}: {err}"));
+        }
+        // Only the runtime in Ahom can talk to other programs on Windows.
+        if cfg!(windows) { made_by_itself(&exe) } else { Ok(exe) }
     });
     made.as_ref().unwrap_or_else(|e| panic!("the compiler in Ahom is not there: {e}"))
 }
 
 /// The runtime in Ahom, as the compiler in Ahom makes it. It can count memory that is lost.
 fn own_runtime(count: bool, target: &str) -> Vec<u8> {
+    runtime_by(ahomc(), count, target)
+}
+
+fn runtime_by(compiler: &Path, count: bool, target: &str) -> Vec<u8> {
     // Several tests make one at the same time.
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let f = Folder::new(&format!("runtime-{}", NEXT.fetch_add(1, Relaxed)));
@@ -463,7 +484,7 @@ fn own_runtime(count: bool, target: &str) -> Vec<u8> {
         }
         f.write(path.file_name().unwrap().to_str().unwrap(), &text);
     }
-    let ran = Command::new(ahomc())
+    let ran = Command::new(compiler)
         .args(["dev", "--target", target, "runtime", "main.ah", "rt.o"])
         .env("AHOM_STD", root().canonicalize().unwrap().join("library"))
         .current_dir(&f.0)
@@ -769,7 +790,7 @@ fn the_compiler_makes_itself() {
     let make = |with: &Path, to: &str| {
         std::fs::create_dir(f.0.join(to)).unwrap();
         // The name of the file is a part of what the linker writes.
-        let out = f.0.join(to).join("ahomc");
+        let out = f.0.join(to).join(format!("ahomc{}", std::env::consts::EXE_SUFFIX));
         let ran = Command::new(with)
             .args(["build", "compiler/src/main.ah", "-o", out.to_str().unwrap()])
             .env("AHOM_RT", f.0.join("rt.o"))
@@ -1426,6 +1447,12 @@ fn packages_come_from_git() {
     assert_eq!(run().1, "2\n");
 }
 
+/// A syntax tree without what only the compiler in Ahom has: attributes on parameters, and paths
+/// that belong to another module.
+fn known_to_both(tree: &str) -> String {
+    tree.replace(", within: None", "").replace(", attrs: []", "")
+}
+
 /// The compiler in Ahom has to read modules and packages like this one does.
 #[test]
 fn both_loaders_agree() {
@@ -1455,7 +1482,7 @@ fn both_loaders_agree() {
         };
         let mut text = format!("{:?}\n", ours.root);
         text.extend(ours.diags.iter().map(|d| d.render(&ours.map)));
-        assert!(theirs == text, "{path:?}: {theirs}\n{text}");
+        assert!(known_to_both(&theirs) == known_to_both(&text), "{path:?}: {theirs}\n{text}");
     };
     agree(&root().join("compiler/src/main.ah"), None);
     for dir in ["ok", "missing", "both"] {
@@ -1660,12 +1687,21 @@ fn both_provers_agree() {
     assert!(!only.is_empty() || files.len() > 500 && proved > 500);
 }
 
+/// The place where two texts stop to be the same, with a little of what follows.
+fn first_difference(theirs: &str, ours: &str) -> String {
+    let at = theirs.chars().zip(ours.chars()).take_while(|(a, b)| a == b).count();
+    let part = |s: &str| s.chars().skip(at.saturating_sub(60)).take(160).collect::<String>();
+    format!("{:?} is not {:?}", part(theirs), part(ours))
+}
+
 /// The compiler in Ahom has to find the same mistakes, and to make the same programs.
 #[test]
 fn both_checkers_agree() {
     let f = Folder::new("checkers");
     let exe = ahomc();
-    let files = program_files(&f);
+    let only = std::env::var("AHOM_CASE").unwrap_or_default();
+    let mut files = program_files(&f);
+    files.retain(|p| p.to_str().unwrap().contains(&only));
     let place = |s: &ahom_syntax::Span| format!("{}:{}-{}", s.file.0, s.lo, s.hi);
     let ours = |path: &Path| {
         let read = |p: &Path| std::fs::read_to_string(p);
@@ -1701,7 +1737,7 @@ fn both_checkers_agree() {
                 c.args(["dev", "found"]).args(files).env("AHOM_STD", root().join("library"));
                 let out = c.output().unwrap();
                 // Only the compiler in Ahom knows edges, and these programs have none.
-                String::from_utf8_lossy(&out.stdout).replace("edges: [], ", "")
+                known_to_both(&String::from_utf8_lossy(&out.stdout).replace("edges: [], ", ""))
             };
             let theirs = run(part);
             assert!(
@@ -1711,11 +1747,15 @@ kind "
                 ),
                 "nothing was found"
             );
-            if theirs == part.iter().map(|p| ours(p)).collect::<String>() {
+            if theirs == part.iter().map(|p| known_to_both(&ours(p))).collect::<String>() {
                 continue;
             }
-            let bad = part.iter().filter(|p| run(&[p.to_path_buf()]) != ours(p));
-            wrong.extend(bad.map(|p| p.display().to_string()));
+            for p in part.iter() {
+                let (theirs, ours) = (run(&[p.to_path_buf()]), known_to_both(&ours(p)));
+                if theirs != ours {
+                    wrong.push(format!("{}: {}", p.display(), first_difference(&theirs, &ours)));
+                }
+            }
         }
         wrong
     };
@@ -1978,10 +2018,11 @@ fn both_compilers_agree() {
             out.extend(diags.iter().map(|d| d.render(&map)));
             out
         };
-        if run(what, &files) == files.iter().map(ours).collect::<String>() {
+        let tree = |text: String| if what == "tree" { known_to_both(&text) } else { text };
+        if tree(run(what, &files)) == tree(files.iter().map(ours).collect()) {
             continue;
         }
-        let other = files.iter().find(|f| run(what, &[f.to_path_buf()]) != ours(f));
+        let other = files.iter().find(|f| tree(run(what, &[f.to_path_buf()])) != tree(ours(f)));
         panic!("the two compilers do not agree on the {what} of {}", other.unwrap().display());
     }
 }

@@ -25,7 +25,7 @@ type unsafe use where while
 ```
 
 These have a meaning only where the grammar expects them, and are ordinary names elsewhere:
-`needs fails requires ensures modifies decreases example invariant from service layer linear test`.
+`needs fails requires ensures modifies decreases example edge invariant from service layer linear test module attribute imports exports controllers`.
 
 ## Items
 
@@ -35,12 +35,14 @@ item     = attr* vis? kind
 vis      = 'pub' ('(' ('crate' | 'super') ')')?
 attr     = '#[' path ('(' (path ('=' literal)? | literal),* ')' | '=' literal)? ']'
 kind     = function | struct | enum | trait | impl | type | const | static | mod | use | extern | service | layer | test
+         | module | attribute
 
 function = 'const'? 'unsafe'? 'fn' ident generics? '(' param,* ')' ('->' type origin?)? clause* where? (block | ';')
 param    = attr* ('self' | '&' 'mut'? 'self' | 'mut' 'self' | pattern ':' type)
 origin   = 'from' (ident | '{' ident,* '}')
 clause   = 'needs' '{' type,* '}' | 'fails' '{' type,* '}' | 'requires' expr | 'ensures' expr
          | 'modifies' '{' expr,* '}' | 'decreases' expr | 'example' expr
+         | 'edge' ident ':' expr '=>' (expr | 'fails' pattern)
 generics = '<' (ident (':' bounds)? ('=' type)? | 'const' ident ':' type),* '>'
 bounds   = type ('+' type)*
 where    = 'where' (type ':' bounds),*
@@ -62,6 +64,9 @@ tree     = path ('::' ('*' | '{' tree,* '}') | 'as' ident)?
 extern   = 'unsafe'? 'extern' string '{' function* '}'
 service  = 'service' ident generics? '{' function* '}'
 layer    = 'layer' path (':' type) ('(' param,* ')')? clause* '{' function* '}'
+module   = 'module' ident clause* '{' part* '}'
+part     = 'provide' '{' expr,* '}' | ('imports' | 'exports' | 'controllers') '{' path,* '}'
+attribute = 'attribute' ident '(' param,* ')' '->' type block
 test     = 'test' string ('(' param,* ')')? block
 ```
 

@@ -52,7 +52,11 @@ fn with_self(item: &Item) -> Item {
     let mut item = item.clone();
     if let ItemKind::Fn(f) = &mut item.kind {
         let span = f.name.span;
-        f.params.insert(0, Param { kind: ParamKind::SelfRef { mutable: false }, span });
+        f.params.insert(0, Param {
+            kind: ParamKind::SelfRef { mutable: false },
+            span,
+            attrs: Vec::new(),
+        });
     }
     item
 }
@@ -68,6 +72,9 @@ impl Checker {
         let mut out = Vec::new();
         for item in fns {
             self.attrs(item);
+            if let ItemKind::Fn(f) = &item.kind {
+                self.plain_params(&f.params);
+            }
             let ItemKind::Fn(f) = &item.kind else {
                 self.error("E0002", item.span, "only functions belong here");
                 continue;
@@ -346,7 +353,7 @@ impl Body {
     /// Whether a service can be used here. What the host has is made the first time that a test
     /// or `main` asks for it.
     pub fn has_service(&mut self, service: usize) -> bool {
-        if self.service_at(service).is_some() {
+        if self.service_local(service).is_some() {
             return true;
         }
         let Some(layer) = self.ck.host_layer(service).filter(|_| self.needs.is_none()) else {
@@ -371,7 +378,7 @@ impl Body {
     }
 
     /// The variable that holds a service.
-    fn service_at(&self, service: usize) -> Option<usize> {
+    pub fn service_local(&self, service: usize) -> Option<usize> {
         let mut all = self.services.iter().rev().chain(&self.host_services);
         all.find(|s| s.0 == service).map(|s| s.1)
     }
@@ -380,7 +387,7 @@ impl Body {
     pub fn given(&mut self, needs: &[usize], span: Span) -> Vec<Expr> {
         let mut out = Vec::new();
         for n in needs.iter() {
-            out.push(match self.service_at(*n) {
+            out.push(match self.service_local(*n) {
                 Some(local) => {
                     let ty = self.locals[local].ty.clone();
                     mk(ExprKind::Local(local), ty, span)
@@ -416,7 +423,7 @@ impl Body {
         mk(ExprKind::Call(id, targs, all), ret, span)
     }
 
-    fn keep(&mut self, name: &str, ty: Ty, init: Expr, stmts: &mut Vec<Stmt>) -> usize {
+    pub fn keep(&mut self, name: &str, ty: Ty, init: Expr, stmts: &mut Vec<Stmt>) -> usize {
         let span = init.span;
         let id = self.local(name, ty.clone(), false, span);
         let pat = Pat { kind: PatKind::Bind(id, Bind::Move, None), ty, span };
@@ -601,16 +608,19 @@ impl Body {
                 "a contract only looks at values, and cannot provide anything",
             );
         }
+        let (mut made, mut bound) = (Vec::new(), Vec::new());
         for e in layers {
-            self.layer(e, &mut stmts);
+            self.provided(e, &mut made, &mut bound, &mut stmts);
         }
+        self.scopes.push(bound);
         let body = self.block(b, wanted);
+        self.scopes.pop();
         self.services.truncate(before);
         let ty = body.ty.clone();
         mk(ExprKind::Block(stmts, Some(Box::new(body))), ty, span)
     }
 
-    fn layer(&mut self, e: &ast::Expr, stmts: &mut Vec<Stmt>) {
+    pub fn layer(&mut self, e: &ast::Expr, stmts: &mut Vec<Stmt>) {
         let (path, args) = match &e.kind {
             ast::ExprKind::Path(p) => (p, NO_ARGS),
             ast::ExprKind::Call(f, args) if (match f.kind {

@@ -134,7 +134,7 @@ pub struct Made {
 
 fn path(names: &[&str], span: Span) -> Path {
     let segment = |n: &&str| Segment { ident: ident(n, span), args: Vec::new() };
-    Path { global: false, segments: names.iter().map(segment).collect(), span }
+    Path { global: false, segments: names.iter().map(segment).collect(), span, within: None }
 }
 
 fn ident(name: &str, span: Span) -> Ident {
@@ -395,7 +395,7 @@ impl Template {
 }
 
 /// Whether `break` or `continue` belongs to the loop with this body.
-fn leaves(body: &Block) -> bool {
+pub fn leaves(body: &Block) -> bool {
     let mut found = false;
     walk::block(
         &mut body.clone(),

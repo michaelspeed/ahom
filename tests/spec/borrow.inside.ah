@@ -196,6 +196,66 @@ fn main() {
     println("{(b.press)()}");
 }
 
+//# boxed_functions_can_be_added: run
+struct Route {
+    name: String,
+    steps: Vec<Box<dyn Fn(&str) -> String>>,
+}
+
+fn renamed(r: Route, name: &str) -> Route from r {
+    let mut r = r;
+    r.name = name.to_string();
+    r
+}
+
+fn with(r: Route, step: Box<dyn Fn(&str) -> String>) -> Route from {r, step} {
+    let mut r = r;
+    r.steps.push(step);
+    r
+}
+
+fn main() {
+    let end = "!".to_string();
+    let r = Route { name: "a".to_string(), steps: Vec::new() };
+    let r = with(renamed(r, "b"), Box::new(|s: &str| "{s}{end}"));
+    let r = with(r, Box::new(|s: &str| "<{s}>"));
+    println("{r.steps.iter().fold(r.name.clone(), |s, step| step(&s))}");
+}
+
+//= <b!>
+
+//# added_function_still_borrows: error E0407
+struct Route {
+    steps: Vec<Box<dyn Fn(&str) -> String>>,
+}
+
+fn with(r: Route, step: Box<dyn Fn(&str) -> String>) -> Route from {r, step} {
+    let mut r = r;
+    r.steps.push(step);
+    r
+}
+
+fn main() {
+    let mut end = "!".to_string();
+    let r = with(Route { steps: Vec::new() }, Box::new(|s: &str| "{s}{end}"));
+    end.push('?');
+    println("{(r.steps[0])("a")}");
+}
+
+//# a_function_keeps_no_argument: error E0409
+struct Hold {
+    into: Box<dyn FnMut(&str)>,
+}
+
+fn main() {
+    let mut all: Vec<&str> = Vec::new();
+    let mut h = Hold { into: Box::new(|s: &str| all.push(s)) };
+    {
+        let t = "x".to_string();
+        (h.into)(&t);
+    }
+}
+
 //# in_types_that_hold_each_other: error E0407
 struct A {
     b: Vec<B>,

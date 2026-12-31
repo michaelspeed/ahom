@@ -338,7 +338,7 @@ impl Parser {
                 return true;
             }
             return match name.as_str() {
-                "service" | "layer" => self.name_at(1),
+                "service" | "layer" | "module" | "attribute" => self.name_at(1),
                 "linear" => self.word_at(1, "struct"),
                 "test" => (match self.nth(1) {
                     Tok::Str(_) | Tok::RawStr(_) => true,
@@ -512,6 +512,25 @@ impl Parser {
                 let fns = self.braced_items()?;
                 Ok(ItemKind::Layer(LayerItem { path, service, params, clauses, fns }))
             }
+            "module" => {
+                self.bump();
+                let name = self.ident()?;
+                let clauses = self.clauses()?;
+                self.expect("{{")?;
+                let parts = self.nested(|p| p.module_parts())?;
+                self.expect("}}")?;
+                Ok(ItemKind::Module(ModuleItem { name, clauses, parts }))
+            }
+            "attribute" => {
+                self.bump();
+                let name = self.ident()?;
+                self.expect("(")?;
+                let params = self.list(")", Self::param)?;
+                self.expect("->")?;
+                let ret = self.ty()?;
+                let body = self.block()?;
+                Ok(ItemKind::Attribute(AttributeItem { name, params, ret, body }))
+            }
             "test" if (match self.nth(1) {
                 Tok::Str(_) | Tok::RawStr(_) => true,
                 _ => false,
@@ -524,6 +543,37 @@ impl Parser {
             }
             _ => self.unexpected("an item, such as `fn` or `struct`"),
         }
+    }
+
+    /// `imports { .. }` and the other parts of a `module`.
+    fn module_parts(&mut self) -> Res<Vec<ModulePart>> {
+        let mut out = Vec::new();
+        while !self.at("}}") {
+            let lo = self.span();
+            let kind = if self.eat_word("imports") {
+                PartKind::Imports
+            } else if self.eat_word("provide") {
+                PartKind::Provide
+            } else if self.eat_word("exports") {
+                PartKind::Exports
+            } else if self.eat_word("controllers") {
+                PartKind::Controllers
+            } else {
+                return self.unexpected("`imports`, `provide`, `exports` or `controllers`");
+            };
+            self.expect("{{")?;
+            let items = if kind == PartKind::Provide {
+                self.list("}}", Self::expr)?
+            } else {
+                self.list("}}", |p| {
+                    let path = p.path(false)?;
+                    let span = path.span;
+                    Ok(Expr { kind: ExprKind::Path(path), span })
+                })?
+            };
+            out.push(ModulePart { kind, items, span: self.from(lo) });
+        }
+        Ok(out)
     }
 
     fn fn_item(&mut self) -> Res<FnItem> {
@@ -559,6 +609,7 @@ impl Parser {
 
     fn param(&mut self) -> Res<Param> {
         let lo = self.span();
+        let attrs = self.attrs()?;
         let is_self = |p: &Self, n| p.word_at(n, "self") && !p.nth_at(n + 1, ":");
         let kind = if is_self(self, 0) {
             self.bump();
@@ -581,7 +632,7 @@ impl Parser {
             self.expect(":")?;
             ParamKind::Typed(pat, self.ty()?)
         };
-        Ok(Param { kind, span: self.from(lo) })
+        Ok(Param { kind, span: self.from(lo), attrs })
     }
 
     fn clauses(&mut self) -> Res<Vec<Clause>> {
@@ -791,7 +842,7 @@ impl Parser {
     fn use_tree(&mut self) -> Res<UseTree> {
         let lo = self.span();
         let global = self.eat("::");
-        let mut path = Path { global, segments: Vec::new(), span: lo };
+        let mut path = Path { global, segments: Vec::new(), span: lo, within: None };
         loop {
             let ident = self.path_ident()?;
             path.segments.push(Segment { ident, args: Vec::new() });
@@ -837,7 +888,7 @@ impl Parser {
             }
             segments.push(Segment { ident, args });
             if !self.eat("::") {
-                return Ok(Path { global, segments, span: self.from(lo) });
+                return Ok(Path { global, segments, span: self.from(lo), within: None });
             }
         }
     }

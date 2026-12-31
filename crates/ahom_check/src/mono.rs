@@ -351,6 +351,11 @@ impl Mono<'_, '_> {
     }
 
     /// The functions that promise something and need nothing from outside.
+    /// Whether a function belongs to a layer. Nobody can make up what a layer holds.
+    fn of_layer(&self, id: FnId) -> bool {
+        matches!(&self.ck.fns[id].self_ty, Some(Ty::Adt(own, _)) if self.ck.layers.iter().any(|l| l.adt == *own))
+    }
+
     fn subjects(&mut self) -> Vec<Subject> {
         let ck = self.ck;
         let mut out = Vec::new();
@@ -359,6 +364,7 @@ impl Mono<'_, '_> {
                 || f.in_trait.is_some()
                 || !f.needs.is_empty()
                 || f.params.is_empty()
+                || self.of_layer(id)
             {
                 continue;
             }

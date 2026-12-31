@@ -12,6 +12,7 @@ use crate::check::consteval::Val;
 use crate::check::contract;
 use crate::check::derive;
 use super::Library;
+use crate::check::group::{AttributeDef, Described, Group};
 use crate::check::service::{LayerDef, ServiceDef};
 use crate::check::tir::{self, Builtin, ConstId, FnId, Shape};
 use crate::check::traits::{Answer, Source, TraitDef, header_span};
@@ -51,6 +52,10 @@ pub enum Def {
     /// A host service.
     Service(usize),
     Layer(usize),
+    /// A `module` with layers, not one with names.
+    Group(usize),
+    /// How an attribute describes an `impl`.
+    Attribute(usize),
     Variant(AdtId, usize),
     Fn(FnId),
     Const(ConstId),
@@ -316,6 +321,11 @@ pub struct Checker {
     pub services: Vec<ServiceDef>,
     pub layers: Vec<LayerDef>,
     pub new_layers: Vec<usize>,
+    pub groups: Vec<Group>,
+    pub new_groups: Vec<usize>,
+    pub attributes: Vec<AttributeDef>,
+    pub described: Vec<Described>,
+    pub new_described: Vec<Described>,
     /// The functions that tasks turn into.
     pub tasks: Vec<FnId>,
     pub notes: crate::check::notes::Collector,
@@ -417,6 +427,11 @@ impl Checker {
             notes: None,
             std,
             derives: Vec::new(),
+            groups: Vec::new(),
+            new_groups: Vec::new(),
+            attributes: Vec::new(),
+            described: Vec::new(),
+            new_described: Vec::new(),
             whole: false,
             shapes: None,
             prove: super::Prove::Marked,
@@ -973,9 +988,22 @@ impl Checker {
     fn declare_item(&mut self, module: ModId, item: &Item) {
         let item = lasting(item);
         let vis = item.vis;
+        if let ItemKind::Impl(i) = &item.kind && i.of_trait.is_none() && !item.attrs.is_empty() {
+            self.new_described.push(Described {
+                adt: 0,
+                attribute: 0,
+                at: 0,
+                item,
+                ast: i,
+                module,
+            });
+            self.headers.push(Header::Impl(i, module, None));
+            return;
+        }
         let caps = self.attrs(item);
         match &item.kind {
             ItemKind::Fn(f) => {
+                self.plain_params(&f.params);
                 let id = self.add_fn(module, f, vis, &[], None);
                 self.add(module, Ns::Value, &f.name, vis, Def::Fn(id));
             }
@@ -1083,6 +1111,8 @@ impl Checker {
             }
             ItemKind::Service(s) => self.declare_service(module, item, s),
             ItemKind::Layer(l) => self.declare_layer(module, item, l),
+            ItemKind::Module(m) => self.declare_group(module, item, m),
+            ItemKind::Attribute(a) => self.declare_attribute(module, item, a),
             ItemKind::Test(t) => {
                 // Those of other packages are not about this program.
                 if self.is_own(module) {
@@ -1577,6 +1607,7 @@ impl Checker {
     }
 
     pub fn resolve(&self, m: ModId, path: &Path, ns: Ns) -> Resolved {
+        let m = path.within.unwrap_or(m);
         let names: Vec<&str> = path.segments.iter().map(|s| s.ident.name.as_str()).collect();
         let found = self.resolve_from(m, &names, path.global, ns, &mut Vec::new());
         if self.notes.is_some() && names.last().is_some_and(|n| marked(n)) {
@@ -1590,6 +1621,19 @@ impl Checker {
             }
         }
         found
+    }
+
+    /// The `module` with layers that a path names, if it does.
+    pub fn find_group(&self, m: ModId, path: &Path) -> Option<usize> {
+        let names: Vec<&str> = path.segments.iter().map(|s| s.ident.name.as_str()).collect();
+        let at = path.within.unwrap_or(m);
+        match self.resolve_from(at, &names, path.global, Ns::Value, &mut Vec::new()) {
+            Ok((Def::Group(g), n)) if n == names.len() => {
+                self.note_def(path.segments[n - 1].ident.span, Def::Group(g));
+                Some(g)
+            }
+            _ => None,
+        }
     }
 
     pub fn variant_span(&self, id: AdtId, v: usize) -> Span {
@@ -1865,6 +1909,8 @@ impl Checker {
             self.adt_checks(id);
         }
         self.check_dyns();
+        self.connect_described();
+        self.connect_groups();
         for i in first_impl..self.trait_impls.len() {
             let before = self.diags.len();
             self.check_impl(i);
@@ -2398,8 +2444,16 @@ impl Checker {
             fns: HashMap::new(),
             consts: HashMap::new(),
         };
+        let described = self.new_described.iter().any(|d| d.ast.ty.span == i.ty.span);
         for m in &i.members {
-            self.attrs(m);
+            if described {
+                self.own_attrs(m);
+            } else {
+                self.attrs(m);
+                if let ItemKind::Fn(f) = &m.kind {
+                    self.plain_params(&f.params);
+                }
+            }
             let name = match &m.kind {
                 ItemKind::Fn(f) => &f.name,
                 ItemKind::Const(c) => &c.name,

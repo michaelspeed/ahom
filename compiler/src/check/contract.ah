@@ -697,7 +697,12 @@ impl Body {
                 Ty::Closure(..) | Ty::Fn(..) => true,
                 _ => false,
             });
-            if (!own.contains(&id) || olds.contains(&id)) && !callable {
+            // `result` as it is inside: a value or a failure. The condition itself is about the value.
+            let inner = (match self.at(&e.ty) {
+                Ty::Adt(TRIED, _) => true,
+                _ => false,
+            });
+            if (!own.contains(&id) || olds.contains(&id)) && !callable && !inner {
                 let text = self.text(e.span);
                 if !out.iter().any(|(t, _)| *t == text) {
                     out.push((text, Expr { moves: false, ..e.clone() }));

@@ -268,7 +268,7 @@ impl Server {
     }
 
     fn text(&self, path: &str) -> Result<String, IoError> needs { Files } {
-        match self.texts.get(&path.to_string()) {
+        match held(&self.texts, path) {
             Some(t) => Ok(t.clone()),
             None => try { read_text(path)? },
         }
@@ -281,7 +281,7 @@ impl Server {
         path: &str,
         new: &HashMap<String, String>,
     ) -> Option<loader::Loaded> needs { Files, Env, Programs, Random, Stdio } {
-        let read = |p: &str| match new.get(&p.to_string()) {
+        let read = |p: &str| match held(new, p) {
             Some(t) => Ok(t.clone()),
             None => self.text(p),
         };
@@ -539,7 +539,11 @@ fn location(p: &Program, s: Span) -> Option<Json> {
 
 fn is_item(header: &str) -> bool {
     let words = ["fn", "struct", "enum", "trait", "type", "const", "static", "service", "mod"];
-    spaced(header).into_iter().take(4).any(|w| words.contains(&w))
+    let all = spaced(header);
+    // These two are ordinary names in other places.
+    let first = all.iter().find(|w| !w.starts_with("pub"));
+    first.is_some_and(|w| ["module", "attribute"].contains(w))
+        || all.into_iter().take(4).any(|w| words.contains(&w))
 }
 
 /// What stands before the body of an item, and the comments above it.
@@ -613,6 +617,8 @@ fn symbols(items: &[Item], f: &SourceFile) -> Json {
             ItemKind::TypeAlias(x) => (&x.name, 5, None),
             ItemKind::Const(x) | ItemKind::Static(x) => (&x.name, 14, None),
             ItemKind::Mod(x) => (&x.name, 2, x.items.as_ref()),
+            ItemKind::Module(x) => (&x.name, 2, None),
+            ItemKind::Attribute(x) => (&x.name, 12, None),
             ItemKind::Impl(x) => {
                 let text = |s: Span| f.text[s.lo as usize..s.hi as usize].to_string();
                 let name = match &x.of_trait {
@@ -709,6 +715,11 @@ fn parts(path: &str) -> Vec<String> {
     let root = if path.starts_with("/") { "/" } else { "" };
     let names = path.split("/").filter(|p| !p.is_empty() && *p != ".");
     [root].into_iter().chain(names).map(|p| p.to_string()).collect()
+}
+
+/// The text that an editor holds for a path, which it may write in another way.
+fn held(all: &HashMap<String, String>, path: &str) -> Option<&String> from all {
+    all.get(&path.to_string()).or_else(|| all.iter().find(|(p, _)| same(p, path)).map(|(_, t)| t))
 }
 
 /// Whether two paths are written in the same way, apart from extra marks.

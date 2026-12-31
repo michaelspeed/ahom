@@ -466,7 +466,14 @@ impl Body {
                 (e, row)
             }
         };
-        if row.is_empty() {
+        // An attribute writes the same code for functions that fail and those that do not.
+        let calm = self.derived
+            && row.is_empty()
+            && (match self.at(&e.ty) {
+                Ty::Adt(TRIED, _) => true,
+                _ => false,
+            });
+        if row.is_empty() && !calm {
             if !self.ck.diags.iter().any(Diagnostic::is_error) {
                 self.error("E0502", e.span, "this cannot fail, so there is nothing to catch");
             }
@@ -487,7 +494,27 @@ impl Body {
             let body = out.pop().unwrap();
             out.push(tir::Arm { body: self.coerce(body.body, t), ..body });
         }
-        for arm in arms {
+        for arm in if calm { &arms[..0] } else { arms } {
+            // In what an attribute writes out, a plain name stands for each type on its own.
+            let each = self.derived
+                && row.len() > 1
+                && arm.ty.is_none()
+                && (match &arm.pat.kind {
+                    ast::PatKind::Bind { sub: None, .. } => true,
+                    _ => false,
+                });
+            if each {
+                for (i, of) in row.iter().enumerate() {
+                    let wrap = |pat: Pat| {
+                        let span = pat.span;
+                        let kind = PatKind::Variant(adt, i + 1, Vec::from([pat]));
+                        Pat { kind, ty: ty.clone(), span }
+                    };
+                    let arm = self.arm(arm, of, &mut result, wrap);
+                    out.push(arm);
+                }
+                continue;
+            }
             let Some(at) = self.caught(arm, &row) else { continue };
             let wrap = |pat: Pat| match at {
                 None => pat,
@@ -586,7 +613,7 @@ impl Body {
         let path = match &p.kind {
             ast::PatKind::Bind { name, sub: None, .. } if self.is_constructor(&name.name) => {
                 let segments = Vec::from([ast::Segment { ident: name.clone(), args: Vec::new() }]);
-                own = ast::Path { global: false, segments, span: p.span };
+                own = ast::Path { global: false, segments, span: p.span, within: None };
                 &own
             }
             ast::PatKind::Paren(p) | ast::PatKind::Bind { sub: Some(p), .. } => {

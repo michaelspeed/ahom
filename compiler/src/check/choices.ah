@@ -58,7 +58,8 @@ pub fn kind_of(def: Def) -> Kind {
     match def {
         Def::Mod(_) => Kind::Module,
         Def::Trait(_) => Kind::Trait,
-        Def::Service(_) | Def::Layer(_) => Kind::Service,
+        Def::Service(_) | Def::Layer(_) | Def::Group(_) => Kind::Service,
+        Def::Attribute(_) => Kind::Function,
         Def::Variant(..) => Kind::Variant,
         Def::Fn(_) | Def::Builtin(_) => Kind::Function,
         Def::Const(_) => Kind::Constant,

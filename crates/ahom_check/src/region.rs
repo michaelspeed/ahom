@@ -136,8 +136,11 @@ fn puts_in(ck: &Checker, id: AdtId) -> (bool, bool) {
                 out |=
                     matches!(t, Ty::Ref(true, _) | Ty::Ptr(true, _) | Ty::Assoc(..) | Ty::Fn(..));
                 out |= matches!(t, Ty::Ref(true, _));
+                // What a boxed function gets in a call, it cannot keep.
+                let dynamic = matches!(t, Ty::Dyn(tr, _) if !ck.owned_trait(tr.id));
+                out |= dynamic;
                 firm |= matches!(t, Ty::Ptr(true, _) | Ty::Assoc(..) | Ty::Fn(..))
-                    || matches!(t, Ty::Dyn(tr, _) if !ck.owned_trait(tr.id));
+                    || dynamic && !matches!(t, Ty::Dyn(tr, _) if (FN..=FN_ONCE).contains(&tr.id));
                 if let Ty::Adt(inner, _) = t
                     && !seen.contains(inner)
                 {

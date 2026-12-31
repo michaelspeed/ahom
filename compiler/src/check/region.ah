@@ -163,9 +163,15 @@ fn puts_in(ck: &Checker, id: AdtId) -> (bool, bool) {
                         _ => false,
                     })
                         || (match t {
+                            // What a boxed function gets in a call, it cannot keep.
+                            Ty::Dyn(tr, _) if (FN..=FN_ONCE).contains(&tr.id) => false,
                             Ty::Dyn(tr, _) if !ck.owned_trait(tr.id) => true,
                             _ => false,
                         });
+                    out |= (match t {
+                        Ty::Dyn(tr, _) => !ck.owned_trait(tr.id),
+                        _ => false,
+                    });
                     if let Ty::Adt(inner, _) = t && !seen.contains(inner) {
                         seen.push(*inner);
                     }

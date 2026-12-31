@@ -3185,8 +3185,11 @@ mod os {
         let mut to = child.stdin.take();
         let out = std::thread::scope(|s| {
             // It may write a lot before it reads everything, and need not read all of it.
-            s.spawn(move || to.take().map(|mut t| t.write_all(input)));
-            child.wait_with_output()
+            let writer = s.spawn(move || to.take().map(|mut t| t.write_all(input)));
+            let out = child.wait_with_output();
+            // The scope alone would go on before the thread has given back all of its memory.
+            let _ = writer.join();
+            out
         });
         let out = out.map_err(wrong)?;
         let mut left = (out.stdout.len() as u64).to_le_bytes().to_vec();

@@ -13,6 +13,7 @@ pub mod exhaust;
 pub mod failure;
 pub mod finish;
 pub mod flow;
+pub mod group;
 pub mod linear;
 pub mod mono;
 pub mod moves;

@@ -442,6 +442,32 @@ impl Formatter {
                 d.push(self.members(&l.fns, end));
                 cat(d)
             }
+            ItemKind::Module(m) => {
+                let mut d = Vec::from([text("module "), self.name(&m.name)]);
+                let open = self.clauses(&m.clauses, &mut d);
+                d.push(open);
+                let inner = self.lines(&m.parts, end, |p| p.span, |_, _| false, |f, p| {
+                    let word = match p.kind {
+                        PartKind::Imports => "imports ",
+                        PartKind::Provide => "provide ",
+                        PartKind::Exports => "exports ",
+                        PartKind::Controllers => "controllers ",
+                    };
+                    let items = p.items.iter().map(|e| f.expr(e)).collect();
+                    cat(Vec::from([text(word), commas("{{", items, "}}", true)]))
+                });
+                d.push(self.braces(inner));
+                cat(d)
+            }
+            ItemKind::Attribute(a) => {
+                let mut d = Vec::from([text("attribute "), self.name(&a.name)]);
+                d.push(self.params(&a.params));
+                d.push(text(" -> "));
+                d.push(self.ty(&a.ret));
+                d.push(text(" "));
+                d.push(self.block(&a.body, true));
+                cat(d)
+            }
             ItemKind::Test(t) => {
                 let mut d = Vec::from([text("test "), self.verbatim(t.name.span), text(" ")]);
                 if let Some(ps) = &t.params {
@@ -577,12 +603,20 @@ impl Formatter {
     fn params(&mut self, ps: &[Param]) -> Doc {
         let ps = ps
             .iter()
-            .map(|p| match &p.kind {
-                ParamKind::SelfValue { mutable: false } => text("self"),
-                ParamKind::SelfValue { mutable: true } => text("mut self"),
-                ParamKind::SelfRef { mutable: false } => text("&self"),
-                ParamKind::SelfRef { mutable: true } => text("&mut self"),
-                ParamKind::Typed(p, t) => cat(Vec::from([self.pat(p), text(": "), self.ty(t)])),
+            .map(|p| {
+                let mut d = Vec::new();
+                for a in &p.attrs {
+                    d.push(self.verbatim(a.span));
+                    d.push(text(" "));
+                }
+                d.push(match &p.kind {
+                    ParamKind::SelfValue { mutable: false } => text("self"),
+                    ParamKind::SelfValue { mutable: true } => text("mut self"),
+                    ParamKind::SelfRef { mutable: false } => text("&self"),
+                    ParamKind::SelfRef { mutable: true } => text("&mut self"),
+                    ParamKind::Typed(p, t) => cat(Vec::from([self.pat(p), text(": "), self.ty(t)])),
+                });
+                cat(d)
             })
             .collect();
         commas("(", ps, ")", false)

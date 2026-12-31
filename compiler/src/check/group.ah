@@ -1,0 +1,1105 @@
+//! Modules, which are groups of layers, and attributes that describe an `impl`.
+//!
+//! `provide { app = AppModule } { .. }` makes the layers of a module and of those that it imports,
+//! each once. The code of a module is checked in its own place: it sees the names around the
+//! `module`, and only the services that it has itself.
+
+use super::derive::{self, lasting};
+use crate::ast::{
+    self,
+    Attr,
+    AttrArg,
+    AttrArgs,
+    AttributeItem,
+    Block,
+    ClauseKind,
+    Fields,
+    FnItem,
+    Generics,
+    Ident,
+    ImplItem,
+    Item,
+    ItemKind,
+    Lit,
+    LitKind,
+    ModuleItem,
+    Param,
+    ParamKind,
+    PartKind,
+    Pat,
+    PatKind,
+    Path,
+    Segment,
+    Stmt,
+    StmtKind,
+};
+use crate::ast::{Expr, ExprKind, Type, TypeKind};
+use crate::check::body::Body;
+use crate::check::choices::{Kind, marked};
+use crate::check::defs::{Checker, Def, ModId, Ns, TyScope};
+use crate::check::failure::MOST;
+use crate::check::tir;
+use crate::check::ty::{AdtId, Ty};
+use crate::diag::Diagnostic;
+use crate::source::Span;
+use crate::walk;
+
+/// A `module` with layers.
+pub struct Group {
+    pub ast: &ModuleItem,
+    pub module: ModId,
+    /// The services that it takes from outside, and the ways in which making it can fail.
+    pub needs: Vec<usize>,
+    pub fails: Vec<Ty>,
+    /// The other modules, with the places that name them.
+    pub imports: Vec<(usize, Span)>,
+    pub exports: Vec<(usize, Span)>,
+    /// A function that nobody calls. It makes the module, so that this is checked once.
+    pub check: usize,
+}
+
+pub struct AttributeDef {
+    pub ast: &AttributeItem,
+    pub module: ModId,
+}
+
+/// An `impl` with attributes, one of which says how to describe it.
+#[derive(Clone, Copy)]
+pub struct Described {
+    pub adt: AdtId,
+    pub attribute: usize,
+    /// The position of that attribute.
+    pub at: usize,
+    pub item: &Item,
+    pub ast: &ImplItem,
+    pub module: ModId,
+}
+
+/// A module that was made here, and the variables with the services that it exports.
+pub struct Made {
+    group: usize,
+    exports: Vec<(usize, usize)>,
+}
+
+/// Attributes of functions that mean something in any `impl`.
+const KNOWN: [&str; 3] = ["total", "verified", "export_name"];
+
+fn is_known(a: &Attr) -> bool {
+    match &a.path.segments[..] {
+        [one] => KNOWN.contains(&one.ident.name.as_str()),
+        _ => false,
+    }
+}
+
+fn names(p: &Path) -> Vec<&Ident> {
+    p.segments.iter().map(|s| &s.ident).collect()
+}
+
+fn path_text(p: &Path) -> String {
+    p.segments.iter().map(|s| s.ident.name.as_str()).collect().join("::")
+}
+
+fn plain(names: &[&str], span: Span) -> Path {
+    let segment = |n: &&str| {
+        Segment { ident: Ident { name: n.to_string(), span }, args: Vec::new() }
+    };
+    let segments = names.iter().map(segment).collect();
+    Path { global: false, segments, span, within: None }
+}
+
+fn at(kind: ExprKind, span: Span) -> Expr {
+    Expr { kind, span }
+}
+
+fn text(s: &str, span: Span) -> Expr {
+    at(ExprKind::Lit(Lit { kind: LitKind::Str(s.to_string()), span }), span)
+}
+
+fn number(n: usize, span: Span) -> Expr {
+    let kind = LitKind::Int(n as u128, Some("usize".to_string()));
+    at(ExprKind::Lit(Lit { kind, span }), span)
+}
+
+fn block(stmts: Vec<Stmt>, tail: Option<Expr>, span: Span) -> Block {
+    Block { stmts, tail: tail.map(|e| Box::new(e)), span }
+}
+
+/// The place behind a text, without any of it.
+fn after(span: Span) -> Span {
+    Span { lo: span.hi, ..span }
+}
+
+fn bind(name: &str, span: Span) -> Pat {
+    let name = Ident { name: name.to_string(), span };
+    Pat { kind: PatKind::Bind { mutable: false, name, sub: None }, span }
+}
+
+/// The one plain name that an expression is.
+fn plain_name(e: &Expr) -> Option<&str> {
+    match &e.kind {
+        ExprKind::Path(
+            p,
+        ) if !p.global
+            && p.within.is_none()
+            && p.segments.len() == 1 => { Some(p.segments[0].ident.name.as_str()) }
+        _ => None,
+    }
+}
+
+fn is_name(e: &Expr, name: &str) -> bool {
+    plain_name(e) == Some(name)
+}
+
+impl Checker {
+    /// Refuses attributes on parameters, which only described functions have.
+    pub fn plain_params(&mut self, params: &[Param]) {
+        for a in params.iter().flat_map(|p| &p.attrs) {
+            self.error("E0101", a.span, "this attribute has no meaning here");
+        }
+    }
+
+    /// Looks at the attributes of an item that belongs to a described `impl`.
+    pub fn own_attrs(&mut self, item: &Item) {
+        let attrs = if let ItemKind::Fn(_) = &item.kind {
+            item.attrs.iter().filter(|a| is_known(a)).cloned().collect()
+        } else {
+            item.attrs.clone()
+        };
+        self.attrs(derive::keep(Item { attrs, ..item.clone() }));
+    }
+
+    /// The trait that a module can use by its plain name and that has such a method.
+    pub fn trait_with(&self, m: ModId, name: &str) -> Option<String> {
+        let all = self.traits.iter().enumerate();
+        let mut fits = all.filter(|(
+            id,
+            t,
+        )| { t.fns.contains_key(&name.to_string()) && self.has_in_scope(m, *id) });
+        fits.next().map(|(_, t)| t.name.clone())
+    }
+
+    pub fn declare_attribute(&mut self, module: ModId, item: &Item, a: &AttributeItem) {
+        let a = lasting(a);
+        self.plain_params(&a.params);
+        for p in &a.params {
+            if !(match &p.kind {
+                    ParamKind::Typed(Pat { kind: PatKind::Bind { sub: None, .. }, .. }, _) => true,
+                    _ => false,
+                }) {
+                self.error("E0002", p.span, "a parameter of an attribute is a name with a type");
+            }
+        }
+        let mut left = Vec::new();
+        walk::block(
+            &mut a.body.clone(),
+            &mut |e| match &e.kind {
+                ExprKind::Return(_) => {
+                    left.push(e.span);
+                    true
+                }
+                ExprKind::Closure { .. } => true,
+                _ => false,
+            },
+        );
+        for span in left {
+            self.error("E0002", span, "an attribute is no function, so `return` leads nowhere");
+        }
+        self.attributes.push(AttributeDef { ast: a, module });
+        let def = Def::Attribute(self.attributes.len() - 1);
+        self.add(module, Ns::Value, &a.name, item.vis, def);
+    }
+
+    pub fn declare_group(&mut self, module: ModId, item: &Item, m: &ModuleItem) {
+        let m = lasting(m);
+        for c in &m.clauses {
+            if !(match c.kind {
+                    ClauseKind::Needs(_) | ClauseKind::Fails(_) => true,
+                    _ => false,
+                }) {
+                self.error("E0002", c.span, "a module can only have `needs` and `fails`");
+            }
+        }
+        let span = m.name.span;
+        let make = at(ExprKind::Path(plain(&[m.name.name.as_str()], span)), span);
+        let whole = ExprKind::Provide(Vec::from([make]), block(Vec::new(), None, span));
+        let made = FnItem {
+            is_const: false,
+            is_unsafe: false,
+            name: Ident { name: "module {m.name.name}", span },
+            generics: Generics::default(),
+            params: Vec::new(),
+            ret: None,
+            origin: Vec::new(),
+            clauses: Vec::new(),
+            body: Some(
+                block(
+                    Vec::from([
+                        Stmt { kind: StmtKind::Expr { expr: at(whole, span), semi: true }, span },
+                    ]),
+                    None,
+                    span,
+                ),
+            ),
+        };
+        let kind = ItemKind::Fn(made);
+        let made = Item { attrs: Vec::new(), vis: ast::Vis::Private, kind, span };
+        let ItemKind::Fn(f) = &derive::keep(made).kind else { panic("unreachable") };
+        let check = self.add_fn(module, f, ast::Vis::Private, &[], None);
+        self.groups.push(Group {
+            ast: m,
+            module,
+            needs: Vec::new(),
+            fails: Vec::new(),
+            imports: Vec::new(),
+            exports: Vec::new(),
+            check,
+        });
+        let id = self.groups.len() - 1;
+        self.new_groups.push(id);
+        self.add(module, Ns::Value, &m.name, item.vis, Def::Group(id));
+    }
+
+    /// Finds what the attributes of an `impl` mean, and refuses those that lead nowhere.
+    pub fn connect_described(&mut self) {
+        for d in take(&mut self.new_described) {
+            let ty = self.ty(&d.ast.ty, &mut TyScope::new(d.module, &[]));
+            let adt = match ty {
+                Ty::Adt(id, args) if args.is_empty() => id,
+                Ty::Error => continue,
+                _ => {
+                    let message = "only a struct or enum without type parameters can be described";
+                    self.error("E0101", d.ast.ty.span, message);
+                    continue;
+                }
+            };
+            let mut found = None;
+            for (i, a) in d.item.attrs.iter().enumerate() {
+                match self.resolve(d.module, &a.path, Ns::Value) {
+                    Ok((Def::Attribute(id), n)) if n == a.path.segments.len() => {
+                        if found.is_some() {
+                            self.error("E0102", a.span, "another attribute describes this already");
+                        }
+                        found = Some((i, id));
+                    }
+                    _ => {}
+                }
+            }
+            let Some((i, id)) = found else {
+                let a = &d.item.attrs[0];
+                match self.resolve(d.module, &a.path, Ns::Value) {
+                    Err(e) if a.path.segments.len() > 1 => self.path_error(&e, &names(&a.path)),
+                    _ => self.error("E0101", a.span, "this attribute has no meaning here"),
+                }
+                continue;
+            };
+            if self.described.iter().any(|o| o.adt == adt) {
+                let message = "`{self.adts[adt].name}` is described already";
+                self.error("E0102", d.item.attrs[i].span, message);
+                continue;
+            }
+            for (k, a) in d.item.attrs.iter().enumerate() {
+                if k != i {
+                    self.names_function(d.module, a);
+                }
+            }
+            for m in &d.ast.members {
+                let ItemKind::Fn(f) = &m.kind else { continue };
+                let own: Vec<&Attr> = m.attrs.iter().filter(|a| !is_known(a)).collect();
+                let inner = f.params.iter().flat_map(|p| &p.attrs);
+                let Some(first) = own.first() else {
+                    for a in inner {
+                        let message = "only a function with an attribute can have one here";
+                        self.error("E0101", a.span, message);
+                    }
+                    continue;
+                };
+                own.iter().for_each(|a| self.names_function(d.module, a));
+                inner.for_each(|a| self.names_function(d.module, a));
+                let has_self = f.params.iter().any(
+                    |p| !(match p.kind {
+                        ParamKind::Typed(..) => true,
+                        _ => false,
+                    }),
+                );
+                if has_self || !f.generics.params.is_empty() {
+                    let message = "a function with this attribute has no `self` and no type parameters";
+                    self.error("E0101", first.span, message);
+                }
+            }
+            self.described.push(Described { adt, attribute: id, at: i, ..d });
+        }
+    }
+
+    /// An attribute inside of a described `impl` is a call of a function.
+    fn names_function(&mut self, module: ModId, a: &Attr) {
+        match self.resolve(module, &a.path, Ns::Value) {
+            Ok((Def::Fn(_), n)) if n == a.path.segments.len() => {}
+            Ok((Def::Error, _)) => {}
+            Ok(_) => {
+                let message = "`{path_text(&a.path)}` is not a function";
+                let d = Diagnostic::error("E0101", a.path.span, message);
+                self.diags.push(d.help("this attribute is a call of the function with its name"));
+            }
+            Err(e) => self.path_error(&e, &names(&a.path)),
+        }
+    }
+
+    /// Finds what modules consist of.
+    pub fn connect_groups(&mut self) {
+        let new = take(&mut self.new_groups);
+        for id in &new {
+            let (ast, module) = (self.groups[*id].ast, self.groups[*id].module);
+            let needs = self.needs(&ast.clauses, module);
+            let mut fails = Vec::new();
+            for c in &ast.clauses {
+                let ClauseKind::Fails(ts) = &c.kind else { continue };
+                for t in ts {
+                    let ty = self.ty(t, &mut TyScope::new(module, &[]));
+                    if ty != Ty::Error && !fails.contains(&ty) {
+                        fails.push(ty);
+                    }
+                }
+            }
+            let (mut imports, mut exports) = (Vec::new(), Vec::new());
+            for part in &ast.parts {
+                for e in &part.items {
+                    let ExprKind::Path(p) = &e.kind else { continue };
+                    match part.kind {
+                        PartKind::Imports => {
+                            if let Some(g) = self.group_at(module, p) {
+                                if imports.iter().any(|i: &(usize, Span)| i.0 == g) {
+                                    self.error("E0102", p.span, "this module is there twice");
+                                } else {
+                                    imports.push((g, p.span));
+                                }
+                            }
+                        }
+                        PartKind::Exports => {
+                            if let Some(s) = self.service_at(p, module) {
+                                exports.push((s, p.span));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let g = &mut self.groups[*id];
+            (g.needs, g.fails, g.imports, g.exports) = (needs, fails, imports, exports);
+        }
+        for id in &new {
+            self.no_circle(*id);
+        }
+        for id in &new {
+            self.one_export_each(*id);
+            let mut all = Vec::new();
+            self.with_imports(*id, &mut all);
+            let (mut needs, mut fails) = (Vec::new(), Vec::new());
+            for g in &all {
+                let g = &self.groups[*g];
+                needs.extend(g.needs.iter().filter(|n| !needs.contains(*n)).copied().collect());
+                fails.extend(g.fails.iter().filter(|t| !fails.contains(*t)).cloned().collect());
+            }
+            if fails.len() > MOST {
+                let span = self.groups[*id].ast.name.span;
+                self.error("E0502", span, "a module can fail in at most {MOST} ways");
+                fails.truncate(MOST);
+            }
+            let check = self.groups[*id].check;
+            (self.fns[check].needs, self.fns[check].fails) = (needs, fails);
+        }
+    }
+
+    pub fn group_at(&mut self, module: ModId, p: &Path) -> Option<usize> {
+        match self.resolve(module, p, Ns::Value) {
+            Ok((Def::Group(g), n)) if n == p.segments.len() => Some(g),
+            Ok((Def::Error, _)) => None,
+            Err(e) => {
+                self.path_error(&e, &names(p));
+                None
+            }
+            Ok(_) => {
+                let d = Diagnostic::error("E0101", p.span, "this is not a `module` with layers");
+                self.diags.push(d);
+                None
+            }
+        }
+    }
+
+    /// A module and all that it imports, also through others.
+    fn with_imports(&self, id: usize, out: &mut Vec<usize>) {
+        if out.contains(&id) {
+            return;
+        }
+        out.push(id);
+        for (g, _) in &self.groups[id].imports {
+            self.with_imports(*g, out);
+        }
+    }
+
+    /// Refuses modules that import themselves, and takes those imports out.
+    fn no_circle(&mut self, id: usize) {
+        for (g, span) in self.groups[id].imports.clone() {
+            let mut all = Vec::new();
+            self.with_imports(g, &mut all);
+            if all.contains(&id) {
+                let (from, to) = (&self.groups[id].ast.name, &self.groups[g].ast.name);
+                let message = if g == id {
+                    "`{from.name}` imports itself"
+                } else {
+                    "`{to.name}` already imports `{from.name}`, directly or through others"
+                };
+                let help = "move what both of them need into a third module";
+                let d = Diagnostic::error("E0503", span, message).help(help);
+                self.diags.push(d);
+                self.groups[id].imports.retain(|i| i.0 != g);
+            }
+        }
+    }
+
+    /// Two imports with the same service would leave open which one counts.
+    fn one_export_each(&mut self, id: usize) {
+        let mut seen: Vec<(usize, usize)> = Vec::new();
+        for (g, span) in self.groups[id].imports.clone() {
+            for (s, _) in self.groups[g].exports.clone() {
+                let Some(first) = seen.iter().find(|x| x.0 == s).map(|x| x.1) else {
+                    seen.push((s, g));
+                    continue;
+                };
+                // A module can pass on what it imports itself.
+                if self.source_of(first, s) == self.source_of(g, s) {
+                    continue;
+                }
+                let name = &self.services[s].name;
+                let (one, two) = (&self.groups[first].ast.name.name, &self.groups[g].ast.name.name);
+                let message = "`{one}` and `{two}` both export `{name}`";
+                self.error("E0503", span, message);
+            }
+        }
+    }
+
+    /// The module that makes the service that another one exports.
+    fn source_of(&self, id: usize, service: usize) -> usize {
+        for (g, _) in &self.groups[id].imports {
+            if self.groups[*g].exports.iter().any(|e| e.0 == service) {
+                return self.source_of(*g, service);
+            }
+        }
+        id
+    }
+}
+
+/// What the code of a body sees around itself.
+struct Around {
+    module: ModId,
+    scopes: Vec<Vec<(String, usize)>>,
+    services: Vec<(usize, usize)>,
+    host_services: Vec<(usize, usize)>,
+    needs: Option<Vec<usize>>,
+    self_ty: Option<Ty>,
+    derived: bool,
+    described: bool,
+}
+
+impl Body {
+    /// One part of the first braces of `provide`: a layer or a module.
+    pub fn provided(
+        &mut self,
+        e: &Expr,
+        made: &mut Vec<Made>,
+        bound: &mut Vec<(String, usize)>,
+        stmts: &mut Vec<tir::Stmt>,
+    ) {
+        let (name, inner) = match &e.kind {
+            ExprKind::Assign(None, to, e) if plain_name(to).is_some() => (Some(to), &**e),
+            _ => (None, e),
+        };
+        let (asked, inner) = match &inner.kind {
+            ExprKind::Question(e) => (true, &**e),
+            _ => (false, inner),
+        };
+        let mut group = None;
+        if let ExprKind::Path(p) = &inner.kind && let Some(g) = self.ck.find_group(self.module, p) {
+            group = Some((g, p.span));
+        }
+        let Some((group, span)) = group else {
+            if name.is_some() || asked {
+                let d = Diagnostic::error(
+                    "E0501",
+                    inner.span,
+                    "this is not a `module` with layers",
+                );
+                self.ck.diags.push(d);
+                return;
+            }
+            return self.layer(e, stmts);
+        };
+        let own = self.ck.groups[group].ast.name.span == span;
+        let check = self.ck.groups[group].check;
+        let (
+            title,
+            row,
+        ) = (self.ck.groups[group].ast.name.name.clone(), self.ck.fns[check].fails.clone());
+        if !own && asked == row.is_empty() {
+            let (message, help) = if asked {
+                ("making `{title}` cannot fail", "leave the `?` out")
+            } else {
+                let all: Vec<String> = row.iter().map(|t| "`{self.show(t)}`").collect();
+                let all = all.join(" or ");
+                ("making `{title}` can fail with {all}", "write a `?` after it")
+            };
+            self.ck.diags.push(Diagnostic::error("E0502", span, message).help(help));
+            return;
+        }
+        let before = self.ck.diags.len();
+        let mut list = Vec::new();
+        self.make_group(group, span, made, &mut list, stmts);
+        self.no_repeats(before, if own { None } else { Some(span) });
+        let exports = made.iter().find(|m| m.group == group).map(|m| m.exports.clone());
+        self.services.extend(exports.unwrap_or(Vec::new()));
+        let Some(name) = name else { return };
+        if list.is_empty() {
+            let message = "`{title}` has no controllers, so there is no list of them";
+            return self.error("E0501", name.span, message);
+        }
+        // Nothing in the text stands for them, so an editor does not see them.
+        let span = after(span);
+        // The names have spaces, so they hide nothing.
+        let mut names = Vec::new();
+        let mut items = Vec::new();
+        for (i, local) in list.iter().enumerate() {
+            let hidden = "controller {i}";
+            items.push(at(ExprKind::Path(plain(&[hidden.as_str()], span)), span));
+            names.push((hidden, *local));
+        }
+        self.scopes.push(names);
+        let make = at(ExprKind::Path(plain(&["Vec", "from"], span)), span);
+        let items = Vec::from([at(ExprKind::Array(items), span)]);
+        let all = self.expr(&at(ExprKind::Call(Box::new(make), items), span), None);
+        self.scopes.pop();
+        let word = plain_name(name).unwrap().to_string();
+        let local = self.keep(&word, all.ty.clone(), all, stmts);
+        self.locals[local].span = name.span;
+        self.ck.note_declared(name.span, Kind::Variable);
+        bound.push((word, local));
+    }
+
+    /// Mistakes in a module are its own, wherever it is used.
+    fn no_repeats(&mut self, before: usize, from: Option<Span>) {
+        for mut d in self.ck.diags.split_off(before) {
+            let same = |o: &Diagnostic| {
+                o.code == d.code && o.span == d.span && o.message == d.message
+            };
+            if self.ck.diags.iter().any(same) {
+                continue;
+            }
+            if let Some(from) = from {
+                d = d.see(from, "the module is used here");
+            }
+            self.ck.diags.push(d);
+        }
+    }
+
+    fn change_place(&mut self, new: Around) -> Around {
+        Around {
+            module: replace(&mut self.module, new.module),
+            scopes: replace(&mut self.scopes, new.scopes),
+            services: replace(&mut self.services, new.services),
+            host_services: replace(&mut self.host_services, new.host_services),
+            needs: replace(&mut self.needs, new.needs),
+            self_ty: replace(&mut self.self_ty, new.self_ty),
+            derived: replace(&mut self.derived, new.derived),
+            described: replace(&mut self.described, new.described),
+        }
+    }
+
+    fn make_group(
+        &mut self,
+        id: usize,
+        span: Span,
+        made: &mut Vec<Made>,
+        list: &mut Vec<usize>,
+        stmts: &mut Vec<tir::Stmt>,
+    ) {
+        if made.iter().any(|m| m.group == id) {
+            return;
+        }
+        let g = &self.ck.groups[id];
+        let (ast, module, needs) = (g.ast, g.module, g.needs.clone());
+        let (imports, exports) = (g.imports.clone(), g.exports.clone());
+        for (i, _) in &imports {
+            self.make_group(*i, span, made, list, stmts);
+        }
+        let title = ast.name.name.clone();
+        self.check_needs(&needs, &title, span);
+        let mut services = Vec::new();
+        for n in &needs {
+            if let Some(local) = self.service_local(*n) {
+                services.push((*n, local));
+            }
+        }
+        for m in made.iter().filter(|m| imports.iter().any(|i| i.0 == m.group)) {
+            services.extend(m.exports.clone());
+        }
+        let before = self.ck.diags.len();
+        let outer = self.change_place(Around {
+            module,
+            scopes: Vec::from([Vec::new()]),
+            services,
+            host_services: Vec::new(),
+            needs: Some(needs),
+            self_ty: None,
+            derived: false,
+            described: false,
+        });
+        for part in ast.parts.iter().filter(|p| p.kind == PartKind::Provide) {
+            for e in &part.items {
+                self.layer(e, stmts);
+            }
+        }
+        for part in ast.parts.iter().filter(|p| p.kind == PartKind::Controllers) {
+            for e in &part.items {
+                let ExprKind::Path(p) = &e.kind else { continue };
+                if let Some(c) = self.controller(p) {
+                    list.push(self.keep(&path_text(p), c.ty.clone(), c, stmts));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (s, at) in exports {
+            match self.service_local(s) {
+                Some(local) => out.push((s, local)),
+                None => {
+                    let message = "`{title}` has no `{self.ck.services[s].name}` to export";
+                    let help = "add a layer of it to `provide`, or import a module that exports it";
+                    self.ck.diags.push(Diagnostic::error("E0501", at, message).help(help));
+                }
+            }
+        }
+        self.change_place(outer);
+        self.explain_missing(id, before);
+        made.push(Made { group: id, exports: out });
+    }
+
+    /// Says for services that a module does not have how it can get them.
+    fn explain_missing(&mut self, id: usize, before: usize) {
+        let title = self.ck.groups[id].ast.name.name.clone();
+        let end = "`, which this function does not";
+        for i in before..self.ck.diags.len() {
+            let Some(start) = self.ck.diags[i].message.strip_suffix(end) else { continue };
+            let start = start.to_string();
+            let name = start.split("`").last().unwrap_or("").to_string();
+            let hidden = self.ck.groups[id].imports.iter().find(|(g, _)| {
+                let g = &self.ck.groups[*g];
+                g.ast.parts
+                    .iter()
+                    .filter(|p| p.kind == PartKind::Provide)
+                    .any(|p| { p.items.iter().any(|e| self.is_layer_of(e, g.module, &name)) })
+            });
+            let help = match hidden {
+                Some((g, _)) => {
+                    let g = &self.ck.groups[*g].ast.name.name;
+                    "`{g}` has one, but does not list it in `exports`"
+                }
+                None => {
+                    "add a layer of it to `provide`, import a module that exports it, or list it in `needs`".to_string()
+                }
+            };
+            let d = &mut self.ck.diags[i];
+            d.message = "{start}`, which the module `{title}` does not have";
+            d.notes = Vec::from([(None, help)]);
+        }
+    }
+
+    fn is_layer_of(&self, e: &Expr, module: ModId, service: &str) -> bool {
+        let p = match &e.kind {
+            ExprKind::Path(p) => p,
+            ExprKind::Call(f, _) => match &f.kind {
+                ExprKind::Path(p) => p,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        match self.ck.resolve(module, p, Ns::Value) {
+            Ok((Def::Service(s), _)) => self.ck.services[s].name == service,
+            Ok(
+                (Def::Layer(l), _),
+            ) => { self.ck.layers[l].service.is_some_and(|s| self.ck.services[s].name == service) }
+            _ => false,
+        }
+    }
+
+    /// The value by which an attribute describes a type.
+    fn controller(&mut self, p: &Path) -> Option<tir::Expr> {
+        let adt = match self.ck.resolve(self.module, p, Ns::Type) {
+            Ok((Def::Adt(id), n)) if n == p.segments.len() => id,
+            Ok((Def::Error, _)) => return None,
+            Ok(_) => {
+                self.error("E0101", p.span, "this is not a type that an attribute describes");
+                return None;
+            }
+            Err(e) => {
+                self.ck.path_error(&e, &names(p));
+                return None;
+            }
+        };
+        let Some(d) = self.ck.described.iter().find(|d| d.adt == adt).copied() else {
+            // Whatever is wrong with its attribute was said there.
+            if !self.ck.diags.iter().any(Diagnostic::is_error) {
+                let message = "no attribute describes `{self.ck.adts[adt].name}`";
+                let help = "write one such as `#[controller(\"/\")]` on its `impl`";
+                self.ck.diags.push(Diagnostic::error("E0101", p.span, message).help(help));
+            }
+            return None;
+        };
+        let d = Described {
+            adt,
+            attribute: d.attribute,
+            at: d.at,
+            item: lasting(d.item),
+            ast: lasting(d.ast),
+            module: d.module,
+        };
+        let def = &self.ck.attributes[d.attribute];
+        let (ast, module) = (lasting(def.ast), def.module);
+        let attr = &d.item.attrs[d.at];
+        let args = self.attribute_args(attr, d.module);
+        if args.len() != ast.params.len() {
+            let message = "`{ast.name.name}` takes {ast.params.len()} arguments, not {args.len()}";
+            let e = Diagnostic::error("E0204", attr.span, message);
+            self.ck.diags.push(e.see(ast.name.span, "defined here"));
+            return None;
+        }
+        let span = attr.span;
+        let mut stmts = Vec::new();
+        for (p, a) in ast.params.iter().zip(args) {
+            let ParamKind::Typed(pat, ty) = &p.kind else { continue };
+            let (pat, ty) = (pat.clone(), Some(ty.clone()));
+            stmts.push(Stmt { kind: StmtKind::Let { pat, ty, init: Some(a), els: None }, span });
+        }
+        let mut body = ast.body.clone();
+        walk::block(&mut body, &mut |e| self.template(&d, e));
+        let whole = block(stmts, Some(at(ExprKind::Block(body), span)), span);
+        let services = self.services.clone();
+        let needs = self.needs.clone();
+        let outer = self.change_place(Around {
+            module,
+            scopes: Vec::from([Vec::new()]),
+            services,
+            host_services: Vec::new(),
+            needs,
+            self_ty: Some(Ty::Adt(adt, Vec::new())),
+            derived: true,
+            described: true,
+        });
+        let ty = self.ty(&ast.ret);
+        let before = self.ck.diags.len();
+        let e = self.block(&whole, Some(&ty));
+        let e = self.coerce(e, &ty);
+        self.change_place(outer);
+        for d in &mut self.ck.diags[before..] {
+            d.notes.push((Some(span), "for what this attribute describes".to_string()));
+        }
+        Some(e)
+    }
+
+    /// The arguments of an attribute, which see the names around it.
+    fn attribute_args(&mut self, a: &Attr, module: ModId) -> Vec<Expr> {
+        let args = match &a.args {
+            AttrArgs::None => return Vec::new(),
+            AttrArgs::List(all) => all,
+            AttrArgs::Value(_) => {
+                self.error("E0002", a.span, "the arguments of this attribute stand in parentheses");
+                return Vec::new();
+            }
+        };
+        let mut out = Vec::new();
+        for arg in args {
+            match (&arg.path, &arg.value) {
+                (None, Some(l)) => out.push(at(ExprKind::Lit(l.clone()), l.span)),
+                (Some(p), None) => out.push(self.function_value(p, module)),
+                _ => self.error("E0002", a.span, "the arguments of this attribute have no names"),
+            }
+        }
+        out
+    }
+
+    /// A path in an attribute. A function that needs services or can fail becomes a closure, which
+    /// has what the function needs and gives a `Result`.
+    fn function_value(&mut self, p: &Path, module: ModId) -> Expr {
+        let span = p.span;
+        let path = Path { within: Some(module), ..p.clone() };
+        let value = at(ExprKind::Path(path), span);
+        let Ok((Def::Fn(id), n)) = self.ck.resolve(module, p, Ns::Value) else { return value };
+        let f = &self.ck.fns[id];
+        if n != p.segments.len() || f.needs.is_empty() && f.fails.is_empty() {
+            return value;
+        }
+        // Nothing in the text stands for them, so an editor does not see them.
+        let none = after(span);
+        let words: Vec<String> = (0..f.ast.params.len()).map(|i| "argument {i}").collect();
+        let args = words.iter().map(|w| at(ExprKind::Path(plain(&[w.as_str()], none)), none));
+        let mut body = at(ExprKind::Call(Box::new(value), args.collect()), span);
+        if !f.fails.is_empty() {
+            let asked = at(ExprKind::Question(Box::new(body)), span);
+            body = at(ExprKind::Try(block(Vec::new(), Some(asked), span)), span);
+        }
+        let params = words.iter().map(|w| (bind(w, none), None)).collect();
+        at(ExprKind::Closure { is_move: false, params, ret: None, body: Box::new(body) }, span)
+    }
+}
+
+fn described_fns(ast: &ImplItem) -> Vec<(&Item, &FnItem)> {
+    let mut out = Vec::new();
+    for m in &ast.members {
+        if let ItemKind::Fn(f) = &m.kind && m.attrs.iter().any(|a| !is_known(a)) {
+            out.push((m, f));
+        }
+    }
+    out
+}
+
+/// Writes out the body of an attribute for one `impl`, which is `d`.
+impl Body {
+    fn wrong(&mut self, span: Span, message: &str, help: &str) {
+        self.ck.diags.push(Diagnostic::error("E0413", span, message).help(help));
+    }
+
+    /// Writes out one expression, if it is a loop over functions or attributes.
+    fn template(&mut self, d: &Described, e: &mut Expr) -> bool {
+        let span = e.span;
+        let ExprKind::For { label, pat, iter, body } = &e.kind else { return false };
+        let ExprKind::Call(f, args) = &iter.kind else { return false };
+        let word = plain_name(f).unwrap_or("").to_string();
+        if word != "functions" && word != "attributes" {
+            return false;
+        }
+        let PatKind::Bind { name, sub: None, .. } = &pat.kind else {
+            self.wrong(
+                pat.span,
+                "this loop has one plain name",
+                "write `for f in functions(Self)`",
+            );
+            return true;
+        };
+        if args.len() != 1 || !is_name(&args[0], "Self") {
+            self.wrong(iter.span, "only `{word}(Self)` works", "it is about the `impl`");
+            return true;
+        }
+        if label.is_some() || derive::leaves(body) {
+            let message = "a loop over {word} cannot be left early";
+            self.wrong(span, &message, "use `if` instead");
+            return true;
+        }
+        let (var, body, module) = (name.name.clone(), body.clone(), d.module);
+        let mut stmts = Vec::new();
+        if word == "attributes" {
+            let others = d.item.attrs.iter().enumerate().filter(|a| a.0 != d.at);
+            let others: Vec<&Attr> = others.map(|a| a.1).collect();
+            self.each_value(d, &others, module, &var, &body, &mut stmts);
+        } else {
+            for (i, (item, f)) in described_fns(lasting(d.ast)).into_iter().enumerate() {
+                let mut b = body.clone();
+                walk::block(&mut b, &mut |e| self.template_fn(d, e, &var, i, item, f));
+                walk::block(&mut b, &mut |e| self.template(d, e));
+                let expr = at(ExprKind::Block(b), span);
+                stmts.push(Stmt { kind: StmtKind::Expr { expr, semi: true }, span });
+            }
+        }
+        e.kind = ExprKind::Block(block(stmts, None, span));
+        true
+    }
+
+    /// The body of a loop, once for the value of each attribute.
+    fn each_value(
+        &mut self,
+        d: &Described,
+        attrs: &[&Attr],
+        module: ModId,
+        var: &str,
+        body: &Block,
+        stmts: &mut Vec<Stmt>,
+    ) {
+        for a in attrs {
+            let span = a.span;
+            let f = at(
+                ExprKind::Path(Path { within: Some(module), ..a.path.clone() }),
+                a.path.span,
+            );
+            let args = self.attribute_args(a, module);
+            let value = at(ExprKind::Call(Box::new(f), args), span);
+            let kind = StmtKind::Let {
+                pat: bind(var, span),
+                ty: None,
+                init: Some(value),
+                els: None,
+            };
+            let mut b = body.clone();
+            walk::block(&mut b, &mut |e| self.template(d, e));
+            let first = Stmt { kind, span };
+            let expr = at(
+                ExprKind::Block(
+                    block(Vec::from([first]), Some(at(ExprKind::Block(b), span)), span),
+                ),
+                span,
+            );
+            stmts.push(Stmt { kind: StmtKind::Expr { expr, semi: true }, span });
+        }
+    }
+
+    /// Replaces what is asked of a function.
+    fn template_fn(
+        &mut self,
+        d: &Described,
+        e: &mut Expr,
+        var: &str,
+        i: usize,
+        item: &Item,
+        f: &FnItem,
+    ) -> bool {
+        let span = e.span;
+        let help = "a function has `name`, `index`, `attributes` and `call(|p| ..)`";
+        match &e.kind {
+            ExprKind::For { pat, iter, body, .. } => {
+                let ExprKind::Field(on, what) = &iter.kind else { return false };
+                if !is_name(on, var) || what.name != "attributes" {
+                    return false;
+                }
+                let PatKind::Bind { name, sub: None, .. } = &pat.kind else {
+                    self.wrong(
+                        pat.span,
+                        "this loop has one plain name",
+                        "write `for a in f.attributes`",
+                    );
+                    return true;
+                };
+                let (name, mut body) = (name.name.clone(), body.clone());
+                if derive::leaves(&body) {
+                    self.wrong(
+                        span,
+                        "a loop over attributes cannot be left early",
+                        "use `if` instead",
+                    );
+                    return true;
+                }
+                walk::block(&mut body, &mut |e| self.template_fn(d, e, var, i, item, f));
+                let own: Vec<&Attr> = item.attrs.iter().filter(|a| !is_known(a)).collect();
+                let mut stmts = Vec::new();
+                self.each_value(d, &own, d.module, &name, &body, &mut stmts);
+                e.kind = ExprKind::Block(block(stmts, None, span));
+                true
+            }
+            ExprKind::Field(on, what) if is_name(on, var) => {
+                match what.name.as_str() {
+                    "name" => e.kind = text(&f.name.name, span).kind,
+                    "index" => e.kind = number(i, span).kind,
+                    _ => self.wrong(what.span, "this is not known about a function", help),
+                }
+                true
+            }
+            ExprKind::MethodCall { recv, name, args, .. } if is_name(recv, var) => {
+                let closure = args.first().filter(|_| args.len() == 1 && name.name == "call");
+                let Some(ExprKind::Closure { params, body, .. }) = closure.map(|c| &c.kind) else {
+                    self.wrong(span, "this is not known about a function", help);
+                    return true;
+                };
+                let [
+                    (Pat { kind: PatKind::Bind { name: p, sub: None, .. }, .. }, None),
+                ] = &params[..] else {
+                    self.wrong(span, "this closure takes one plain name", "write `f.call(|p| ..)`");
+                    return true;
+                };
+                let (p, body) = (p.name.clone(), (**body).clone());
+                let mut args = Vec::new();
+                for (k, param) in f.params.iter().enumerate() {
+                    let ParamKind::Typed(pat, _) = &param.kind else { continue };
+                    let mut a = body.clone();
+                    let word = self.ck.source(pat.span);
+                    let word = word.strip_prefix("mut ").unwrap_or(&word).to_string();
+                    walk::expr(&mut a, &mut |e| self.template_param(e, &p, &word, k, param.span));
+                    if let Some(attr) = param.attrs.first() {
+                        a = self.instead(d, a, attr);
+                    }
+                    for more in param.attrs.iter().skip(1) {
+                        self.wrong(
+                            more.span,
+                            "a parameter has one attribute",
+                            "leave one of them out",
+                        );
+                    }
+                    a.span = param.span;
+                    args.push(a);
+                }
+                let at_name = f.name.span;
+                let to = at(
+                    ExprKind::Path(plain(&["Self", f.name.name.as_str()], at_name)),
+                    at_name,
+                );
+                let call = at(ExprKind::Call(Box::new(to), args), at_name);
+                let can_fail = f.clauses.iter().any(|c| match &c.kind {
+                    ClauseKind::Fails(ts) => !ts.is_empty(),
+                    _ => false,
+                });
+                *e = if can_fail { at(ExprKind::Question(Box::new(call)), at_name) } else { call };
+                true
+            }
+            _ if is_name(e, var) => {
+                self.wrong(span, "a function is not a value itself", help);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Replaces what is asked of a parameter.
+    fn template_param(
+        &mut self,
+        e: &mut Expr,
+        var: &str,
+        name: &str,
+        i: usize,
+        from: Span,
+    ) -> bool {
+        let help = "a parameter has `name` and `index`";
+        match &e.kind {
+            ExprKind::Field(on, what) if is_name(on, var) => {
+                match what.name.as_str() {
+                    "name" => e.kind = text(name, from).kind,
+                    "index" => e.kind = number(i, from).kind,
+                    _ => self.wrong(what.span, "this is not known about a parameter", help),
+                }
+                true
+            }
+            _ if is_name(e, var) => {
+                self.wrong(e.span, "a parameter is not a value itself", help);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The function that an attribute names takes the place of the one in the body.
+    fn instead(&mut self, d: &Described, usual: Expr, a: &Attr) -> Expr {
+        let module = d.module;
+        let inner = match usual.kind {
+            ExprKind::Question(e) => *e,
+            kind => at(kind, usual.span),
+        };
+        let ExprKind::Call(_, mut args) = inner.kind else {
+            let help = "write a call in `f.call(|p| ..)`, so that attributes can replace it";
+            self.wrong(a.span, "nothing here can be replaced by this attribute", help);
+            return inner;
+        };
+        args.extend(self.attribute_args(a, module));
+        let path = Path { within: Some(module), ..a.path.clone() };
+        let to = at(ExprKind::Path(path), a.path.span);
+        let call = at(ExprKind::Call(Box::new(to), args), a.span);
+        match self.ck.resolve(module, &a.path, Ns::Value) {
+            Ok(
+                (Def::Fn(id), _),
+            ) if !self.ck.fns[id].fails.is_empty() => {
+                at(ExprKind::Question(Box::new(call)), a.span)
+            }
+            _ => call,
+        }
+    }
+}
