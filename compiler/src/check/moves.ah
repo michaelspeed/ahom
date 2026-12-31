@@ -36,8 +36,8 @@ impl State {
     }
 
     fn find(&self, p: &Path, parts: bool) -> Option<(&Path, Gone)> {
-        let hit =
-            |q: &Path| q.0 == p.0 && (p.1.starts_with(&q.1) || parts && q.1.starts_with(&p.1));
+        let hit = |q: &Path| q.0 == p.0
+            && (p.1.starts_with(&q.1) || parts && q.1.starts_with(&p.1));
         self.gone.iter().find(|(q, _)| hit(q)).map(|(q, g)| (q, *g))
     }
 }
@@ -93,8 +93,11 @@ impl Flow {
                 s.gone.retain(|q, _| q.0 != p.0);
                 if self.fixed.contains(&p.0) && !s.set.insert(p.0) {
                     let message = "this variable already has its value";
-                    let d = Diagnostic::error("E0401", act.span, message)
-                        .help("declare it with `let mut` to change it");
+                    let d = Diagnostic::error(
+                        "E0401",
+                        act.span,
+                        message,
+                    ).help("declare it with `let mut` to change it");
                     report(out, d);
                 }
             }
@@ -132,9 +135,14 @@ impl Flow {
                 "`{self.ck.source(span)}`"
             };
             let d = match gone {
-                Gone::Unset(at) => {
-                    Diagnostic::error("E0406", span, "{text} may not have a value yet")
-                        .see(at, "it was declared without one")
+                Gone::Unset(
+                    at,
+                ) => {
+                    Diagnostic::error(
+                        "E0406",
+                        span,
+                        "{text} may not have a value yet",
+                    ).see(at, "it was declared without one")
                 }
                 Gone::Moved(at, clones) => {
                     let part = if q.1.len() > p.1.len() { "a part of " } else { "" };
@@ -145,11 +153,13 @@ impl Flow {
                     } else {
                         d.see(at, "it moved here")
                     };
-                    d.help(if clones {
-                        "borrow it there with `&`, or copy it with `.clone()`"
-                    } else {
-                        "borrow it there with `&`"
-                    })
+                    d.help(
+                        if clones {
+                            "borrow it there with `&`, or copy it with `.clone()`"
+                        } else {
+                            "borrow it there with `&`"
+                        },
+                    )
                 }
             };
             report(out, d);
@@ -160,9 +170,7 @@ impl Flow {
 }
 
 fn report(out: Option<&mut Vec<Diagnostic>>, d: Diagnostic) {
-    if let Some(out) = out
-        && !out.iter().any(|o| o.span == d.span && o.code == d.code)
-    {
+    if let Some(out) = out && !out.iter().any(|o| o.span == d.span && o.code == d.code) {
         out.push(d);
     }
 }

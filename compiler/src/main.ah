@@ -12,14 +12,18 @@ mod walk;
 use diag::Diagnostic;
 use source::SourceMap;
 use std::env::Env;
-use std::fs::read_text;
+use std::fs::{Files, read_text};
+use std::io::Stdio;
 use std::os::IoError;
 
 fn main() {
     let args = Env::args();
     if args.len() < 2 {
-        eprintln("usage: ahomc tokens|tree|format FILE..");
+        eprintln("usage: ahomc tokens|tree|format|check FILE..");
         return;
+    }
+    if args[0] == "check" {
+        return check_files(&args[1..]);
     }
     let mut map = SourceMap::new();
     for path in args[1..].iter() {
@@ -47,6 +51,48 @@ fn main() {
             println("{parsed.file:?}");
             diags = parsed.diags;
         }
+        for d in &diags {
+            print(&d.render(&map));
+        }
+    }
+}
+
+/// Where the source of the standard library is.
+fn library() -> check::Library needs { Env, Files } fails { IoError } {
+    let dir = Env::var("AHOM_STD").unwrap_or("crates/ahom_check/src".to_string());
+    let prelude = read_text(&"{dir}/prelude.ah")?;
+    let mut modules = Vec::new();
+    for line in prelude.lines() {
+        // The prelude lists the modules in `pub mod std { .. }`.
+        let name = line.trim().strip_prefix("pub mod ").and_then(|l| l.strip_suffix(";"));
+        if let Some(name) = name {
+            modules.push((name.to_string(), read_text(&"{dir}/std/{name}.ah")?));
+        }
+    }
+    modules.sort();
+    check::Library { prelude, modules }
+}
+
+/// Checks programs of one file each, and prints what is wrong with them.
+fn check_files(paths: &[String]) needs { Env, Files, Stdio } {
+    let std = library() catch {
+        e: IoError => return eprintln("cannot read the standard library: {e:?}"),
+    };
+    for path in paths {
+        let text = read_text(path) catch {
+            e: IoError => {
+                eprintln("cannot read {path}: {e:?}");
+                continue;
+            }
+        };
+        let mut map = SourceMap::new();
+        let id = map.add(path.to_string(), text.clone());
+        let mut parsed = parser::parse(id, &text);
+        let mut diags = replace(&mut parsed.diags, Vec::new());
+        if diags.is_empty() {
+            diags = check::check(&std, &mut map, &parsed.file, check::Options::new()).diags;
+        }
+        println("== {path}");
         for d in &diags {
             print(&d.render(&map));
         }

@@ -4,9 +4,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use crate::check::defs::{Checker, Def, ModId, PRELUDE, ROOT};
 use crate::check::ty::{AdtId, Ty};
 use crate::source::Span;
-use crate::ast::{
-    AttrArgs, Clause, ClauseKind, Fields, FnItem, Item, ItemKind, ServiceItem, Vis,
-};
+use crate::ast::{AttrArgs, Clause, ClauseKind, Fields, FnItem, Item, ItemKind, ServiceItem, Vis};
 
 /// Something public.
 #[derive(Clone, Eq, Debug)]
@@ -70,8 +68,13 @@ impl Checker {
         if std && let Some(Def::Mod(m)) = self.known_def(PRELUDE, &["std"]) {
             root = m;
         }
-        let mut w =
-            Walk { ck: self, out: Vec::new(), seen: HashMap::new(), adts: BTreeMap::new(), root };
+        let mut w = Walk {
+            ck: self,
+            out: Vec::new(),
+            seen: HashMap::new(),
+            adts: BTreeMap::new(),
+            root,
+        };
         w.modules();
         w.impls();
         w.out
@@ -148,8 +151,7 @@ impl Walk {
                         ItemKind::Fn(f) => {
                             let given = if f.body.is_some() { "provided " } else { "" };
                             let kind = self.fn_kind("", f);
-                            let mut text =
-                                "{given}{kind} {f.name.name}{self.signature(f)}";
+                            let mut text = "{given}{kind} {f.name.name}{self.signature(f)}";
                             for fact in f.clauses.iter().flat_map(|c| self.clause(c)) {
                                 text.push_str(&" {fact}");
                             }
@@ -176,18 +178,17 @@ impl Walk {
                 for (name, l) in &ck.services[id].layers {
                     let l = &ck.layers[*l];
                     if l.visible.is_none() {
-                        let docs =
-                            ck.map.file(l.ast.path.span.file).docs(l.ast.path.span.lo as usize);
+                        let docs = ck.map.file(
+                            l.ast.path.span.file,
+                        ).docs(l.ast.path.span.lo as usize);
                         let params = l.ast.params.iter().flatten();
-                        let params: Vec<_> = params
-                            .map(|p| {
-                                let mut text = one_line(&ck.source(p.span));
-                                while let Some(rest) = text.strip_prefix("mut ") {
-                                    text = rest.to_string();
-                                }
-                                text
-                            })
-                            .collect();
+                        let params: Vec<_> = params.map(|p| {
+                            let mut text = one_line(&ck.source(p.span));
+                            while let Some(rest) = text.strip_prefix("mut ") {
+                                text = rest.to_string();
+                            }
+                            text
+                        }).collect();
                         let rest = if l.ast.params.is_some() {
                             "({params.join(", ")})"
                         } else {
@@ -236,7 +237,14 @@ impl Walk {
                     facts.push("invariant {one_line(&ck.source(i.span))}");
                 }
                 let kind = if s.linear { "linear struct" } else { "struct" };
-                let shape = if (match s.fields { Fields::Tuple(_) => true, _ => false }) { " of a tuple" } else { "" };
+                let shape = if (match s.fields {
+                        Fields::Tuple(_) => true,
+                        _ => false,
+                    }) {
+                    " of a tuple"
+                } else {
+                    ""
+                };
                 let rest = "{self.generics(s.name.span, &s.generics)}{shape}";
                 self.out.push(Entry { facts, ..entry(kind, &path, &rest, docs) });
             }
@@ -250,16 +258,17 @@ impl Walk {
             _ => {}
         }
         for i in ck.impls.get(&id).into_iter().flatten() {
-            let bounds: Vec<String> = i
-                .preds
-                .iter()
-                .map(|p| "where {ck.show(&p.ty)}: {ck.show_bound(p)}")
-                .collect();
+            let bounds: Vec<
+                String,
+            > = i.preds.iter().map(|p| "where {ck.show(&p.ty)}: {ck.show_bound(p)}").collect();
             // A type of its own, such as `Bytes<u8>`, narrows what the function is for.
             let of = match &i.ty {
-                Ty::Adt(_, args) if args.iter().any(|t| !(match t { Ty::Param(..) => true, _ => false })) => {
-                    Vec::from(["for {ck.show(&i.ty)}"])
-                }
+                Ty::Adt(_, args) if args.iter().any(
+                    |t| !(match t {
+                        Ty::Param(..) => true,
+                        _ => false,
+                    }),
+                ) => { Vec::from(["for {ck.show(&i.ty)}"]) }
                 _ => Vec::new(),
             };
             let mut fns: Vec<_> = i.fns.values().map(|f| &ck.fns[*f]).collect();
@@ -353,7 +362,11 @@ impl Walk {
             .replace("(mut ", "(")
             .replace(", mut ", ", ");
         // A name and what follows it only have a space between them if there was one.
-        if self.raw(name, end).starts_with(" ") || self.raw(name, end).starts_with("\n") { " {text}" } else { text }
+        if self.raw(name, end).starts_with(" ") || self.raw(name, end).starts_with("\n") {
+            " {text}"
+        } else {
+            text
+        }
     }
 
     fn raw(&self, name: Span, end: u32) -> String {
@@ -379,9 +392,9 @@ impl Walk {
 
     fn clause(&self, c: &Clause) -> Vec<String> {
         let ck = self.ck;
-        let each = |word: &str, ts: &[crate::ast::Type]| -> Vec<String> {
-            ts.iter().map(|t| "{word} {one_line(&ck.source(t.span))}").collect()
-        };
+        let each = |word: &str, ts: &[crate::ast::Type]| -> Vec<
+            String,
+        > { ts.iter().map(|t| "{word} {one_line(&ck.source(t.span))}").collect() };
         match &c.kind {
             ClauseKind::Needs(ts) => each("needs", ts),
             ClauseKind::Fails(ts) => each("fails", ts),
@@ -393,7 +406,13 @@ impl Walk {
 }
 
 fn entry(kind: &str, path: &str, rest: &str, docs: String) -> Entry {
-    Entry { kind: kind.to_string(), path: path.to_string(), rest: rest.to_string(), facts: Vec::new(), docs }
+    Entry {
+        kind: kind.to_string(),
+        path: path.to_string(),
+        rest: rest.to_string(),
+        facts: Vec::new(),
+        docs,
+    }
 }
 
 // Files with the public API
@@ -453,8 +472,18 @@ fn key(head: &str) -> String {
         return head.to_string();
     }
     const KINDS: [&str; 12] = [
-        "fn", "struct", "enum", "trait", "type", "const", "static", "mod", "use", "service",
-        "layer", "unsafe",
+        "fn",
+        "struct",
+        "enum",
+        "trait",
+        "type",
+        "const",
+        "static",
+        "mod",
+        "use",
+        "service",
+        "layer",
+        "unsafe",
     ];
     let words: Vec<&str> = head.split(" ").collect();
     // `const fn f` is a function, and `const N` is not.
@@ -497,10 +526,13 @@ pub fn compare(old: &Items, new: &Items) -> Change {
             if was {
                 continue;
             }
-            let fine = ["ensures ", "derive ", "provided ", "modifies "]
-                .iter()
-                .any(|w| f.starts_with(w))
-                // Nobody else can make a value, so more of it can be seen or relied on.
+            // Nobody else can make a value, so more of it can be seen or relied on.
+            let fine = [
+                "ensures ",
+                "derive ",
+                "provided ",
+                "modifies ",
+            ].iter().any(|w| f.starts_with(w))
                 || private(facts) && (f.starts_with("field ") || f.starts_with("invariant "));
             let list = if fine { &mut c.adds } else { &mut c.breaks };
             list.push("added to {head}: {f}");
@@ -527,4 +559,3 @@ pub fn may_break(old: &str, new: &str) -> bool {
         [major, ..] => new[0] > major,
     }
 }
-

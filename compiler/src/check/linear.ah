@@ -33,14 +33,14 @@ impl Checker {
             | Ty::Slice(t)
             | Ty::Range(t)
             | Ty::Iter(t) => lost(t),
-            Ty::Adt(OPTION | RESULT | TRIED, ts) | Ty::Tuple(ts) => {
-                ts.iter().any(|t| self.hides_linear(t))
-            }
+            Ty::Adt(OPTION | RESULT | TRIED, ts)
+            | Ty::Tuple(ts) => { ts.iter().any(|t| self.hides_linear(t)) }
             Ty::Adt(_, args) => args.iter().any(lost),
             Ty::Ref(_, t) | Ty::Ptr(_, t) => self.hides_linear(t),
-            Ty::Closure(id, args) => {
-                self.closures[*id].captures.iter().any(|(_, t)| lost(&t.subst(args)))
-            }
+            Ty::Closure(
+                id,
+                args,
+            ) => { self.closures[*id].captures.iter().any(|(_, t)| lost(&t.subst(args))) }
             _ => false,
         }
     }
@@ -58,8 +58,12 @@ impl Checker {
             }
         }
         if adt.linear && !adt.caps.is_empty() {
-            let copies =
-                adt.caps.iter().any(|c| (match c { crate::check::ty::Cap::Copy | crate::check::ty::Cap::Clone => true, _ => false }));
+            let copies = adt.caps.iter().any(
+                |c| (match c {
+                    crate::check::ty::Cap::Copy | crate::check::ty::Cap::Clone => true,
+                    _ => false,
+                }),
+            );
             if copies {
                 let message = "a linear value stands for one thing, so it cannot be copied";
                 diags.push(Diagnostic::error("E0412", adt.span, message));
@@ -70,8 +74,11 @@ impl Checker {
 }
 
 fn hidden(span: Span) -> Diagnostic {
-    Diagnostic::error("E0412", span, "a linear value cannot be kept here")
-        .help("it can be in a variable, a tuple, an `Option`, a `Result` or a `linear struct`")
+    Diagnostic::error(
+        "E0412",
+        span,
+        "a linear value cannot be kept here",
+    ).help("it can be in a variable, a tuple, an `Option`, a `Result` or a `linear struct`")
 }
 
 impl Flow {
@@ -90,7 +97,10 @@ impl Flow {
             return;
         }
         // A closure is reported where it is made.
-        if !(match ty { Ty::Closure(..) => true, _ => false }) {
+        if !(match ty {
+                Ty::Closure(..) => true,
+                _ => false,
+            }) {
             self.linear_type(ty, span);
         }
         if self.ck.is_linear(ty) {
@@ -107,8 +117,11 @@ impl Flow {
 
     fn unused(&self, ty: &Ty, span: Span) -> Diagnostic {
         let message = "this `{self.ck.show(ty)}` has to be used up";
-        Diagnostic::error("E0412", span, message)
-            .help("give it to a function that takes it, or take it apart with `let`")
+        Diagnostic::error(
+            "E0412",
+            span,
+            message,
+        ).help("give it to a function that takes it, or take it apart with `let`")
     }
 
     /// Generic code may drop its values.
@@ -118,23 +131,36 @@ impl Flow {
         }
         let f = &self.ck.fns[id];
         // A trait's function may work on a linear value, unless it could take it and lose it.
-        let own =
-            f.in_trait.is_some() && !(f.ast.body.is_some() && f.self_kind == Some(SelfKind::Value));
+        let own = f.in_trait.is_some()
+            && !(f.ast.body.is_some() && f.self_kind == Some(SelfKind::Value));
         let rest = if own { &targs[1..] } else { targs };
         // Nothing can be moved out of a shared reference.
         let looks = f.preds.is_empty()
             && f.self_kind != Some(SelfKind::Value)
-            && f.params.iter().all(|t| (match t { Ty::Ref(false, _) => true, _ => false }) || !t.is_generic())
-            && !targs.iter().any(|t| (match t { Ty::Closure(..) | Ty::Fn(..) => true, _ => false }));
+            && f.params.iter().all(
+                |t| (match t {
+                    Ty::Ref(false, _) => true,
+                    _ => false,
+                })
+                    || !t.is_generic(),
+            )
+            && !targs.iter().any(
+                |t| (match t {
+                    Ty::Closure(..) | Ty::Fn(..) => true,
+                    _ => false,
+                }),
+            );
         if looks && !rest.iter().any(|t| self.ck.hides_linear(t)) {
             return;
         }
         if rest.iter().any(|t| self.ck.is_linear(t) || self.ck.hides_linear(t)) {
-            let message =
-                "`{f.name}` works on every type, so it could lose a linear value";
+            let message = "`{f.name}` works on every type, so it could lose a linear value";
             self.diags.push(
-                Diagnostic::error("E0412", span, message)
-                    .help("take the value apart with `match` or `let` instead"),
+                Diagnostic::error(
+                    "E0412",
+                    span,
+                    message,
+                ).help("take the value apart with `match` or `let` instead"),
             );
         }
     }
@@ -167,9 +193,11 @@ impl Flow {
             PatKind::Wild | PatKind::Bind(_, _, None) => false,
             PatKind::Bind(_, _, Some(p)) | PatKind::Deref(p) => self.can_miss(p),
             PatKind::Tuple(ps) => ps.iter().any(|p| self.can_miss(p)),
-            PatKind::Variant(id, _, ps) => {
-                self.ck.adts[*id].is_enum || ps.iter().any(|p| self.can_miss(p))
-            }
+            PatKind::Variant(
+                id,
+                _,
+                ps,
+            ) => { self.ck.adts[*id].is_enum || ps.iter().any(|p| self.can_miss(p)) }
             PatKind::Or(ps) => ps.iter().all(|p| self.can_miss(p)),
             PatKind::Lit(_) | PatKind::Range(..) | PatKind::Slice(..) => true,
         }
@@ -185,16 +213,19 @@ impl Flow {
                 sub.iter().for_each(|p| self.linear_peek(p));
             }
             PatKind::Deref(p) => self.linear_peek(p),
-            PatKind::Tuple(ps) | PatKind::Variant(_, _, ps) | PatKind::Or(ps) => {
-                ps.iter().for_each(|p| self.linear_peek(p))
-            }
+            PatKind::Tuple(ps)
+            | PatKind::Variant(_, _, ps)
+            | PatKind::Or(ps) => { ps.iter().for_each(|p| self.linear_peek(p)) }
             _ => {}
         }
     }
 
     /// Parts that a pattern skips while it takes the rest.
     pub fn linear_skipped(&mut self, p: &Pat) {
-        if (match p.kind { PatKind::Wild => true, _ => false }) {
+        if (match p.kind {
+                PatKind::Wild => true,
+                _ => false,
+            }) {
             self.linear_unused(&p.ty.clone(), p.span);
         }
     }
@@ -239,7 +270,11 @@ impl Flow {
         for (b, s) in self.blocks.iter().zip(states) {
             let Some(mut s) = s else { continue };
             for a in &b.acts {
-                let lost = (match a.kind { Kind::End | Kind::Write => true, _ => false }) && a.path.is_empty();
+                let lost = (match a.kind {
+                    Kind::End | Kind::Write => true,
+                    _ => false,
+                })
+                    && a.path.is_empty();
                 if lost && s.contains(&a.root) && !found.iter().any(|f| f.0 == a.root) {
                     found.push((a.root, a.kind, a.span));
                 }
@@ -257,9 +292,14 @@ impl Flow {
             } else {
                 "it may still be there when it is replaced here"
             };
-            let d = Diagnostic::error("E0412", span, message)
-                .see(*at, end)
-                .help("on every way, give it to a function that takes it, or take it apart");
+            let d = Diagnostic::error(
+                "E0412",
+                span,
+                message,
+            ).see(
+                *at,
+                end,
+            ).help("on every way, give it to a function that takes it, or take it apart");
             self.diags.push(d);
         }
     }

@@ -121,7 +121,9 @@ impl Checker {
         if marked(name) {
             return None;
         }
-        let mut found: Vec<String> = in_std(self.std, name).iter().map(|m| "std::{m}::{name}").collect();
+        let mut found: Vec<
+            String,
+        > = in_std(self.std, name).iter().map(|m| "std::{m}::{name}").collect();
         found.extend(self.own_paths(name).into_iter().map(|p| "crate::{p}"));
         if !found.is_empty() {
             let all: Vec<String> = found.iter().map(|f| "`use {f};`").collect();
@@ -137,12 +139,13 @@ impl Checker {
     /// Only the first place that finds something counts: a name can be looked up in several ways.
     fn found(&self, new: Vec<Choice>) {
         let Some(n) = &self.notes else { return };
-        let mut n = n.borrow_mut();
-        if n.choices.is_empty() {
-            n.choices = new;
-            n.choices.sort();
-            dedup_by(&mut n.choices, |a, b| a.name == b.name && a.kind == b.kind);
-        }
+        n.with(|n| {
+            if n.choices.is_empty() {
+                n.choices = new;
+                n.choices.sort();
+                dedup_by(&mut n.choices, |a, b| a.name == b.name && a.kind == b.kind);
+            }
+        });
     }
 
     fn fn_choice(&self, id: usize, kind: Kind) -> Choice {
@@ -264,32 +267,105 @@ impl Checker {
 }
 
 const BUILTIN: &[&str] = &[
-    "print", "println", "panic", "assert", "forall", "exists", "replace", "size_of", "i8", "i16",
-    "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64",
-    "bool", "char", "str", "String", "Vec", "Box", "Range",
+    "print",
+    "println",
+    "panic",
+    "assert",
+    "forall",
+    "exists",
+    "replace",
+    "size_of",
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "i128",
+    "isize",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "u128",
+    "usize",
+    "f32",
+    "f64",
+    "bool",
+    "char",
+    "str",
+    "String",
+    "Vec",
+    "Box",
+    "Range",
 ];
 
 /// The methods that `builtin_method` knows for a type.
 fn builtin_methods(ty: &Ty) -> Vec<&str> {
     let mut out: Vec<&str> = match ty {
         Ty::Int(t) => {
-            let mut out = Vec::from(["wrapping_add", "wrapping_sub", "wrapping_mul", "checked_add", "checked_sub", "checked_mul", "checked_div", "checked_rem", "pow", "min", "max"]);
+            let mut out = Vec::from([
+                "wrapping_add",
+                "wrapping_sub",
+                "wrapping_mul",
+                "checked_add",
+                "checked_sub",
+                "checked_mul",
+                "checked_div",
+                "checked_rem",
+                "pow",
+                "min",
+                "max",
+            ]);
             out.extend(t.signed().then_some("abs"));
             out
         }
-        Ty::Float(_) => Vec::from(["abs", "min", "max", "sqrt", "floor", "ceil", "round", "is_nan"]),
+        Ty::Float(
+            _,
+        ) => Vec::from(["abs", "min", "max", "sqrt", "floor", "ceil", "round", "is_nan"]),
         Ty::Char => Vec::from(["is_alphabetic", "is_numeric", "is_whitespace"]),
-        Ty::Str | Ty::String => Vec::from(["len", "is_empty", "chars", "bytes", "lines", "split_whitespace", "contains", "starts_with", "ends_with", "trim", "find", "as_ptr"]),
-        Ty::Vec(_) | Ty::Array(..) | Ty::Slice(_) => Vec::from(["len", "is_empty", "iter", "iter_mut", "contains", "first", "last", "get", "swap", "sort", "reverse", "to_vec", "as_ptr", "as_mut_ptr"]),
+        Ty::Str
+        | Ty::String => Vec::from([
+            "len",
+            "is_empty",
+            "chars",
+            "bytes",
+            "lines",
+            "split_whitespace",
+            "contains",
+            "starts_with",
+            "ends_with",
+            "trim",
+            "find",
+            "as_ptr",
+        ]),
+        Ty::Vec(_)
+        | Ty::Array(..)
+        | Ty::Slice(
+            _,
+        ) => Vec::from([
+            "len",
+            "is_empty",
+            "iter",
+            "iter_mut",
+            "contains",
+            "first",
+            "last",
+            "get",
+            "swap",
+            "sort",
+            "reverse",
+            "to_vec",
+            "as_ptr",
+            "as_mut_ptr",
+        ]),
         Ty::Ptr(..) => Vec::from(["is_null", "add", "offset", "read"]),
         Ty::Iter(_) => Vec::from(["rev"]),
         _ => Vec::new(),
     };
     match ty {
         Ty::String => out.extend(["push", "push_str", "clear", "as_str"]),
-        Ty::Vec(_) => {
-            out.extend(["push", "pop", "insert", "remove", "truncate", "clear", "into_iter"])
-        }
+        Ty::Vec(
+            _,
+        ) => { out.extend(["push", "pop", "insert", "remove", "truncate", "clear", "into_iter"]) }
         Ty::Str => out.push("to_string"),
         Ty::Ptr(true, _) => out.push("write"),
         _ => {}
@@ -306,12 +382,9 @@ impl Body {
             for (name, id) in self.scopes.iter().rev().flat_map(|s| s.iter().rev()) {
                 if seen.insert(name.clone()) {
                     let ty = self.full(&self.locals[*id].ty);
-                    out.push(choice(
-                        name,
-                        Kind::Variable,
-                        self.ck.show(&ty),
-                        self.locals[*id].span,
-                    ));
+                    out.push(
+                        choice(name, Kind::Variable, self.ck.show(&ty), self.locals[*id].span),
+                    );
                 }
             }
         } else if path.len() == 2 && path[0] == "Self" {
@@ -355,7 +428,13 @@ impl Body {
                     Some(h) => self.ck.impls_of(h),
                     None => NO_IMPLS,
                 };
-                let all = all.iter().filter(|i| !(match i.ty { Ty::Int(_) => true, _ => false }) || i.ty == *ty);
+                let all = all.iter().filter(
+                    |i| !(match i.ty {
+                        Ty::Int(_) => true,
+                        _ => false,
+                    })
+                        || i.ty == *ty,
+                );
                 for f in all.flat_map(|i| i.fns.values()) {
                     let def = &self.ck.fns[*f];
                     if def.self_kind.is_some() && self.ck.can_see(def.visible, self.module) {
@@ -372,8 +451,9 @@ impl Body {
             for name in builtin_methods(&ty) {
                 out.push(choice(name, Kind::Method, String::new(), Span::default()));
             }
-            let names: BTreeSet<String> =
-                BTreeSet::from(self.ck.traits.iter().flat_map(|t| t.fns.keys().cloned()));
+            let names: BTreeSet<
+                String,
+            > = BTreeSet::from(self.ck.traits.iter().flat_map(|t| t.fns.keys().cloned()));
             for name in names {
                 for tr in self.find_trait(&ty, &name, true, base.span) {
                     let f = self.ck.traits[tr.id].function(&name);

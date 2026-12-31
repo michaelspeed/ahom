@@ -18,7 +18,10 @@ use crate::source::Span;
 pub fn check_contract(ck: &mut Checker, id: FnId) -> Option<Contract> {
     let ast = ck.fns[id].ast;
     let plain = |c: &ast::Clause| {
-        (match c.kind { ClauseKind::Needs(_) | ClauseKind::Fails(_) | ClauseKind::Example(_) => true, _ => false })
+        (match c.kind {
+            ClauseKind::Needs(_) | ClauseKind::Fails(_) | ClauseKind::Example(_) => true,
+            _ => false,
+        })
     };
     let refined = ck.fns[id].refined.clone();
     if ast.clauses.iter().all(plain) && refined.is_empty() {
@@ -113,7 +116,12 @@ pub fn check_contract(ck: &mut Checker, id: FnId) -> Option<Contract> {
         }
     }
     b.can_old = true;
-    let promises = ast.clauses.iter().any(|c| (match c.kind { ClauseKind::Ensures(_) => true, _ => false }));
+    let promises = ast.clauses.iter().any(
+        |c| (match c.kind {
+            ClauseKind::Ensures(_) => true,
+            _ => false,
+        }),
+    );
     if promises || refined.iter().any(|r| r.0.is_none()) {
         if promises && let Some(old) = b.find_local("result") {
             let span = b.locals[old].span;
@@ -137,9 +145,7 @@ pub fn check_contract(ck: &mut Checker, id: FnId) -> Option<Contract> {
             out.ensures.push(e);
         }
     }
-    if let Some(whole) = out.result
-        && let ty @ Ty::Adt(TRIED, _) = b.locals[whole].ty.clone()
-    {
+    if let Some(whole) = out.result && let ty @ Ty::Adt(TRIED, _) = b.locals[whole].ty.clone() {
         for c in &mut out.ensures {
             unless_failed(c, whole, &ty);
         }
@@ -157,11 +163,14 @@ fn unless_failed(c: &mut Clause, whole: LocalId, ty: &Ty) {
     let name = pat(tir::PatKind::Bind(whole + 1, tir::Bind::Move, None), &args[0]);
     let done = pat(tir::PatKind::Variant(TRIED, 0, Vec::from([name])), ty);
     let holds = replace(&mut c.expr, mk(ExprKind::Error, Ty::Error, span));
-    let arms = Vec::from([tir::Arm { pat: done, guard: None, body: holds }, tir::Arm {
+    let arms = Vec::from([
+        tir::Arm { pat: done, guard: None, body: holds },
+        tir::Arm {
             pat: pat(tir::PatKind::Wild, ty),
             guard: None,
             body: mk(ExprKind::Bool(true), Ty::Bool, span),
-        }]);
+        },
+    ]);
     let whole = Box::new(mk(ExprKind::Local(whole), ty.clone(), span));
     c.expr = mk(ExprKind::Match(whole, arms), Ty::Bool, span);
 }
@@ -175,8 +184,9 @@ pub fn check_invariants(ck: &mut Checker, id: AdtId) -> Option<Contract> {
     }
     let (module, generics, preds) = (adt.module, adt.generics.clone(), adt.preds.clone());
     let (name, span) = (adt.name.clone(), adt.span);
-    let fields: Vec<(String, Ty)> =
-        adt.variants[0].fields.iter().map(|f| (f.name.clone(), f.ty.clone())).collect();
+    let fields: Vec<
+        (String, Ty),
+    > = adt.variants[0].fields.iter().map(|f| (f.name.clone(), f.ty.clone())).collect();
     let args = generics.iter().enumerate().map(|(i, g)| g.param(i)).collect();
     let ty = Ty::Adt(id, args);
     ck.enter(&preds);
@@ -214,8 +224,7 @@ pub fn check_invariants(ck: &mut Checker, id: AdtId) -> Option<Contract> {
 /// Checks the condition of a refined type by itself, in case nothing uses the type.
 pub fn check_refinement(ck: &mut Checker, id: usize) {
     let (ast, module) = (ck.aliases[id].ast, ck.aliases[id].module);
-    let (Some(_), Some(t), true) = (&ast.refinement, &ast.ty, ast.generics.params.is_empty())
-    else {
+    let (Some(_), Some(t), true) = (&ast.refinement, &ast.ty, ast.generics.params.is_empty()) else {
         return;
     };
     let before = ck.diags.len();
@@ -239,7 +248,14 @@ pub fn check_examples(ck: &mut Checker, id: FnId) -> Vec<tir::Example> {
     let ast = ck.fns[id].ast;
     let (module, name) = (ck.fns[id].module, ast.name.name.clone());
     // Only a type that is the same for every call can be meant by `Self`.
-    let self_ty = ck.fns[id].self_ty.clone().filter(|t| !t.any(|t| (match t { Ty::Param(..) => true, _ => false })));
+    let self_ty = ck.fns[id].self_ty.clone().filter(
+        |t| !t.any(
+            |t| (match t {
+                Ty::Param(..) => true,
+                _ => false,
+            }),
+        ),
+    );
     let mut out = Vec::new();
     for c in &ast.clauses {
         let ClauseKind::Example(e) = &c.kind else { continue };
@@ -269,11 +285,7 @@ pub fn check_examples(ck: &mut Checker, id: FnId) -> Vec<tir::Example> {
     out
 }
 
-pub fn check_test(
-    ck: &mut Checker,
-    module: usize,
-    test: &ast::TestItem,
-) -> tir::Example {
+pub fn check_test(ck: &mut Checker, module: usize, test: &ast::TestItem) -> tir::Example {
     ck.enter(&[]);
     let unit = Ty::unit();
     let given = test.params.as_ref().map(|ps| &ps[..]).unwrap_or(&[]);
@@ -494,8 +506,11 @@ impl Body {
             for p in &mut m.places {
                 self.place(p);
                 if !self.changeable(p, &m.params) && p.ty != Ty::Error {
-                    let d = Diagnostic::error("E0403", p.span, "`modifies` cannot list this")
-                        .help("list parts of the function's `&mut` parameters, as in `self.count`");
+                    let d = Diagnostic::error(
+                        "E0403",
+                        p.span,
+                        "`modifies` cannot list this",
+                    ).help("list parts of the function's `&mut` parameters, as in `self.count`");
                     self.ck.diags.push(d);
                 }
             }
@@ -508,12 +523,12 @@ impl Body {
     /// Whether a place is part of what a `&mut` parameter points to.
     fn changeable(&self, e: &Expr, params: &[(usize, String)]) -> bool {
         match &e.kind {
-            ExprKind::Local(id) => {
-                *id < self.entry && params.iter().any(|p| p.1 == self.locals[*id].name)
-            }
-            ExprKind::Field(e, _) | ExprKind::Deref(e) | ExprKind::Index(e, _) => {
-                self.changeable(e, params)
-            }
+            ExprKind::Local(
+                id,
+            ) => { *id < self.entry && params.iter().any(|p| p.1 == self.locals[*id].name) }
+            ExprKind::Field(e, _)
+            | ExprKind::Deref(e)
+            | ExprKind::Index(e, _) => { self.changeable(e, params) }
             _ => false,
         }
     }
@@ -522,7 +537,13 @@ impl Body {
         self.fin_clause(c);
         let ok = match &c.expr.ty {
             Ty::Int(_) | Ty::Error => true,
-            Ty::Tuple(ts) => !ts.is_empty() && ts.iter().all(|t| (match t { Ty::Int(_) => true, _ => false })),
+            Ty::Tuple(ts) => !ts.is_empty()
+                && ts.iter().all(
+                    |t| (match t {
+                        Ty::Int(_) => true,
+                        _ => false,
+                    }),
+                ),
             _ => false,
         };
         if !ok {
@@ -543,8 +564,11 @@ impl Body {
                 if local >= self.entry {
                     let name = &self.locals[local].name;
                     let message = "`{name}` did not exist when the function started";
-                    let d = Diagnostic::error("E0403", span, message)
-                        .help("write `old(xs)[i]` to pick a part of an old value");
+                    let d = Diagnostic::error(
+                        "E0403",
+                        span,
+                        message,
+                    ).help("write `old(xs)[i]` to pick a part of an old value");
                     self.ck.diags.push(d);
                 }
             }
@@ -575,8 +599,7 @@ impl Body {
             }
         }
         if let (Some((alias, name)), ExprKind::Block(stmts, _)) = (&c.refined, &c.expr.kind)
-            && let Some(tir::Stmt::Let { init, .. }) = stmts.first()
-        {
+            && let Some(tir::Stmt::Let { init, .. }) = stmts.first() {
             c.text = "{name}: {alias}` where `{c.text}";
             c.shown = Vec::from([(name.clone(), init.clone())]);
             return;
@@ -602,7 +625,10 @@ impl Body {
             }
         }
         if let Some(id) = root(e) {
-            let callable = (match e.ty { Ty::Closure(..) | Ty::Fn(..) => true, _ => false });
+            let callable = (match e.ty {
+                Ty::Closure(..) | Ty::Fn(..) => true,
+                _ => false,
+            });
             if (!own.contains(&id) || olds.contains(&id)) && !callable {
                 let text = self.text(e.span);
                 if !out.iter().any(|(t, _)| *t == text) {
@@ -619,28 +645,37 @@ impl Body {
     /// Reports a change to a field of a struct with invariants, from outside its own functions.
     pub fn guard_field(&mut self, on: &Ty, span: Span) {
         let Ty::Adt(id, _) = self.at(on) else { return };
-        let inside = (match &self.self_ty { Some(Ty::Adt(own, _)) if *own == id => true, _ => false });
+        let inside = (match &self.self_ty {
+            Some(Ty::Adt(own, _)) if *own == id => true,
+            _ => false,
+        });
         if !self.ck.adts[id].has_invariant() || inside {
             return;
         }
         let name = self.ck.adts[id].name.clone();
         let message = "only functions of `{name}` can change its fields";
-        let d = Diagnostic::error("E0404", span, message)
-            .see(self.ck.adts[id].span, "it has invariants or refined types to keep")
-            .help("add a method to `{name}` that makes this change");
+        let d = Diagnostic::error(
+            "E0404",
+            span,
+            message,
+        ).see(
+            self.ck.adts[id].span,
+            "it has invariants or refined types to keep",
+        ).help("add a method to `{name}` that makes this change");
         self.ck.diags.push(d);
     }
 
     /// The same for names in a pattern that borrow such a field as `&mut`.
     pub fn guard_pat(&mut self, p: &tir::Pat) {
         fn borrows(p: &mut tir::Pat) -> bool {
-            (match p.kind { tir::PatKind::Bind(_, tir::Bind::Ref(true), _) => true, _ => false })
+            (match p.kind {
+                tir::PatKind::Bind(_, tir::Bind::Ref(true), _) => true,
+                _ => false,
+            })
                 || p.children().into_iter().any(borrows)
         }
         let mut p = p.clone();
-        if let tir::PatKind::Variant(..) = p.kind
-            && p.children().into_iter().any(borrows)
-        {
+        if let tir::PatKind::Variant(..) = p.kind && p.children().into_iter().any(borrows) {
             let (ty, span) = (p.ty.clone(), p.span);
             self.guard_field(&ty, span);
         }

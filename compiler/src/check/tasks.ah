@@ -80,8 +80,11 @@ impl Body {
     /// `spawn(f)`
     pub fn spawn(&mut self, targs: Vec<Ty>, args: &[ast::Expr], span: Span) -> Expr {
         let Some(&within) = self.tasks.last() else {
-            let d = Diagnostic::error("E0503", span, "`spawn` belongs in a `scope`")
-                .help("the end of `scope {{ .. }}` waits for the tasks that were started in it");
+            let d = Diagnostic::error(
+                "E0503",
+                span,
+                "`spawn` belongs in a `scope`",
+            ).help("the end of `scope {{ .. }}` waits for the tasks that were started in it");
             self.ck.diags.push(d);
             args.iter().for_each(|a| drop(self.expr(a, None)));
             return self.err(span);

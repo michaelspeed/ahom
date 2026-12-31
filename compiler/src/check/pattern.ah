@@ -21,14 +21,21 @@ impl Body {
             ast::PatKind::Paren(p) => return self.pat(p, &ty, mode, names),
             ast::PatKind::Wild | ast::PatKind::Ref(..) | ast::PatKind::Or(_) => true,
             ast::PatKind::Bind { name, .. } => !self.is_constructor(&name.name),
-            ast::PatKind::Lit(l) => (match l.lit.kind { LitKind::Str(_) => true, _ => false }) && is_str_ref(self, &ty),
+            ast::PatKind::Lit(l) => (match l.lit.kind {
+                LitKind::Str(_) => true,
+                _ => false,
+            })
+                && is_str_ref(self, &ty),
             _ => false,
         };
         let plain = plain || is_str_ref(self, &ty) && self.names_constant(p);
         // Other patterns look through references, and then bind references to the parts.
         if let (false, Ty::Ref(m, inner)) = (plain, &ty) {
-            let mode =
-                if *m && mode != Bind::Ref(false) { Bind::Ref(true) } else { Bind::Ref(false) };
+            let mode = if *m && mode != Bind::Ref(false) {
+                Bind::Ref(true)
+            } else {
+                Bind::Ref(false)
+            };
             let inner = self.pat(p, inner, mode, names);
             return Pat { kind: PatKind::Deref(Box::new(inner)), ty, span };
         }
@@ -139,16 +146,15 @@ impl Body {
                         (Ty::Error, None)
                     }
                 };
-                let rests: Vec<usize> =
-                    (0..ps.len()).filter(|&i| rest_of(&ps[i]).is_some()).collect();
+                let rests: Vec<
+                    usize,
+                > = (0..ps.len()).filter(|&i| rest_of(&ps[i]).is_some()).collect();
                 if rests.len() > 1 {
                     self.error("E0204", ps[rests[1]].span, "only one `..` can stand in a list");
                     return wild;
                 }
                 let fixed = ps.len() - rests.len();
-                if let Some(n) = len
-                    && (fixed > n || rests.is_empty() && fixed != n)
-                {
+                if let Some(n) = len && (fixed > n || rests.is_empty() && fixed != n) {
                     let message = "this list has {fixed} items, but the array has {n}";
                     self.error("E0204", span, message);
                     return wild;
@@ -175,8 +181,10 @@ impl Body {
                         }
                         _ => None,
                     };
-                    let back =
-                        ps[r + 1..].iter().map(|p| self.pat(p, &item, mode, names)).collect();
+                    let back = ps[r + 1..]
+                        .iter()
+                        .map(|p| self.pat(p, &item, mode, names))
+                        .collect();
                     (middle, back)
                 });
                 PatKind::Slice(front, back)
@@ -230,7 +238,9 @@ impl Body {
                 }
                 let defs = &self.ck.adts[adt].variants[v].fields;
                 let tys: Vec<Ty> = defs.iter().map(|f| f.ty.clone()).collect();
-                let mut out: Vec<Pat> = tys
+                let mut out: Vec<
+                    Pat,
+                > = tys
                     .iter()
                     .map(|t| Pat { kind: PatKind::Wild, ty: self.inst(t, &args, span), span })
                     .collect();
@@ -248,8 +258,7 @@ impl Body {
                                 _ => fty.clone(),
                             };
                             if names.iter().any(|(n, _)| *n == name.name) {
-                                let message =
-                                    "`{name.name}` is bound twice in one pattern";
+                                let message = "`{name.name}` is bound twice in one pattern";
                                 self.error("E0102", name.span, message);
                             }
                             let id = self.local(&name.name, local_ty, false, name.span);
@@ -261,8 +270,11 @@ impl Body {
                 if !rest && let Some(i) = given.iter().position(|g| !g) {
                     let field = &self.ck.adts[adt].variants[v].fields[i].name;
                     let message = "this pattern leaves out `{field}`";
-                    let d = Diagnostic::error("E0204", span, message)
-                        .help("end it with `..` to skip the other fields");
+                    let d = Diagnostic::error(
+                        "E0204",
+                        span,
+                        message,
+                    ).help("end it with `..` to skip the other fields");
                     self.ck.diags.push(d);
                 }
                 PatKind::Variant(adt, v, out)
@@ -277,11 +289,14 @@ impl Body {
                         first = own;
                     } else {
                         self.same_names(&first, &own, p.span);
-                        rename(&mut pat, &|id| {
-                            let name = own.iter().find(|(_, i)| *i == id).map(|(n, _)| n);
-                            let found = first.iter().find(|(n, _)| Some(n) == name);
-                            found.map_or(id, |(_, i)| *i)
-                        });
+                        rename(
+                            &mut pat,
+                            &|id| {
+                                let name = own.iter().find(|(_, i)| *i == id).map(|(n, _)| n);
+                                let found = first.iter().find(|(n, _)| Some(n) == name);
+                                found.map_or(id, |(_, i)| *i)
+                            },
+                        );
                     }
                     out.push(pat);
                 }
@@ -321,8 +336,7 @@ impl Body {
         let rest = ps.iter().position(is_rest);
         let given = ps.len() - rest.is_some() as usize;
         if given > tys.len() || rest.is_none() && given != tys.len() {
-            let message =
-                "this pattern has {given} parts, but the value has {tys.len()}";
+            let message = "this pattern has {given} parts, but the value has {tys.len()}";
             self.error("E0204", span, message);
         }
         let back = rest.map_or(0, |r| ps.len() - r - 1);
@@ -352,8 +366,13 @@ impl Body {
             Err(_) => {}
         }
         // A struct without fields is its own only value.
-        (match self.ck.resolve(self.module, &path, Ns::Type) { Ok((Def::Adt(id), _))
-            if !self.ck.adts[id].is_enum && self.ck.adts[id].variants[0].shape == Shape::Unit => true, _ => false })
+        (match self.ck.resolve(self.module, &path, Ns::Type) {
+            Ok(
+                (Def::Adt(id), _),
+            ) if !self.ck.adts[id].is_enum
+                && self.ck.adts[id].variants[0].shape == Shape::Unit => true,
+            _ => false,
+        })
     }
 
     fn names_constant(&self, p: &ast::Pat) -> bool {
@@ -366,7 +385,10 @@ impl Body {
             }
             _ => return false,
         };
-        (match found { Ok((Def::Const(_), _)) => true, _ => false })
+        (match found {
+            Ok((Def::Const(_), _)) => true,
+            _ => false,
+        })
     }
 
     fn path_pat(&mut self, path: &ast::Path, ty: &Ty, span: Span) -> Pat {
@@ -394,8 +416,10 @@ impl Body {
         }
         let variant = &self.ck.adts[adt].variants[v];
         if variant.shape != Shape::Unit {
-            let (open, close) =
-                if variant.shape == Shape::Tuple { ("(", ")") } else { (" {{ ", " }}") };
+            let (
+                open,
+                close,
+            ) = if variant.shape == Shape::Tuple { ("(", ")") } else { (" {{ ", " }}") };
             let message = "`{0}` has values; write `{0}{open}..{close}`";
             self.error("E0204", span, message);
             return wild;
@@ -427,7 +451,11 @@ impl Body {
             LitKind::Char(c) => (Lit::Char(*c), Ty::Char),
             LitKind::Str(s) => (Lit::Str(s.clone()), Ty::str_ref()),
         };
-        if l.negative && !(match lit { Lit::Int(_) | Lit::Float(_) => true, _ => false }) {
+        if l.negative
+                && !(match lit {
+                    Lit::Int(_) | Lit::Float(_) => true,
+                    _ => false,
+                }) {
             self.error("E0201", span, "only numbers can be negative");
         }
         if !self.unify(ty, &lit_ty) {
@@ -439,11 +467,17 @@ impl Body {
 }
 
 fn is_str_ref(b: &Body, ty: &Ty) -> bool {
-    (match ty { Ty::Ref(_, t) if b.at(t) == Ty::Str => true, _ => false })
+    (match ty {
+        Ty::Ref(_, t) if b.at(t) == Ty::Str => true,
+        _ => false,
+    })
 }
 
 fn is_rest(p: &ast::Pat) -> bool {
-    (match p.kind { ast::PatKind::Rest => true, _ => false })
+    (match p.kind {
+        ast::PatKind::Rest => true,
+        _ => false,
+    })
 }
 
 /// `..`, or `name @ ..` with its name.
@@ -464,9 +498,9 @@ fn rename(p: &mut Pat, f: &impl Fn(LocalId) -> LocalId) {
             }
         }
         PatKind::Deref(p) => rename(p, f),
-        PatKind::Tuple(ps) | PatKind::Variant(_, _, ps) | PatKind::Or(ps) => {
-            ps.iter_mut().for_each(|p| rename(p, f))
-        }
+        PatKind::Tuple(ps)
+        | PatKind::Variant(_, _, ps)
+        | PatKind::Or(ps) => { ps.iter_mut().for_each(|p| rename(p, f)) }
         PatKind::Slice(a, b) => {
             a.iter_mut().for_each(|p| rename(p, f));
             if let Some((middle, back)) = b {

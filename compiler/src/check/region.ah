@@ -96,19 +96,30 @@ fn puts_in(ck: &Checker, id: AdtId) -> (bool, bool) {
         // Calls change the state of a layer, even through a shared reference.
         firm |= ck.layers.iter().any(|l| l.adt == seen[i]);
         for f in ck.adts[seen[i]].variants.iter().flat_map(|v| &v.fields) {
-            f.ty.map(&mut |t| {
-                out |=
-                    (match t { Ty::Ref(true, _) | Ty::Ptr(true, _) | Ty::Assoc(..) | Ty::Fn(..) => true, _ => false });
-                out |= (match t { Ty::Ref(true, _) => true, _ => false });
-                firm |= (match t { Ty::Ptr(true, _) | Ty::Assoc(..) | Ty::Fn(..) => true, _ => false })
-                    || (match t { Ty::Dyn(tr, _) if !ck.owned_trait(tr.id) => true, _ => false });
-                if let Ty::Adt(inner, _) = t
-                    && !seen.contains(inner)
-                {
-                    seen.push(*inner);
-                }
-                None
-            });
+            f.ty.map(
+                &mut |t| {
+                    out |= (match t {
+                        Ty::Ref(true, _) | Ty::Ptr(true, _) | Ty::Assoc(..) | Ty::Fn(..) => true,
+                        _ => false,
+                    });
+                    out |= (match t {
+                        Ty::Ref(true, _) => true,
+                        _ => false,
+                    });
+                    firm |= (match t {
+                        Ty::Ptr(true, _) | Ty::Assoc(..) | Ty::Fn(..) => true,
+                        _ => false,
+                    })
+                        || (match t {
+                            Ty::Dyn(tr, _) if !ck.owned_trait(tr.id) => true,
+                            _ => false,
+                        });
+                    if let Ty::Adt(inner, _) = t && !seen.contains(inner) {
+                        seen.push(*inner);
+                    }
+                    None
+                },
+            );
         }
         i += 1;
     }
@@ -140,9 +151,11 @@ fn find_refs(ck: &Checker, ty: &Ty, deep: bool, s: &mut Shape, seen: &mut Vec<(A
             find_refs(ck, t, deep, s, seen);
         }
         Ty::Tuple(ts) => ts.iter().for_each(|t| find_refs(ck, t, deep, s, seen)),
-        Ty::Array(t, _) | Ty::Slice(t) | Ty::Vec(t) | Ty::Box(t) | Ty::Range(t) => {
-            find_refs(ck, t, deep, s, seen)
-        }
+        Ty::Array(t, _)
+        | Ty::Slice(t)
+        | Ty::Vec(t)
+        | Ty::Box(t)
+        | Ty::Range(t) => { find_refs(ck, t, deep, s, seen) }
         Ty::Ptr(_, t) => find_refs(ck, t, true, s, seen),
         Ty::Adt(id, args) => {
             if !seen.contains(&(*id, deep)) {
@@ -217,9 +230,11 @@ impl Shared {
                 self.add_slots(ck, t, exact, out);
             }
             Ty::Tuple(ts) => ts.iter().for_each(|t| self.add_slots(ck, t, exact, out)),
-            Ty::Array(t, _) | Ty::Slice(t) | Ty::Vec(t) | Ty::Box(t) | Ty::Range(t) => {
-                self.add_slots(ck, t, exact, out)
-            }
+            Ty::Array(t, _)
+            | Ty::Slice(t)
+            | Ty::Vec(t)
+            | Ty::Box(t)
+            | Ty::Range(t) => { self.add_slots(ck, t, exact, out) }
             Ty::Adt(id, args) => {
                 let shape = self.shape(ck, *id);
                 if shape.refs {
@@ -284,7 +299,11 @@ impl Shared {
         }
         // Nobody sees the layer that a service's function belongs to.
         let hidden = ck.of_service(id);
-        if (match f.self_kind { Some(SelfKind::Ref(_)) => true, _ => false }) && !hidden {
+        if (match f.self_kind {
+                Some(SelfKind::Ref(_)) => true,
+                _ => false,
+            })
+                && !hidden {
             return Source::Params(Vec::from([0]));
         }
         let all = (hidden as usize)..f.ast.params.len();
@@ -408,9 +427,11 @@ impl Flow {
                 self.walk_in(t, inst, exact, own, out);
             }
             Ty::Tuple(ts) => ts.iter().for_each(|t| self.walk_in(t, inst, exact, own, out)),
-            Ty::Array(t, _) | Ty::Slice(t) | Ty::Vec(t) | Ty::Box(t) | Ty::Range(t) => {
-                self.walk_in(t, inst, exact, own, out)
-            }
+            Ty::Array(t, _)
+            | Ty::Slice(t)
+            | Ty::Vec(t)
+            | Ty::Box(t)
+            | Ty::Range(t) => { self.walk_in(t, inst, exact, own, out) }
             Ty::Adt(id, args) => {
                 let shape = self.shared.shape(self.ck, *id);
                 if shape.refs {
@@ -477,15 +498,16 @@ impl Flow {
             regs.extend(self.walk(t, inst, &mut |s, _| s.region()));
         }
         if let Answer::Yes(From::Impl(i, args)) = self.ck.solve(&known, &tr_known)
-            && let Some(decl) = self.ck.trait_impls[i].assoc.get(&name.to_string())
-        {
+            && let Some(decl) = self.ck.trait_impls[i].assoc.get(&name.to_string()) {
             let ck = self.ck;
             let def = &ck.trait_impls[i];
             let mut found = repeat(&Vec::new(), args.len());
             let of = def.of_trait.as_ref().unwrap();
             let mut at = 0;
-            for (d, t) in [(&def.ty, &known)].into_iter().chain(of.args.iter().zip(&tr_known.args))
-            {
+            for (
+                d,
+                t,
+            ) in [(&def.ty, &known)].into_iter().chain(of.args.iter().zip(&tr_known.args)) {
                 let n = self.slots(t).len();
                 self.matching(d, t, &regs[at..at + n], &mut found);
                 at += n;
@@ -508,16 +530,24 @@ impl Flow {
             }
             let mut inner = self.inst(&args, parts);
             let mut taken = None;
-            let out = self.walk(decl, &mut inner, &mut |s, kind| {
-                if !gives || !(match kind { Own::Plain | Own::Holder => true, _ => false }) {
-                    return rest(s);
-                }
-                *taken.get_or_insert_with(|| {
-                    let m = s.region();
-                    regs.iter().for_each(|r| s.link(*r, m));
-                    m
-                })
-            });
+            let out = self.walk(
+                decl,
+                &mut inner,
+                &mut |s, kind| {
+                    if !gives
+                            || !(match kind {
+                                Own::Plain | Own::Holder => true,
+                                _ => false,
+                            }) {
+                        return rest(s);
+                    }
+                    *taken.get_or_insert_with(|| {
+                        let m = s.region();
+                        regs.iter().for_each(|r| s.link(*r, m));
+                        m
+                    })
+                },
+            );
             if out.len() == n {
                 return out;
             }
@@ -530,15 +560,22 @@ impl Flow {
     /// For each slot of a type, whether it belongs to a type parameter of this function.
     pub fn from_params(&mut self, ty: &Ty) -> Vec<bool> {
         let mut count: usize = 0;
-        ty.map(&mut |t| {
-            if let Ty::Param(i, _) = t {
-                count = count.max(i + 1);
-            }
-            None
-        });
+        ty.map(
+            &mut |t| {
+                if let Ty::Param(i, _) = t {
+                    count = count.max(i + 1);
+                }
+                None
+            },
+        );
         let mark = self.region();
         let mut inst = self.inst(&[], repeat(&Vec::from([mark]), count));
-        if ty.any(|t| (match t { Ty::Assoc(..) | Ty::Closure(..) => true, _ => false })) {
+        if ty.any(
+                |t| (match t {
+                    Ty::Assoc(..) | Ty::Closure(..) => true,
+                    _ => false,
+                }),
+            ) {
             return repeat(&false, self.slots(ty).len());
         }
         self.walk(ty, &mut inst, &mut |s, _| s.region()).iter().map(|r| *r == mark).collect()
@@ -553,9 +590,8 @@ impl Flow {
         };
         match (decl, ty) {
             (Ty::Param(i, _), _) => found[*i].push(regs.to_vec()),
-            (Ty::Ref(_, d), Ty::Ref(_, t)) | (Ty::Iter(d), Ty::Iter(t)) => {
-                self.matching(d, t, &regs[1..], found)
-            }
+            (Ty::Ref(_, d), Ty::Ref(_, t))
+            | (Ty::Iter(d), Ty::Iter(t)) => { self.matching(d, t, &regs[1..], found) }
             (Ty::Array(d, _), Ty::Array(t, _))
             | (Ty::Slice(d), Ty::Slice(t))
             | (Ty::Vec(d), Ty::Vec(t))
@@ -601,10 +637,18 @@ impl Flow {
                 let mut inst = self.inst(args, parts);
                 let fields = &self.ck.adts[*id].variants[variant].fields;
                 let Some(decl) = fields.get(i).map(|f| f.ty.clone()) else { return Vec::new() };
-                let out = self.walk(&decl, &mut inst, &mut |s, kind| {
-                    let own = if kind == Own::Holder { holder.or(refs) } else { refs.or(holder) };
-                    own.unwrap_or_else(|| s.region())
-                });
+                let out = self.walk(
+                    &decl,
+                    &mut inst,
+                    &mut |s, kind| {
+                        let own = if kind == Own::Holder {
+                            holder.or(refs)
+                        } else {
+                            refs.or(holder)
+                        };
+                        own.unwrap_or_else(|| s.region())
+                    },
+                );
                 self.fitted(out, ty, &mut inst)
             }
             _ => regs.to_vec(),
@@ -638,20 +682,27 @@ impl Flow {
         for &i in &sources {
             let Some(regs) = params.get(i) else { continue };
             all.extend(regs.iter().copied());
-            let skip = (match f.params[i] { Ty::Ref(..) => 1, _ => 0 });
+            let skip = (match f.params[i] {
+                Ty::Ref(..) => 1,
+                _ => 0,
+            });
             inner.extend(rest(regs, skip).iter().copied());
         }
         let every: Regs = params.iter().chain(&inst.regs).flatten().copied().collect();
         self.gives = true;
-        let out = self.walk(&f.ret, &mut inst, &mut |s, kind| {
-            let r = s.region();
-            match kind {
-                Own::Plain | Own::Holder => all.iter().for_each(|a| s.link(*a, r)),
-                Own::Exact => inner.iter().for_each(|a| s.same(*a, r)),
-                Own::Hidden => every.iter().for_each(|a| s.link(*a, r)),
-            }
-            r
-        });
+        let out = self.walk(
+            &f.ret,
+            &mut inst,
+            &mut |s, kind| {
+                let r = s.region();
+                match kind {
+                    Own::Plain | Own::Holder => all.iter().for_each(|a| s.link(*a, r)),
+                    Own::Exact => inner.iter().for_each(|a| s.same(*a, r)),
+                    Own::Hidden => every.iter().for_each(|a| s.link(*a, r)),
+                }
+                r
+            },
+        );
         self.gives = false;
         let out = self.fitted(out, ret, &mut inst);
         for p in f.outer_preds.iter().chain(&f.preds) {
@@ -682,22 +733,26 @@ impl Flow {
     /// parameter for both, as in `impl<T> Keep<T> for Bag<T>`.
     fn tied(&mut self, p: &crate::check::ty::Pred, on: &[Region], inst: &mut Inst) {
         let mut late = Vec::new();
-        let args: Vec<Regs> =
-            p.tr.args
-                .iter()
-                .map(|t| {
-                    self.walk(t, inst, &mut |s, _| {
+        let args: Vec<Regs> = p.tr.args
+            .iter()
+            .map(|t| {
+                self.walk(
+                    t,
+                    inst,
+                    &mut |s, _| {
                         late.push(s.region());
                         *late.last().unwrap()
-                    })
-                })
-                .collect();
+                    },
+                )
+            })
+            .collect();
         if args.iter().all(|a| a.is_empty()) || self.depth > 8 {
             return;
         }
         let ty = self.ck.normalize(&p.ty.subst(&inst.tys));
-        let known: Vec<Ty> =
-            p.tr.args.iter().map(|t| self.ck.normalize(&t.subst(&inst.tys))).collect();
+        let known: Vec<
+            Ty,
+        > = p.tr.args.iter().map(|t| self.ck.normalize(&t.subst(&inst.tys))).collect();
         let first = self.links.len();
         if let Ty::Dyn(..) = ty {
             for a in args.iter().flatten() {
@@ -747,14 +802,22 @@ impl Flow {
     pub fn used_as(&mut self, ty: &Ty, on: &[Region], params: &Ty, ret: &Ty, inst: &mut Inst) {
         let mut late = Vec::new();
         let mut open = Vec::new();
-        let params = self.walk(params, inst, &mut |s, _| {
-            late.push(s.region());
-            *late.last().unwrap()
-        });
-        let ret = self.walk(ret, inst, &mut |s, _| {
-            open.push(s.region());
-            *open.last().unwrap()
-        });
+        let params = self.walk(
+            params,
+            inst,
+            &mut |s, _| {
+                late.push(s.region());
+                *late.last().unwrap()
+            },
+        );
+        let ret = self.walk(
+            ret,
+            inst,
+            &mut |s, _| {
+                open.push(s.region());
+                *open.last().unwrap()
+            },
+        );
         let edges = self.through(ty, on, &params, &ret);
         for (from, to) in edges {
             if late.contains(&from) && !open.contains(&to) {
@@ -783,8 +846,7 @@ impl Flow {
         }
         let mut out = Vec::new();
         if let Ty::Closure(id, _) = ty
-            && let Some(links) = self.shared.closures.with(|all| all.get(id).cloned())
-        {
+            && let Some(links) = self.shared.closures.with(|all| all.get(id).cloned()) {
             let get = |s: &Slot| match s {
                 Slot::Param(i) => params.get(*i).copied(),
                 Slot::Capture(i) => on.get(*i).copied(),
@@ -839,26 +901,34 @@ impl Flow {
             let Some(regs) = out.get(i) else { continue };
             // With `self` by value, the reference is a part of the type and not a borrow of it.
             let whole = fixed && ck.fns[id].self_kind == Some(SelfKind::Value);
-            let borrow = (match params[i] { Ty::Ref(..) => true, _ => false }) && !whole;
+            let borrow = (match params[i] {
+                Ty::Ref(..) => true,
+                _ => false,
+            })
+                && !whole;
             let skip = (borrow as usize).min(regs.len());
             all.extend(regs[if fixed { skip } else { 0 }..].iter().copied());
             inner.extend(regs[skip..].iter().copied());
         }
         let every: Regs = out.iter().flatten().copied().chain([general]).collect();
-        let result = self.walk(ret, &mut inst, &mut |s, kind| {
-            let r = s.universal();
-            s.results.push(r);
-            let from = match kind {
-                Own::Plain | Own::Holder => &all,
-                Own::Exact => &inner,
-                Own::Hidden => &every,
-            };
-            s.allowed.extend(from.iter().map(|a| (*a, r)));
-            if kind == Own::Exact {
-                s.allowed.extend(from.iter().map(|a| (r, *a)));
-            }
-            r
-        });
+        let result = self.walk(
+            ret,
+            &mut inst,
+            &mut |s, kind| {
+                let r = s.universal();
+                s.results.push(r);
+                let from = match kind {
+                    Own::Plain | Own::Holder => &all,
+                    Own::Exact => &inner,
+                    Own::Hidden => &every,
+                };
+                s.allowed.extend(from.iter().map(|a| (*a, r)));
+                if kind == Own::Exact {
+                    s.allowed.extend(from.iter().map(|a| (r, *a)));
+                }
+                r
+            },
+        );
         self.general = Some(general);
         (out, result)
     }
@@ -866,9 +936,11 @@ impl Flow {
     fn unclear(&mut self, id: FnId) {
         let f = &self.ck.fns[id];
         let span = f.ast.ret.as_ref().map_or(f.span, |t| t.span);
-        let d =
-            Diagnostic::error("E0409", span, "it is not clear what this result is borrowed from")
-                .help("name the parameter, as in `-> &str from a`, or several: `from {{a, b}}`");
+        let d = Diagnostic::error(
+            "E0409",
+            span,
+            "it is not clear what this result is borrowed from",
+        ).help("name the parameter, as in `-> &str from a`, or several: `from {{a, b}}`");
         self.diags.push(d);
     }
 
@@ -906,7 +978,13 @@ impl Flow {
     }
 
     /// The regions of what a built-in function gives back.
-    pub fn builtin(&mut self, b: crate::check::tir::Builtin, args: &[Regs], tys: &[Ty], ret: &Ty) -> Regs {
+    pub fn builtin(
+        &mut self,
+        b: crate::check::tir::Builtin,
+        args: &[Regs],
+        tys: &[Ty],
+        ret: &Ty,
+    ) -> Regs {
         use crate::check::tir::Builtin as B;
         let out = self.fresh(ret);
         let Some(first) = args.first() else { return out };
@@ -914,7 +992,10 @@ impl Flow {
             Ty::Ref(..) => rest(first, 1),
             _ => &first[..],
         };
-        if (match b { B::VecPush | B::Insert | B::Replace => true, _ => false }) {
+        if (match b {
+                B::VecPush | B::Insert | B::Replace => true,
+                _ => false,
+            }) {
             let last = args.last().unwrap();
             for (from, to) in last.iter().zip(inner) {
                 self.same(*from, *to);
@@ -930,8 +1011,15 @@ impl Flow {
         for (from, to) in inner.iter().zip(&out[extra..]) {
             self.same(*from, *to);
         }
-        let takes = (match b { B::Pop | B::Remove | B::Replace | B::Next | B::Clone | B::ToVec | B::IntoItems => true, _ => false });
-        if !takes && (match tys[0] { Ty::Ref(..) => true, _ => false }) {
+        let takes = (match b {
+            B::Pop | B::Remove | B::Replace | B::Next | B::Clone | B::ToVec | B::IntoItems => true,
+            _ => false,
+        });
+        if !takes
+                && (match tys[0] {
+                    Ty::Ref(..) => true,
+                    _ => false,
+                }) {
             for to in &out[..extra] {
                 self.link(first[0], *to);
             }

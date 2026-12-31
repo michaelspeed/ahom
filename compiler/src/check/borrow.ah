@@ -57,7 +57,11 @@ impl Act {
     }
 
     fn sets(&self) -> bool {
-        self.path.is_empty() && (match self.kind { Kind::Write | Kind::Declare | Kind::End => true, _ => false })
+        self.path.is_empty()
+            && (match self.kind {
+                Kind::Write | Kind::Declare | Kind::End => true,
+                _ => false,
+            })
     }
 }
 
@@ -88,8 +92,7 @@ impl Flow {
                 "E0409",
                 span,
                 "what is given here keeps a reference that only lasts for one call",
-            )
-            .help("let it keep a copy, for example with `.clone()`");
+            ).help("let it keep a copy, for example with `.clone()`");
             self.push(d);
         }
         self.check_header();
@@ -131,15 +134,22 @@ impl Flow {
                     "E0409",
                     span,
                     "this result borrows from something that the header does not name",
-                )
-                .help("name every parameter that it can come from: `-> &str from {{a, b}}`")
+                ).help("name every parameter that it can come from: `-> &str from {{a, b}}`")
             } else if self.general.is_none() {
                 // Only closures have regions without a header.
-                Diagnostic::error("E0409", span, "this would let a borrow out of the closure")
-                    .help("the closure needs it again for its next call")
+                Diagnostic::error(
+                    "E0409",
+                    span,
+                    "this would let a borrow out of the closure",
+                ).help("the closure needs it again for its next call")
             } else {
-                Diagnostic::error("E0409", span, "this reference may end too early to be kept here")
-                    .help("give both types the same type parameter, as in `fn add<T>(v: &mut Vec<T>, x: T)`")
+                Diagnostic::error(
+                    "E0409",
+                    span,
+                    "this reference may end too early to be kept here",
+                ).help(
+                    "give both types the same type parameter, as in `fn add<T>(v: &mut Vec<T>, x: T)`",
+                )
             };
             self.push(d);
         }
@@ -341,7 +351,10 @@ impl Flow {
         if act.root != loan.root {
             return false;
         }
-        let special = |s: usize| (match s { UNBOX | DEREF | INDEX => true, _ => false });
+        let special = |s: usize| (match s {
+            UNBOX | DEREF | INDEX => true,
+            _ => false,
+        });
         for (a, b) in act.path.iter().zip(&loan.path) {
             if a != b && !special(*a) && !special(*b) {
                 return false;
@@ -369,8 +382,11 @@ impl Flow {
         if act.kind == Kind::End {
             let d = if loan.root >= UNNAMED {
                 let message = "this value ends with the block, but is still borrowed after it";
-                Diagnostic::error("E0408", loan.span, message)
-                    .help("give it a name with `let` further out")
+                Diagnostic::error(
+                    "E0408",
+                    loan.span,
+                    message,
+                ).help("give it a name with `let` further out")
             } else {
                 let message = "{text(loan.span)} does not live long enough";
                 Diagnostic::error("E0408", loan.span, message)

@@ -7,7 +7,19 @@ use crate::check::repeat;
 use crate::check::defs::{Checker, Def, FnDef, Generic, ImplDef, ModId, Ns, PathError, TyScope};
 use crate::check::tir::{Bind, ConstId, FnId};
 use crate::check::ty::{
-    AdtId, Cap, DROP, FN, FN_MUT, FN_ONCE, ITERATOR, OPS, Pred, TraitId, TraitRef, Ty, trait_op,
+    AdtId,
+    Cap,
+    DROP,
+    FN,
+    FN_MUT,
+    FN_ONCE,
+    ITERATOR,
+    OPS,
+    Pred,
+    TraitId,
+    TraitRef,
+    Ty,
+    trait_op,
 };
 use crate::ast::*;
 use crate::diag::Diagnostic;
@@ -72,26 +84,18 @@ fn fit(pat: &Ty, ty: &Ty, binds: &mut [Option<Ty>]) -> Fit {
         (Ty::Infer(a), Ty::Infer(b)) if a == b => Fit::Yes,
         (Ty::Infer(_), _) | (_, Ty::Infer(_)) => Fit::Maybe,
         (Ty::Error, _) | (_, Ty::Error) => Fit::Yes,
-        (Ty::Adt(x, xs), Ty::Adt(y, ys)) if x == y => {
-            each(binds, xs, ys)
-        }
-        (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => {
-            each(binds, xs, ys)
-        }
+        (Ty::Adt(x, xs), Ty::Adt(y, ys)) if x == y => { each(binds, xs, ys) }
+        (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => { each(binds, xs, ys) }
         (Ty::Array(a, n), Ty::Array(b, m)) => all(binds, &[&**a, &**n], &[&**b, &**m]),
-        (Ty::Ref(m, a), Ty::Ref(n, b)) | (Ty::Ptr(m, a), Ty::Ptr(n, b)) if m == n => {
-            fit(a, b, binds)
-        }
+        (Ty::Ref(m, a), Ty::Ref(n, b))
+        | (Ty::Ptr(m, a), Ty::Ptr(n, b)) if m == n => { fit(a, b, binds) }
         (Ty::Vec(a), Ty::Vec(b))
         | (Ty::Box(a), Ty::Box(b))
         | (Ty::Slice(a), Ty::Slice(b))
         | (Ty::Range(a), Ty::Range(b))
         | (Ty::Iter(a), Ty::Iter(b)) => fit(a, b, binds),
-        (Ty::Closure(x, xs), Ty::Closure(y, ys)) | (Ty::Opaque(x, xs), Ty::Opaque(y, ys))
-            if x == y =>
-        {
-            each(binds, xs, ys)
-        }
+        (Ty::Closure(x, xs), Ty::Closure(y, ys))
+        | (Ty::Opaque(x, xs), Ty::Opaque(y, ys)) if x == y => { each(binds, xs, ys) }
         (Ty::Fn(xs, a), Ty::Fn(ys, b)) if xs.len() == ys.len() => {
             let xs: Vec<&Ty> = xs.iter().chain([&**a]).collect();
             let ys: Vec<&Ty> = ys.iter().chain([&**b]).collect();
@@ -142,7 +146,13 @@ impl Checker {
             if depth < 4 {
                 // `T: Iterator<Item = u8>` makes a bound on `T::Item` one on `u8`.
                 let mut known = |t: &Ty| match t {
-                    Ty::Assoc(on, tr, name) if **on == p.ty && *tr == p.tr => {
+                    Ty::Assoc(
+                        on,
+                        tr,
+                        name,
+                    ) if **on == p.ty
+                        && *tr
+                            == p.tr => {
                         p.assoc.iter().find(|(n, _)| n == name).map(|(_, t)| t.clone())
                     }
                     _ => None,
@@ -187,8 +197,7 @@ impl Checker {
             Ty::Ref(_, t) | Ty::Box(t) => {
                 if let Ty::Dyn(tr, assoc) = &**t
                     && is_call(tr.id)
-                    && let Ty::Tuple(params) = &tr.args[0]
-                {
+                    && let Ty::Tuple(params) = &tr.args[0] {
                     return Some((params.clone(), assoc[0].1.clone()));
                 }
                 self.callable(t)
@@ -208,7 +217,10 @@ impl Checker {
     }
 
     fn solve_at(&self, ty: &Ty, tr: &TraitRef, depth: usize) -> Answer {
-        if (match ty { Ty::Error | Ty::Never => true, _ => false }) {
+        if (match ty {
+                Ty::Error | Ty::Never => true,
+                _ => false,
+            }) {
             return Answer::Yes(Source::Builtin);
         }
         if depth > 32 {
@@ -293,7 +305,11 @@ impl Checker {
                 return true;
             }
             for p in &self.traits[seen[i]].supers {
-                if (match &p.ty { Ty::Param(0, _) => true, _ => false }) && !seen.contains(&p.tr.id) {
+                if (match &p.ty {
+                        Ty::Param(0, _) => true,
+                        _ => false,
+                    })
+                        && !seen.contains(&p.tr.id) {
                     seen.push(p.tr.id);
                 }
             }
@@ -319,7 +335,11 @@ impl Checker {
             | Ty::Range(t)
             | Ty::Ptr(_, t) => self.is_owned(t, seen),
             Ty::Closure(id, args) => self.closures[*id].captures.iter().all(|(how, t)| {
-                !(match how { Bind::Ref(_) => true, _ => false }) && self.is_owned(&t.subst(args), seen)
+                !(match how {
+                    Bind::Ref(_) => true,
+                    _ => false,
+                })
+                    && self.is_owned(&t.subst(args), seen)
             }),
             Ty::Adt(id, args) => {
                 if seen.contains(ty) {
@@ -338,10 +358,12 @@ impl Checker {
     }
 
     fn built_in(&self, ty: &Ty, tr: &TraitRef) -> Fit {
-        if self.traits[tr.id].fns.is_empty() && self.owned_trait(tr.id) && {
-            let t = &self.traits[tr.id];
-            t.name == "Owned" && self.is_std(t.module)
-        } {
+        if self.traits[tr.id].fns.is_empty()
+                && self.owned_trait(tr.id)
+                && {
+                    let t = &self.traits[tr.id];
+                    t.name == "Owned" && self.is_std(t.module)
+                } {
             return match (self.is_owned(ty, &mut Vec::new()), ty.is_open()) {
                 (true, false) => Fit::Yes,
                 (true, true) => Fit::Maybe,
@@ -361,9 +383,21 @@ impl Checker {
             return fit(&Ty::Tuple(params), &tr.args[0], &mut []);
         }
         if tr.id == ITERATOR {
-            return if (match ty { Ty::Iter(_) | Ty::Range(_) => true, _ => false }) { Fit::Yes } else { Fit::No };
+            return if (match ty {
+                    Ty::Iter(_) | Ty::Range(_) => true,
+                    _ => false,
+                }) {
+                Fit::Yes
+            } else {
+                Fit::No
+            };
         }
-        let shift = trait_op(tr.id).is_some_and(|o| (match o { BinOp::Shl | BinOp::Shr => true, _ => false }));
+        let shift = trait_op(tr.id).is_some_and(
+            |o| (match o {
+                BinOp::Shl | BinOp::Shr => true,
+                _ => false,
+            }),
+        );
         if tr.id < Cap::ALL.len() + OPS.len() + 2 && builtin_op(ty, tr.id) {
             return match tr.args.first() {
                 Some(Ty::Int(_)) if shift => Fit::Yes,
@@ -382,12 +416,18 @@ impl Checker {
             return t.clone();
         }
         match self.solve(ty, tr) {
-            Answer::Yes(Source::Impl(i, args)) => match self.trait_impls[i].assoc.get(&name.to_string()) {
+            Answer::Yes(
+                Source::Impl(i, args),
+            ) => match self.trait_impls[i].assoc.get(&name.to_string()) {
                 Some(t) => self.normalize(&t.subst(&args)),
                 None => Ty::Error,
             },
             // The only one is the `Output` of an operator or a function.
-            Answer::Yes(Source::Builtin) if tr.id >= FN && tr.id <= FN_ONCE => {
+            Answer::Yes(
+                Source::Builtin,
+            ) if tr.id >= FN
+                && tr.id
+                    <= FN_ONCE => {
                 self.callable(ty).map_or(Ty::Error, |(_, ret)| self.normalize(&ret))
             }
             Answer::Yes(Source::Builtin) => match ty {
@@ -400,13 +440,15 @@ impl Checker {
 
     /// Replaces associated types by what they stand for.
     pub fn normalize(&self, ty: &Ty) -> Ty {
-        ty.map(&mut |t| match t {
-            Ty::Assoc(on, tr, name) => {
-                let args = tr.args.iter().map(|t| self.normalize(t)).collect();
-                Some(self.project(&self.normalize(on), &TraitRef { id: tr.id, args }, name))
-            }
-            _ => None,
-        })
+        ty.map(
+            &mut |t| match t {
+                Ty::Assoc(on, tr, name) => {
+                    let args = tr.args.iter().map(|t| self.normalize(t)).collect();
+                    Some(self.project(&self.normalize(on), &TraitRef { id: tr.id, args }, name))
+                }
+                _ => None,
+            },
+        )
     }
 
     pub fn normalize_pred(&self, p: &Pred) -> Pred {
@@ -518,8 +560,7 @@ impl Checker {
                 GenericArg::Assoc(name, t) => {
                     let known = self.assoc_names(id).contains(&name.name.as_str());
                     if !known {
-                        let message =
-                            "`{self.traits[id].name}` has no type `{name.name}`";
+                        let message = "`{self.traits[id].name}` has no type `{name.name}`";
                         self.error("E0207", name.span, message);
                         continue;
                     }
@@ -582,8 +623,7 @@ impl Checker {
     /// `base::name` as a type, such as `T::Item`.
     pub fn assoc_ty(&mut self, base: Ty, name: &Ident, within: &TyScope) -> Ty {
         if within.self_ty == Some(&base)
-            && let Some(t) = within.assoc.and_then(|a| a.get(&name.name))
-        {
+            && let Some(t) = within.assoc.and_then(|a| a.get(&name.name)) {
             return t.clone();
         }
         let env = self.elaborate(within.preds.clone());
@@ -652,8 +692,7 @@ impl Checker {
                 }
             };
             if self.traits[id].fns.contains_key(&name.name)
-                || self.traits[id].consts.contains_key(&name.name)
-            {
+                    || self.traits[id].consts.contains_key(&name.name) {
                 self.twice(name);
             }
             // Whoever can name the trait can use what is in it.
@@ -686,10 +725,22 @@ impl Checker {
     fn apart(&self, def: &ImplDef, ty: &Ty) -> bool {
         let Ty::Param(i, _) = &def.ty else { return false };
         let lacks = |p: &Pred| {
-            let on = (match &p.ty { Ty::Param(j, _) if i == j => true, _ => false });
-            on && p.tr.args.is_empty() && (match self.solve(ty, &p.tr) { Answer::No => true, _ => false })
+            let on = (match &p.ty {
+                Ty::Param(j, _) if i == j => true,
+                _ => false,
+            });
+            on
+                && p.tr.args.is_empty()
+                && (match self.solve(ty, &p.tr) {
+                    Answer::No => true,
+                    _ => false,
+                })
         };
-        !(match ty { Ty::Param(..) => true, _ => false }) && def.preds.iter().any(lacks)
+        !(match ty {
+            Ty::Param(..) => true,
+            _ => false,
+        })
+            && def.preds.iter().any(lacks)
     }
 
     /// Checks an `impl` of a trait once every header is known.
@@ -731,8 +782,7 @@ impl Checker {
         for p in supers.iter().chain(&bounds) {
             let p = self.normalize_pred(&p.subst(&full));
             if self.solve(&p.ty, &p.tr) == Answer::No {
-                let message =
-                    "`{name}` needs `{self.show(&p.ty)}: {self.show_trait(&p.tr)}`";
+                let message = "`{name}` needs `{self.show(&p.ty)}: {self.show_trait(&p.tr)}`";
                 self.error("E0205", span, message);
             }
         }
@@ -745,9 +795,9 @@ impl Checker {
                 ItemKind::Fn(f) if f.body.is_none() && !def.fns.contains_key(&f.name.name) => {
                     missing.push("`fn {f.name.name}`");
                 }
-                ItemKind::Const(c)
-                    if c.value.is_none() && !def.consts.contains_key(&c.name.name) =>
-                {
+                ItemKind::Const(
+                    c,
+                ) if c.value.is_none() && !def.consts.contains_key(&c.name.name) => {
                     missing.push("`const {c.name.name}`");
                 }
                 ItemKind::TypeAlias(t) if !def.assoc.contains_key(&t.name.name) => {
@@ -763,16 +813,20 @@ impl Checker {
             let message = "this `impl` of `{name}` is missing {missing.join(", ")}";
             self.error("E0208", span, message);
         }
-        let mut fns: Vec<(String, FnId)> =
-            self.trait_impls[at].fns.iter().map(|(n, f)| (n.clone(), *f)).collect();
+        let mut fns: Vec<
+            (String, FnId),
+        > = self.trait_impls[at].fns.iter().map(|(n, f)| (n.clone(), *f)).collect();
         fns.sort_by_key(|f| f.1);
         for (fn_name, id) in fns {
             let ast = self.fns[id].ast;
             for c in &ast.clauses {
                 if let ClauseKind::Requires(_) = c.kind {
                     let message = "an `impl` cannot require more than its trait does";
-                    let d = Diagnostic::error("E0208", c.span, message)
-                        .help("put this `requires` on `{fn_name}` in the trait");
+                    let d = Diagnostic::error(
+                        "E0208",
+                        c.span,
+                        message,
+                    ).help("put this `requires` on `{fn_name}` in the trait");
                     self.diags.push(d);
                 }
             }
@@ -788,8 +842,9 @@ impl Checker {
                 self.error("E0208", span, "`{name}` has no function `{fn_name}`");
             }
         }
-        let consts: Vec<(String, ConstId)> =
-            self.trait_impls[at].consts.iter().map(|(n, c)| (n.clone(), *c)).collect();
+        let consts: Vec<
+            (String, ConstId),
+        > = self.trait_impls[at].consts.iter().map(|(n, c)| (n.clone(), *c)).collect();
         for (const_name, id) in consts {
             let span = self.consts[id].ast.name.span;
             let Some(&wanted) = self.traits[tr.id].consts.get(&const_name) else {
@@ -810,16 +865,28 @@ impl Checker {
     fn check_drop(&mut self, at: usize, span: Span) {
         let def = &self.trait_impls[at];
         let message = match &def.ty {
-            Ty::Adt(id, _) if self.adts[*id].module == crate::check::defs::PRELUDE => {
+            Ty::Adt(
+                id,
+                _,
+            ) if self.adts[*id].module
+                == crate::check::defs::PRELUDE => {
                 "only the types of this program can get a destructor"
             }
-            Ty::Adt(id, _) if self.adts[*id].linear => {
+            Ty::Adt(
+                id,
+                _,
+            ) if self.adts[*id].linear => {
                 "a linear value has to be used up, so it never ends by itself"
             }
             Ty::Adt(_, args) => {
                 let mut apart = args.iter().enumerate();
-                let general = apart
-                    .all(|(i, t)| (match t { Ty::Param(..) => true, _ => false }) && !args[..i].contains(t));
+                let general = apart.all(
+                    |(i, t)| (match t {
+                        Ty::Param(..) => true,
+                        _ => false,
+                    })
+                        && !args[..i].contains(t),
+                );
                 if !general || !def.preds.is_empty() {
                     "a destructor must fit every type that the parameters can stand for"
                 } else if self.has(&def.ty, Cap::Copy, true) {
@@ -838,7 +905,10 @@ impl Checker {
     pub fn has_destructor(&self, id: AdtId) -> bool {
         self.trait_impls.iter().any(|i| {
             i.of_trait.as_ref().is_some_and(|t| t.id == DROP)
-                && (match &i.ty { Ty::Adt(a, _) if *a == id => true, _ => false })
+                && (match &i.ty {
+                    Ty::Adt(a, _) if *a == id => true,
+                    _ => false,
+                })
         })
     }
 
@@ -849,10 +919,12 @@ impl Checker {
             Ty::Dyn(..) | Ty::Opaque(..) => true,
             Ty::Tuple(ts) => ts.iter().any(|t| self.ends_with_code(t, seen)),
             Ty::Array(t, _) | Ty::Vec(t) | Ty::Box(t) | Ty::Iter(t) => self.ends_with_code(t, seen),
-            Ty::Closure(id, args) => self.closures[*id]
-                .captures
-                .iter()
-                .any(|(how, t)| *how == Bind::Move && self.ends_with_code(&t.subst(args), seen)),
+            Ty::Closure(
+                id,
+                args,
+            ) => self.closures[*id].captures.iter().any(
+                |(how, t)| *how == Bind::Move && self.ends_with_code(&t.subst(args), seen),
+            ),
             Ty::Adt(id, args) => {
                 if self.has_destructor(*id) || args.iter().any(|t| self.ends_with_code(t, seen)) {
                     return true;
@@ -894,15 +966,17 @@ impl Checker {
         let row: Vec<Ty> = w.fails.iter().map(|t| self.normalize(&t.subst(&args))).collect();
         let found: Vec<Ty> = f.fails.iter().map(|t| self.normalize(t)).collect();
         if let Some(t) = found.iter().find(|t| !row.contains(t)) {
-            let message =
-                "the trait does not say that this can fail with `{self.show(t)}`";
+            let message = "the trait does not say that this can fail with `{self.show(t)}`";
             let d = Diagnostic::error("E0502", span, message).see(w.span, "declared here");
             self.diags.push(d);
             return;
         }
         if !row.is_empty() {
             let good = crate::check::failure::parts(&f.ret).map_or(f.ret.clone(), |p| p.0);
-            (self.fns[id].ret, self.fns[id].fails) = (crate::check::failure::tried(good, &row), row);
+            (
+                self.fns[id].ret,
+                self.fns[id].fails,
+            ) = (crate::check::failure::tried(good, &row), row);
         }
         let (f, w) = (&self.fns[id], &self.fns[wanted]);
         if let Some(n) = f.needs.iter().find(|n| !w.needs.contains(n)) {
@@ -958,15 +1032,25 @@ fn not_dyn(ck: &Checker, id: TraitId) -> Option<String> {
     for (name, f) in names {
         // The header may not be read yet, so this goes by what is written.
         let ast = ck.fns[*f].ast;
-        let by_ref =
-            (match ast.params.first() { Some(p) if (match p.kind { ParamKind::SelfRef { .. } => true, _ => false }) => true, _ => false });
+        let by_ref = (match ast.params.first() {
+            Some(p) if (match p.kind {
+                ParamKind::SelfRef { .. } => true,
+                _ => false,
+            }) => true,
+            _ => false,
+        });
         if !by_ref {
             return Some("`{name}` does not take `&self` or `&mut self`");
         }
         if !ast.generics.params.is_empty() {
             return Some("`{name}` has type parameters");
         }
-        let this = |t: &Type| (match &t.kind { TypeKind::Path(p) if p.segments.len() == 1 && p.segments[0].ident.name == "Self" => true, _ => false });
+        let this = |t: &Type| (match &t.kind {
+            TypeKind::Path(
+                p,
+            ) if p.segments.len() == 1 && p.segments[0].ident.name == "Self" => true,
+            _ => false,
+        });
         let typed = ast.params.iter().filter_map(|p| match &p.kind {
             ParamKind::Typed(_, t) => Some(t),
             _ => None,
@@ -997,17 +1081,24 @@ impl Checker {
     pub fn check_dyns(&mut self) {
         for (id, given, span) in take(&mut self.dyn_checks) {
             let name = self.traits[id].name.clone();
-            let all = self.elaborate(Vec::from([Pred {
-                ty: Ty::Error,
-                tr: TraitRef { id, args: repeat(&Ty::Error, self.traits[id].generics.len() - 1) },
-                assoc: Vec::new(),
-            }]));
+            let all = self.elaborate(
+                Vec::from([
+                    Pred {
+                        ty: Ty::Error,
+                        tr: TraitRef {
+                            id,
+                            args: repeat(&Ty::Error, self.traits[id].generics.len() - 1),
+                        },
+                        assoc: Vec::new(),
+                    },
+                ]),
+            );
             if let Some(why) = all.iter().find_map(|p| not_dyn(self, p.tr.id)) {
                 let message = "`{name}` cannot be used as `dyn {name}`, because {why}";
                 self.error("E0205", span, message);
-            } else if let Some((n, _)) =
-                self.traits[id].assoc.iter().find(|(n, _)| !given.contains(n))
-            {
+            } else if let Some(
+                    (n, _),
+                ) = self.traits[id].assoc.iter().find(|(n, _)| !given.contains(n)) {
                 let message = "`dyn {name}` has to say what `{n}` is";
                 let help = "write `dyn {name}<{n} = ..>`";
                 self.diags.push(Diagnostic::error("E0205", span, message).help(help));
@@ -1035,10 +1126,16 @@ fn builtin_op(ty: &Ty, id: TraitId) -> bool {
         (Ty::Int(_), Some(_)) => true,
         (Ty::Int(t), None) => id == NOT || id == NEG && t.signed(),
         (Ty::Float(_), Some(op)) => {
-            (match op { BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => true, _ => false })
+            (match op {
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => true,
+                _ => false,
+            })
         }
         (Ty::Float(_), None) => id == NEG,
-        (Ty::Bool, Some(op)) => (match op { BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => true, _ => false }),
+        (Ty::Bool, Some(op)) => (match op {
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => true,
+            _ => false,
+        }),
         (Ty::Bool, None) => id == NOT,
         _ => false,
     }
