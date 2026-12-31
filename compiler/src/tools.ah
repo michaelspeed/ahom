@@ -60,13 +60,14 @@ pub fn library() -> Result<Library, String> needs { Env, Files } {
         return Err(missing("standard library"));
     };
     let read = try {
-        let prelude = read_text(&"{dir}/prelude.ah")?;
+        let prelude = read_text(&path::join(&dir, "prelude.ah"))?;
+        let std = path::join(&dir, "std");
         let mut modules = Vec::new();
         for line in prelude.lines() {
             // The prelude lists the modules in `pub mod std { .. }`.
             let name = line.trim().strip_prefix("pub mod ").and_then(|l| l.strip_suffix(";"));
             if let Some(name) = name {
-                modules.push((name.to_string(), read_text(&"{dir}/std/{name}.ah")?));
+                modules.push((name.to_string(), read_text(&path::join(&std, &"{name}.ah"))?));
             }
         }
         modules.sort();
@@ -88,7 +89,7 @@ pub fn runtime(
     let Some(dir) = folder() else {
         return Err(missing("runtime"));
     };
-    let bytes = make_runtime(&"{dir}/rt/main.ah", target)?;
+    let bytes = make_runtime(&path::join(&path::join(&dir, "rt"), "main.ah"), target)?;
     Files::write(spare, &bytes) catch {
         e => return Err("cannot write {spare}: {e}"),
     };
