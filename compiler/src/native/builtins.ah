@@ -157,8 +157,20 @@ impl Gen {
                 let args = self.consumed(es)?;
                 let list = self.held(es, &args, 0);
                 let (first, len, t) = self.list(list);
-                let args = [self.desc(&t), first, len, args[1], args[2], self.loc(span)];
-                self.rt("swap", &args);
+                let (i, j) = (args[1], args[2]);
+                let past = IntCC::UnsignedGreaterThanOrEqual;
+                let (no, nor) = (self.b.icmp(past, i, len), self.b.icmp(past, j, len));
+                let bad = self.b.bor(no, nor);
+                let all = |g: &mut Gen| {
+                    let args = [g.desc(&t), first, len, i, j, g.loc(span)];
+                    g.rt("swap", &args);
+                };
+                // The runtime says what is wrong.
+                self.guard(bad, all);
+                let (x, y) = (self.item(first, i, &t), self.item(first, j, &t));
+                if !self.exchange(x, y, &t) {
+                    all(self);
+                }
                 return Ok(self.unit(want));
             }
             B::Wrapping(op) => {

@@ -462,6 +462,8 @@ struct Seen {
     /// Another number whenever memory or a variable may have changed.
     memory: u64,
     versions: Vec<u64>,
+    /// For values that turned out to be another one, that one.
+    same: Vec<Option<Value>>,
     last: u64,
     /// Variables have at least this version, because the way to here is not known.
     start: u64,
@@ -648,6 +650,7 @@ fn share(code: &mut Code) {
         versions: repeat(&(0 as u64), count),
         last: 0,
         start: 0,
+        same: repeat(&None, count),
     };
     let mut blocks = take(&mut code.blocks);
     seen.memory = seen.new_number();
@@ -708,6 +711,7 @@ fn after(steps: &[Step]) -> [Option<Block>; 2] {
 /// Shares the steps of one block.
 fn look(code: &mut Code, steps: &mut [Step], seen: &mut Seen, lasting: &[bool]) {
     for s in steps.iter_mut() {
+        s.rename(|v| seen.same.get(v.0 as usize).copied().flatten().unwrap_or(v));
         // A value for a key: known ones by their bits, and others only if they last.
         let part = |v: Value| match code.known(v) {
             Some(n) => Some((n, 1 as u64)),
@@ -791,7 +795,10 @@ fn look(code: &mut Code, steps: &mut [Step], seen: &mut Seen, lasting: &[bool]) 
                     s.op = Op::One(One::Copy, code.iconst(Type::I8, n as i64));
                 }
             }
-            Some(v) => s.op = Op::One(One::Copy, v),
+            Some(v) => {
+                s.op = Op::One(One::Copy, v);
+                seen.same[out.0 as usize] = Some(v);
+            }
             None => seen.add(own, out),
         }
     }

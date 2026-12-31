@@ -694,6 +694,26 @@ impl Gen {
         all.into_iter().for_each(|(o, v)| self.store(to.add(o), v));
     }
 
+    /// Lets two values change places, if they have only a few parts. Otherwise it does nothing and
+    /// gives `false`.
+    pub fn exchange(&mut self, a: At, b: At, ty: &Ty) -> bool {
+        let mut parts = Vec::new();
+        if !self.leaves(ty, 0, &mut parts) {
+            return false;
+        }
+        let all: Vec<
+            _,
+        > = parts
+            .into_iter()
+            .map(|(o, r)| (o, self.load(a.add(o), r), self.load(b.add(o), r)))
+            .collect();
+        for (o, x, y) in all {
+            self.store(a.add(o), y);
+            self.store(b.add(o), x);
+        }
+        true
+    }
+
     /// Copies bytes.
     pub fn copy(&mut self, from: At, to: At, size: u64) {
         if from == to {
