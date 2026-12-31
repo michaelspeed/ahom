@@ -879,11 +879,8 @@ fn both_loaders_agree() {
     agree(&app, Some(&f.0.join("app/ahom.lock")));
 }
 
-/// The compiler in Ahom has to find the same mistakes, and to make the same programs.
-#[test]
-fn both_checkers_agree() {
-    let f = Folder::new("checkers");
-    let exe = ahomc();
+/// All programs of the specification, which get files in a folder, and the examples.
+fn program_files(f: &Folder) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let all = |place: &str| {
         let all = std::fs::read_dir(root().join(place)).unwrap().map(|e| e.unwrap().path());
@@ -901,6 +898,125 @@ fn both_checkers_agree() {
     }
     files.extend(all("examples"));
     assert!(files.len() > 500);
+    files
+}
+
+/// Everything that came out of proofs, as `ahomc prove` prints it.
+fn proof_text(path: &Path, z3: &Path, cache: &ahom_verify::Cache) -> String {
+    let place = |s: &ahom_syntax::Span| format!("{}:{}-{}", s.file.0, s.lo, s.hi);
+    let read = |p: &Path| std::fs::read_to_string(p);
+    let mut l = ahom_syntax::loader::load_with(path, &read).unwrap();
+    let mut out = format!("== {}\n", path.display());
+    let mut diags = std::mem::take(&mut l.diags);
+    if diags.is_empty() {
+        let found = ahom_check::check_to_prove_all(&mut l.map, &l.root);
+        diags = found.diags;
+        if let Some(p) = found.program.filter(|p| !p.proofs.is_empty()) {
+            let outcomes = ahom_verify::prove(&p, Some(z3), cache);
+            for (proof, o) in p.proofs.iter().zip(outcomes.iter().flatten()) {
+                let name = format!("{}<{}> {}", proof.name, proof.args, place(&proof.span));
+                let problems = match o {
+                    ahom_verify::Outcome::Proved => {
+                        out += &format!("proved {name}\n");
+                        continue;
+                    }
+                    ahom_verify::Outcome::Failed(problems) => problems,
+                    ahom_verify::Outcome::Skipped(x) => {
+                        out += &format!("skipped {name}: {} {}\n", place(&x.span), x.message);
+                        continue;
+                    }
+                };
+                out += &format!("failed {name}\n");
+                for x in problems {
+                    let unsure = if x.unsure { " (unsure)" } else { "" };
+                    out += &format!("  {} {}{unsure}\n", place(&x.span), x.message);
+                    for (at, text) in &x.notes {
+                        let at = at.as_ref().map_or("-".into(), place);
+                        out += &format!("    {at} {text}\n");
+                    }
+                    out.extend(x.values.iter().map(|(name, v)| format!("    {name} = {v}\n")));
+                }
+            }
+            let r = ahom_verify::report(&p, outcomes, false);
+            out += &format!("{} proved, {} failed, {} skipped\n", r.proved, r.failed, r.skipped);
+            diags.extend(r.diags);
+        }
+    }
+    out.extend(diags.iter().map(|d| d.render(&l.map)));
+    out
+}
+
+/// The compiler in Ahom has to prove the same, with the same questions to the solver, and to say
+/// the same about what it cannot prove.
+#[test]
+fn both_provers_agree() {
+    // Programs in Ahom cannot talk to others on Windows yet.
+    let Some(z3) = ahom_verify::find().filter(|_| !cfg!(windows)) else { return };
+    let f = Folder::new("provers");
+    let exe = ahomc();
+    let only = std::env::var("AHOM_CASE").unwrap_or_default();
+    let mut files = program_files(&f);
+    files.retain(|p| p.to_str().unwrap().contains(&only));
+    // What was proved is kept by a hash of all that the solver was told before.
+    let hashes = |cache: &Path| {
+        let text = std::fs::read_to_string(cache.join("proofs")).unwrap_or_default();
+        let mut all: Vec<String> = text.lines().map(str::to_string).collect();
+        all.sort();
+        all
+    };
+    let check = |i: usize| {
+        let (ours, theirs) = (f.0.join(format!("ours/{i}")), f.0.join(format!("theirs/{i}")));
+        let cache = ahom_verify::Cache::open(Some(ours.join("proofs")));
+        let wanted = proof_text(&files[i], &z3, &cache);
+        let ran = Command::new(exe)
+            .arg("prove")
+            .arg(&files[i])
+            .env("AHOM_STD", root().join("crates/ahom_check/src"))
+            .env("AHOM_Z3", &z3)
+            .env("AHOM_CACHE", &theirs)
+            .output()
+            .unwrap();
+        let got = String::from_utf8_lossy(&ran.stdout).into_owned();
+        let errors = String::from_utf8_lossy(&ran.stderr).into_owned();
+        let (a, b) = (hashes(&ours), hashes(&theirs));
+        let count = (wanted.matches("\nproved ").count(), a.len());
+        if got == wanted && errors.is_empty() && a == b {
+            return (count, None);
+        }
+        let name = files[i].display();
+        let asked = if a == b { "" } else { "other questions were proved\n" };
+        (count, Some(format!("--- {name}\n{asked}wanted:\n{wanted}got:\n{got}{errors}")))
+    };
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut out = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Relaxed);
+            if i >= files.len() {
+                return out;
+            }
+            out.push(check(i));
+        }
+    };
+    let found: Vec<_> = std::thread::scope(|s| {
+        let start = || std::thread::Builder::new().stack_size(STACK).spawn_scoped(s, work).unwrap();
+        let all: Vec<_> = (0..4).map(|_| start()).collect();
+        all.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    let proved: usize = found.iter().map(|f| f.0.0).sum();
+    let asked: usize = found.iter().map(|f| f.0.1).sum();
+    println!("{} programs, {proved} proved functions, {asked} proved questions", files.len());
+    let wrong: Vec<String> = found.into_iter().filter_map(|f| f.1).collect();
+    assert!(wrong.is_empty(), "{} programs differ\n{}", wrong.len(), wrong.join("\n"));
+    assert!(!only.is_empty() || files.len() > 500 && proved > 500);
+}
+
+/// The compiler in Ahom has to find the same mistakes, and to make the same programs.
+#[test]
+fn both_checkers_agree() {
+    let f = Folder::new("checkers");
+    let exe = ahomc();
+    let files = program_files(&f);
     let place = |s: &ahom_syntax::Span| format!("{}:{}-{}", s.file.0, s.lo, s.hi);
     let ours = |path: &Path| {
         let read = |p: &Path| std::fs::read_to_string(p);

@@ -1,0 +1,557 @@
+//! Talks to the solver Z3, and remembers what it proved.
+//!
+//! Everything goes to Z3 as text. The process only starts when an answer is not known yet, so a
+//! program that did not change needs no solver at all.
+
+use crate::check::without_sign;
+use crate::package::{caches, is_file};
+use std::collections::HashSet;
+use std::env::{Env, system};
+use std::fs::{Files, read_text};
+use std::net::Stream;
+use std::path;
+use std::process::{Command, Programs};
+use std::sync::Lock;
+
+/// An expression in the solver's language.
+pub type Term = String;
+
+/// How much work one question may take. Unlike a time, it gives the same answer on any machine.
+const EFFORT: u32 = 6_000_000;
+/// The same for a guess, which is worth less.
+const LITTLE: u32 = 300_000;
+/// Only for a question that makes little progress for its effort.
+const PATIENCE: u32 = 20_000;
+
+/// The version of the compiler, which is the one of the package.
+const VERSION: &str = "0.1.0";
+
+pub enum Answer {
+    Proved,
+    /// It can be false, as far as the solver can tell. Holds the values that were asked for.
+    Fails(Vec<String>),
+    /// Too hard.
+    Unknown,
+}
+
+/// What was proved in earlier runs, by the hash of all that leads to it.
+pub struct Cache {
+    known: HashSet<u128>,
+    file: Option<String>,
+    new: Lock<Vec<u128>>,
+}
+
+impl Cache {
+    /// Without a file, nothing is remembered.
+    pub fn open(file: Option<String>) -> Cache needs { Files } {
+        let mut text = String::new();
+        if let Some(f) = &file {
+            text = try { read_text(f)? }.unwrap_or(text);
+        }
+        let known = HashSet::from(text.lines().filter_map(|l| u128::from_digits(l, 16)));
+        Cache { known, file, new: Lock::new(Vec::new()) }
+    }
+
+    /// Where a user's proofs are kept.
+    pub fn usual() -> Option<String> needs { Env } {
+        let dir = match Env::var("AHOM_CACHE") {
+            Some(d) => d,
+            None => path::join(&caches()?, "ahom"),
+        };
+        Some(path::join(&dir, "proofs"))
+    }
+
+    /// Writes down what is new. A proof that cannot be written is only made again.
+    pub fn save(&self) needs { Files } {
+        let new = self.new.with(|n| take(n));
+        let Some(file) = self.file.as_ref().filter(|_| !new.is_empty()) else { return };
+        let mut text = String::new();
+        for h in new {
+            text.push_str(
+                &"{hex((h >> 64) as u64, 16)}{hex((h & 0xffff_ffff_ffff_ffff) as u64, 16)}\n",
+            );
+        }
+        let bytes: Vec<u8> = text.bytes().collect();
+        try {
+            if let Some(dir) = path::parent(file) {
+                Files::make_folder(dir)?;
+            }
+            // It starts anew when it gets large.
+            if Files::exists(file) && Files::read(file)?.len() > 32 << 20 {
+                Files::write(file, &bytes)?;
+            } else {
+                Files::append(file, &bytes)?;
+            }
+        } catch {
+            _ => {}
+        }
+    }
+}
+
+/// Looks for the solver: what `AHOM_Z3` names, or one on the path.
+pub fn find() -> Option<String> needs { Env, Files } {
+    if let Some(p) = Env::var("AHOM_Z3") {
+        return Some(p);
+    }
+    let windows = system() == "windows";
+    let name = if windows { "z3.exe" } else { "z3" };
+    let paths = Env::var("PATH").unwrap_or(String::new());
+    for dir in paths.split(if windows { ";" } else { ":" }) {
+        let p = path::join(dir, name);
+        if is_file(&p) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// The solver, or why it does not start.
+pub type Started = Result<Box<dyn Stream>, String>;
+
+/// `Z` has the service that starts it, so that nothing else here needs one.
+pub struct Solver<Z> {
+    start: Z,
+    cache: &Cache,
+    /// It ends with the solver.
+    process: Option<Box<dyn Stream>>,
+    /// What Z3 has not seen yet.
+    waiting: String,
+    /// Two hashes of everything that is in force, for each open scope.
+    hashes: Vec<(u64, u64)>,
+    /// Where `waiting` was when a scope opened, if Z3 has seen nothing of the scope.
+    opened: Vec<Option<usize>>,
+    /// Something is wrong with the solver, or with what it was sent. Nothing is proved after that.
+    pub broken: Option<String>,
+}
+
+/// SipHash-1-3 without a key, which the compiler in Rust uses too. So each of them can use what
+/// the other one proved.
+struct Sip {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+}
+
+impl Sip {
+    fn new() -> Sip {
+        Sip {
+            a: 0x736f_6d65_7073_6575,
+            b: 0x646f_7261_6e64_6f6d,
+            c: 0x6c79_6765_6e65_7261,
+            d: 0x7465_6462_7974_6573,
+        }
+    }
+
+    fn round(&mut self) {
+        let a = self.a.wrapping_add(self.b);
+        let c = self.c.wrapping_add(self.d);
+        let b = turned(self.b, 13) ^ a;
+        let d = turned(self.d, 16) ^ c;
+        let a = turned(a, 32);
+        let c = c.wrapping_add(b);
+        let a = a.wrapping_add(d);
+        self.b = turned(b, 17) ^ c;
+        self.d = turned(d, 21) ^ a;
+        self.c = turned(c, 32);
+        self.a = a;
+    }
+
+    /// Takes eight bytes, the first of which is the lowest one.
+    fn add(&mut self, word: u64) {
+        self.d = self.d ^ word;
+        self.round();
+        self.a = self.a ^ word;
+    }
+
+    fn finish(&mut self) -> u64 {
+        self.c = self.c ^ 0xff;
+        for _ in 0..3 {
+            self.round();
+        }
+        self.a ^ self.b ^ self.c ^ self.d
+    }
+}
+
+/// The bits moved up by `n` places, where the first ones come in again below.
+fn turned(x: u64, n: u32) -> u64 {
+    x.wrapping_mul(1 << n) | x >> (64 - n)
+}
+
+fn mix(h: (u64, u64), text: &str) -> (u64, u64) {
+    let (mut one, mut two) = (Sip::new(), Sip::new());
+    one.add(h.0);
+    two.add(h.1 ^ 0x9e37_79b9_7f4a_7c15);
+    let (mut word, mut n) = (0, 0);
+    // A byte that no text has marks the end.
+    for b in text.bytes().chain([0xff]) {
+        word = word | (b as u64) << (n % 8 * 8);
+        n += 1;
+        if n % 8 == 0 {
+            one.add(word);
+            two.add(word);
+            word = 0;
+        }
+    }
+    // The last word also has the length, together with the eight bytes from before.
+    word = word | ((n + 8) % 256) << 56;
+    one.add(word);
+    two.add(word);
+    (one.finish(), two.finish())
+}
+
+/// Starts the solver.
+pub fn launch(z3: Option<&str>) -> Started needs { Programs } {
+    let z3 = z3.ok_or("the solver Z3 is missing".to_string())?;
+    let process = Programs::start(&Command::new(z3, &["-in", "-smt2"])) catch {
+        e => return Err("cannot start {z3}: {e}"),
+    };
+    Ok(process)
+}
+
+impl<Z: Fn() -> Started> Solver<Z> {
+    pub fn new(start: Z, cache: &Cache) -> Solver<Z> {
+        let mut s = Solver {
+            start,
+            cache,
+            process: None,
+            waiting: String::new(),
+            hashes: Vec::from([(1, 2)]),
+            opened: Vec::new(),
+            broken: None,
+        };
+        // The version is part of the hash, because a new one may encode programs in another way.
+        s.send(&"; ahom {VERSION}");
+        s.send(&"(set-option :timeout {PATIENCE})");
+        // Without this, it looks for models of every `forall`, which can take forever.
+        s.send("(set-option :smt.mbqi false)");
+        s
+    }
+
+    pub fn send(&mut self, line: &str) {
+        let h = self.hashes.last_mut().unwrap();
+        *h = mix(*h, line);
+        self.waiting.push_str(line);
+        self.waiting.push('\n');
+    }
+
+    pub fn push(&mut self) {
+        let last = *self.hashes.last().unwrap();
+        self.hashes.push(last);
+        self.opened.push(Some(self.waiting.len()));
+        self.waiting.push_str("(push)\n");
+    }
+
+    pub fn pop(&mut self) {
+        self.hashes.pop();
+        match self.opened.pop().unwrap() {
+            Some(at) => self.waiting.truncate(at),
+            None => self.waiting.push_str("(pop)\n"),
+        }
+    }
+
+    /// Whether `goal` follows from everything that was asserted. If not, `shown` are terms whose
+    /// values help to see why.
+    pub fn ask(&mut self, goal: &str, shown: &[Term]) -> Answer {
+        self.ask_with(EFFORT, goal, shown)
+    }
+
+    /// Whether `goal` follows, if that is easy to see.
+    pub fn sees(&mut self, goal: &str) -> bool {
+        match self.ask_with(LITTLE, goal, &[]) {
+            Answer::Proved => true,
+            _ => false,
+        }
+    }
+
+    fn ask_with(&mut self, effort: u32, goal: &str, shown: &[Term]) -> Answer {
+        let h = mix(*self.hashes.last().unwrap(), goal);
+        let key = (h.0 as u128) << 64 | h.1 as u128;
+        if self.cache.known.contains(&key) {
+            return Answer::Proved;
+        }
+        if self.broken.is_some() {
+            return Answer::Unknown;
+        }
+        match self.query(effort, goal, shown) {
+            Ok(Answer::Proved) => {
+                self.cache.new.with(|n| n.push(key));
+                Answer::Proved
+            }
+            Ok(a) => a,
+            Err(message) => {
+                self.broken = Some(message);
+                Answer::Unknown
+            }
+        }
+    }
+
+    fn query(&mut self, effort: u32, goal: &str, shown: &[Term]) -> Result<Answer, String> {
+        if self.process.is_none() {
+            self.process = Some((self.start)()?);
+        }
+        let mut text = take(&mut self.waiting);
+        for o in self.opened.iter_mut() {
+            *o = None;
+        }
+        text.push_str(
+            &"(set-option :rlimit {effort})\n(push)\n(assert (not {goal}))\n(check-sat)\n",
+        );
+        let said = self.exchange(&text)?;
+        let answer = match said.trim() {
+            "unsat" => Answer::Proved,
+            "sat" | "unknown" => {
+                let mut values = Vec::new();
+                if !shown.is_empty() {
+                    let said = self.exchange(&"(get-value ({shown.join(" ")}))\n")?;
+                    values = answers(&said).unwrap_or_default();
+                }
+                // Without a model there is nothing to say about how it fails.
+                if values.is_empty() && said.trim() == "unknown" {
+                    Answer::Unknown
+                } else {
+                    Answer::Fails(values)
+                }
+            }
+            other => return Err("the solver said: {other}"),
+        };
+        self.waiting.push_str("(pop)\n");
+        Ok(answer)
+    }
+
+    /// Sends some lines, and reads all that they lead to.
+    fn exchange(&mut self, text: &str) -> Result<String, String> {
+        const END: &str = "--ahom--";
+        let p = self.process.as_mut().unwrap();
+        let said = try {
+            p.write(&"{text}(echo \"{END}\")\n".bytes().collect())?;
+            let mut out: Vec<u8> = Vec::new();
+            loop {
+                let more = p.read(1 << 16)?;
+                if more.is_empty() {
+                    break None;
+                }
+                out.extend(more);
+                if out.last() != Some(&10) {
+                    continue;
+                }
+                // Nothing comes after the end, because it only answers.
+                let Some(mut all) = String::from_utf8(&out) else { continue };
+                let lines = all.trim_end();
+                let at = lines.rfind("\n").map_or(0, |i| i + 1);
+                if lines[at..] == END {
+                    all.truncate(at);
+                    break Some(all);
+                }
+            }
+        };
+        said.ok().flatten().ok_or("the solver ended".to_string())
+    }
+}
+
+/// The lowest digits of a number, to the base 16.
+pub fn hex(n: u64, digits: u32) -> String {
+    let mut out = String::new();
+    for i in (0..digits).rev() {
+        let digit = (n >> (i * 4) & 15) as u8;
+        out.push((if digit < 10 { 48 + digit } else { 87 + digit }) as char);
+    }
+    out
+}
+
+/// The values in `((term value) ..)`, in order.
+fn answers(text: &str) -> Option<Vec<String>> {
+    let inner = text.trim().strip_prefix("(")?.strip_suffix(")")?;
+    let mut out = Vec::new();
+    for pair in parts(inner) {
+        let pair = pair.strip_prefix("(")?.strip_suffix(")")?;
+        out.push(parts(pair).get(1)?.to_string());
+    }
+    Some(out)
+}
+
+/// Cuts a text into its expressions.
+pub fn parts(text: &str) -> Vec<&str> {
+    let (mut out, mut depth, mut start) = (Vec::new(), 0, None);
+    // Names can hold anything between two `|`.
+    let mut quoted = false;
+    for (i, c) in text.char_indices() {
+        quoted = quoted != (c == '|');
+        if quoted {
+            start = start.or(Some(i));
+            continue;
+        }
+        let space = c.is_whitespace();
+        if depth == 0 && space {
+            if let Some(s) = start.take() {
+                out.push(&text[s..i]);
+            }
+            continue;
+        }
+        start = start.or(Some(i));
+        depth += (c == '(') as i32 - (c == ')') as i32;
+        if depth == 0 && c == ')' {
+            out.push(&text[start.take().unwrap()..=i]);
+        }
+    }
+    out.extend(start.map(|s| &text[s..]));
+    out
+}
+
+/// Whether there are only digits.
+fn digits(text: &str) -> bool {
+    text.bytes().all(|b| b >= 48 && b <= 57)
+}
+
+/// How a program would write a value: `(- 3)` is `-3`. `None` for what has no such form.
+pub fn plain(value: &str) -> Option<String> {
+    if let Some(n) = value.strip_prefix("(- ").and_then(|v| v.strip_suffix(")")) {
+        return digits(n).then(|| "-{n}");
+    }
+    let ok = value == "true" || value == "false" || digits(value);
+    ok.then(|| value.to_string())
+}
+
+// Small expressions are simplified right away, which keeps the rest short.
+
+pub fn t(s: impl Display) -> Term {
+    s.to_string()
+}
+
+pub fn yes() -> Term {
+    "true".to_string()
+}
+
+pub fn no() -> Term {
+    "false".to_string()
+}
+
+pub fn num(n: i128) -> Term {
+    if n < 0 { "(- {without_sign(-(n + 1)) + 1})" } else { n.to_string() }
+}
+
+/// The number that a term is, if it is just that.
+pub fn as_num(s: &str) -> Option<i128> {
+    plain(s)?.parse()
+}
+
+pub fn not(a: &str) -> Term {
+    match a {
+        "true" => no(),
+        "false" => yes(),
+        _ => match a.strip_prefix("(not ").and_then(|a| a.strip_suffix(")")) {
+            Some(inner) if parts(inner).len() == 1 => t(inner),
+            _ => "(not {a})",
+        },
+    }
+}
+
+fn joined(op: &str, stop: &str, skip: &str, of: impl IntoIterator<Item = Term>) -> Term {
+    let mut out: Vec<Term> = Vec::new();
+    for a in of {
+        if a == stop {
+            return a;
+        }
+        if a != skip && !out.contains(&a) {
+            out.push(a);
+        }
+    }
+    match &out[..] {
+        [] => t(skip),
+        [one] => one.clone(),
+        _ => "({op} {out.join(" ")})",
+    }
+}
+
+pub fn and(of: impl IntoIterator<Item = Term>) -> Term {
+    joined("and", "false", "true", of)
+}
+
+pub fn or(of: impl IntoIterator<Item = Term>) -> Term {
+    joined("or", "true", "false", of)
+}
+
+pub fn implies(a: &Term, b: &Term) -> Term {
+    match (a.as_str(), b.as_str()) {
+        ("true", _) => b.clone(),
+        ("false", _) | (_, "true") => yes(),
+        (_, "false") => not(a),
+        _ if a == b => yes(),
+        _ => "(=> {a} {b})",
+    }
+}
+
+pub fn ite(c: &Term, a: &Term, b: &Term) -> Term {
+    match (c.as_str(), a.as_str(), b.as_str()) {
+        ("true", ..) => a.clone(),
+        ("false", ..) => b.clone(),
+        _ if a == b => a.clone(),
+        (_, "true", "false") => c.clone(),
+        (_, "false", "true") => not(c),
+        _ => "(ite {c} {a} {b})",
+    }
+}
+
+pub fn eq(a: &Term, b: &Term) -> Term {
+    if a == b {
+        return yes();
+    }
+    match (as_num(a), as_num(b)) {
+        (Some(_), Some(_)) => no(),
+        _ => "(= {a} {b})",
+    }
+}
+
+pub fn less(a: &Term, b: &Term, or_equal: bool) -> Term {
+    if let (Some(x), Some(y)) = (as_num(a), as_num(b)) {
+        return if x < y || or_equal && x == y { yes() } else { no() };
+    }
+    if a == b {
+        return if or_equal { yes() } else { no() };
+    }
+    let op = if or_equal { "<=" } else { "<" };
+    "({op} {a} {b})"
+}
+
+pub fn add(a: &Term, b: &Term) -> Term {
+    match (as_num(a), as_num(b)) {
+        (Some(0), _) => b.clone(),
+        (_, Some(0)) => a.clone(),
+        (Some(x), Some(y)) if x.checked_add(y).is_some() => num(x + y),
+        _ => "(+ {a} {b})",
+    }
+}
+
+pub fn sub(a: &Term, b: &Term) -> Term {
+    match (as_num(a), as_num(b)) {
+        (_, Some(0)) => a.clone(),
+        (Some(x), Some(y)) if x.checked_sub(y).is_some() => num(x - y),
+        _ if a == b => num(0),
+        _ => "(- {a} {b})",
+    }
+}
+
+test "values are read" {
+    let text = "((a 5)\n (|b c| (- 3))\n ((f x) true) (s (mk 1 2)))\n";
+    assert(
+        answers(text).unwrap()
+            == ["5", "(- 3)", "true", "(mk 1 2)"].iter().map(|s| s.to_string()).collect(),
+    );
+    assert(plain("(- 3)").unwrap() == "-3");
+    assert(plain("(mk 1 2)") == None);
+}
+
+test "small terms are simplified" {
+    let x = t("x");
+    assert(and([yes(), x.clone(), x.clone()]) == "x");
+    assert(or([no(), x.clone(), yes()]) == "true");
+    assert(not(&not(&x)) == "x");
+    assert(not("(= (not a) b)") == "(not (= (not a) b))");
+    assert(implies(&x, &no()) == "(not x)");
+    assert(less(&num(-3), &num(2), false) == "true");
+    assert(add(&num(i128::MAX), &num(1)) == "(+ {i128::MAX} 1)");
+}
+
+test "numbers have fixed widths" {
+    assert(hex(0xab, 4) == "00ab" && hex(u64::MAX, 16) == "f".repeat(16));
+}
