@@ -7,7 +7,7 @@ use crate::check::tir::{Expr, Program, Shape};
 use crate::native::arm64;
 use crate::native::x86_64;
 use crate::native::target::{Processor, System, Target};
-use crate::native::improve::{self, improve};
+use crate::native::improve;
 use crate::native::code::{DataId, FuncId, Param, Signature, Type};
 use crate::native::coff;
 use crate::native::elf;
@@ -414,8 +414,7 @@ impl Cx {
     >(&mut self, id: FuncId, sig: Signature, body: F) -> Result<(), String> {
         let mut g = Gen::new(self, &sig);
         body(&mut g)?;
-        let mut code = g.end()?;
-        improve(&mut code);
+        let code = g.end()?;
         self.bodies.push(Body { id, sig, code });
         Ok(())
     }

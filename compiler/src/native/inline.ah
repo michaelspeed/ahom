@@ -46,11 +46,16 @@ pub fn inline(bodies: Vec<Body>, module: &Module) -> Vec<Body> {
     }
     let mut shapes: Vec<Shape> = repeat(&Shape { steps: 0, fits: false }, bodies.len());
     // For those that are not taken in as a whole.
-    let mut fronts: Vec<Option<Code>> = bodies.iter().map(|b| b.code.front(b.id, &b.sig)).collect();
+    let mut fronts: Vec<Option<Code>> = bodies.iter().map(|_| None).collect();
     for i in callees_first(&calls) {
         // The others only have to be looked at while this one changes.
         let mut code = take(&mut bodies[i].code);
-        let mut changed = false;
+        let recursive = calls[i].contains(&i);
+        if recursive {
+            improve(&mut code);
+            fronts[i] = code.front(bodies[i].id, &bodies[i].sig);
+        }
+        let mut changed = !recursive;
         let mut total = code.len();
         let mut work: Vec<usize> = (0..code.blocks.len()).collect();
         while let Some(b) = work.pop() {
@@ -81,7 +86,6 @@ pub fn inline(bodies: Vec<Body>, module: &Module) -> Vec<Body> {
         if changed {
             improve(&mut code);
         }
-        let recursive = calls[i].contains(&i);
         shapes[i] = Shape { steps: code.len(), fits: !recursive && code.returns() };
         if changed {
             fronts[i] = code.front(bodies[i].id, &bodies[i].sig);

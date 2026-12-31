@@ -34,6 +34,7 @@ pub fn improve(code: &mut Code) {
     share(code);
     simplify(code);
     sweep(code);
+    code.tidy();
 }
 
 /// What only makes sense for code that no other code takes in any more, and that is not improved
