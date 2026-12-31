@@ -21,9 +21,9 @@ pub fn expr(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> bool) {
             fields.iter_mut().filter_map(|x| x.1.as_mut()).for_each(|e| expr(e, f));
             base.iter_mut().for_each(|e| expr(e, f));
         }
-        ExprKind::Tuple(es) | ExprKind::Array(es) | ExprKind::Race(es) => {
-            es.iter_mut().for_each(|e| expr(e, f))
-        }
+        ExprKind::Tuple(es)
+        | ExprKind::Array(es)
+        | ExprKind::Race(es) => { es.iter_mut().for_each(|e| expr(e, f)) }
         ExprKind::Paren(e)
         | ExprKind::Unary(_, e)
         | ExprKind::Ref(_, e)

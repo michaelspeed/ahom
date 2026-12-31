@@ -9,8 +9,20 @@ use crate::check::repeat;
 use crate::check::defs::Checker;
 use crate::check::region::{rest, Region, Regs, Shared, Slot};
 use crate::check::tir::{
-    self, Arm, BinOp, Bind, Capture, ClosureCode, Expr, ExprKind, FnId, LocalId, LoopId, Pat,
-    PatKind, Stmt,
+    self,
+    Arm,
+    BinOp,
+    Bind,
+    Capture,
+    ClosureCode,
+    Expr,
+    ExprKind,
+    FnId,
+    LocalId,
+    LoopId,
+    Pat,
+    PatKind,
+    Stmt,
 };
 use crate::check::ty::{Cap, Ty};
 use crate::ast::UnOp;
@@ -160,7 +172,10 @@ pub fn check_fn(
     flow.span = ck.fns[id].span;
     let (params, result) = flow.header(id, &tys, &ret);
     // A trait's function without a body.
-    if (match f.body.expr.kind { ExprKind::Error => true, _ => false }) {
+    if (match f.body.expr.kind {
+            ExprKind::Error => true,
+            _ => false,
+        }) {
         out.append(&mut flow.diags);
         return;
     }
@@ -268,10 +283,17 @@ impl Flow {
     }
 
     fn act(&mut self, kind: Kind, p: &Place, span: Span) {
-        if (match kind { Kind::Move(_) => true, _ => false }) && self.guarded.contains(&p.root) {
+        if (match kind {
+                Kind::Move(_) => true,
+                _ => false,
+            })
+                && self.guarded.contains(&p.root) {
             let message = "a guard cannot move a value out of what is matched";
-            let d = Diagnostic::error("E0402", span, message)
-                .help("borrow it with `&`: the guard may still decide against this arm");
+            let d = Diagnostic::error(
+                "E0402",
+                span,
+                message,
+            ).help("borrow it with `&`: the guard may still decide against this arm");
             self.diags.push(d);
         }
         let act = Act { kind, root: p.root, path: p.path.clone(), exact: p.exact, span };
@@ -444,7 +466,10 @@ impl Flow {
                 self.field(&p, &inner.ty, 0, *i, &ty)
             }
             // Nobody knows how long this lives. The program promised that it is long enough.
-            ExprKind::Deref(inner) if (match inner.ty { Ty::Ptr(..) => true, _ => false }) => {
+            ExprKind::Deref(inner) if (match inner.ty {
+                Ty::Ptr(..) => true,
+                _ => false,
+            }) => {
                 let p = self.place(inner);
                 let mut out = self.keep(Vec::new(), e.span);
                 out.path.push(DEREF);
@@ -476,8 +501,11 @@ impl Flow {
     fn all(&mut self, es: impl IntoIterator<Item = &mut Expr>, span: Span) -> Vec<Regs> {
         let mut es: Vec<&mut Expr> = es.into_iter().collect();
         // `v.push(v.len())`: the first argument is only borrowed once the others are there.
-        let late =
-            es.len() > 1 && (match &es[0].kind { ExprKind::Ref(true, place) if simple(place) => true, _ => false });
+        let late = es.len() > 1
+            && (match &es[0].kind {
+                ExprKind::Ref(true, place) if simple(place) => true,
+                _ => false,
+            });
         let mut out = repeat(&Vec::new(), es.len());
         let mut held = Vec::new();
         for i in (late as usize)..es.len() {
@@ -596,8 +624,10 @@ impl Flow {
                 for (from, to) in self.through(&f.ty, on, &args.concat(), &out) {
                     if let Some(general) = self.general.or(self.around)
                         && out.iter().zip(&long).any(|(r, long)| *r == to && *long)
-                        && !(match f.ty { Ty::Closure(..) => true, _ => false })
-                    {
+                            && !(match f.ty {
+                                Ty::Closure(..) => true,
+                                _ => false,
+                            }) {
                         self.link(general, to);
                         continue;
                     }
@@ -849,8 +879,7 @@ impl Flow {
             }
         }
         if let Ty::Dyn(tr, assoc) = goal
-            && (crate::check::ty::FN..=crate::check::ty::FN_ONCE).contains(&tr.id)
-        {
+            && (crate::check::ty::FN..=crate::check::ty::FN_ONCE).contains(&tr.id) {
             let ret = assoc.first().map_or(Ty::unit(), |a| a.1.clone());
             let mut inst = self.inst(&[], Vec::new());
             self.used_as(inner, held, &tr.args[0], &ret, &mut inst);
@@ -892,7 +921,10 @@ impl Flow {
                 slots.push((*r, Slot::Capture(count)));
                 count += 1;
             }
-            let skip = (match c.how { Bind::Ref(_) => 1, _ => 0 });
+            let skip = (match c.how {
+                Bind::Ref(_) => 1,
+                _ => 0,
+            });
             inner.vars.insert(c.local, held[skip..].to_vec());
             if through.is_empty() {
                 inner.scopes[0].push(c.local);
@@ -1100,8 +1132,9 @@ impl Flow {
                 each.map(|(i, s)| (s, self.field(p, &pat.ty, *variant, i, &s.ty))).collect()
             }
             PatKind::Slice(front, back) => {
-                let back =
-                    back.iter().flat_map(|(middle, back)| middle.iter().map(|m| &**m).chain(back));
+                let back = back.iter().flat_map(
+                    |(middle, back)| middle.iter().map(|m| &**m).chain(back),
+                );
                 front.iter().chain(back).map(|s| (s, self.part(p, INDEX, p.regs.clone()))).collect()
             }
             _ => Vec::new(),
@@ -1163,12 +1196,13 @@ fn names(p: &Pat, out: &mut Vec<LocalId>) {
             sub.iter().for_each(|p| names(p, out));
         }
         PatKind::Deref(p) => names(p, out),
-        PatKind::Tuple(ps) | PatKind::Variant(_, _, ps) | PatKind::Or(ps) => {
-            ps.iter().for_each(|p| names(p, out))
-        }
-        PatKind::Slice(a, b) => {
-            a.iter().chain(b.iter().flat_map(|(_, b)| b)).for_each(|p| names(p, out))
-        }
+        PatKind::Tuple(ps)
+        | PatKind::Variant(_, _, ps)
+        | PatKind::Or(ps) => { ps.iter().for_each(|p| names(p, out)) }
+        PatKind::Slice(
+            a,
+            b,
+        ) => { a.iter().chain(b.iter().flat_map(|(_, b)| b)).for_each(|p| names(p, out)) }
         _ => {}
     }
 }

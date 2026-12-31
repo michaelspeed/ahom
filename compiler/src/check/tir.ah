@@ -86,7 +86,7 @@ pub struct Fn {
 }
 
 /// The attributes of a function that ask for a proof.
-#[derive(Clone, Copy, Default, Eq, Debug)]
+#[derive(Clone, Copy, Eq, Default, Debug)]
 pub struct Marks {
     pub verified: bool,
     /// It also comes to an end, which includes `verified`.

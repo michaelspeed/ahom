@@ -26,19 +26,14 @@ pub type Collector = Option<Lock<Notes>>;
 
 impl Checker {
     pub fn note_type(&self, span: Span, ty: &Ty) {
-        if let Some(n) = &self.notes
-            && *ty != Ty::Error
-        {
+        if let Some(n) = &self.notes && *ty != Ty::Error {
             let text = self.show(ty);
             n.with(|n| n.types.push((span, text)));
         }
     }
 
     pub fn note_link(&self, from: Span, to: Span, kind: Kind) {
-        if let Some(n) = &self.notes
-            && to != Span::default()
-            && from.hi > from.lo
-        {
+        if let Some(n) = &self.notes && to != Span::default() && from.hi > from.lo {
             n.with(|n| {
                 n.links.push((from, to));
                 n.kinds.push((from, kind));
@@ -53,17 +48,17 @@ impl Checker {
         }
         if let Some(to) = self.declared_at(def) {
             self.note_link(from, to, kind_of(def));
-        } else if !(match def { Def::Error => true, _ => false })
-            && let Some(n) = &self.notes
-        {
+        } else if !(match def {
+                Def::Error => true,
+                _ => false,
+            })
+            && let Some(n) = &self.notes {
             n.with(|n| n.kinds.push((from, kind_of(def))));
         }
     }
 
     pub fn note_declared(&self, at: Span, kind: Kind) {
-        if let Some(n) = &self.notes
-            && at != Span::default()
-        {
+        if let Some(n) = &self.notes && at != Span::default() {
             n.with(|n| {
                 n.declared.push(at);
                 n.kinds.push((at, kind));
@@ -82,9 +77,9 @@ impl Checker {
             }
         };
         // What was derived has no name of its own in the source.
-        (0..self.fns.len())
-            .filter(|i| self.fns[*i].derived.is_none())
-            .for_each(|i| note(Def::Fn(i)));
+        (0..self.fns.len()).filter(
+            |i| self.fns[*i].derived.is_none(),
+        ).for_each(|i| note(Def::Fn(i)));
         (0..self.consts.len()).for_each(|i| note(Def::Const(i)));
         (0..self.traits.len()).for_each(|i| note(Def::Trait(i)));
         (0..self.aliases.len()).for_each(|i| note(Def::Alias(i)));

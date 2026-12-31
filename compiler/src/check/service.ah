@@ -5,11 +5,21 @@
 //! when it was made. The parameters of a layer are its state. A call takes the state out, uses it
 //! like variables of its own, and puts it back.
 
+use super::derive::lasting;
 use super::derive;
 use crate::check::body::{Body, mk};
 use crate::check::builtins::OPTION;
 use crate::check::defs::{
-    Checker, Def, FieldDef, Header, ModId, Ns, PathError, Right, TyScope, VariantDef,
+    Checker,
+    Def,
+    FieldDef,
+    Header,
+    ModId,
+    Ns,
+    PathError,
+    Right,
+    TyScope,
+    VariantDef,
 };
 use crate::check::tir::{self, Bind, Expr, ExprKind, FnId, Pat, PatKind, Shape, Stmt};
 use crate::check::ty::{AdtId, IntTy, TraitId, TraitRef, Ty};
@@ -62,7 +72,12 @@ impl Checker {
                 self.error("E0002", item.span, "only functions belong here");
                 continue;
             };
-            if let Some(p) = f.params.iter().find(|p| !(match p.kind { ParamKind::Typed(..) => true, _ => false })) {
+            if let Some(p) = f.params.iter().find(
+                    |p| !(match p.kind {
+                        ParamKind::Typed(..) => true,
+                        _ => false,
+                    }),
+                ) {
                 self.error("E0002", p.span, "a function of a service has no `self`");
                 continue;
             }
@@ -73,8 +88,11 @@ impl Checker {
             }
             match &f.body {
                 Some(b) if !bodies => {
-                    let d = Diagnostic::error("E0002", b.span, "a service only lists functions")
-                        .help("their code belongs into a `layer`");
+                    let d = Diagnostic::error(
+                        "E0002",
+                        b.span,
+                        "a service only lists functions",
+                    ).help("their code belongs into a `layer`");
                     self.diags.push(d);
                     continue;
                 }
@@ -89,6 +107,7 @@ impl Checker {
     }
 
     pub fn declare_service(&mut self, module: ModId, item: &Item, s: &ServiceItem) {
+        let s = lasting(s);
         if let Some(p) = s.generics.params.first() {
             self.error("E0002", p.name.span, "a service has no type parameters");
         }
@@ -99,8 +118,12 @@ impl Checker {
             members: self.service_fns(&s.fns, false),
             derive: None,
         };
-        let made =
-            Item { attrs: Vec::new(), vis: item.vis, kind: ItemKind::Trait(of), span: item.span };
+        let made = Item {
+            attrs: Vec::new(),
+            vis: item.vis,
+            kind: ItemKind::Trait(of),
+            span: item.span,
+        };
         let ItemKind::Trait(ast) = &derive::keep(made).kind else { panic("unreachable") };
         let id = self.add_trait(module, ast);
         self.dyn_checks.push((id, Vec::new(), s.name.span));
@@ -110,6 +133,7 @@ impl Checker {
     }
 
     pub fn declare_layer(&mut self, module: ModId, item: &Item, l: &LayerItem) {
+        let l = lasting(l);
         let name = &l.path.segments.last().unwrap().ident;
         let adt = self.add_adt(module, item, name, Vec::new());
         let visible = self.visible(item.vis, module);
@@ -125,8 +149,11 @@ impl Checker {
     /// Finds the service of each new layer, and writes the `impl` for it.
     pub fn connect_layers(&mut self) {
         for id in take(&mut self.new_layers) {
-            let (l, module, adt) =
-                (self.layers[id].ast, self.layers[id].module, self.layers[id].adt);
+            let (
+                l,
+                module,
+                adt,
+            ) = (self.layers[id].ast, self.layers[id].module, self.layers[id].adt);
             let service = match (&l.service, l.path.segments.len()) {
                 (Some(t), 1) => {
                     let TypeKind::Path(p) = &t.kind else {
@@ -140,8 +167,11 @@ impl Checker {
                     self.service_at(&Path { segments, ..l.path.clone() }, module)
                 }
                 _ => {
-                    let d = Diagnostic::error("E0002", l.path.span, "a layer belongs to a service")
-                        .help("write `layer Service::name(..)` or `layer Name: Service (..)`");
+                    let d = Diagnostic::error(
+                        "E0002",
+                        l.path.span,
+                        "a layer belongs to a service",
+                    ).help("write `layer Service::name(..)` or `layer Name: Service (..)`");
                     self.diags.push(d);
                     None
                 }
@@ -164,8 +194,12 @@ impl Checker {
                 ty: Type { kind: TypeKind::Known(adt), span },
                 members: self.service_fns(&l.fns, true),
             };
-            let made =
-                Item { attrs: Vec::new(), vis: Vis::Private, kind: ItemKind::Impl(made), span };
+            let made = Item {
+                attrs: Vec::new(),
+                vis: Vis::Private,
+                kind: ItemKind::Impl(made),
+                span,
+            };
             let ItemKind::Impl(made) = &derive::keep(made).kind else { panic("unreachable") };
             self.headers.push(Header::Impl(made, module, Some(id)));
         }
@@ -197,9 +231,7 @@ impl Checker {
                     self.error("E0101", t.span, "`needs` lists services");
                     continue;
                 };
-                if let Some(s) = self.service_at(p, module)
-                    && !out.contains(&s)
-                {
+                if let Some(s) = self.service_at(p, module) && !out.contains(&s) {
                     out.push(s);
                 }
             }
@@ -211,7 +243,12 @@ impl Checker {
     pub fn layer_header(&mut self, adt: AdtId) {
         let id = self.layers.iter().position(|l| l.adt == adt).unwrap();
         let (l, module) = (self.layers[id].ast, self.layers[id].module);
-        for c in l.clauses.iter().filter(|c| !(match c.kind { ClauseKind::Needs(_) => true, _ => false })) {
+        for c in l.clauses.iter().filter(
+            |c| !(match c.kind {
+                ClauseKind::Needs(_) => true,
+                _ => false,
+            }),
+        ) {
             self.error("E0002", c.span, "a layer can only have `needs`");
         }
         let needs = self.needs(&l.clauses, module);
@@ -221,7 +258,10 @@ impl Checker {
                 self.error("E0002", p.span, "a layer has no `self`");
                 continue;
             };
-            if !(match pat.kind { ast::PatKind::Bind { sub: None, .. } => true, _ => false }) {
+            if !(match pat.kind {
+                    ast::PatKind::Bind { sub: None, .. } => true,
+                    _ => false,
+                }) {
                 self.error("E0002", pat.span, "the state of a layer needs a name");
             }
             let ty = self.ty(t, &mut TyScope::new(module, &[]));
@@ -239,7 +279,9 @@ impl Checker {
             span,
             name_span: span,
         };
-        let mut fields = Vec::from([field("state", Ty::Adt(OPTION, Vec::from([Ty::Tuple(state)])))]);
+        let mut fields = Vec::from([
+            field("state", Ty::Adt(OPTION, Vec::from([Ty::Tuple(state)]))),
+        ]);
         for n in needs.iter() {
             fields.push(field(&self.services[*n].name, self.service_ty(*n)));
         }
@@ -271,22 +313,30 @@ impl Checker {
     }
 }
 
+const NO_ARGS: &[ast::Expr] = &[];
+
 impl Body {
     /// What a path that starts with a service leads to.
     pub fn service_path(&mut self, service: usize, rest: &[Segment], p: &Path) -> Option<Def> {
         let s = &self.ck.services[service];
         let [name] = rest else {
             let message = "`{s.name}` is a service, not a value";
-            let d = Diagnostic::error("E0101", p.span, message)
-                .help("call one of its functions, as in `{s.name}::name(..)`");
+            let d = Diagnostic::error(
+                "E0101",
+                p.span,
+                message,
+            ).help("call one of its functions, as in `{s.name}::name(..)`");
             self.ck.diags.push(d);
             return None;
         };
         let found = self.ck.in_service(service, &name.ident.name);
         if found.is_none() {
             let message = "`{s.name}` has no function `{name.ident.name}`";
-            let d =
-                Diagnostic::error("E0207", name.ident.span, message).see(s.span, "declared here");
+            let d = Diagnostic::error(
+                "E0207",
+                name.ident.span,
+                message,
+            ).see(s.span, "declared here");
             self.ck.diags.push(d);
         }
         found
@@ -405,15 +455,18 @@ impl Body {
         let mut found = false;
         let mut adts = Vec::new();
         let mut look = |ty: &Ty, adts: &mut Vec<AdtId>| {
-            ty.map(&mut |t| {
-                found |= (match t { Ty::Ref(true, _) => true, _ => false });
-                if let Ty::Adt(id, _) = t
-                    && !adts.contains(id)
-                {
-                    adts.push(*id);
-                }
-                None
-            });
+            ty.map(
+                &mut |t| {
+                    found |= (match t {
+                        Ty::Ref(true, _) => true,
+                        _ => false,
+                    });
+                    if let Ty::Adt(id, _) = t && !adts.contains(id) {
+                        adts.push(*id);
+                    }
+                    None
+                },
+            );
         };
         tys.iter().for_each(|t| look(t, &mut adts));
         let mut at = 0;
@@ -438,11 +491,15 @@ impl Body {
         let l = &self.ck.layers[layer];
         let (ast, adt, needs) = (l.ast, l.adt, l.needs.clone());
         let span = this.span;
-        let fields: Vec<Ty> =
-            self.ck.adts[adt].variants[0].fields.iter().map(|f| f.ty.clone()).collect();
+        let fields: Vec<
+            Ty,
+        > = self.ck.adts[adt].variants[0].fields.iter().map(|f| f.ty.clone()).collect();
         let whole = mk(ExprKind::Deref(Box::new(this)), Ty::Adt(adt, Vec::new()), span);
-        let field =
-            |i: usize| mk(ExprKind::Field(Box::new(whole.clone()), i), fields[i].clone(), span);
+        let field = |i: usize| mk(
+            ExprKind::Field(Box::new(whole.clone()), i),
+            fields[i].clone(),
+            span,
+        );
         for (i, n) in needs.iter().enumerate() {
             self.offer(*n, field(i + 1), stmts);
         }
@@ -451,13 +508,15 @@ impl Body {
         if tys.is_empty() {
             return;
         }
-        let params = ast.params.iter().flat_map(|ps| ps).filter_map(|p| match &p.kind {
-            ParamKind::Typed(pat, _) => Some(pat),
-            _ => None,
-        });
+        let params = ast.params
+            .iter()
+            .flat_map(|ps| ps)
+            .filter_map(|p| match &p.kind {
+                ParamKind::Typed(pat, _) => Some(pat),
+                _ => None,
+            });
         let params: Vec<&ast::Pat> = params.collect();
-        let message =
-            "`{path_text(&ast.path)}` was called while another call of it runs";
+        let message = "`{path_text(&ast.path)}` was called while another call of it runs";
         let text = mk(ExprKind::Str(message), Ty::str_ref(), span);
         let stop = mk(ExprKind::Builtin(tir::Builtin::Panic, Vec::from([text])), Ty::Never, span);
         if self.is_still(&params, tys) {
@@ -479,8 +538,9 @@ impl Body {
             stmts.push(Stmt::Let { pat, init: field(0), els: Some(stop) });
             return;
         }
-        let pats: Vec<Pat> =
-            params.into_iter().zip(tys).map(|(p, t)| self.pattern(p, t, names)).collect();
+        let pats: Vec<
+            Pat,
+        > = params.into_iter().zip(tys).map(|(p, t)| self.pattern(p, t, names)).collect();
         let locals = pats.iter().filter_map(|p| match p.kind {
             PatKind::Bind(id, _, _) => Some(mk(ExprKind::Local(id), p.ty.clone(), p.span)),
             _ => None,
@@ -501,7 +561,10 @@ impl Body {
         let back = option(1, Vec::from([(0, mk(ExprKind::Tuple(parts), args[0].clone(), span))]));
         let place = Ty::Ref(true, Box::new(fields[0].clone()));
         let place = mk(ExprKind::Ref(true, Box::new(field(0))), place, span);
-        let taken = ExprKind::Builtin(tir::Builtin::Replace, Vec::from([place, option(0, Vec::new())]));
+        let taken = ExprKind::Builtin(
+            tir::Builtin::Replace,
+            Vec::from([place, option(0, Vec::new())]),
+        );
         let pat = |kind, ty: &Ty| Pat { kind, ty: ty.clone(), span };
         let state = pat(PatKind::Tuple(pats), &args[0]);
         stmts.push(Stmt::Let {
@@ -548,14 +611,20 @@ impl Body {
 
     fn layer(&mut self, e: &ast::Expr, stmts: &mut Vec<Stmt>) {
         let (path, args) = match &e.kind {
-            ast::ExprKind::Path(p) => (p, &[][..]),
-            ast::ExprKind::Call(f, args) if (match f.kind { ast::ExprKind::Path(_) => true, _ => false }) => {
+            ast::ExprKind::Path(p) => (p, NO_ARGS),
+            ast::ExprKind::Call(f, args) if (match f.kind {
+                ast::ExprKind::Path(_) => true,
+                _ => false,
+            }) => {
                 let ast::ExprKind::Path(p) = &f.kind else { panic("unreachable") };
                 (p, &args[..])
             }
             _ => {
-                let d = Diagnostic::error("E0501", e.span, "this is not a layer")
-                    .help("name one, as in `provide {{ Store::memory() }} {{ .. }}`");
+                let d = Diagnostic::error(
+                    "E0501",
+                    e.span,
+                    "this is not a layer",
+                ).help("name one, as in `provide {{ Store::memory() }} {{ .. }}`");
                 self.ck.diags.push(d);
                 return;
             }
@@ -575,8 +644,7 @@ impl Body {
             _ => return self.error("E0501", path.span, "this is not a layer"),
         };
         if self.ck.is_std(self.ck.layers[id].module)
-            && path.segments.last().unwrap().ident.name == "host"
-        {
+                && path.segments.last().unwrap().ident.name == "host" {
             self.ck.may(self.module, Right::System, path.span);
         }
         let l = &self.ck.layers[id];
@@ -587,8 +655,9 @@ impl Body {
         self.seen(visible, &path.segments.last().unwrap().ident);
         let name = path_text(path);
         self.check_needs(&needs, &name, e.span);
-        let fields: Vec<Ty> =
-            self.ck.adts[adt].variants[0].fields.iter().map(|f| f.ty.clone()).collect();
+        let fields: Vec<
+            Ty,
+        > = self.ck.adts[adt].variants[0].fields.iter().map(|f| f.ty.clone()).collect();
         let Ty::Adt(_, state) = &fields[0] else { panic("unreachable") };
         let Ty::Tuple(tys) = &state[0] else { panic("unreachable") };
         let args = self.arguments(args, tys, e.span);
@@ -608,11 +677,17 @@ impl Body {
     ) {
         let l = &self.ck.layers[id];
         let (adt, Some(service)) = (l.adt, l.service) else { return };
-        let fields: Vec<Ty> =
-            self.ck.adts[adt].variants[0].fields.iter().map(|f| f.ty.clone()).collect();
+        let fields: Vec<
+            Ty,
+        > = self.ck.adts[adt].variants[0].fields.iter().map(|f| f.ty.clone()).collect();
         let Ty::Adt(_, state) = &fields[0] else { panic("unreachable") };
         let args = mk(ExprKind::Tuple(args), state[0].clone(), span);
-        let some = ExprKind::Adt { adt: OPTION, variant: 1, fields: Vec::from([(0, args)]), base: None };
+        let some = ExprKind::Adt {
+            adt: OPTION,
+            variant: 1,
+            fields: Vec::from([(0, args)]),
+            base: None,
+        };
         let mut parts = Vec::from([mk(some, fields[0].clone(), span)]);
         parts.extend(given);
         let word = mk(ExprKind::Int(0), Ty::Int(IntTy::Usize), span);

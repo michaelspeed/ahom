@@ -71,7 +71,10 @@ impl Body {
             (Builtin::ForAll | Builtin::Exists, _) => (Vec::from([Ty::Error, Ty::Error]), Ty::Bool),
             (Builtin::Print | Builtin::Eprint, _) => (Vec::from([Ty::str_ref()]), Ty::unit()),
             (Builtin::HostFloat, _) => (Vec::from([Ty::str_ref()]), option(Ty::Float(64))),
-            (Builtin::HostText, _) => {
+            (
+                Builtin::HostText,
+                _,
+            ) => {
                 (Vec::from([Ty::Slice(Box::new(Ty::Int(IntTy::U8))).shared()]), option(Ty::String))
             }
             (Builtin::HostHash, _) => {
@@ -121,11 +124,10 @@ impl Body {
             (Builtin::BoxNew, Ty::Box(t)) => {
                 // `Box<dyn Fn(i32)>` tells a closure what its parameters are.
                 if let (
-                    Some(Ty::Box(d)),
-                    [one @ ast::Expr { kind: ast::ExprKind::Closure { .. }, .. }],
-                ) = (wanted.map(|w| self.full(w)), args)
-                    && let Ty::Dyn(..) = *d
-                {
+                        Some(Ty::Box(d)),
+                        [one @ ast::Expr { kind: ast::ExprKind::Closure { .. }, .. }],
+                    ) = (wanted.map(|w| self.full(w)), args)
+                    && let Ty::Dyn(..) = *d {
                     let e = self.expr(one, Some(&d));
                     let e = self.coerce(e, t);
                     return mk(ExprKind::Builtin(b, Vec::from([e])), ty.clone(), span);
@@ -161,7 +163,10 @@ impl Body {
             Mut,
         }
         use By::*;
-        let text = (match ty { Ty::Str | Ty::String => true, _ => false });
+        let text = (match ty {
+            Ty::Str | Ty::String => true,
+            _ => false,
+        });
         let items = match &ty {
             Ty::Vec(t) | Ty::Array(t, _) | Ty::Slice(t) => Some((**t).clone()),
             _ => None,
@@ -173,22 +178,28 @@ impl Body {
             (Ty::Str | Ty::Slice(_), "clone") => return None,
             (_, "clone") => (B::Clone, Ref, Vec::new(), ty.clone(), Some((ty.clone(), Cap::Clone))),
             (Ty::Str, "to_string") => (B::ToString, Ref, Vec::new(), Ty::String, None),
-            (Ty::Int(_), "wrapping_add" | "wrapping_sub" | "wrapping_mul") => {
-                (B::Wrapping(op(n)), Value, Vec::from([ty.clone()]), ty.clone(), None)
-            }
+            (
+                Ty::Int(_),
+                "wrapping_add" | "wrapping_sub" | "wrapping_mul",
+            ) => { (B::Wrapping(op(n)), Value, Vec::from([ty.clone()]), ty.clone(), None) }
             (
                 Ty::Int(_),
                 "checked_add" | "checked_sub" | "checked_mul" | "checked_div" | "checked_rem",
             ) => (B::Checked(op(n)), Value, Vec::from([ty.clone()]), option(ty.clone()), None),
-            (Ty::Int(_), "pow") => (B::Pow, Value, Vec::from([Ty::Int(IntTy::U32)]), ty.clone(), None),
+            (
+                Ty::Int(_),
+                "pow",
+            ) => (B::Pow, Value, Vec::from([Ty::Int(IntTy::U32)]), ty.clone(), None),
             (Ty::Int(t), "abs") if t.signed() => (B::Abs, Value, Vec::new(), ty.clone(), None),
             (Ty::Float(_), "abs") => (B::Abs, Value, Vec::new(), ty.clone(), None),
-            (Ty::Int(_) | Ty::Float(_), "min") => {
-                (B::Min, Value, Vec::from([ty.clone()]), ty.clone(), None)
-            }
-            (Ty::Int(_) | Ty::Float(_), "max") => {
-                (B::Max, Value, Vec::from([ty.clone()]), ty.clone(), None)
-            }
+            (
+                Ty::Int(_) | Ty::Float(_),
+                "min",
+            ) => { (B::Min, Value, Vec::from([ty.clone()]), ty.clone(), None) }
+            (
+                Ty::Int(_) | Ty::Float(_),
+                "max",
+            ) => { (B::Max, Value, Vec::from([ty.clone()]), ty.clone(), None) }
             (Ty::Float(_), "sqrt") => (B::Sqrt, Value, Vec::new(), ty.clone(), None),
             (Ty::Float(_), "floor") => (B::Floor, Value, Vec::new(), ty.clone(), None),
             (Ty::Float(_), "ceil") => (B::Ceil, Value, Vec::new(), ty.clone(), None),
@@ -198,49 +209,77 @@ impl Body {
             (Ty::Char, "is_numeric") => (B::IsNumeric, Value, Vec::new(), Ty::Bool, None),
             (Ty::Char, "is_whitespace") => (B::IsWhitespace, Value, Vec::new(), Ty::Bool, None),
             (Ty::String, "push") => (B::Push, Mut, Vec::from([Ty::Char]), Ty::unit(), None),
-            (Ty::String, "push_str") => (B::PushStr, Mut, Vec::from([Ty::str_ref()]), Ty::unit(), None),
+            (
+                Ty::String,
+                "push_str",
+            ) => (B::PushStr, Mut, Vec::from([Ty::str_ref()]), Ty::unit(), None),
             (Ty::String | Ty::Vec(_), "clear") => (B::Clear, Mut, Vec::new(), Ty::unit(), None),
             (Ty::String, "as_str") => (B::AsStr, Ref, Vec::new(), Ty::str_ref(), None),
             (_, "len") if text || items.is_some() => (B::Len, Ref, Vec::new(), usize, None),
-            (_, "is_empty") if text || items.is_some() => (B::IsEmpty, Ref, Vec::new(), Ty::Bool, None),
+            (
+                _,
+                "is_empty",
+            ) if text || items.is_some() => (B::IsEmpty, Ref, Vec::new(), Ty::Bool, None),
             (_, "chars") if text => (B::Chars, Ref, Vec::new(), Ty::Iter(Box::new(Ty::Char)), None),
-            (_, "bytes") if text => {
+            (
+                _,
+                "bytes",
+            ) if text => {
                 (B::Bytes, Ref, Vec::new(), Ty::Iter(Box::new(Ty::Int(IntTy::U8))), None)
             }
-            (_, "lines") if text => {
-                (B::Lines, Ref, Vec::new(), Ty::Iter(Box::new(Ty::str_ref())), None)
-            }
-            (_, "split_whitespace") if text => {
-                (B::Words, Ref, Vec::new(), Ty::Iter(Box::new(Ty::str_ref())), None)
-            }
-            (_, "contains") if text => (B::Contains, Ref, Vec::from([Ty::str_ref()]), Ty::Bool, None),
-            (_, "starts_with") if text => (B::StartsWith, Ref, Vec::from([Ty::str_ref()]), Ty::Bool, None),
-            (_, "ends_with") if text => (B::EndsWith, Ref, Vec::from([Ty::str_ref()]), Ty::Bool, None),
+            (
+                _,
+                "lines",
+            ) if text => { (B::Lines, Ref, Vec::new(), Ty::Iter(Box::new(Ty::str_ref())), None) }
+            (
+                _,
+                "split_whitespace",
+            ) if text => { (B::Words, Ref, Vec::new(), Ty::Iter(Box::new(Ty::str_ref())), None) }
+            (
+                _,
+                "contains",
+            ) if text => (B::Contains, Ref, Vec::from([Ty::str_ref()]), Ty::Bool, None),
+            (
+                _,
+                "starts_with",
+            ) if text => (B::StartsWith, Ref, Vec::from([Ty::str_ref()]), Ty::Bool, None),
+            (
+                _,
+                "ends_with",
+            ) if text => (B::EndsWith, Ref, Vec::from([Ty::str_ref()]), Ty::Bool, None),
             (_, "trim") if text => (B::Trim, Ref, Vec::new(), Ty::str_ref(), None),
             (_, "find") if text => (B::Find, Ref, Vec::from([Ty::str_ref()]), option(usize), None),
             (Ty::Vec(t), "push") => (B::VecPush, Mut, Vec::from([(**t).clone()]), Ty::unit(), None),
             (Ty::Vec(t), "pop") => (B::Pop, Mut, Vec::new(), option((**t).clone()), None),
-            (Ty::Vec(t), "insert") => {
-                (B::Insert, Mut, Vec::from([usize, (**t).clone()]), Ty::unit(), None)
-            }
+            (
+                Ty::Vec(t),
+                "insert",
+            ) => { (B::Insert, Mut, Vec::from([usize, (**t).clone()]), Ty::unit(), None) }
             (Ty::Vec(t), "remove") => (B::Remove, Mut, Vec::from([usize]), (**t).clone(), None),
             (Ty::Ptr(..), "is_null") => (B::IsNull, Value, Vec::new(), Ty::Bool, None),
             (Ty::Ptr(..), "add") => (B::PtrAdd, Value, Vec::from([usize]), ty.clone(), None),
-            (Ty::Ptr(..), "offset") => {
-                (B::PtrAdd, Value, Vec::from([Ty::Int(IntTy::Isize)]), ty.clone(), None)
-            }
+            (
+                Ty::Ptr(..),
+                "offset",
+            ) => { (B::PtrAdd, Value, Vec::from([Ty::Int(IntTy::Isize)]), ty.clone(), None) }
             (Ty::Ptr(_, t), "read") => (B::PtrRead, Value, Vec::new(), (**t).clone(), None),
-            (Ty::Ptr(true, t), "write") => {
-                (B::PtrWrite, Value, Vec::from([(**t).clone()]), Ty::unit(), None)
-            }
+            (
+                Ty::Ptr(true, t),
+                "write",
+            ) => { (B::PtrWrite, Value, Vec::from([(**t).clone()]), Ty::unit(), None) }
             (_, "as_ptr") if text => {
                 let to = Ty::Ptr(false, Box::new(Ty::Int(IntTy::U8)));
                 (B::AsPtr, Ref, Vec::new(), to, None)
             }
             (Ty::Vec(_), "truncate") => (B::Truncate, Mut, Vec::from([usize]), Ty::unit(), None),
-            (Ty::Vec(t), "into_iter") => (B::IntoItems, Value, Vec::new(), Ty::Iter(t.clone()), None),
+            (
+                Ty::Vec(t),
+                "into_iter",
+            ) => (B::IntoItems, Value, Vec::new(), Ty::Iter(t.clone()), None),
             (Ty::Range(t), "rev") if args.is_empty() => {
-                let Some(Def::Adt(down)) = self.ck.std_def("list", "Down") else { panic("unreachable") };
+                let Some(
+                    Def::Adt(down),
+                ) = self.ck.std_def("list", "Down") else { panic("unreachable") };
                 let fields = Vec::from([(0, place.clone())]);
                 let made = ExprKind::Adt { adt: down, variant: 0, fields, base: None };
                 return Some(mk(made, Ty::Adt(down, Vec::from([(**t).clone()])), span));
@@ -274,7 +313,10 @@ impl Body {
         if let Some((t, cap)) = cap {
             self.later.push(Later::Has(t, cap, span, "method"));
         }
-        if (match b { B::PtrAdd | B::PtrRead | B::PtrWrite => true, _ => false }) {
+        if (match b {
+                B::PtrAdd | B::PtrRead | B::PtrWrite => true,
+                _ => false,
+            }) {
             self.dangerous(name.span, &"`{n}` on a raw pointer");
         }
         let recv = match by {

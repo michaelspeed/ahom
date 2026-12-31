@@ -40,8 +40,11 @@ impl Body {
             if self.vars[v].value.is_none() {
                 let span = self.vars[v].span;
                 if !errors && !reported.contains(&span) {
-                    let d = Diagnostic::error("E0202", span, "this type cannot be worked out")
-                        .help("write it down, as in `let x: Vec<u8> = ..`");
+                    let d = Diagnostic::error(
+                        "E0202",
+                        span,
+                        "this type cannot be worked out",
+                    ).help("write it down, as in `let x: Vec<u8> = ..`");
                     self.ck.diags.push(d);
                     reported.push(span);
                 }
@@ -58,13 +61,19 @@ impl Body {
         for (id, wanted, span) in take(&mut self.kinds) {
             let c = &self.ck.closures[id];
             let message = match (wanted, c.kind) {
-                (KindOf::Pointer, _) if c.changes || !c.keeps.is_empty() || c.looks => {
+                (
+                    KindOf::Pointer,
+                    _,
+                ) if c.changes
+                    || !c.keeps.is_empty()
+                    || c.looks => {
                     "this closure uses variables from outside, so it is not a plain function"
                 }
                 (KindOf::Trait(k), found) if found > k => match (found, k) {
-                    (FnKind::Once, _) => {
-                        "this closure can only be called once, because it moves something out"
-                    }
+                    (
+                        FnKind::Once,
+                        _,
+                    ) => { "this closure can only be called once, because it moves something out" }
                     _ => "this closure changes something, so it is `FnMut` and not `Fn`",
                 },
                 _ => continue,
@@ -116,10 +125,12 @@ impl Body {
                 let name = self.ck.show(&ty);
                 let message = match (cap, why) {
                     (Cap::Display, _) => "`{name}` has no plain text form",
-                    (Cap::Copy, _) => {
-                        "`{name}` cannot be repeated, since it is not `Copy`"
-                    }
-                    (Cap::Eq | Cap::Ord, op) if op != "method" => {
+                    (Cap::Copy, _) => { "`{name}` cannot be repeated, since it is not `Copy`" }
+                    (
+                        Cap::Eq | Cap::Ord,
+                        op,
+                    ) if op
+                        != "method" => {
                         "`{op}` needs `{cap.name()}`, which `{name}` does not have"
                     }
                     _ => "`{name}` does not have `{cap.name()}`",
@@ -135,18 +146,27 @@ impl Body {
             }
             Later::Num(ty, op, span) => {
                 let ty = self.full(&ty);
-                let bits = (match op { BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => true, _ => false });
+                let bits = (match op {
+                    BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => true,
+                    _ => false,
+                });
                 let ok = match ty {
                     Ty::Int(_) | Ty::Error => true,
                     Ty::Float(_) => !bits,
-                    Ty::Bool => (match op { BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => true, _ => false }),
+                    Ty::Bool => (match op {
+                        BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => true,
+                        _ => false,
+                    }),
                     _ => false,
                 };
                 if !ok {
-                    let message =
-                        "`{op.text()}` does not work on `{self.ck.show(&ty)}`";
+                    let message = "`{op.text()}` does not work on `{self.ck.show(&ty)}`";
                     let mut d = Diagnostic::error("E0205", span, message);
-                    if (match &ty { Ty::String => true, _ => false }) || ty == Ty::str_ref() {
+                    if (match &ty {
+                            Ty::String => true,
+                            _ => false,
+                        })
+                            || ty == Ty::str_ref() {
                         d = d.help("join text with an insertion, as in `\"{{a}}{{b}}\"`");
                     }
                     self.ck.diags.push(d);
@@ -166,14 +186,20 @@ impl Body {
             }
             Later::Not(ty, span) => {
                 let ty = self.full(&ty);
-                if !(match ty { Ty::Int(_) | Ty::Bool | Ty::Error | Ty::Never => true, _ => false }) {
+                if !(match ty {
+                        Ty::Int(_) | Ty::Bool | Ty::Error | Ty::Never => true,
+                        _ => false,
+                    }) {
                     let message = "`!` does not work on `{self.ck.show(&ty)}`";
                     self.error("E0205", span, message);
                 }
             }
             Later::Int(ty, span) => {
                 let ty = self.full(&ty);
-                if !(match ty { Ty::Int(_) | Ty::Error | Ty::Never => true, _ => false }) {
+                if !(match ty {
+                        Ty::Int(_) | Ty::Error | Ty::Never => true,
+                        _ => false,
+                    }) {
                     let message = "expected an integer, found `{self.ck.show(&ty)}`";
                     self.error("E0201", span, message);
                 }
@@ -204,7 +230,10 @@ impl Body {
         if !e.kind.is_place() {
             return;
         }
-        if (match e.ty { Ty::Str | Ty::Slice(_) | Ty::Dyn(..) => true, _ => false }) {
+        if (match e.ty {
+                Ty::Str | Ty::Slice(_) | Ty::Dyn(..) => true,
+                _ => false,
+            }) {
             let message = "`{self.ck.show(&e.ty)}` has no fixed size";
             let d = Diagnostic::error("E0201", e.span, message).help("borrow it with `&`");
             self.ck.diags.push(d);
@@ -218,25 +247,27 @@ impl Body {
 
     /// Whether a value has to stay in one piece, because its destructor needs all of it.
     fn whole(&self, ty: &Ty) -> bool {
-        (match ty { Ty::Adt(id, _) if self.ck.has_destructor(*id) => true, _ => false })
+        (match ty {
+            Ty::Adt(id, _) if self.ck.has_destructor(*id) => true,
+            _ => false,
+        })
     }
 
     /// The first name that would move a part out of such a value.
     fn torn(&self, p: &Pat) -> Option<(Span, Ty)> {
-        if self.whole(&p.ty)
-            && let PatKind::Variant(_, _, ps) = &p.kind
-        {
+        if self.whole(&p.ty) && let PatKind::Variant(_, _, ps) = &p.kind {
             let found = ps.iter().find_map(|p| moving(p, false)).filter(|m| !m.2);
             return found.map(|m| (m.0, m.1));
         }
         match &p.kind {
             PatKind::Bind(_, _, Some(p)) => self.torn(p),
-            PatKind::Tuple(ps) | PatKind::Variant(_, _, ps) | PatKind::Or(ps) => {
-                ps.iter().find_map(|p| self.torn(p))
-            }
-            PatKind::Slice(a, b) => {
-                a.iter().chain(b.iter().flat_map(|(_, b)| b)).find_map(|p| self.torn(p))
-            }
+            PatKind::Tuple(ps)
+            | PatKind::Variant(_, _, ps)
+            | PatKind::Or(ps) => { ps.iter().find_map(|p| self.torn(p)) }
+            PatKind::Slice(
+                a,
+                b,
+            ) => { a.iter().chain(b.iter().flat_map(|(_, b)| b)).find_map(|p| self.torn(p)) }
             _ => None,
         }
     }
@@ -246,31 +277,35 @@ impl Body {
         let mut at = e;
         loop {
             let from = match &at.kind {
-                ExprKind::Field(inner, _) if self.whole(&inner.ty) => {
-                    "in a value with a destructor"
-                }
+                ExprKind::Field(
+                    inner,
+                    _,
+                ) if self.whole(&inner.ty) => { "in a value with a destructor" }
                 ExprKind::Field(inner, _) => {
                     at = inner;
                     continue;
                 }
-                ExprKind::Deref(inner) if (match inner.ty { Ty::Box(_) => true, _ => false }) => {
+                ExprKind::Deref(inner) if (match inner.ty {
+                    Ty::Box(_) => true,
+                    _ => false,
+                }) => {
                     at = inner;
                     continue;
                 }
-                ExprKind::Deref(inner) if (match inner.ty { Ty::Ptr(..) => true, _ => false }) => "behind a pointer",
-                ExprKind::Deref(inner) if (match inner.kind { ExprKind::Static(_) => true, _ => false }) => {
-                    "in a `static`"
-                }
+                ExprKind::Deref(inner) if (match inner.ty {
+                    Ty::Ptr(..) => true,
+                    _ => false,
+                }) => "behind a pointer",
+                ExprKind::Deref(inner) if (match inner.kind {
+                    ExprKind::Static(_) => true,
+                    _ => false,
+                }) => { "in a `static`" }
                 ExprKind::Deref(_) => "behind a reference",
                 ExprKind::Index(..) | ExprKind::Slice(..) => "inside a list",
                 _ => return,
             };
             let ty = self.ck.show(&e.ty);
-            let mut d = Diagnostic::error(
-                "E0402",
-                span,
-                "this would move a `{ty}` that is {from}",
-            );
+            let mut d = Diagnostic::error("E0402", span, "this would move a `{ty}` that is {from}");
             d = if self.ck.has(&e.ty, Cap::Clone, false) {
                 d.help("borrow it with `&`, or copy it with `.clone()`")
             } else {
@@ -288,9 +323,7 @@ impl Body {
         let span = e.span;
         match &mut e.kind {
             ExprKind::Int(v) => {
-                if let Ty::Int(t) = e.ty
-                    && *v as u128 > t.max()
-                {
+                if let Ty::Int(t) = e.ty && *v as u128 > t.max() {
                     self.too_big(*v as u128, false, t, span);
                 }
             }
@@ -298,9 +331,7 @@ impl Body {
                 if let (UnOp::Neg, ExprKind::Int(v)) = (*op, &inner.kind) {
                     let v = *v as u128;
                     inner.ty = self.full(&inner.ty);
-                    if let Ty::Int(t) = e.ty
-                        && t.signed()
-                    {
+                    if let Ty::Int(t) = e.ty && t.signed() {
                         if v > t.max() + 1 {
                             self.too_big(v, true, t, span);
                         }
@@ -317,9 +348,9 @@ impl Body {
                     }
                 }
             }
-            ExprKind::Tuple(es) | ExprKind::Array(es) | ExprKind::Builtin(_, es) => {
-                es.iter_mut().for_each(|e| self.value(e))
-            }
+            ExprKind::Tuple(es)
+            | ExprKind::Array(es)
+            | ExprKind::Builtin(_, es) => { es.iter_mut().for_each(|e| self.value(e)) }
             ExprKind::Call(_, targs, es) => {
                 targs.iter_mut().for_each(|t| *t = self.full(t));
                 es.iter_mut().for_each(|e| self.value(e));
@@ -363,12 +394,18 @@ impl Body {
                 self.place(f);
                 let kind = self.call_kind(&f.ty);
                 // `Box<dyn FnOnce()>` is used up as a whole.
-                if let (FnKind::Once, Ty::Dyn(..), ExprKind::Deref(inner)) =
-                    (kind, &f.ty, &mut f.kind)
-                {
+                if let (
+                        FnKind::Once,
+                        Ty::Dyn(..),
+                        ExprKind::Deref(inner),
+                    ) = (kind, &f.ty, &mut f.kind) {
                     **f = (**inner).clone();
                 }
-                if kind == FnKind::Once || (match f.ty { Ty::Fn(..) => true, _ => false }) {
+                if kind == FnKind::Once
+                        || (match f.ty {
+                            Ty::Fn(..) => true,
+                            _ => false,
+                        }) {
                     self.value(f);
                     return;
                 }
@@ -410,8 +447,18 @@ impl Body {
                 let c = &mut self.ck.closures[*id];
                 c.kind = code.kind;
                 c.changes = code.kind != FnKind::Fn;
-                c.looks = captures.iter().any(|c| (match c.how { Bind::Ref(_) => true, _ => false }));
-                let keeps = captures.iter().filter(|c| !(match c.how { Bind::Ref(_) => true, _ => false }));
+                c.looks = captures.iter().any(
+                    |c| (match c.how {
+                        Bind::Ref(_) => true,
+                        _ => false,
+                    }),
+                );
+                let keeps = captures.iter().filter(
+                    |c| !(match c.how {
+                        Bind::Ref(_) => true,
+                        _ => false,
+                    }),
+                );
                 c.captures = captures.iter().map(|c| (c.how, c.ty.clone())).collect();
                 c.keeps = keeps.map(|c| c.ty.clone()).collect();
             }
@@ -537,9 +584,9 @@ impl Body {
                 self.lit_fits(b, &p.ty, p.span);
             }
             PatKind::Deref(p) => self.fin_pat(p),
-            PatKind::Tuple(ps) | PatKind::Variant(_, _, ps) | PatKind::Or(ps) => {
-                ps.iter_mut().for_each(|p| self.fin_pat(p))
-            }
+            PatKind::Tuple(ps)
+            | PatKind::Variant(_, _, ps)
+            | PatKind::Or(ps) => { ps.iter_mut().for_each(|p| self.fin_pat(p)) }
             PatKind::Slice(a, b) => {
                 a.iter_mut().for_each(|p| self.fin_pat(p));
                 if let Some((middle, back)) = b {
@@ -573,15 +620,20 @@ impl Body {
         if let Some((span, ty)) = self.torn(p) {
             let ty = self.ck.show(&ty);
             let message = "this would move a `{ty}` that is in a value with a destructor";
-            let d = Diagnostic::error("E0402", span, message)
-                .help("match on a reference to the value, with `&`");
+            let d = Diagnostic::error(
+                "E0402",
+                span,
+                message,
+            ).help("match on a reference to the value, with `&`");
             self.ck.diags.push(d);
         } else if let Some((span, ty, borrowed)) = moving(p, false) {
             if borrowed {
-                let message =
-                    "this would move a `{self.ck.show(&ty)}` that is behind a reference";
-                let d = Diagnostic::error("E0402", span, message)
-                    .help("leave out the `&` in the pattern to bind a reference instead");
+                let message = "this would move a `{self.ck.show(&ty)}` that is behind a reference";
+                let d = Diagnostic::error(
+                    "E0402",
+                    span,
+                    message,
+                ).help("leave out the `&` in the pattern to bind a reference instead");
                 self.ck.diags.push(d);
             } else if subject.kind.is_place() {
                 let e = Expr { ty, ..subject.clone() };
@@ -598,8 +650,7 @@ impl Body {
         let cx = Cx { adts: &adts };
         let missed = cx.useful(&[Vec::from([lower(p)])], &[P::Wild], &[p.ty.clone()]);
         if let Some(w) = missed {
-            let message =
-                "{place} needs a pattern that always matches, but `{w[0]}` does not";
+            let message = "{place} needs a pattern that always matches, but `{w[0]}` does not";
             let mut d = Diagnostic::error("E0302", p.span, message);
             if place == "`let`" {
                 d = d.help("add `else {{ .. }}` for the other values, or use `match`");
@@ -623,8 +674,11 @@ impl Body {
         for a in arms {
             let row = Vec::from([lower(&a.pat)]);
             if cx.useful(&rows, &row, tys).is_none() {
-                let d = Diagnostic::warning("W0303", a.pat.span, "this arm can never run")
-                    .help("the arms above it cover every value that it matches");
+                let d = Diagnostic::warning(
+                    "W0303",
+                    a.pat.span,
+                    "this arm can never run",
+                ).help("the arms above it cover every value that it matches");
                 self.ck.diags.push(d);
             }
             if a.guard.is_none() {
@@ -637,8 +691,11 @@ impl Body {
                 _ => "`match`",
             };
             let message = "this {what} does not cover `{w[0]}`";
-            let d = Diagnostic::error("E0301", span, message)
-                .help("add an arm for `{w[0]}`, or `_` for all other values");
+            let d = Diagnostic::error(
+                "E0301",
+                span,
+                message,
+            ).help("add an arm for `{w[0]}`, or `_` for all other values");
             self.ck.diags.push(d);
         }
     }
@@ -646,10 +703,12 @@ impl Body {
 
 fn has_error(ty: &Ty) -> bool {
     let mut found = false;
-    ty.map(&mut |t| {
-        found |= *t == Ty::Error;
-        None
-    });
+    ty.map(
+        &mut |t| {
+            found |= *t == Ty::Error;
+            None
+        },
+    );
     found
 }
 
@@ -658,7 +717,10 @@ fn binds(p: &Pat) -> bool {
         PatKind::Bind(..) => true,
         PatKind::Deref(p) => binds(p),
         PatKind::Tuple(ps) | PatKind::Variant(_, _, ps) | PatKind::Or(ps) => ps.iter().any(binds),
-        PatKind::Slice(a, b) => {
+        PatKind::Slice(
+            a,
+            b,
+        ) => {
             a.iter().any(binds)
                 || b.as_ref().is_some_and(|(m, b)| m.is_some() || b.iter().any(binds))
         }
@@ -672,10 +734,13 @@ fn moving(p: &Pat, borrowed: bool) -> Option<(Span, Ty, bool)> {
         PatKind::Bind(_, Bind::Move, _) => Some((p.span, p.ty.clone(), borrowed)),
         PatKind::Bind(_, _, Some(p)) => moving(p, borrowed),
         PatKind::Deref(p) => moving(p, true),
-        PatKind::Tuple(ps) | PatKind::Variant(_, _, ps) | PatKind::Or(ps) => {
-            ps.iter().find_map(|p| moving(p, borrowed))
-        }
-        PatKind::Slice(a, b) => {
+        PatKind::Tuple(ps)
+        | PatKind::Variant(_, _, ps)
+        | PatKind::Or(ps) => { ps.iter().find_map(|p| moving(p, borrowed)) }
+        PatKind::Slice(
+            a,
+            b,
+        ) => {
             a.iter().chain(b.iter().flat_map(|(_, back)| back)).find_map(|p| moving(p, borrowed))
         }
         _ => None,

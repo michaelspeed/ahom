@@ -36,7 +36,11 @@ fn refuse<T>(span: Span, message: impl Display) -> Res<T> {
 }
 
 fn unsupported<T>(span: Span) -> Res<T> {
-    let d = Diagnostic::error("E0411", span, "types cannot depend on this").help(
+    let d = Diagnostic::error(
+        "E0411",
+        span,
+        "types cannot depend on this",
+    ).help(
         "lengths and constant arguments can use whole numbers, `bool`, constants and `const fn`",
     );
     Err(Stop::Failed(Some(Box::new(d))))
@@ -58,7 +62,7 @@ fn fits(v: i128, t: IntTy) -> bool {
 
 struct Eval {
     ck: &mut Checker,
-    generics: &[Generic],
+    generics: Vec<Generic>,
     module: ModId,
     vars: Vec<(String, Val, Option<IntTy>)>,
     depth: usize,
@@ -75,8 +79,7 @@ impl Checker {
         if let ExprKind::Path(p) = &inner.kind
             && let [one] = &p.segments[..]
             && !p.global
-            && let Some(i) = last_position(&generics, |g| g.name == one.ident.name)
-        {
+            && let Some(i) = last_position(&generics, |g| g.name == one.ident.name) {
             let name = &one.ident.name;
             return match generics[i].of {
                 Some(t) if t == of => generics[i].param(i),
@@ -106,7 +109,14 @@ impl Checker {
         module: ModId,
         generics: &[Generic],
     ) -> Option<Val> {
-        let mut eval = Eval { ck: self, generics, module, vars: Vec::new(), depth: 0, steps: 0 };
+        let mut eval = Eval {
+            ck: self,
+            generics: generics.to_vec(),
+            module,
+            vars: Vec::new(),
+            depth: 0,
+            steps: 0,
+        };
         let v = eval.expr(e).and_then(|v| match of {
             Some(of) => eval.typed(v, of, e.span),
             None => Ok(v),
@@ -206,9 +216,10 @@ impl Eval {
             ExprKind::Unary(UnOp::Not, inner) => match self.expr(inner)? {
                 Val::Bool(b) => Ok(Val::Bool(!b)),
                 Val::Int(v, Some(t)) if t.signed() => Ok(Val::Int(!v, Some(t))),
-                Val::Int(v, Some(t)) if t.bits() < 128 => {
-                    Ok(Val::Int(t.max() as i128 ^ v, Some(t)))
-                }
+                Val::Int(
+                    v,
+                    Some(t),
+                ) if t.bits() < 128 => { Ok(Val::Int(t.max() as i128 ^ v, Some(t))) }
                 _ => unsupported(e.span),
             },
             ExprKind::Binary(op, a, b) => self.binary(*op, a, b, e.span),
@@ -234,8 +245,7 @@ impl Eval {
                 for arm in arms {
                     let depth = self.vars.len();
                     if self.matches(&arm.pat, v)?
-                        && arm.guard.as_ref().map_or(Ok(true), |g| self.bool(g))?
-                    {
+                            && arm.guard.as_ref().map_or(Ok(true), |g| self.bool(g))? {
                         let v = self.expr(&arm.body);
                         self.vars.truncate(depth);
                         return v;
@@ -290,12 +300,12 @@ impl Eval {
                 let v = v.as_ref().map_or(Ok(Val::Unit), |v| self.expr(v))?;
                 Err(Stop::Break(label.as_ref().map(|l| l.name.clone()), v))
             }
-            ExprKind::Continue(label) => {
-                Err(Stop::Continue(label.as_ref().map(|l| l.name.clone())))
-            }
-            ExprKind::Return(v) => {
-                Err(Stop::Return(v.as_ref().map_or(Ok(Val::Unit), |v| self.expr(v))?))
-            }
+            ExprKind::Continue(
+                label,
+            ) => { Err(Stop::Continue(label.as_ref().map(|l| l.name.clone()))) }
+            ExprKind::Return(
+                v,
+            ) => { Err(Stop::Return(v.as_ref().map_or(Ok(Val::Unit), |v| self.expr(v))?)) }
             ExprKind::Assign(op, place, value) => {
                 let ExprKind::Path(p) = &place.kind else { return unsupported(place.span) };
                 let [one] = &p.segments[..] else { return unsupported(place.span) };
@@ -323,9 +333,9 @@ impl Eval {
 
     /// Runs the body of a loop once. Gives a value if the loop ends.
     fn round(&mut self, label: &Option<Ident>, body: &Block) -> Res<Option<Val>> {
-        let own = |l: &Option<String>| {
-            l.as_ref().is_none_or(|l| label.as_ref().is_some_and(|x| x.name == *l))
-        };
+        let own = |l: &Option<
+            String,
+        >| { l.as_ref().is_none_or(|l| label.as_ref().is_some_and(|x| x.name == *l)) };
         self.step(body.span)?;
         match self.block(body) {
             Ok(_) => Ok(None),
@@ -438,17 +448,22 @@ impl Eval {
         let ((x, t), (y, u)) = match (x, y) {
             (Val::Int(x, t), Val::Int(y, u)) => ((x, t), (y, u)),
             (Val::Bool(x), Val::Bool(y)) => {
-                return Ok(Val::Bool(match op {
-                    BinOp::Eq => x == y,
-                    BinOp::Ne | BinOp::BitXor => x != y,
-                    BinOp::BitAnd => x && y,
-                    BinOp::BitOr => x || y,
-                    _ => return unsupported(span),
-                }));
+                return Ok(
+                    Val::Bool(match op {
+                        BinOp::Eq => x == y,
+                        BinOp::Ne | BinOp::BitXor => x != y,
+                        BinOp::BitAnd => x && y,
+                        BinOp::BitOr => x || y,
+                        _ => return unsupported(span),
+                    }),
+                );
             }
             _ => return unsupported(span),
         };
-        if (match op { BinOp::Shl | BinOp::Shr => true, _ => false }) {
+        if (match op {
+                BinOp::Shl | BinOp::Shr => true,
+                _ => false,
+            }) {
             let bits = t.map_or(127, |t| t.bits() as i128);
             if y < 0 || y >= bits {
                 return refuse(span, "this shifts by too many bits");
@@ -498,9 +513,7 @@ impl Eval {
     }
 
     fn path(&mut self, p: &Path, span: Span) -> Res<Val> {
-        if let [one] = &p.segments[..]
-            && !p.global
-        {
+        if let [one] = &p.segments[..] && !p.global {
             let name = &one.ident.name;
             if let Some(v) = self.vars.iter().rev().find(|v| v.0 == *name) {
                 return Ok(v.1);
@@ -510,9 +523,9 @@ impl Eval {
             }
         }
         match self.resolve(p)? {
-            Def::Const(c) if self.ck.consts[c].is_static => {
-                refuse(span, "a constant cannot use a `static`")
-            }
+            Def::Const(
+                c,
+            ) if self.ck.consts[c].is_static => { refuse(span, "a constant cannot use a `static`") }
             Def::Const(c) => {
                 let (ast, module) = (self.ck.consts[c].ast, self.ck.consts[c].module);
                 let Some(v) = &ast.value else { return unsupported(span) };
@@ -552,10 +565,7 @@ impl Eval {
         let (ast, module) = (self.ck.fns[id].ast, self.ck.fns[id].module);
         let name = &ast.name.name;
         if !ast.is_const {
-            return refuse(
-                p.span,
-                "`{name}` is not a `const fn`, so constants cannot call it",
-            );
+            return refuse(p.span, "`{name}` is not a `const fn`, so constants cannot call it");
         }
         let Some(body) = &ast.body else { return unsupported(span) };
         if !ast.generics.params.is_empty() {
@@ -582,9 +592,7 @@ impl Eval {
                 }
             }
             for c in &ast.clauses {
-                if let ClauseKind::Requires(r) = &c.kind
-                    && !s.bool(r)?
-                {
+                if let ClauseKind::Requires(r) = &c.kind && !s.bool(r)? {
                     let message = "this call breaks a `requires` of `{name}`";
                     let d = Diagnostic::error("E0411", span, message).see(c.span, "written here");
                     return Err(Stop::Failed(Some(Box::new(d))));
@@ -599,9 +607,7 @@ impl Eval {
             let v = s.typed(v, of, span)?;
             s.vars.push(("result".to_string(), v, None));
             for c in &ast.clauses {
-                if let ClauseKind::Ensures(r) = &c.kind
-                    && !s.bool(r)?
-                {
+                if let ClauseKind::Ensures(r) = &c.kind && !s.bool(r)? {
                     let message = "this call breaks an `ensures` of `{name}`";
                     let d = Diagnostic::error("E0411", span, message).see(c.span, "written here");
                     return Err(Stop::Failed(Some(Box::new(d))));

@@ -1,5 +1,7 @@
 //! Collects items, resolves paths, and works out the types in item headers.
 
+use super::notes::Notes;
+use super::derive::lasting;
 use super::dedup_by;
 use super::last_position;
 use std::collections::{Hash, HashMap, HashSet};
@@ -333,6 +335,14 @@ pub struct TyScope {
     pub infer: Option<&mut dyn FnMut(Span) -> Ty>,
 }
 
+const NO_EXPRS: &[Expr] = &[];
+const NO_FIELDS: &[Field] = &[];
+pub const NO_IMPLS: &[ImplDef] = &[];
+/// The traits that others need.
+const COPY_NEEDS: &[Cap] = &[Cap::Clone];
+const ORD_NEEDS: &[Cap] = &[Cap::Eq];
+const NO_CAPS: &[Cap] = &[];
+
 impl TyScope {
     pub fn new(module: ModId, generics: &[Generic]) -> TyScope {
         TyScope {
@@ -368,9 +378,13 @@ impl AdtDef {
 }
 
 impl Checker {
-    pub fn new(std: &Library, map: &SourceMap) -> Checker {
-        let module =
-            || Module { parent: None, block: false, items: HashMap::new(), uses: Vec::new() };
+    pub fn new(std: &Library, map: &SourceMap) -> Checker from { std, map } {
+        let module = || Module {
+            parent: None,
+            block: false,
+            items: HashMap::new(),
+            uses: Vec::new(),
+        };
         Checker {
             map,
             diags: Vec::new(),
@@ -409,6 +423,7 @@ impl Checker {
     }
 
     pub fn run(mut self, prelude: &File, root: &File) -> Checked {
+        let (prelude, root) = (lasting(prelude), lasting(root));
         let variants = |c: &mut Self| {
             for (id, name) in [(0, "Option"), (1, "Result")] {
                 assert(c.adts[id].name == name);
@@ -450,10 +465,9 @@ impl Checker {
         let mut next = (0, 0, 0, 0);
         // Bodies can declare more items, so the lists may grow.
         while next.0 < self.fns.len()
-            || next.1 < self.consts.len()
-            || next.2 < self.adts.len()
-            || next.3 < self.tests.len()
-        {
+                || next.1 < self.consts.len()
+                || next.2 < self.adts.len()
+                || next.3 < self.tests.len() {
             if next.0 < self.fns.len() {
                 if self.whole || !self.can_wait(next.0) {
                     self.check_fn(next.0);
@@ -483,7 +497,10 @@ impl Checker {
         let main = self.find_main(root);
         self.diags.sort_by_key(|d| (d.span.file.0, d.span.lo));
         // A refined type is checked again wherever it is used.
-        dedup_by(&mut self.diags, |a, b| a.code == b.code && a.span == b.span && a.message == b.message);
+        dedup_by(
+            &mut self.diags,
+            |a, b| a.code == b.code && a.span == b.span && a.message == b.message,
+        );
         let failed = self.diags.iter().any(Diagnostic::is_error);
         self.env.clear();
         let mut program = None;
@@ -513,7 +530,7 @@ impl Checker {
         let others = root.packages.iter().skip(1).filter_map(|p| p.items.first());
         let others = HashSet::from(others.map(|i| i.span.file));
         self.diags.retain(|d| d.is_error() || !others.contains(&d.span.file));
-        let notes = self.notes.take().unwrap_or_default();
+        let notes = self.notes.take().map_or(Notes::default(), |n| n.into_inner());
         let public = self.offer.map_or(Vec::new(), |std| self.public(std));
         Checked { program, diags: self.diags, notes, public }
     }
@@ -522,7 +539,12 @@ impl Checker {
     /// and most programs use few of them.
     fn can_wait(&self, id: FnId) -> bool {
         let f = &self.fns[id];
-        let plain = f.ast.clauses.iter().all(|c| (match c.kind { ClauseKind::Needs(_) => true, _ => false }));
+        let plain = f.ast.clauses.iter().all(
+            |c| (match c.kind {
+                ClauseKind::Needs(_) => true,
+                _ => false,
+            }),
+        );
         self.is_std(f.module) && f.derived.is_none() && !f.ast.is_const && plain
     }
 
@@ -539,10 +561,16 @@ impl Checker {
         }
     }
 
-    fn flow(&mut self, shared: &crate::check::region::Shared, id: FnId, found: &mut Vec<Diagnostic>) {
+    fn flow(
+        &mut self,
+        shared: &crate::check::region::Shared,
+        id: FnId,
+        found: &mut Vec<Diagnostic>,
+    ) {
         let Some(mut f) = self.fns[id].out.take() else { return };
-        let preds: Vec<_> =
-            self.fns[id].outer_preds.iter().chain(&self.fns[id].preds).cloned().collect();
+        let preds: Vec<
+            _,
+        > = self.fns[id].outer_preds.iter().chain(&self.fns[id].preds).cloned().collect();
         self.enter(&preds);
         let before = found.len();
         crate::check::flow::check_fn(self, shared, id, &mut f, found);
@@ -592,42 +620,55 @@ impl Checker {
     pub fn tir_adts(&self) -> Vec<tir::Adt> {
         self.adts
             .iter()
-            .map(|a| tir::Adt {
-                name: a.name.clone(),
-                is_enum: a.is_enum,
-                generics: a.generics.len(),
-                caps: a.caps.clone(),
-                glue: [None; 6],
-                destructor: None,
-                invariant: None,
-                closed: false,
-                variants: a
-                    .variants
-                    .iter()
-                    .map(|v| tir::Variant {
-                        name: v.name.clone(),
-                        shape: v.shape,
-                        fields: v.fields.iter().map(|f| (f.name.clone(), f.ty.clone())).collect(),
-                    })
-                    .collect(),
-            })
+            .map(
+                |a| tir::Adt {
+                    name: a.name.clone(),
+                    is_enum: a.is_enum,
+                    generics: a.generics.len(),
+                    caps: a.caps.clone(),
+                    glue: [None; 6],
+                    destructor: None,
+                    invariant: None,
+                    closed: false,
+                    variants: a.variants
+                        .iter()
+                        .map(
+                            |v| tir::Variant {
+                                name: v.name.clone(),
+                                shape: v.shape,
+                                fields: v.fields
+                                    .iter()
+                                    .map(|f| (f.name.clone(), f.ty.clone()))
+                                    .collect(),
+                            },
+                        )
+                        .collect(),
+                },
+            )
             .collect()
     }
 
     fn find_main(&mut self, root: &File) -> Option<FnId> {
-        let Some(&(Def::Fn(id), _, _)) = self.mods[ROOT].items.get(&(Ns::Value, "main".to_string()))
-        else {
+        let Some(
+            &(Def::Fn(id), _, _),
+        ) = self.mods[ROOT].items.get(&(Ns::Value, "main".to_string())) else {
             let start = Span { hi: root.span.lo, ..root.span };
-            let d = Diagnostic::error("E0601", start, "the root file has no `main` function")
-                .help("add `fn main() {{ .. }}`");
+            let d = Diagnostic::error(
+                "E0601",
+                start,
+                "the root file has no `main` function",
+            ).help("add `fn main() {{ .. }}`");
             self.diags.push(d);
             return None;
         };
         let f = &self.fns[id];
         let ret = f.ret.is_unit() || f.ret == Ty::Int(IntTy::U8) || f.ret == Ty::Error;
         if !f.params.is_empty() || !f.generics.is_empty() || !ret {
-            let d = Diagnostic::error("E0601", f.span, "`main` has the wrong shape")
-                .help("it takes nothing, and returns nothing or a `u8` exit status");
+            let d = Diagnostic::error(
+                "E0601",
+                f.span,
+                "`main` has the wrong shape",
+            ).help("it takes nothing, and returns nothing or a `u8` exit status");
             self.diags.push(d);
         }
         Some(id)
@@ -714,8 +755,11 @@ impl Checker {
         let key = (ns, name.name.clone());
         if let Some((_, _, first)) = self.mods[module].items.get(&key) {
             let message = "`{name.name}` is defined twice";
-            let d =
-                Diagnostic::error("E0102", name.span, message).see(*first, "first defined here");
+            let d = Diagnostic::error(
+                "E0102",
+                name.span,
+                message,
+            ).see(*first, "first defined here");
             self.diags.push(d);
             return;
         }
@@ -730,9 +774,10 @@ impl Checker {
                 _ => "",
             };
             match (name, &a.args) {
-                ("derive", AttrArgs::List(args))
-                    if (match item.kind { ItemKind::Struct(_) | ItemKind::Enum(_) => true, _ => false }) =>
-                {
+                ("derive", AttrArgs::List(args)) if (match item.kind {
+                    ItemKind::Struct(_) | ItemKind::Enum(_) => true,
+                    _ => false,
+                }) => {
                     for arg in args {
                         let Some(p) = &arg.path else {
                             self.error("E0002", a.span, "`derive` takes names");
@@ -746,19 +791,25 @@ impl Checker {
                         }
                     }
                 }
-                ("link", AttrArgs::List(args)) if (match item.kind { ItemKind::Extern(_) => true, _ => false }) => {
+                ("link", AttrArgs::List(args)) if (match item.kind {
+                    ItemKind::Extern(_) => true,
+                    _ => false,
+                }) => {
                     for arg in args {
                         let kind = arg.path.as_ref().map(|p| p.segments[0].ident.name.as_str());
                         let name = arg.value.as_ref().map(|v| &v.kind);
-                        let (Some(kind @ ("name" | "framework")), Some(LitKind::Str(name))) =
-                            (kind, name)
-                        else {
+                        let (
+                            Some(kind @ ("name" | "framework")),
+                            Some(LitKind::Str(name)),
+                        ) = (kind, name) else {
                             let message = "`link` takes `name = \"..\"` or `framework = \"..\"`";
                             self.error("E0002", a.span, message);
                             continue;
                         };
-                        let library =
-                            tir::Library { name: name.clone(), framework: kind == "framework" };
+                        let library = tir::Library {
+                            name: name.clone(),
+                            framework: kind == "framework",
+                        };
                         if name.is_empty() || name.starts_with("-") {
                             self.error("E0002", a.span, "this is not the name of a library");
                         } else if !self.libraries.contains(&library) {
@@ -766,16 +817,20 @@ impl Checker {
                         }
                     }
                 }
-                ("total" | "verified", AttrArgs::None) if (match &item.kind { ItemKind::Fn(f) if f.body.is_some() => true, _ => false }) =>
-                {
+                ("total" | "verified", AttrArgs::None) if (match &item.kind {
+                    ItemKind::Fn(f) if f.body.is_some() => true,
+                    _ => false,
+                }) => {
                     let ItemKind::Fn(f) = &item.kind else { panic("unreachable") };
                     let new = || tir::Marks { verified: false, total: false };
                     let marks = self.marks.get_or_insert_with(f.name.span, new);
                     marks.verified = true;
                     marks.total |= name == "total";
                 }
-                ("every_order" | "bench", AttrArgs::None) if (match &item.kind { ItemKind::Test(t) if t.params.is_none() => true, _ => false }) =>
-                {
+                ("every_order" | "bench", AttrArgs::None) if (match &item.kind {
+                    ItemKind::Test(t) if t.params.is_none() => true,
+                    _ => false,
+                }) => {
                     let ItemKind::Test(t) = &item.kind else { panic("unreachable") };
                     let list = if name == "bench" { &mut self.benches } else { &mut self.orders };
                     list.push(t.name.span);
@@ -790,9 +845,10 @@ impl Checker {
         let mut symbol = f.name.name.clone();
         for a in &item.attrs {
             match (&a.path.segments[0].ident.name[..], &a.args) {
-                ("link_name", AttrArgs::Value(Lit { kind: LitKind::Str(s), .. }))
-                    if !s.is_empty() && !s.contains("\0") =>
-                {
+                (
+                    "link_name",
+                    AttrArgs::Value(Lit { kind: LitKind::Str(s), .. }),
+                ) if !s.is_empty() && !s.contains("\0") => {
                     symbol = s.clone();
                 }
                 _ => self.error("E0101", a.span, "this attribute has no meaning here"),
@@ -814,9 +870,10 @@ impl Checker {
         match ty {
             Ty::Int(t) => t.bits() < 128,
             Ty::Float(_) | Ty::Bool | Ty::Ptr(..) | Ty::Error => true,
-            Ty::Fn(ps, r) => {
-                ps.iter().all(Self::known_to_c) && (r.is_unit() || Self::known_to_c(r))
-            }
+            Ty::Fn(
+                ps,
+                r,
+            ) => { ps.iter().all(Self::known_to_c) && (r.is_unit() || Self::known_to_c(r)) }
             _ => false,
         }
     }
@@ -830,16 +887,16 @@ impl Checker {
             }
         }
         if let Some(t) = &f.ast.ret
-            && !Self::known_to_c(&f.ret)
-            && !f.ret.is_unit()
-            && f.ret != Ty::Never
-        {
+            && !Self::known_to_c(&f.ret) && !f.ret.is_unit() && f.ret != Ty::Never {
             wrong.push((t.span, f.ret.clone()));
         }
         for (span, ty) in wrong {
             let message = "a function of C cannot use `{self.show(&ty)}`";
-            let d = Diagnostic::error("E0201", span, message)
-                .help("it can use numbers, `bool`, raw pointers and `fn(..)` of those");
+            let d = Diagnostic::error(
+                "E0201",
+                span,
+                message,
+            ).help("it can use numbers, `bool`, raw pointers and `fn(..)` of those");
             self.diags.push(d);
         }
     }
@@ -849,9 +906,11 @@ impl Checker {
         let mut names = outer.to_vec();
         for p in &g.params {
             if let Some(t) = p.const_ty.as_ref().filter(|t| number(t).is_none()) {
-                let d =
-                    Diagnostic::error("E0201", t.span, "a constant parameter is a whole number")
-                        .help("write its type, such as `usize`");
+                let d = Diagnostic::error(
+                    "E0201",
+                    t.span,
+                    "a constant parameter is a whole number",
+                ).help("write its type, such as `usize`");
                 self.diags.push(d);
             }
             if names.iter().any(|n| n.name == p.name.name) {
@@ -870,6 +929,7 @@ impl Checker {
     }
 
     fn declare_item(&mut self, module: ModId, item: &Item) {
+        let item = lasting(item);
         let vis = item.vis;
         let caps = self.attrs(item);
         match &item.kind {
@@ -883,21 +943,25 @@ impl Checker {
                 self.adts[id].generics = self.names_only(&s.generics);
                 (self.adts[id].linear, self.adts[id].invariants) = (s.linear, &s.invariants);
                 self.add(module, Ns::Type, &s.name, vis, Def::Adt(id));
-                if !(match s.fields { Fields::Named(_) => true, _ => false }) {
+                if !(match s.fields {
+                        Fields::Named(_) => true,
+                        _ => false,
+                    }) {
                     self.add(module, Ns::Value, &s.name, vis, Def::Variant(id, 0));
                 }
             }
             ItemKind::Enum(e) => {
                 let id = self.adts.len();
                 // The names are needed to resolve paths before the fields have types.
-                let variants = e
-                    .variants
+                let variants = e.variants
                     .iter()
-                    .map(|v| VariantDef {
-                        name: v.name.name.clone(),
-                        shape: shape(&v.fields),
-                        fields: Vec::new(),
-                    })
+                    .map(
+                        |v| VariantDef {
+                            name: v.name.name.clone(),
+                            shape: shape(&v.fields),
+                            fields: Vec::new(),
+                        },
+                    )
                     .collect();
                 self.adts.push(AdtDef {
                     name: e.name.name.clone(),
@@ -909,7 +973,7 @@ impl Checker {
                     values: Vec::new(),
                     module,
                     linear: false,
-                    invariants: &[],
+                    invariants: NO_EXPRS,
                     span: e.name.span,
                     invariant: None,
                     refined: Vec::new(),
@@ -942,7 +1006,7 @@ impl Checker {
             ItemKind::Mod(m) => {
                 let id = self.add_module(module, false);
                 self.add(module, Ns::Type, &m.name, vis, Def::Mod(id));
-                self.declare(id, m.items.as_deref().unwrap_or(&[]));
+                self.declare(id, m.items.as_ref().map(|is| &is[..]).unwrap_or(&[]));
             }
             ItemKind::Use(tree) => {
                 let visible = self.visible(vis, module);
@@ -961,7 +1025,10 @@ impl Checker {
                 self.add(module, Ns::Type, &t.name, vis, Def::Trait(id));
             }
             ItemKind::Extern(e) => {
-                if !(match &e.abi.kind { LitKind::Str(s) if s == "C" => true, _ => false }) {
+                if !(match &e.abi.kind {
+                        LitKind::Str(s) if s == "C" => true,
+                        _ => false,
+                    }) {
                     self.error("E0002", e.abi.span, "only `extern \"C\"` is known");
                 }
                 for item in &e.fns {
@@ -984,13 +1051,8 @@ impl Checker {
     }
 
     /// Adds a struct without fields. Its header fills them in.
-    pub fn add_adt(
-        &mut self,
-        module: ModId,
-        item: &Item,
-        name: &Ident,
-        caps: Vec<Cap>,
-    ) -> AdtId {
+    pub fn add_adt(&mut self, module: ModId, item: &Item, name: &Ident, caps: Vec<Cap>) -> AdtId {
+        let item = lasting(item);
         self.adts.push(AdtDef {
             name: name.name.clone(),
             is_enum: false,
@@ -1001,7 +1063,7 @@ impl Checker {
             values: Vec::new(),
             module,
             linear: false,
-            invariants: &[],
+            invariants: NO_EXPRS,
             span: name.span,
             invariant: None,
             refined: Vec::new(),
@@ -1012,6 +1074,7 @@ impl Checker {
     }
 
     pub fn add_trait(&mut self, module: ModId, t: &TraitItem) -> TraitId {
+        let t = lasting(t);
         let generics = self.generics(&t.generics, &[Generic::of_type("Self")]);
         self.traits.push(TraitDef {
             name: t.name.name.clone(),
@@ -1039,7 +1102,8 @@ impl Checker {
         global: bool,
         visible: Visible,
     ) {
-        let mut path = prefix.to_vec();
+        let tree = lasting(tree);
+        let mut path: Vec<&Ident> = prefix.iter().map(|i| lasting(*i)).collect();
         path.extend(tree.path.segments.iter().map(|s| &s.ident));
         let name = match &tree.kind {
             UseKind::List(trees) => {
@@ -1074,9 +1138,7 @@ impl Checker {
                         for ns in [Ns::Type, Ns::Value] {
                             let to = &names[..k + 1];
                             let found = self.resolve_from(m, to, u.global, ns, &mut Vec::new());
-                            if let Ok((def, n)) = found
-                                && n == to.len()
-                            {
+                            if let Ok((def, n)) = found && n == to.len() {
                                 self.note_def(part.span, def);
                             }
                         }
@@ -1092,18 +1154,23 @@ impl Checker {
                     });
                     if let Some(first) = twice {
                         let message = "`{name.name}` is imported twice";
-                        let d = Diagnostic::error("E0102", name.span, message)
-                            .see(first.name.unwrap().span, "first imported here");
+                        let d = Diagnostic::error(
+                            "E0102",
+                            name.span,
+                            message,
+                        ).see(first.name.unwrap().span, "first imported here");
                         self.diags.push(d);
                     }
                     for ns in [Ns::Type, Ns::Value] {
                         let item = self.mods[m].items.get(&(ns, name.name.clone()));
                         if let Some((_, _, span)) = item
-                            && self.follow(m, u, ns, &mut Vec::new()).is_ok()
-                        {
+                            && self.follow(m, u, ns, &mut Vec::new()).is_ok() {
                             let message = "`{name.name}` is defined twice";
-                            let d = Diagnostic::error("E0102", name.span, message)
-                                .see(*span, "also defined here");
+                            let d = Diagnostic::error(
+                                "E0102",
+                                name.span,
+                                message,
+                            ).see(*span, "also defined here");
                             self.diags.push(d);
                             break;
                         }
@@ -1112,12 +1179,12 @@ impl Checker {
                 let a = self.follow(m, u, Ns::Type, &mut Vec::new());
                 let b = self.follow(m, u, Ns::Value, &mut Vec::new());
                 let error = match (a, b) {
-                    (Err(PathError::Private(i)), Err(_)) | (Err(_), Err(PathError::Private(i))) => {
-                        PathError::Private(i)
-                    }
-                    (Err(PathError::Missing(i)), Err(PathError::Missing(j))) => {
-                        PathError::Missing(i.max(j))
-                    }
+                    (Err(PathError::Private(i)), Err(_))
+                    | (Err(_), Err(PathError::Private(i))) => { PathError::Private(i) }
+                    (
+                        Err(PathError::Missing(i)),
+                        Err(PathError::Missing(j)),
+                    ) => { PathError::Missing(i.max(j)) }
                     _ => continue,
                 };
                 self.path_error(&error, &u.path);
@@ -1144,9 +1211,7 @@ impl Checker {
             });
         }
         // Whoever knows more names adds what they suggest.
-        if let PathError::Missing(0) = error
-            && let Some(text) = self.suggest(&name.name, &[])
-        {
+        if let PathError::Missing(0) = error && let Some(text) = self.suggest(&name.name, &[]) {
             d = d.help(text);
         }
         self.diags.push(d);
@@ -1165,8 +1230,7 @@ impl Checker {
                     out.push("{path}{n}");
                 }
                 if let (Ns::Type, Def::Mod(inner)) = (ns, def)
-                    && self.mods[*inner].parent == Some(m)
-                {
+                    && self.mods[*inner].parent == Some(m) {
                     todo.push((*inner, "{path}{n}::"));
                 }
             }
@@ -1188,7 +1252,11 @@ impl Checker {
         if used < names.len() {
             return Err(PathError::Missing(used));
         }
-        if u.name.is_none() && !(match def { Def::Mod(_) | Def::Adt(_) | Def::Error => true, _ => false }) {
+        if u.name.is_none()
+                && !(match def {
+                    Def::Mod(_) | Def::Adt(_) | Def::Error => true,
+                    _ => false,
+                }) {
             return Err(PathError::Missing(used - 1));
         }
         Ok(def)
@@ -1250,22 +1318,24 @@ impl Checker {
 
     pub fn builtin(name: &str, ns: Ns) -> Option<Def> {
         if ns == Ns::Value {
-            return Some(Def::Builtin(match name {
-                "host_back" => Builtin::HostBack,
-                "host_float" => Builtin::HostFloat,
-                "host_text" => Builtin::HostText,
-                "host_hash" => Builtin::HostHash,
-                "host_seed" => Builtin::HostSeed,
-                "host_print" => Builtin::Print,
-                "host_eprint" => Builtin::Eprint,
-                "panic" => Builtin::Panic,
-                "assert" => Builtin::Assert,
-                "forall" => Builtin::ForAll,
-                "exists" => Builtin::Exists,
-                "replace" => Builtin::Replace,
-                "size_of" => Builtin::SizeOf,
-                _ => return None,
-            }));
+            return Some(
+                Def::Builtin(match name {
+                    "host_back" => Builtin::HostBack,
+                    "host_float" => Builtin::HostFloat,
+                    "host_text" => Builtin::HostText,
+                    "host_hash" => Builtin::HostHash,
+                    "host_seed" => Builtin::HostSeed,
+                    "host_print" => Builtin::Print,
+                    "host_eprint" => Builtin::Eprint,
+                    "panic" => Builtin::Panic,
+                    "assert" => Builtin::Assert,
+                    "forall" => Builtin::ForAll,
+                    "exists" => Builtin::Exists,
+                    "replace" => Builtin::Replace,
+                    "size_of" => Builtin::SizeOf,
+                    _ => return None,
+                }),
+            );
         }
         if let Some(t) = IntTy::from_name(name) {
             return Some(Def::Int(t));
@@ -1321,7 +1391,11 @@ impl Checker {
         let space = |ns| if ns == Ns::Type { 0 } else { 1 };
         for ((ns, name), (def, visible, _)) in self.mods[m].items.iter() {
             // A struct of a tuple is also the function that makes it.
-            let maker = *ns == Ns::Value && (match def { Def::Variant(..) => true, _ => false });
+            let maker = *ns == Ns::Value
+                && (match def {
+                    Def::Variant(..) => true,
+                    _ => false,
+                });
             if visible.is_none() && !maker {
                 out.push((name.clone(), space(*ns), *def));
             }
@@ -1330,9 +1404,15 @@ impl Checker {
         for u in names.iter().filter(|u| u.name.is_some()) {
             for ns in [Ns::Type, Ns::Value] {
                 if let Ok(def) = self.follow(m, u, ns, &mut Vec::new())
-                    && !(ns == Ns::Value && (match def { Def::Adt(_) | Def::Error => true, _ => false }))
-                {
-                    let maker = (match def { Def::Variant(id, _) if !self.adts[id].is_enum => true, _ => false });
+                    && !(ns == Ns::Value
+                        && (match def {
+                            Def::Adt(_) | Def::Error => true,
+                            _ => false,
+                        })) {
+                    let maker = (match def {
+                        Def::Variant(id, _) if !self.adts[id].is_enum => true,
+                        _ => false,
+                    });
                     if !maker {
                         out.push((u.name.unwrap().name.clone(), space(ns), def));
                     }
@@ -1349,8 +1429,7 @@ impl Checker {
     /// The file of a module that has one of its own.
     pub fn file_of(&self, m: ModId) -> Option<crate::source::FileId> {
         let first = |m: ModId| {
-            self.mods[m]
-                .items
+            self.mods[m].items
                 .values()
                 .map(|i| i.2)
                 .min_by_key(|s| (s.file.0, s.lo))
@@ -1409,8 +1488,14 @@ impl Checker {
             Right::System => ("reaches the system by itself", "system"),
         };
         let message = "the package `{name}` {what}, which is not allowed";
-        let d = Diagnostic::error("E0013", span, message).help("write `allow = [\"{word}\"]` for it in ahom.toml if you trust it, in each package on \
-             the way to it");
+        let d = Diagnostic::error(
+            "E0013",
+            span,
+            message,
+        ).help(
+            "write `allow = [\"{word}\"]` for it in ahom.toml if you trust it, in each package on \
+             the way to it",
+        );
         self.diags.push(d);
     }
 
@@ -1427,8 +1512,9 @@ impl Checker {
     pub fn std_def(&self, module: &str, name: &str) -> Option<Def> {
         let mut m = PRELUDE;
         for name in ["std", module] {
-            let Some((Def::Mod(inner), _, _)) = self.mods[m].items.get(&(Ns::Type, name.to_string()))
-            else {
+            let Some(
+                (Def::Mod(inner), _, _),
+            ) = self.mods[m].items.get(&(Ns::Type, name.to_string())) else {
                 return None;
             };
             m = *inner;
@@ -1443,14 +1529,10 @@ impl Checker {
         if self.notes.is_some() && names.last().is_some_and(|n| marked(n)) {
             self.choose(m, &names, Vec::new());
         }
-        if self.notes.is_some()
-            && let Ok((def, n)) = found
-        {
+        if self.notes.is_some() && let Ok((def, n)) = found {
             self.note_def(path.segments[n - 1].ident.span, def);
             // The enum before a variant.
-            if let Def::Variant(id, _) = def
-                && n > 1
-            {
+            if let Def::Variant(id, _) = def && n > 1 {
                 self.note_def(path.segments[n - 2].ident.span, Def::Adt(id));
             }
         }
@@ -1498,7 +1580,10 @@ impl Checker {
             match path[i] {
                 "crate" if i == 0 => at = self.root_of(m),
                 "self" if i == 0 => {}
-                "super" if i == 0 || def == Some(Def::Mod(at)) && path[i - 1] == "super" => {
+                "super" if i == 0
+                    || def == Some(Def::Mod(at))
+                        && path[i - 1]
+                            == "super" => {
                     at = self.mods[at].parent.map(|p| self.real(p)).ok_or(PathError::Missing(i))?
                 }
                 _ => break,
@@ -1561,6 +1646,7 @@ impl Checker {
         outer: &[Generic],
         self_ty: Option<Ty>,
     ) -> FnId {
+        let ast = lasting(ast);
         let generics = self.generics(&ast.generics, outer);
         let visible = self.visible(vis, module);
         self.fns.push(FnDef {
@@ -1602,6 +1688,7 @@ impl Checker {
         vis: Vis,
         self_ty: Option<Ty>,
     ) -> ConstId {
+        let ast = lasting(ast);
         let visible = self.visible(vis, module);
         self.consts.push(ConstDef {
             ast,
@@ -1631,7 +1718,11 @@ impl Checker {
                 Ok((Def::Error, _)) => continue,
                 _ => {
                     let message = "nothing named `{name}` can be derived";
-                    let d = Diagnostic::error("E0101", path.span, message).help(
+                    let d = Diagnostic::error(
+                        "E0101",
+                        path.span,
+                        message,
+                    ).help(
                         "`Copy`, `Clone`, `Eq`, `Ord` and `Debug` can, and traits with a `derive` block",
                     );
                     self.diags.push(d);
@@ -1641,8 +1732,11 @@ impl Checker {
             let (ast, module) = (self.traits[of].ast, self.traits[of].module);
             let Some(code) = &ast.derive else {
                 let message = "`{name}` does not say how it can be derived";
-                let d = Diagnostic::error("E0101", path.span, message)
-                    .help("add a `derive {{ .. }}` block to the trait, or write the `impl`");
+                let d = Diagnostic::error(
+                    "E0101",
+                    path.span,
+                    message,
+                ).help("add a `derive {{ .. }}` block to the trait, or write the `impl`");
                 self.diags.push(d);
                 continue;
             };
@@ -1674,7 +1768,12 @@ impl Checker {
         let first_impl = self.trait_impls.len();
         // Bounds on one trait can come from another, so all of those are read before the rest.
         let mut todo = take(&mut self.headers);
-        todo.sort_by_key(|h| !(match h { Header::Trait(_) => true, _ => false }));
+        todo.sort_by_key(
+            |h| !(match h {
+                Header::Trait(_) => true,
+                _ => false,
+            }),
+        );
         for h in &todo {
             if let Header::Trait(id) = h {
                 self.trait_supers(*id);
@@ -1717,13 +1816,12 @@ impl Checker {
             let before = self.diags.len();
             self.check_impl(i);
             if let Ty::Adt(id, _) = self.trait_impls[i].ty
-                && self.layers.iter().any(|l| l.adt == id)
-            {
+                && self.layers.iter().any(|l| l.adt == id) {
                 for d in &mut self.diags[before..] {
-                    d.message = d
-                        .message
-                        .replace("the trait", "the service")
-                        .replace("this `impl` of", "this layer of");
+                    d.message = d.message.replace(
+                        "the trait",
+                        "the service",
+                    ).replace("this `impl` of", "this layer of");
                 }
             }
         }
@@ -1735,7 +1833,12 @@ impl Checker {
         for v in &e.variants {
             let mut value = out.last().map_or(0, |v| v.saturating_add(1));
             if let Some(given) = &v.value {
-                if e.variants.iter().any(|v| !(match v.fields { Fields::Unit => true, _ => false })) {
+                if e.variants.iter().any(
+                        |v| !(match v.fields {
+                            Fields::Unit => true,
+                            _ => false,
+                        }),
+                    ) {
                     let message = "only an enum without fields can have numbers";
                     self.error("E0204", given.span, message);
                     return Vec::new();
@@ -1792,7 +1895,7 @@ impl Checker {
                 self.error("E0102", name.span, "`{name.name}` is defined twice");
             }
             let list = match fields {
-                Fields::Unit => &[][..],
+                Fields::Unit => NO_FIELDS,
                 Fields::Tuple(fs) | Fields::Named(fs) => fs,
             };
             let mut defs: Vec<FieldDef> = Vec::new();
@@ -1804,7 +1907,10 @@ impl Checker {
                 let mut within = TyScope::new(module, &generics);
                 within.self_ty = Some(&self_ty);
                 within.preds = preds.clone();
-                let is_struct = (match item.kind { ItemKind::Struct(_) => true, _ => false });
+                let is_struct = (match item.kind {
+                    ItemKind::Struct(_) => true,
+                    _ => false,
+                });
                 let ty = if is_struct {
                     let (ty, met) = self.refined_ty(&f.ty, &mut within);
                     self.adts[id].refined.extend(met.into_iter().map(|a| (defs.len(), a)));
@@ -1842,24 +1948,30 @@ impl Checker {
         for f in adt.variants.iter().flat_map(|v| &v.fields).filter(|_| !known) {
             if self.holds(&f.ty, id, &mut Vec::new()) {
                 let message = "`{name}` contains itself, so it has no finite size";
-                let d = Diagnostic::error("E0206", f.span, message)
-                    .help("put it behind a pointer, as in `Box<{name}>`");
+                let d = Diagnostic::error(
+                    "E0206",
+                    f.span,
+                    message,
+                ).help("put it behind a pointer, as in `Box<{name}>`");
                 diags.push(d);
                 break;
             }
         }
         for &cap in &adt.caps {
             for need in match cap {
-                Cap::Copy => &[Cap::Clone][..],
-                Cap::Ord => &[Cap::Eq],
-                _ => &[],
+                Cap::Copy => COPY_NEEDS,
+                Cap::Ord => ORD_NEEDS,
+                _ => NO_CAPS,
             } {
                 if !adt.caps.contains(need) {
                     let message = "`{cap.name()}` needs `{need.name()}` as well";
                     let span = adt.item.attrs[0].span;
                     diags.push(
-                        Diagnostic::error("E0205", span, message)
-                            .help("add `{need.name()}` to the `derive`"),
+                        Diagnostic::error(
+                            "E0205",
+                            span,
+                            message,
+                        ).help("add `{need.name()}` to the `derive`"),
                     );
                 }
             }
@@ -1884,8 +1996,7 @@ impl Checker {
                     return false;
                 }
                 seen.push(*id);
-                let found = self.adts[*id]
-                    .variants
+                let found = self.adts[*id].variants
                     .iter()
                     .flat_map(|v| &v.fields)
                     .any(|f| self.holds(&f.ty.subst(args), target, seen));
@@ -1902,18 +2013,30 @@ impl Checker {
             Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Never | Ty::Error => true,
             Ty::Num(_) => true,
             Ty::Infer(_) => true,
-            Ty::Str => !(match cap { Cap::Copy | Cap::Clone => true, _ => false }),
-            Ty::Fn(..) => (match cap { Cap::Copy | Cap::Clone => true, _ => false }),
+            Ty::Str => !(match cap {
+                Cap::Copy | Cap::Clone => true,
+                _ => false,
+            }),
+            Ty::Fn(..) => (match cap {
+                Cap::Copy | Cap::Clone => true,
+                _ => false,
+            }),
             Ty::Ptr(..) => cap != Cap::Display,
             Ty::Closure(id, args) => {
                 let c = &self.closures[*id];
-                (match cap { Cap::Copy | Cap::Clone => true, _ => false })
+                (match cap {
+                    Cap::Copy | Cap::Clone => true,
+                    _ => false,
+                })
                     && !c.changes
                     && c.keeps.iter().all(|t| self.has(&t.subst(args), cap, params))
             }
             Ty::Opaque(..) => self.own_bounds(ty).iter().any(|p| p.tr.id == cap as usize),
             Ty::Dyn(..) => {
-                (match cap { Cap::Debug | Cap::Display => true, _ => false })
+                (match cap {
+                    Cap::Debug | Cap::Display => true,
+                    _ => false,
+                })
                     && self.own_bounds(ty).iter().any(|p| p.tr.id == cap as usize)
             }
             Ty::Assoc(..) if params => true,
@@ -1921,28 +2044,44 @@ impl Checker {
             Ty::String => cap != Cap::Copy,
             Ty::Tuple(ts) => cap != Cap::Display && ts.iter().all(|t| self.has(t, cap, params)),
             Ty::Array(t, _) => cap != Cap::Display && self.has(t, cap, params),
-            Ty::Vec(t) => !(match cap { Cap::Display | Cap::Copy => true, _ => false }) && self.has(t, cap, params),
+            Ty::Vec(t) => !(match cap {
+                Cap::Display | Cap::Copy => true,
+                _ => false,
+            })
+                && self.has(t, cap, params),
             Ty::Slice(t) => {
-                (match cap { Cap::Eq | Cap::Ord | Cap::Debug => true, _ => false }) && self.has(t, cap, params)
+                (match cap {
+                    Cap::Eq | Cap::Ord | Cap::Debug => true,
+                    _ => false,
+                })
+                    && self.has(t, cap, params)
             }
             Ty::Box(t) => cap != Cap::Copy && self.has(t, cap, params),
-            Ty::Range(_) => (match cap { Cap::Clone | Cap::Debug | Cap::Eq => true, _ => false }),
+            Ty::Range(_) => (match cap {
+                Cap::Clone | Cap::Debug | Cap::Eq => true,
+                _ => false,
+            }),
             Ty::Iter(_) => false,
-            Ty::Ref(false, _) if (match cap { Cap::Copy | Cap::Clone => true, _ => false }) => true,
-            Ty::Ref(true, _) if (match cap { Cap::Copy | Cap::Clone => true, _ => false }) => false,
+            Ty::Ref(false, _) if (match cap {
+                Cap::Copy | Cap::Clone => true,
+                _ => false,
+            }) => true,
+            Ty::Ref(true, _) if (match cap {
+                Cap::Copy | Cap::Clone => true,
+                _ => false,
+            }) => false,
             Ty::Ref(_, t) => self.has(t, cap, params),
             Ty::Adt(id, args) => {
                 let derived = self.adts[*id].caps.contains(&cap)
-                    && self.adts[*id]
-                        .generics
+                    && self.adts[*id].generics
                         .iter()
                         .zip(args)
                         .all(|(g, t)| g.of.is_some() || self.has(t, cap, params));
                 derived || self.has_impl(ty, cap)
             }
-            Ty::Param(..) => {
-                params || self.env.iter().any(|p| p.ty == *ty && p.tr.id == cap as usize)
-            }
+            Ty::Param(
+                ..,
+            ) => { params || self.env.iter().any(|p| p.ty == *ty && p.tr.id == cap as usize) }
         }
     }
 
@@ -1951,7 +2090,10 @@ impl Checker {
         self.trait_impls.iter().any(|i| {
             i.of_trait.as_ref().is_some_and(|t| t.id == cap as usize)
                 && overlaps(&i.ty, ty)
-                && (match self.solve_impls(ty, &cap.tr()) { Answer::Yes(Source::Impl(..)) => true, _ => false })
+                && (match self.solve_impls(ty, &cap.tr()) {
+                    Answer::Yes(Source::Impl(..)) => true,
+                    _ => false,
+                })
         })
     }
 
@@ -1997,7 +2139,9 @@ impl Checker {
                     continue;
                 }
                 ParamKind::SelfValue { .. } => (SelfKind::Value, self_ty.clone()),
-                ParamKind::SelfRef { mutable } => (
+                ParamKind::SelfRef {
+                    mutable,
+                } => (
                     SelfKind::Ref(*mutable),
                     self_ty.clone().map(|t| Ty::Ref(*mutable, Box::new(t))),
                 ),
@@ -2050,8 +2194,11 @@ impl Checker {
                     if fails.len() > crate::check::failure::MOST {
                         let most = crate::check::failure::MOST;
                         let message = "a function can fail in at most {most} ways";
-                        let d = Diagnostic::error("E0502", c.span, message)
-                            .help("an enum can hold several of them");
+                        let d = Diagnostic::error(
+                            "E0502",
+                            c.span,
+                            message,
+                        ).help("an enum can hold several of them");
                         self.diags.push(d);
                         fails.truncate(most);
                     }
@@ -2060,11 +2207,18 @@ impl Checker {
             }
         }
         let is_main = module == ROOT && ast.name.name == "main" && self_ty.is_none();
-        let ret = if fails.is_empty() || is_main { ret } else { crate::check::failure::tried(ret, &fails) };
+        let ret = if fails.is_empty() || is_main {
+            ret
+        } else {
+            crate::check::failure::tried(ret, &fails)
+        };
         let needs = self.needs(&ast.clauses, module);
         if is_main && needs.iter().any(|n| self.host_layer(*n).is_none()) {
-            let d = Diagnostic::error("E0501", ast.name.span, "nobody can provide this to `main`")
-                .help("`provide {{ .. }} {{ .. }}` inside of it does");
+            let d = Diagnostic::error(
+                "E0501",
+                ast.name.span,
+                "nobody can provide this to `main`",
+            ).help("`provide {{ .. }} {{ .. }}` inside of it does");
             self.diags.push(d);
         }
         if ast.is_const && !needs.is_empty() {
@@ -2118,14 +2272,16 @@ impl Checker {
                     "E0207",
                     i.ty.span,
                     "methods cannot be added to `{self.show(&ty)}`",
-                )
-                .help("write a trait, and implement it for this type");
+                ).help("write a trait, and implement it for this type");
                 self.diags.push(d);
                 return;
             }
         };
         for (n, g) in generics.iter().enumerate() {
-            let is_it = |t: &Ty| (match t { Ty::Param(i, _) if *i == n => true, _ => false });
+            let is_it = |t: &Ty| (match t {
+                Ty::Param(i, _) if *i == n => true,
+                _ => false,
+            });
             let in_trait = of_trait.iter().flat_map(|t| &t.args).any(|t| t.any(is_it));
             if !ty.any(is_it) && !in_trait {
                 let span = i.generics.params[n].name.span;
@@ -2140,7 +2296,10 @@ impl Checker {
             within.self_ty = Some(&ty);
             let known = of_trait.as_ref().is_some_and(|tr| {
                 self.traits[tr.id].ast.members.iter().any(
-                    |m| (match &m.kind { ItemKind::TypeAlias(a) if a.name.name == t.name.name => true, _ => false }),
+                    |m| (match &m.kind {
+                        ItemKind::TypeAlias(a) if a.name.name == t.name.name => true,
+                        _ => false,
+                    }),
                 )
             });
             if !known {
@@ -2163,8 +2322,7 @@ impl Checker {
             let this = Ty::Param(0, "Self".to_string());
             for m in &ast.members {
                 if let ItemKind::TypeAlias(TypeItem { name, ty: Some(default), .. }) = &m.kind
-                    && !assoc.contains_key(&name.name)
-                {
+                    && !assoc.contains_key(&name.name) {
                     let mut within = TyScope::new(module, &generics);
                     within.self_ty = Some(&this);
                     let args = generics[1..].iter().enumerate().map(|(i, g)| g.param(i + 1));
@@ -2197,8 +2355,7 @@ impl Checker {
                     continue;
                 }
             };
-            let near =
-                self.impls_of(adt).iter().filter(|_| def.of_trait.is_none());
+            let near = self.impls_of(adt).iter().filter(|_| def.of_trait.is_none());
             let taken = near.chain([&def]).any(|d| {
                 let has = d.fns.contains_key(&name.name) || d.consts.contains_key(&name.name);
                 has && overlaps(&d.ty, &ty)
@@ -2241,7 +2398,7 @@ impl Checker {
     pub fn impls_of(&self, home: AdtId) -> &[ImplDef] {
         match self.impls.get(&home) {
             Some(is) => &is[..],
-            None => &[],
+            None => NO_IMPLS,
         }
     }
 
@@ -2273,7 +2430,10 @@ impl Checker {
     // Types
 
     pub fn sized(&mut self, ty: &Ty, span: Span) {
-        if (match ty { Ty::Str | Ty::Slice(_) | Ty::Dyn(..) => true, _ => false }) {
+        if (match ty {
+                Ty::Str | Ty::Slice(_) | Ty::Dyn(..) => true,
+                _ => false,
+            }) {
             let message = "`{self.show(ty)}` has no fixed size";
             let help = "use a reference, `&{self.show(ty)}`";
             self.diags.push(Diagnostic::error("E0201", span, message).help(help));
@@ -2289,7 +2449,10 @@ impl Checker {
     }
 
     pub fn ty(&mut self, t: &Type, within: &mut TyScope) -> Ty {
-        self.allow &= (match t.kind { TypeKind::Path(_) => true, _ => false });
+        self.allow &= (match t.kind {
+            TypeKind::Path(_) => true,
+            _ => false,
+        });
         match &t.kind {
             TypeKind::Path(p) => self.path_ty(p, within),
             TypeKind::Ref(m, t) => Ty::Ref(*m, Box::new(self.ty(t, within))),
@@ -2322,8 +2485,11 @@ impl Checker {
                 Ty::Fn(ps, Box::new(r))
             }
             TypeKind::FnTrait(name, ..) => {
-                let d = Diagnostic::error("E0101", t.span, "`{name.name}` is a trait")
-                    .help("write `impl` or `dyn` before it, or `fn(..)` for a plain function");
+                let d = Diagnostic::error(
+                    "E0101",
+                    t.span,
+                    "`{name.name}` is a trait",
+                ).help("write `impl` or `dyn` before it, or `fn(..)` for a plain function");
                 self.diags.push(d);
                 Ty::Error
             }
@@ -2375,9 +2541,7 @@ impl Checker {
 
     pub fn length(&mut self, e: &Expr, module: ModId, generics: &[Generic]) -> Ty {
         let n = self.const_num(e, IntTy::Usize, module, generics);
-        if let Ty::Num(v) = n
-            && v > u32::MAX as i128
-        {
+        if let Ty::Num(v) = n && v > u32::MAX as i128 {
             self.error("E0203", e.span, "this is not a usable length");
             return Ty::Error;
         }
@@ -2407,9 +2571,7 @@ impl Checker {
     }
 
     fn path_ty(&mut self, p: &Path, within: &mut TyScope) -> Ty {
-        if let [on, name] = &p.segments[..]
-            && !p.global
-        {
+        if let [on, name] = &p.segments[..] && !p.global {
             let generic = last_position(&within.generics, |g| g.name == on.ident.name);
             let base = match generic {
                 _ if on.ident.name == "Self" => within.self_ty.cloned(),
@@ -2420,9 +2582,7 @@ impl Checker {
                 return self.assoc_ty(base, &name.ident, within);
             }
         }
-        if let [one] = &p.segments[..]
-            && !p.global
-        {
+        if let [one] = &p.segments[..] && !p.global {
             let name = &one.ident.name;
             if name == "Self" {
                 if let Some(t) = within.self_ty {
@@ -2480,7 +2640,10 @@ impl Checker {
                     Ty::Error
                 }
             },
-            (GenericArg::Value(e), Some(of)) => self.const_num(e, of, within.module, within.generics),
+            (
+                GenericArg::Value(e),
+                Some(of),
+            ) => self.const_num(e, of, within.module, within.generics),
             (GenericArg::Value(e), None) => {
                 self.error("E0201", e.span, "a type belongs here, not a number");
                 Ty::Error
@@ -2500,9 +2663,9 @@ impl Checker {
         let kinds: Vec<Option<IntTy>> = match def {
             Def::Vec | Def::Box | Def::Range | Def::Items => Vec::from([None]),
             Def::Adt(id) => self.adts[id].generics.iter().map(|g| g.of).collect(),
-            Def::Alias(id) => {
-                self.names_only(&self.aliases[id].ast.generics).iter().map(|g| g.of).collect()
-            }
+            Def::Alias(
+                id,
+            ) => { self.names_only(&self.aliases[id].ast.generics).iter().map(|g| g.of).collect() }
             _ => Vec::new(),
         };
         let wanted = kinds.len();
@@ -2512,18 +2675,14 @@ impl Checker {
                 self.error("E0204", n.span, "only a trait takes named types");
                 continue;
             }
-            let ty = self.generic_arg(a, kinds.get(tys.len()).copied().flatten(), within);
+            let ty = self.generic_arg(a, kinds.get(tys.len()).and_then(|k| *k), within);
             // What a box holds can have any size.
-            if let GenericArg::Type(t) = a
-                && def != Def::Box
-            {
+            if let GenericArg::Type(t) = a && def != Def::Box {
                 self.sized(&ty, t.span);
             }
             tys.push(ty);
         }
-        if tys.is_empty()
-            && let Some(f) = &mut within.infer
-        {
+        if tys.is_empty() && let Some(f) = &mut within.infer {
             tys = (0..wanted).map(|_| f(span)).collect();
         }
         if tys.len() != wanted {
@@ -2556,9 +2715,12 @@ impl Checker {
                 let (ast, module) = (alias.ast, alias.module);
                 if ast.refinement.is_some() && !allow {
                     let name = &ast.name.name;
-                    let message =
-                        "the refined type `{name}` cannot be a part of another type";
-                    let d = Diagnostic::error("E0205", span, message).help(
+                    let message = "the refined type `{name}` cannot be a part of another type";
+                    let d = Diagnostic::error(
+                        "E0205",
+                        span,
+                        message,
+                    ).help(
                         "it can be the whole type of a parameter, result, struct field or `let`",
                     );
                     self.diags.push(d);
@@ -2611,8 +2773,9 @@ impl Checker {
             Ty::Fn(ps, r) => "fn({list(ps)}) -> {self.show(r)}",
             Ty::Closure(..) => "closure".to_string(),
             Ty::Opaque(f, _) => {
-                let bounds: Vec<String> =
-                    self.fns[*f].opaque.iter().map(|p| self.show_bound(p)).collect();
+                let bounds: Vec<
+                    String,
+                > = self.fns[*f].opaque.iter().map(|p| self.show_bound(p)).collect();
                 "impl {bounds.join(" + ")}"
             }
             Ty::Dyn(tr, assoc) => {
@@ -2637,15 +2800,17 @@ fn shape(f: &Fields) -> Shape {
 pub fn overlaps(a: &Ty, b: &Ty) -> bool {
     match (a, b) {
         (Ty::Param(..), _) | (_, Ty::Param(..)) => true,
-        (Ty::Adt(x, xs), Ty::Adt(y, ys)) => {
-            x == y && xs.iter().zip(ys).all(|(a, b)| overlaps(a, b))
-        }
-        (Ty::Tuple(xs), Ty::Tuple(ys)) => {
-            xs.len() == ys.len() && xs.iter().zip(ys).all(|(a, b)| overlaps(a, b))
-        }
-        (Ty::Vec(a), Ty::Vec(b)) | (Ty::Box(a), Ty::Box(b)) | (Ty::Slice(a), Ty::Slice(b)) => {
-            overlaps(a, b)
-        }
+        (
+            Ty::Adt(x, xs),
+            Ty::Adt(y, ys),
+        ) => { x == y && xs.iter().zip(ys).all(|(a, b)| overlaps(a, b)) }
+        (
+            Ty::Tuple(xs),
+            Ty::Tuple(ys),
+        ) => { xs.len() == ys.len() && xs.iter().zip(ys).all(|(a, b)| overlaps(a, b)) }
+        (Ty::Vec(a), Ty::Vec(b))
+        | (Ty::Box(a), Ty::Box(b))
+        | (Ty::Slice(a), Ty::Slice(b)) => { overlaps(a, b) }
         (Ty::Ref(m, a), Ty::Ref(n, b)) => m == n && overlaps(a, b),
         (Ty::Array(a, n), Ty::Array(b, m)) => overlaps(n, m) && overlaps(a, b),
         _ => a == b,

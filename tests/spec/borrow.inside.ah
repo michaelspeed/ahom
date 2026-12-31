@@ -428,3 +428,61 @@ fn main() {
 }
 
 //= 112
+
+//# a_struct_with_a_mutable_borrow_of_references: run
+struct Ck {
+    map: &str,
+    n: usize,
+}
+
+struct Work {
+    ck: &mut Ck,
+    seen: Vec<&str>,
+}
+
+fn work(ck: &mut Ck) -> Work {
+    Work { ck, seen: Vec::new() }
+}
+
+fn main() {
+    let text = "ab".to_string();
+    let mut c = Ck { map: &text, n: 0 };
+    {
+        let mut w = work(&mut c);
+        w.ck.n += 1;
+        w.seen.push("x");
+        w.ck.map = "y";
+    }
+    println("{c.n} {c.map}");
+}
+//= 1 y
+
+//# what_goes_behind_that_borrow_stays: error E0408
+struct Ck {
+    map: &str,
+    n: usize,
+}
+
+struct Work {
+    ck: &mut Ck,
+    seen: Vec<&str>,
+}
+
+fn work(ck: &mut Ck) -> Work {
+    Work { ck, seen: Vec::new() }
+}
+
+fn put(w: &mut Work) {
+    w.ck.map = w.seen[0];
+}
+
+fn main() {
+    let mut c = Ck { map: "", n: 0 };
+    {
+        let short = "ab".to_string();
+        let mut w = work(&mut c);
+        w.seen.push(&short);
+        put(&mut w);
+    }
+    println("{c.map}");
+}
