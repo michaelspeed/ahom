@@ -22,7 +22,7 @@ fn first(count: i32, arguments: *const u8) -> i32 {
     let w = world();
     w.argument_count = count as usize;
     w.arguments = arguments as usize;
-    unsafe { pthread_key_create(&mut w.key, 0) };
+    unsafe { pthread_key_create(&mut w.first.key, 0) };
     w.out_lock.start();
     w.ending.start();
     w.waiting_lock.start();

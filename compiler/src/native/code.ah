@@ -241,11 +241,11 @@ pub enum Op {
     AtomicLoad(Value),
     AtomicStore(Value, Value),
     StackPointer,
+    /// Where the system keeps what belongs to this thread.
+    Thread,
     Data(DataId),
     Func(FuncId),
     Call(FuncId, Vec<Value>),
-    /// Calls a function that gives the same each time, as long as this one runs.
-    Same(FuncId),
     /// A call of an address.
     CallPtr(Signature, Value, Vec<Value>),
     // The last step of a block
@@ -334,7 +334,7 @@ impl Step {
 
     pub fn is_call(&self) -> bool {
         match &self.op {
-            Op::Call(..) | Op::CallPtr(..) | Op::Same(_) => true,
+            Op::Call(..) | Op::CallPtr(..) => true,
             _ => false,
         }
     }
@@ -826,11 +826,6 @@ impl Code {
         self.step(Type::I64, Op::Steady(p, at))
     }
 
-    /// Calls a function that gives the same address as long as this one runs.
-    pub fn same(&mut self, id: FuncId) -> Value {
-        self.step(Type::I64, Op::Same(id))
-    }
-
     pub fn store(&mut self, v: Value, p: Value, at: i32) {
         self.act(Op::Store(v, p, at));
     }
@@ -841,6 +836,11 @@ impl Code {
 
     pub fn atomic_store(&mut self, v: Value, p: Value) {
         self.act(Op::AtomicStore(v, p));
+    }
+
+    /// Where the system keeps what belongs to this thread, as a list of addresses.
+    pub fn thread(&mut self) -> Value {
+        self.step(Type::I64, Op::Thread)
     }
 
     /// How far the stack reaches now.

@@ -119,6 +119,7 @@ pub enum Known {
     Own,
     Site,
     Floor,
+    Key,
 }
 
 impl Gen {
@@ -194,8 +195,14 @@ impl Gen {
     pub fn end(mut self) -> Result<Code, String> {
         self.b.switch_to_block(self.prologue);
         if let Some(slot) = self.task {
-            let id = *self.cx.rt.get(&"task".to_string()).expect("the runtime has it");
-            let p = self.b.same(id);
+            // What `pthread_getspecific` does. A thread that is not a task counts as the first one.
+            let first = self.data(self.cx.globals.first);
+            let i = self.b.steady(first, Known::Key as i32 * 8);
+            let (thread, far) = (self.b.thread(), self.b.imul_imm(i, 8));
+            let own = self.b.iadd(thread, far);
+            let own = self.b.steady(own, 0);
+            let none = self.b.icmp_imm(IntCC::Equal, own, 0);
+            let p = self.b.select(none, first, own);
             self.b.stack_store(p, slot, 0);
         }
         for (slot, size, align) in take(&mut self.heap) {
@@ -719,15 +726,17 @@ impl Gen {
         if from == to {
             return;
         }
-        if size <= 64 {
-            // All of it is read first, because the two may overlap.
-            let all: Vec<
-                _,
-            > = Gen::pieces(size)
-                .into_iter()
-                .map(|(o, r)| (o, self.load(from.add(o), r)))
-                .collect();
-            all.into_iter().for_each(|(o, v)| self.store(to.add(o), v));
+        if size <= 160 {
+            // Two values of a type are in different places or in the same one, so the parts can go
+            // one after the other. A few at once keep the registers free.
+            let all = Gen::pieces(size);
+            for i in 0..(all.len() + 3) / 4 {
+                let got: Vec<_> = all[i * 4..all.len().min(i * 4 + 4)]
+                    .iter()
+                    .map(|(o, r)| (*o, self.load(from.add(*o), *r)))
+                    .collect();
+                got.into_iter().for_each(|(o, v)| self.store(to.add(o), v));
+            }
             return;
         }
         let (to, from, n) = (self.addr(to), self.addr(from), self.int(size as i64));
@@ -735,7 +744,7 @@ impl Gen {
     }
 
     pub fn zero(&mut self, at: At, size: u64) {
-        if size <= 64 {
+        if size <= 160 {
             for (o, r) in Gen::pieces(size) {
                 let v = self.b.iconst(r, 0);
                 self.store(at.add(o), v);

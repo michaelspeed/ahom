@@ -30,7 +30,7 @@ pub struct Long {
 }
 
 pub struct Local {
-    // Generated code reads the first four.
+    // Generated code reads the first five.
     /// Above zero while a contract is checked.
     pub quiet: usize,
     /// The struct with invariants whose function is running, counted from one.
@@ -39,6 +39,8 @@ pub struct Local {
     pub site: usize,
     /// The lowest address that the stack may reach.
     pub floor: usize,
+    /// Where each thread keeps the address of its record. Only the first task knows it.
+    pub key: usize,
 
     pub witnesses: Vec<String>,
     pub shown: Vec<String>,
@@ -58,8 +60,6 @@ pub struct Local {
 pub struct World {
     /// The first task. Programs without others use it directly.
     pub first: Local,
-    /// Where each thread keeps the address of its `Local`.
-    pub key: usize,
     pub arguments: usize,
     pub argument_count: usize,
     pub seed: u64,
@@ -107,7 +107,7 @@ pub fn world() -> &mut World {
 
 pub fn me() -> &mut Local {
     let w = world();
-    let p = unsafe { pthread_getspecific(w.key) };
+    let p = unsafe { pthread_getspecific(w.first.key) };
     if p == 0 { &mut w.first } else { unsafe { &mut *(p as *mut Local) } }
 }
 

@@ -338,7 +338,7 @@ fn run(from: P) -> P {
     let room = obtain(size_of::<Local>(), 8);
     unsafe {
         memset(room, 0, size_of::<Local>());
-        pthread_setspecific(w.key, room);
+        pthread_setspecific(w.first.key, room);
     }
     let this = unsafe { &mut *(room as *mut Local) };
     this.wake.start();
@@ -365,7 +365,7 @@ fn run(from: P) -> P {
     unsafe {
         this.wake.end();
         let _old = (room as *const Local).read();
-        pthread_setspecific(w.key, none());
+        pthread_setspecific(w.first.key, none());
     }
     give_back(room, size_of::<Local>());
     unsafe { store(&mut (*s.thread).over, 1) };

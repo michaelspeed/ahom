@@ -500,7 +500,6 @@ const HOLDS: u64 = 3;
 const DATA: u64 = 4;
 const STEADY: u64 = 5;
 const STACK: u64 = 6;
-const SAME: u64 = 7;
 const ONE: u64 = 100;
 const TWO: u64 = 200;
 const INT: u64 = 300;
@@ -763,8 +762,8 @@ fn look(code: &mut Code, steps: &mut [Step], seen: &mut Seen, lasting: &[bool]) 
                 p,
                 at,
             ) => { part(*p).map(|(x, p)| key(STEADY, x, p, (*at as i64 + (1 << 32)) as u64)) }
-            Op::Same(id) => Some(key(SAME, id.0 as u64, 0, 0)),
             Op::StackPointer => Some(key(STACK, 0, 0, 0)),
+            Op::Thread => Some(key(STACK, 1, 0, 0)),
             Op::Data(id) => Some(key(DATA, id.0 as u64, 0, 0)),
             _ => None,
         };
@@ -885,11 +884,7 @@ fn sweep(code: &mut Code) {
             for j in (0..steps.len()).rev() {
                 let s = &steps[j];
                 let idle = s.out.is_some_and(|v| reads[v.0 as usize] == 0);
-                let stays = match &s.op {
-                    Op::Same(_) => false,
-                    _ => s.is_call(),
-                };
-                if idle && !stays {
+                if idle && !s.is_call() {
                     s.reads(|v| reads[v.0 as usize] -= 1);
                     keep[j] = false;
                     drops = true;

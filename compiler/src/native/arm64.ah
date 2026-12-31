@@ -966,12 +966,6 @@ impl Asm {
                 self.put(0x9400_0000);
                 return self.result(s.out);
             }
-            Op::Same(f) => {
-                let at = self.words.len() as u64 * 4;
-                self.relocs.push(Reloc { at, fill: Fill::Call, to: Target::Func(*f) });
-                self.put(0x9400_0000);
-                return self.result(s.out);
-            }
             Op::CallPtr(sig, p, args) => {
                 self.pass(sig, args);
                 let p = self.base(*p, T1);
@@ -1038,6 +1032,11 @@ impl Asm {
                 self.op(0xc8df_fc00, d, p, 0);
             }
             Op::StackPointer => self.put(0x9100_03e0 | d),
+            Op::Thread => {
+                // mrs d, tpidrro_el0; and d, d, #-8
+                self.put(0xd53b_d060 | d);
+                self.put(0x927d_f000 | d << 5 | d);
+            }
             Op::Data(id) => self.address(d, Target::Data(*id)),
             Op::Func(id) => self.address(d, Target::Func(*id)),
             op => panic("{op:?} gives no value"),
