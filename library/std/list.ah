@@ -408,6 +408,45 @@ impl<T> Vec<T> {
     }
 }
 
+/// How a list looks in memory.
+struct Bare {
+    at: *mut u8,
+    room: usize,
+    len: usize,
+}
+
+impl<T, const N: usize> [T; N] {
+    /// An array of what `f` makes of each item.
+    pub fn map<U, F: FnMut(T) -> U>(self, f: F) -> [U; N] {
+        let mut all: Vec<U> = self.into_iter().map(f).collect();
+        let out = unsafe { (all.as_mut_ptr() as *mut [U; N]).read() };
+        // The items belong to the array now, and only their room is given back.
+        unsafe { (*(&mut all as *mut Vec<U> as *mut Bare)).len = 0 };
+        out
+    }
+}
+
+impl [&str] {
+    /// All of the texts in one.
+    pub fn concat(&self) -> String {
+        self.join("")
+    }
+}
+
+impl [String] {
+    /// All of the texts in one.
+    pub fn concat(&self) -> String {
+        self.join("")
+    }
+}
+
+impl<T: Clone, const N: usize> [[T; N]] {
+    /// The items of all arrays in one list.
+    pub fn concat(&self) -> Vec<T> {
+        self.iter().flat_map(|a| a.to_vec()).collect()
+    }
+}
+
 impl<T: Clone> [Vec<T>] {
     /// The items of all lists in one.
     pub fn concat(&self) -> Vec<T> {

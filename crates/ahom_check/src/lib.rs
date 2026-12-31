@@ -105,6 +105,7 @@ pub(crate) const STD: &[(&str, &str)] = &[
     ("ui", include_str!("../../../library/std/ui.ah")),
     ("unicode", include_str!("../../../library/std/unicode.ah")),
     ("url", include_str!("../../../library/std/url.ah")),
+    ("websocket", include_str!("../../../library/std/websocket.ah")),
 ];
 
 /// The modules that every program needs.

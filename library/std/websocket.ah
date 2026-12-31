@@ -1,0 +1,417 @@
+//! Messages that go both ways over one connection, as in RFC 6455.
+
+use super::crypto::{base64, random_bytes, sha256};
+use super::http::{Answering, Body, HttpError, Reader, Request, Response, Rest};
+use super::net::{Net, Stream};
+use super::os::IoError;
+use super::random::Random;
+use super::sync::{Lock, Shared};
+
+#[derive(Clone, Eq, Debug)]
+pub enum Message {
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
+/// One end of a connection. While it waits in `receive`, it also answers the other side when that
+/// one asks whether it is still there.
+pub struct WebSocket {
+    from: Reader,
+    to: Sender,
+    /// Bytes in one message.
+    most: usize,
+    ended: bool,
+}
+
+/// Sends messages. Any number of tasks can have a copy.
+pub struct Sender {
+    side: Shared<Lock<Side>>,
+}
+
+impl Clone for Sender {
+    fn clone(&self) -> Sender {
+        Sender { side: self.side.clone() }
+    }
+}
+
+struct Side {
+    stream: Box<dyn Stream>,
+    open: bool,
+    /// What the masks of a client are made of. Servers have none.
+    secret: Vec<u8>,
+    count: u64,
+}
+
+const CONTINUED: u8 = 0;
+const TEXT: u8 = 1;
+const BYTES: u8 = 2;
+const CLOSE: u8 = 8;
+const PING: u8 = 9;
+const PONG: u8 = 10;
+
+/// What the other side did wrong, as a number that says so when the connection ends.
+const MALFORMED: u16 = 1002;
+const NOT_TEXT: u16 = 1007;
+const TOO_LARGE: u16 = 1009;
+
+impl WebSocket {
+    /// Answers a request that wants to become a connection for messages. `f` gets the connection
+    /// after the handler, so it can only use what it owns. When it returns, the connection ends.
+    pub fn accept<F: FnOnce(&mut WebSocket) + Owned>(request: &Request, f: F) -> Response {
+        let headers = &request.headers;
+        if !headers.lists("Upgrade", "websocket") || !headers.lists("Connection", "upgrade") {
+            return Response::error(
+                426,
+                "this address is for WebSockets",
+            ).with_header("Connection", "Upgrade").with_header("Upgrade", "websocket");
+        }
+        let key = headers.get("Sec-WebSocket-Key").unwrap_or("");
+        if request.method != "GET" || key.len() != 24 {
+            return Response::error(400, "this is not how a WebSocket begins");
+        }
+        if headers.get("Sec-WebSocket-Version") != Some("13") {
+            return Response::error(
+                426,
+                "only version 13 is known",
+            ).with_header("Sec-WebSocket-Version", "13");
+        }
+        let mut out = Response::new(101)
+            .with_header("Upgrade", "websocket")
+            .with_header("Connection", "Upgrade")
+            .with_header("Sec-WebSocket-Accept", &answer_to(key));
+        out.rest = Rest::new(Talk { code: Some(f) });
+        out
+    }
+
+    /// Connects to an address such as `ws://example.com/chat`.
+    pub fn connect(address: &str) -> WebSocket needs { Net, Random } fails { HttpError } {
+        let Some(rest) = address.strip_prefix("ws://") else { fail HttpError::BadAddress };
+        let end = rest.find("/").or_else(|| rest.find("?")).unwrap_or(rest.len());
+        let (host, target) = (&rest[..end], &rest[end..]);
+        let odd = |c: char| c.is_whitespace() || c.is_control() || c == '@' || c == '#';
+        if host.is_empty() || rest.chars().any(odd) {
+            fail HttpError::BadAddress;
+        }
+        let slash = if target.starts_with("/") { "" } else { "/" };
+        let port = if host.contains(":") { "" } else { ":80" };
+        let mut stream = Net::connect("{host}{port}") catch {
+            e => fail HttpError::Io(e),
+        };
+        stream.set_patience(30000);
+        let key = base64(&random_bytes(16));
+        let head = "GET {slash}{target} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n";
+        let mut r = Reader { stream, bytes: Vec::new(), at: 0 };
+        r.send(head.as_bytes())?;
+        let mut left = 65536;
+        let Some(first) = r.line(&mut left)? else { fail HttpError::Io(IoError::Closed) };
+        let headers = r.headers(&mut left)?;
+        let fine = first.starts_with("HTTP/1.1 101")
+            && headers.lists("Upgrade", "websocket")
+            && headers.get("Sec-WebSocket-Accept") == Some(answer_to(&key).as_str());
+        if !fine {
+            fail HttpError::Malformed("no WebSocket".to_string());
+        }
+        let Some(out) = over(r, random_bytes(32)) else { fail HttpError::Io(IoError::Closed) };
+        out
+    }
+
+    /// Waits for a message. `None` means that the connection is over, for whatever reason.
+    pub fn receive(&mut self) -> Option<Message> {
+        if self.ended {
+            return None;
+        }
+        let out = self.message();
+        self.ended = out.is_none();
+        out
+    }
+
+    /// Sends text. The result is `false` if the connection is over.
+    pub fn send(&self, text: &str) -> bool {
+        self.to.send(text)
+    }
+
+    pub fn send_bytes(&self, bytes: &[u8]) -> bool {
+        self.to.send_bytes(bytes)
+    }
+
+    /// Something that other tasks can send with, while this one waits for messages.
+    pub fn sender(&self) -> Sender {
+        self.to.clone()
+    }
+
+    /// How many milliseconds the other side can be silent. After that it is asked whether it is
+    /// still there, and has as long again to answer.
+    pub fn set_patience(&mut self, ms: u64) {
+        self.from.stream.set_patience(ms);
+    }
+
+    /// The most bytes that a message can have. More than that ends the connection.
+    pub fn set_limit(&mut self, bytes: usize) {
+        self.most = bytes;
+    }
+
+    fn message(&mut self) -> Option<Message> {
+        let mut all = Vec::new();
+        let mut kind = CONTINUED;
+        loop {
+            if !self.is_there() {
+                return self.to.end(1001);
+            }
+            let (code, last, part) = match self.frame(self.most - all.len()) {
+                Ok(f) => f,
+                Err(why) => return self.to.end(why),
+            };
+            match code {
+                PING => {
+                    self.to.put(PONG, &part);
+                }
+                PONG => {}
+                CLOSE => {
+                    // The answer says the same number, if there is one that can be said.
+                    let why = match &part[..] {
+                        [] => 1000,
+                        [_] => 0,
+                        [a, b, ..] => *a as u16 * 256 + *b as u16,
+                    };
+                    let known = why >= 1000 && why < 5000 && why != 1005 && why != 1006;
+                    return self.to.end(if known { why } else { MALFORMED });
+                }
+                _ => {
+                    if (code == CONTINUED) == (kind == CONTINUED) {
+                        return self.to.end(MALFORMED);
+                    }
+                    if code != CONTINUED {
+                        kind = code;
+                    }
+                    all.extend_from_slice(&part);
+                    if last && kind == BYTES {
+                        return Some(Message::Bytes(all));
+                    }
+                    if last {
+                        return match String::from_utf8(&all) {
+                            Some(text) => Some(Message::Text(text)),
+                            None => self.to.end(NOT_TEXT),
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    /// Waits until something comes.
+    fn is_there(&mut self) -> bool {
+        let mut asked = false;
+        while self.from.at == self.from.bytes.len() {
+            match try { self.from.more()? } {
+                Ok(some) if some => {}
+                Err(HttpError::Io(IoError::TimedOut)) if !asked => {
+                    asked = self.to.put(PING, &[]);
+                    if !asked {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// A part of a message: its code, whether it is the last one, and its bytes.
+    fn frame(&mut self, most: usize) -> Result<(u8, bool, Vec<u8>), u16> {
+        let head = self.exactly(2)?;
+        let (code, last) = (head[0] & 15, head[0] & 128 != 0);
+        let masked = head[1] & 128 != 0;
+        let is_client = self.to.is_client();
+        let known = code <= BYTES || code >= CLOSE && code <= PONG;
+        if !known || head[0] & 112 != 0 || masked == is_client {
+            return Err(MALFORMED);
+        }
+        let mut n = (head[1] & 127) as u64;
+        if code >= CLOSE && (n > 125 || !last) {
+            return Err(MALFORMED);
+        }
+        if n >= 126 {
+            let bytes = self.exactly(if n == 126 { 2 } else { 8 })?;
+            n = 0;
+            for b in &bytes {
+                if n >> 55 != 0 {
+                    return Err(TOO_LARGE);
+                }
+                n = n * 256 + *b as u64;
+            }
+        }
+        if code < CLOSE && n > most as u64 {
+            return Err(TOO_LARGE);
+        }
+        let mask = if masked { self.exactly(4)? } else { Vec::new() };
+        let mut out = self.exactly(n as usize)?;
+        cover(&mut out, &mask);
+        Ok((code, last, out))
+    }
+
+    fn exactly(&mut self, n: usize) -> Result<Vec<u8>, u16> {
+        let mut out = Vec::new();
+        match try { self.from.exactly(n, &mut out)? } {
+            Ok(_) => Ok(out),
+            Err(_) => Err(1001),
+        }
+    }
+}
+
+impl Sender {
+    /// Sends text. The result is `false` if the connection is over.
+    pub fn send(&self, text: &str) -> bool {
+        self.put(TEXT, text.as_bytes())
+    }
+
+    pub fn send_bytes(&self, bytes: &[u8]) -> bool {
+        self.put(BYTES, bytes)
+    }
+
+    /// Says that the connection is over. `receive` ends as soon as the other side has agreed.
+    pub fn close(&self) {
+        self.say_goodbye(1000);
+    }
+
+    fn is_client(&self) -> bool {
+        self.side.get().with(|s| !s.secret.is_empty())
+    }
+
+    fn end(&self, why: u16) -> Option<Message> {
+        self.say_goodbye(why);
+        None
+    }
+
+    fn say_goodbye(&self, why: u16) {
+        self.put(CLOSE, &[(why / 256) as u8, (why % 256) as u8]);
+    }
+
+    fn put(&self, code: u8, bytes: &[u8]) -> bool {
+        self.side.get().with(|s| s.put(code, bytes))
+    }
+}
+
+impl Side {
+    fn put(&mut self, code: u8, bytes: &[u8]) -> bool {
+        if !self.open {
+            return false;
+        }
+        let n = bytes.len();
+        let mut out = Vec::from([128 | code]);
+        let masks: u8 = if self.secret.is_empty() { 0 } else { 128 };
+        if n < 126 {
+            out.push(masks | n as u8);
+        } else {
+            let size: usize = if n < 65536 { 2 } else { 8 };
+            out.push(masks | if size == 2 { 126 } else { 127 });
+            for i in 0..size {
+                out.push(((n >> (8 * (size - 1 - i))) & 255) as u8);
+            }
+        }
+        if masks == 0 {
+            out.extend_from_slice(bytes);
+        } else {
+            // Nobody else can guess the next one, which is what the standard asks for.
+            self.count += 1;
+            let mut from = self.secret.clone();
+            for i in 0..8 {
+                from.push(((self.count >> (8 * i)) & 255) as u8);
+            }
+            let mask = sha256(&from)[..4].to_vec();
+            let mut part = bytes.to_vec();
+            cover(&mut part, &mask);
+            out.extend_from_slice(&mask);
+            out.extend_from_slice(&part);
+        }
+        self.open = (try { self.stream.write(&out)? }).is_ok() && code != CLOSE;
+        self.open
+    }
+}
+
+/// Puts a mask on bytes, or takes it off.
+fn cover(bytes: &mut Vec<u8>, mask: &[u8]) {
+    if !mask.is_empty() {
+        for i in 0..bytes.len() {
+            bytes[i] = bytes[i] ^ mask[i % 4];
+        }
+    }
+}
+
+/// `None` if the connection cannot be used from two sides.
+fn over(from: Reader, secret: Vec<u8>) -> Option<WebSocket> {
+    let stream = from.stream.twin()?;
+    let side = Side { stream, open: true, secret, count: 0 };
+    let to = Sender { side: Shared::new(Lock::new(side)) };
+    Some(WebSocket { from, to, most: 16 << 20, ended: false })
+}
+
+struct Talk<F> {
+    code: Option<F>,
+}
+
+impl<F: FnOnce(&mut WebSocket) + Owned> Answering for Talk<F> {
+    fn answer(&mut self, to: Reader, _chunked: bool) -> Option<Reader> {
+        let mut socket = over(to, Vec::new())?;
+        let f = self.code.take()?;
+        f(&mut socket);
+        if !socket.ended {
+            socket.to.close();
+            // What comes until the other side agrees is lost, but it should not wait for long.
+            socket.set_patience(2000);
+            for _ in 0..1000 {
+                if socket.receive().is_none() {
+                    break;
+                }
+            }
+        }
+        None
+    }
+}
+
+/// What a server says to show that it knows what a WebSocket is.
+fn answer_to(key: &str) -> String {
+    base64(&sha1("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11".as_bytes()))
+}
+
+/// Nothing that has to be safe can depend on this one anymore. The standard still asks for it.
+fn sha1(bytes: &[u8]) -> Vec<u8> {
+    let mut all = bytes.to_vec();
+    all.push(128);
+    while all.len() % 64 != 56 {
+        all.push(0);
+    }
+    let bits = bytes.len() as u64 * 8;
+    for i in 0..8 {
+        all.push(((bits >> (56 - 8 * i)) & 255) as u8);
+    }
+    let mut h: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+    for block in 0..all.len() / 64 {
+        let mut w = [0u32; 80];
+        for i in 0..64 {
+            w[i / 4] = w[i / 4] << 8 | all[block * 64 + i] as u32;
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for i in 0..80 {
+            let (f, k) = match i / 20 {
+                0 => (b & c | !b & d, 0x5a827999u32),
+                1 => (b ^ c ^ d, 0x6ed9eba1u32),
+                2 => (b & c | b & d | c & d, 0x8f1bbcdcu32),
+                _ => (b ^ c ^ d, 0xca62c1d6u32),
+            };
+            let next = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(w[i]);
+            (e, d, c, b, a) = (d, c, b.rotate_left(30), a, next);
+        }
+        for (i, x) in [a, b, c, d, e].iter().enumerate() {
+            h[i] = h[i].wrapping_add(*x);
+        }
+    }
+    h.iter().flat_map(|x| (0..4).map(move |i| ((*x >> (24 - 8 * i)) & 255) as u8)).collect()
+}

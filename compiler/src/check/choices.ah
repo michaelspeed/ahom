@@ -478,7 +478,10 @@ impl Body {
             }
             ty = match ty {
                 Ty::Ref(_, t) | Ty::Box(t) => self.full(&t),
-                _ => break,
+                ty => match self.held_type(&ty) {
+                    Some(held) => self.full(&held),
+                    None => break,
+                },
             };
         }
         out

@@ -977,7 +977,19 @@ impl Body {
                     (_, Ty::Infer(_)) => break,
                     (Ty::Ref(m, t), _) if *m || !m_to => self.at(t),
                     (Ty::Box(t), _) => self.at(t),
-                    _ => break,
+                    (Ty::Adt(x, _), Ty::Adt(y, _)) if x == y => break,
+                    _ => match self.held(&place) {
+                        Some(held) => {
+                            derefs += 1;
+                            inner = self.at(&held.ty);
+                            place = held;
+                            if *m_to {
+                                self.need_mut(&mut place);
+                            }
+                            continue;
+                        }
+                        None => break,
+                    },
                 };
                 derefs += 1;
                 place = mk(ExprKind::Deref(Box::new(place)), next.clone(), span);
@@ -2316,11 +2328,14 @@ impl Body {
                     mk(ExprKind::Deref(Box::new(e)), *t, span)
                 }
                 Ty::Error => self.err(span),
-                _ => {
-                    let message = "{self.quote(&e.ty)} is not a reference";
-                    self.error("E0201", span, message);
-                    self.err(span)
-                }
+                _ => match self.held(&e) {
+                    Some(held) => Expr { span, ..held },
+                    None => {
+                        let message = "{self.quote(&e.ty)} is not a reference";
+                        self.error("E0201", span, message);
+                        self.err(span)
+                    }
+                },
             };
         }
         let e = self.expr(inner, wanted);
@@ -2378,8 +2393,17 @@ impl Body {
         let hint = if shift { None } else { Some(a.ty.clone()) };
         let b = self.expr(b, hint.as_ref());
         let b = self.peel(b);
-        let (at, bt) = (self.at(&a.ty), self.at(&b.ty));
+        let (mut at, bt) = (self.at(&a.ty), self.at(&b.ty));
         if op.is_comparison() {
+            let (mut a, mut b) = (a, b);
+            if let Some(item) = self.both_lists(&at, &bt) {
+                let goal = Ty::Ref(false, Box::new(Ty::Slice(Box::new(item))));
+                let (x, y) = (self.look(a), self.look(b));
+                a = self.coerce(x, &goal);
+                b = self.coerce(y, &goal);
+                at = goal;
+            }
+            let bt = self.at(&b.ty);
             let text = |s: &Self, t: &Ty| match t {
                 Ty::String | Ty::Str => true,
                 Ty::Ref(_, t) => s.at(t) == Ty::Str,
@@ -2423,6 +2447,21 @@ impl Body {
         }
         self.later.push(Later::Num(at.clone(), op, span));
         mk(ExprKind::Binary(op, Box::new(a), Box::new(b)), at, span)
+    }
+
+    /// The type of the items if these are two kinds of lists, which are compared as slices.
+    fn both_lists(&mut self, a: &Ty, b: &Ty) -> Option<Ty> {
+        let kind = |s: &Self, t: &Ty| {
+            let inner = if let Ty::Ref(_, t) = t { s.at(t) } else { t.clone() };
+            match inner {
+                Ty::Vec(t) => Some((0, *t)),
+                Ty::Slice(t) => Some((1, *t)),
+                Ty::Array(t, _) => Some((2, *t)),
+                _ => None,
+            }
+        };
+        let ((x, item), (y, other)) = (kind(self, a)?, kind(self, b)?);
+        if x != y && self.unify(&item, &other) { Some(item) } else { None }
     }
 
     /// An operator whose meaning comes from an `impl`.
@@ -2688,10 +2727,14 @@ impl Body {
     fn index_mut(&mut self, place: &mut Expr) -> bool {
         let ExprKind::Deref(e) = &mut place.kind else { return false };
         let ExprKind::Call(id, targs, args) = &mut e.kind else { return false };
-        if self.ck.fns[*id].in_trait != Some(self.ck.known("Index")) {
+        let Some(of) = self.ck.fns[*id].in_trait else { return false };
+        *id = if of == self.ck.known("Index") {
+            self.ck.traits[self.ck.known("IndexMut")].function("index_mut")
+        } else if of == self.ck.known("Deref") {
+            self.ck.traits[self.ck.known("DerefMut")].function("deref_mut")
+        } else {
             return false;
-        }
-        *id = self.ck.traits[self.ck.known("IndexMut")].function("index_mut");
+        };
         self.check_fixed(*id, e.span);
         let (_, ret) = self.signature(*id, targs, e.span);
         e.ty = ret;
@@ -3098,6 +3141,42 @@ impl Body {
         }
     }
 
+    /// What a value of a type with `Deref` holds, as a place.
+    fn held(&mut self, e: &Expr) -> Option<Expr> {
+        let ty = self.held_type(&e.ty)?;
+        let f = self.ck.traits[self.ck.known("Deref")].function("deref");
+        let of = self.at(&e.ty);
+        self.check_fixed(f, e.span);
+        let (_, ret) = self.signature(f, &[of.clone()], e.span);
+        self.progress();
+        let place = mk(ExprKind::Ref(false, Box::new(e.clone())), of.clone().shared(), e.span);
+        let call = ExprKind::Call(f, Vec::from([of]), Vec::from([place]));
+        let call = mk(call, ret, e.span);
+        Some(mk(ExprKind::Deref(Box::new(call)), ty, e.span))
+    }
+
+    /// The type of what a type with `Deref` holds.
+    pub fn held_type(&mut self, ty: &Ty) -> Option<Ty> {
+        let ty = self.at(ty);
+        if !(match &ty {
+                Ty::Adt(..) | Ty::Param(..) | Ty::Assoc(..) | Ty::Opaque(..) => true,
+                _ => false,
+            }) {
+            return None;
+        }
+        let id = self.ck.known("Deref");
+        let on = self.ck.normalize(&self.full(&ty));
+        if let Answer::No = self.ck.solve(&on, &TraitRef { id, args: Vec::new() }) {
+            return None;
+        }
+        let f = self.ck.traits[id].function("deref");
+        let (_, ret) = self.signature(f, &[ty], Span::default());
+        match self.at(&ret) {
+            Ty::Ref(_, t) => Some(self.at(&t)),
+            _ => None,
+        }
+    }
+
     /// Looks at the goals if they may tell what an open type is.
     pub fn settle_ty(&mut self, ty: &Ty) {
         if self.full(ty).is_open() && !self.goals.is_empty() {
@@ -3121,7 +3200,10 @@ impl Body {
         if marked(&name.name) {
             self.choose_member(&base);
         }
-        let base = self.deref_until(base, |_| false);
+        let mut base = self.deref_until(base, |_| false);
+        while !self.has_field(&base.ty, &name.name) && let Some(held) = self.held(&base) {
+            base = self.deref_until(held, |_| false);
+        }
         match base.ty.clone() {
             Ty::Tuple(ts) => {
                 if let Some(i) = name.name.parse::<usize>() && let Some(t) = ts.get(i) {
@@ -3147,10 +3229,24 @@ impl Body {
         }
     }
 
+    /// Whether a struct has a field that can be used here.
+    fn has_field(&self, ty: &Ty, name: &str) -> bool {
+        match ty {
+            Ty::Adt(id, _) if !self.ck.adts[*id].is_enum => {
+                let mut fields = self.ck.adts[*id].variants[0].fields.iter();
+                fields.any(|f| f.name == *name && self.ck.can_see(f.visible, self.module))
+            }
+            _ => false,
+        }
+    }
+
     fn index(&mut self, e: &ast::Expr, i: &ast::Expr, span: Span) -> Expr {
         let base = self.expr(e, None);
         self.settle_ty(&base.ty);
-        let base = self.deref_until(base, |_| false);
+        let mut base = self.deref_until(base, |_| false);
+        while is_user(&base.ty) && !self.is_indexed(&base.ty) && let Some(held) = self.held(&base) {
+            base = self.deref_until(held, |_| false);
+        }
         let index = self.expr(i, None);
         if is_user(&base.ty) {
             return self.index_or_not(base, index, span);
@@ -3226,6 +3322,16 @@ impl Body {
             }
         }
         self.no_index(&base.ty, span)
+    }
+
+    /// Whether a type has `Index` for anything.
+    fn is_indexed(&self, ty: &Ty) -> bool {
+        let ty = self.ck.normalize(&self.full(ty));
+        let args = Vec::from([Ty::Error]);
+        !(match self.ck.solve(&ty, &TraitRef { id: self.ck.known("Index"), args }) {
+            Answer::No => true,
+            _ => false,
+        })
     }
 
     fn indexed(&self, ty: &Ty, index: &Expr) -> bool {
@@ -3391,6 +3497,10 @@ impl Body {
                 ty => match self.ck.callable(&ty) {
                     Some(found) => break found,
                     None => {
+                        if let Some(held) = self.held(&f) {
+                            f = held;
+                            continue;
+                        }
                         let message = "{self.quote(&ty)} cannot be called";
                         self.error("E0201", f.span, message);
                         return self.err(span);
@@ -3775,7 +3885,13 @@ impl Body {
             let whole = match &place.ty {
                 Ty::Vec(t) | Ty::Array(t, _) => Ty::Slice(t.clone()),
                 Ty::String => Ty::Str,
-                _ => break,
+                _ => match self.held(&place) {
+                    Some(held) => {
+                        place = held;
+                        continue;
+                    }
+                    None => break,
+                },
             };
             let Some((true, id, impl_args)) = self.find_impl(&whole, &name.name, span) else {
                 break;

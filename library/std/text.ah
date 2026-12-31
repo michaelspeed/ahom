@@ -466,7 +466,32 @@ impl str {
     }
 }
 
+/// How a reference to text or bytes looks in memory.
+struct Bare {
+    at: *const u8,
+    len: usize,
+}
+
+impl str {
+    /// The UTF-8 bytes of the text, without a copy.
+    pub fn as_bytes(&self) -> &[u8] {
+        let bare = Bare { at: self.as_ptr(), len: self.len() };
+        unsafe { (&bare as *const Bare as *const &[u8]).read() }
+    }
+}
+
 impl String {
+    /// The UTF-8 bytes of the text, without a copy.
+    pub fn into_bytes(self) -> Vec<u8> {
+        let mut text = self;
+        let at = &mut text as *mut String;
+        unsafe {
+            let out = (at as *mut Vec<u8>).read();
+            at.write(String::new());
+            out
+        }
+    }
+
     /// Adds characters or texts at the end.
     pub fn extend<I: IntoIterator>(&mut self, items: I)
     where

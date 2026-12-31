@@ -1938,6 +1938,8 @@ pub mod std {
 
     pub mod unicode;
     pub mod url;
+    /// Messages that go both ways over one connection.
+    pub mod websocket;
 }
 
 pub use std::collections::{BTreeMap, BTreeSet, BinaryHeap, Hash, HashMap, HashSet, Hasher, Reverse};
@@ -1957,6 +1959,19 @@ pub trait Index<I> {
 /// What `a[i]` means where it is changed.
 pub trait IndexMut<I>: Index<I> {
     fn index_mut(&mut self, i: I) -> &mut Self::Output;
+}
+
+/// What `*x` means for a type that holds something else. Its fields and methods can be used without
+/// the star, and `&x` works as a reference to what it holds.
+pub trait Deref {
+    type Target;
+
+    fn deref(&self) -> &Self::Target;
+}
+
+/// What `*x` means where it is changed.
+pub trait DerefMut: Deref {
+    fn deref_mut(&mut self) -> &mut Self::Target;
 }
 
 /// How `collect` makes a value.

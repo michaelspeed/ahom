@@ -22,6 +22,9 @@ pub struct Socket {
     /// Whether this place is taken, and whether the program closed it.
     used: bool,
     closed: bool,
+    /// How often this place was taken. It is a part of the number that the program gets, so that an
+    /// old number never means a new socket.
+    turn: i64,
 }
 
 /// What a task has to know to wait for a socket. These are never given back, since the system may
@@ -130,14 +133,28 @@ fn keep(file: File, waits: *mut Waits, listens: bool, program: usize) -> i64 {
     w.sockets_lock.lock();
     let all = &mut w.sockets;
     let at = all.iter().position(|s| !s.used).unwrap_or(all.len());
-    let new = Socket { file, waits, listens, program, users: 0, used: true, closed: false };
+    let turn = if at == all.len() { 0 } else { (all[at].turn + 1) % (1 << 30) };
+    let new = Socket { file, waits, listens, program, users: 0, used: true, closed: false, turn };
     if at == all.len() {
         all.push(new);
     } else {
         all[at] = new;
     }
     w.sockets_lock.unlock();
-    at as i64
+    turn << 32 | at as i64
+}
+
+/// The place of a socket that a program knows by a number, if it is still there. The lock has to be
+/// held.
+fn place(number: i64) -> Option<usize> {
+    let at = (number & 0xffff_ffff) as usize;
+    let all = &world().sockets;
+    let is = number >= 0
+        && at < all.len()
+        && all[at].used
+        && !all[at].closed
+        && all[at].turn == number >> 32;
+    if is { Some(at) } else { None }
 }
 
 /// A socket while a call uses it.
@@ -179,11 +196,11 @@ fn take(at: i64, listens: bool) -> Result<Use, i64> {
     let w = world();
     let mut out = Err(-4);
     w.sockets_lock.lock();
-    if at >= 0 && at < w.sockets.len() as i64 {
-        let s = &mut w.sockets[at as usize];
-        if s.used && !s.closed && s.listens == listens {
+    if let Some(at) = place(at) {
+        let s = &mut w.sockets[at];
+        if s.listens == listens {
             s.users += 1;
-            out = Ok(Use { at: at as usize, file: s.file, waits: s.waits, program: s.program });
+            out = Ok(Use { at, file: s.file, waits: s.waits, program: s.program });
         }
     }
     w.sockets_lock.unlock();
@@ -193,11 +210,12 @@ fn take(at: i64, listens: bool) -> Result<Use, i64> {
 pub fn close(at: i64) -> i64 {
     let w = world();
     w.sockets_lock.lock();
-    if at >= 0 && at < w.sockets.len() as i64 && w.sockets[at as usize].used {
-        w.sockets[at as usize].closed = true;
-        end_unused(at as usize);
-    } else {
-        w.sockets_lock.unlock();
+    match place(at) {
+        Some(at) => {
+            w.sockets[at].closed = true;
+            end_unused(at);
+        }
+        None => w.sockets_lock.unlock(),
     }
     0
 }

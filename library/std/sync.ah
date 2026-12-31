@@ -50,6 +50,14 @@ impl<T> Shared<T> {
     }
 }
 
+impl<T> Deref for Shared<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.get()
+    }
+}
+
 impl<T> Clone for Shared<T> {
     fn clone(&self) -> Shared<T> {
         unsafe { ahom_sync_add(&mut (*self.at).count, 1) };

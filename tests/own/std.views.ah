@@ -1,0 +1,15 @@
+//# arrays_and_bytes: run
+fn main() {
+    println(
+        "{[1, 2].map(|x| "n{x}"):?} {["a", "b"].concat()} {[[1], [2]].concat():?} {Vec::from([Vec::from([1]), Vec::from([2, 3])]).concat():?}",
+    );
+    println(
+        "{["a".to_string(), "b".to_string()].concat()} {"aé".as_bytes():?} {"aé".to_string().into_bytes():?} {"x{1}".as_bytes().len()}",
+    );
+    let kept = "abc".to_string().as_bytes().to_vec();
+    println("{kept:?}");
+}
+
+//= ["n1", "n2"] ab [1, 2] [1, 2, 3]
+//= ab [97, 195, 169] [97, 195, 169] 2
+//= [97, 98, 99]

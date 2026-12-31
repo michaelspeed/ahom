@@ -1,0 +1,71 @@
+//# parts_go_out_while_they_are_made: run
+use std::http::{Limits, Request, Response, get, serve};
+use std::net::Net;
+
+fn handle(r: &Request) -> Response {
+    match r.path.as_str() {
+        "/count" => Response::stream(|out| {
+            for i in 0..3 {
+                if !out.send("{i}\n") {
+                    return;
+                }
+            }
+            out.send("");
+            out.send_bytes(&[33]);
+        }),
+        "/events" => Response::events(|out| {
+            out.event("tick", "1\n2");
+            out.event("", "x");
+        }),
+        "/bad" => Response::stream(|out| {
+            out.send("a");
+            panic("while it is sent");
+        }),
+        "/worse" => panic("before it is sent"),
+        _ => Response::text("hello"),
+    }
+}
+
+fn main() {
+    for path in ["/count", "/events", "/"] {
+        let r = handle(&Request::get(path)).whole();
+        println("{r.headers.get("Content-Type"):?} {r.body_text():?}");
+    }
+    println("{handle(&Request::get("/")) == Response::text("hello")}");
+    let l = Net::listen("127.0.0.1:0") catch {
+        e => panic("{e}"),
+    };
+    let at = "http://127.0.0.1:{l.port()}";
+    race {
+        serve(&*l, &Limits::usual(), |r| handle(r)),
+        for path in ["/count", "/events", "/bad", "/worse", "/"] {
+            match try { get("{at}{path}")? } {
+                Ok(
+                    r,
+                ) => println("{r.status} {r.headers.get("Transfer-Encoding"):?} {r.body_text():?}"),
+                Err(e) => println("{e}"),
+            }
+        },
+    };
+}
+
+//= Some("text/plain; charset=utf-8") Some("0\n1\n2\n!")
+//= Some("text/event-stream") Some("event: tick\ndata: 1\ndata: 2\n\ndata: x\n\n")
+//= Some("text/plain; charset=utf-8") Some("hello")
+//= true
+//= 200 Some("chunked") Some("0\n1\n2\n!")
+//= 200 Some("chunked") Some("event: tick\ndata: 1\ndata: 2\n\ndata: x\n\n")
+//= the other side is gone
+//= 500 None Some("{\"error\":\"Internal Server Error\"}")
+//= 200 None Some("hello")
+
+//# only_what_it_owns: error E0205 `closure` does not have `Owned`
+use std::http::Response;
+
+fn handle(name: &str) -> Response {
+    Response::stream(|out| {
+        out.send(name);
+    })
+}
+
+fn main() {}

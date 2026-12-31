@@ -1,9 +1,10 @@
 //! HTTP 1.1: a server, and requests to others.
 
+use super::format::digits;
 use super::json::{self, FromJson, Json, JsonError, ToJson};
 use super::net::{Listener, Net, Stream};
 use super::os::{IoError, text};
-use super::sync::{Lock, catch_panic};
+use super::sync::{Lock, Shared, catch_panic};
 use super::time::sleep;
 pub use super::url::{decode, encode};
 
@@ -67,7 +68,7 @@ impl Headers {
     }
 
     /// Whether a list such as `a, b` holds a word.
-    fn lists(&self, name: &str, word: &str) -> bool {
+    pub(super) fn lists(&self, name: &str, word: &str) -> bool {
         match self.get(name) {
             Some(v) => v.split(",").any(|w| w.trim().to_ascii_lowercase() == word),
             None => false,
@@ -199,11 +200,39 @@ pub struct Response {
     pub status: u16,
     pub headers: Headers,
     pub body: Vec<u8>,
+    pub(super) rest: Rest,
 }
 
 impl Response {
     pub fn new(status: u16) -> Response {
-        Response { status, headers: Headers::new(), body: Vec::new() }
+        Response { status, headers: Headers::new(), body: Vec::new(), rest: Rest { code: None } }
+    }
+
+    /// An answer whose body is sent while `f` makes it. `f` runs after the handler, so it can only
+    /// use what it owns.
+    pub fn stream<F: FnOnce(&mut Body) + Owned>(f: F) -> Response {
+        let mut out = Response::new(200).with_header("Content-Type", "text/plain; charset=utf-8");
+        out.rest = Rest::new(Parts { code: Some(f) });
+        out
+    }
+
+    /// Events for `EventSource` in a browser. `f` sends them with `event`.
+    pub fn events<F: FnOnce(&mut Body) + Owned>(f: F) -> Response {
+        Response::stream(
+            f,
+        ).with_header("Content-Type", "text/event-stream").with_header("Cache-Control", "no-store")
+    }
+
+    /// Waits for the body of an answer that `stream` made, and gives an answer that has all of it.
+    /// This is for tests, and for code that changes the bodies of answers.
+    pub fn whole(self) -> Response {
+        let mut out = self;
+        let Some(code) = out.rest.take() else { return out };
+        let mut body = Body { to: None, chunked: false, open: true, kept: Vec::new() };
+        let mut code = code;
+        code.fill(&mut body);
+        out.body.extend_from_slice(&body.kept);
+        out
     }
 
     pub fn text(text: &str) -> Response {
@@ -248,6 +277,118 @@ impl Response {
     /// Reads the body as a `T`.
     pub fn read<T: FromJson>(&self) -> T fails { JsonError } {
         read_json(&self.body)?
+    }
+}
+
+/// What follows the head of an answer, if that is not just its body.
+#[derive(Clone)]
+pub(super) struct Rest {
+    code: Option<Shared<Lock<Option<Box<dyn Answering>>>>>,
+}
+
+impl Rest {
+    pub(super) fn new<A: Answering>(code: A) -> Rest {
+        let code: Box<dyn Answering> = Box::new(code);
+        Rest { code: Some(Shared::new(Lock::new(Some(code)))) }
+    }
+
+    /// Only the first copy of an answer gets it.
+    fn take(&self) -> Option<Box<dyn Answering>> {
+        self.code.as_ref()?.get().with(|c| c.take())
+    }
+}
+
+impl Eq for Rest {
+    /// Code cannot be compared, so only answers without any are equal.
+    fn eq(&self, other: &Rest) -> bool {
+        self.code.is_none() && other.code.is_none()
+    }
+}
+
+impl Debug for Rest {
+    fn debug(&self) -> String {
+        if self.code.is_some() { "code".to_string() } else { "nothing".to_string() }
+    }
+}
+
+pub(super) trait Answering: Owned {
+    /// Goes on after the head was sent. Gives the connection back if it can be used again.
+    fn answer(&mut self, to: Reader, chunked: bool) -> Option<Reader>;
+
+    fn fill(&mut self, _to: &mut Body) {}
+}
+
+struct Parts<F> {
+    code: Option<F>,
+}
+
+impl<F: FnOnce(&mut Body) + Owned> Answering for Parts<F> {
+    fn answer(&mut self, to: Reader, chunked: bool) -> Option<Reader> {
+        let mut body = Body { to: Some(to), chunked, open: true, kept: Vec::new() };
+        self.fill(&mut body);
+        if chunked && body.open {
+            body.write("0\r\n\r\n".as_bytes());
+        }
+        if chunked && body.open { body.to } else { None }
+    }
+
+    fn fill(&mut self, to: &mut Body) {
+        if let Some(f) = self.code.take() {
+            f(to);
+        }
+    }
+}
+
+/// The body of an answer while it is made. Each part is on its way when `send` returns.
+pub struct Body {
+    /// `None` if the parts are only kept.
+    to: Option<Reader>,
+    chunked: bool,
+    open: bool,
+    kept: Vec<u8>,
+}
+
+impl Body {
+    /// Sends text. The result is `false` if the other side is gone, and then there is no reason to
+    /// go on.
+    pub fn send(&mut self, text: &str) -> bool {
+        self.send_bytes(text.as_bytes())
+    }
+
+    pub fn send_bytes(&mut self, bytes: &[u8]) -> bool {
+        // An empty part would say that the body is over.
+        if self.open && !bytes.is_empty() {
+            if self.chunked {
+                let mut all = "{digits(bytes.len(), 16, false, false)}\r\n".into_bytes();
+                all.extend_from_slice(bytes);
+                all.extend_from_slice(&[13, 10]);
+                self.write(&all);
+            } else {
+                self.write(bytes);
+            }
+        }
+        self.open
+    }
+
+    /// Sends an event. The browser gives it to those that listen for `name`, or to `onmessage` if
+    /// `name` is empty.
+    pub fn event(&mut self, name: &str, data: &str) -> bool {
+        let mut all = String::new();
+        if !name.is_empty() {
+            all.push_str("event: {one_line(name)}\n");
+        }
+        for line in data.replace("\r\n", "\n").replace("\r", "\n").split("\n") {
+            all.push_str("data: {line}\n");
+        }
+        all.push_str("\n");
+        self.send(&all)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        match &mut self.to {
+            Some(r) => self.open = (try { r.send(bytes)? }).is_ok(),
+            None => self.kept.extend_from_slice(bytes),
+        }
     }
 }
 
@@ -301,15 +442,15 @@ impl Limits {
 }
 
 /// Reads lines and blocks out of a stream.
-struct Reader {
-    stream: Box<dyn Stream>,
-    bytes: Vec<u8>,
-    at: usize,
+pub(super) struct Reader {
+    pub(super) stream: Box<dyn Stream>,
+    pub(super) bytes: Vec<u8>,
+    pub(super) at: usize,
 }
 
 impl Reader {
     /// Waits for more bytes. Gives `false` at the end.
-    fn more(&mut self) -> bool fails { HttpError } {
+    pub(super) fn more(&mut self) -> bool fails { HttpError } {
         let part = self.stream.read(16384) catch {
             e => fail HttpError::Io(e),
         };
@@ -323,7 +464,7 @@ impl Reader {
     }
 
     /// A line without its end, or `None` if nothing comes any more. `left` counts down.
-    fn line(&mut self, left: &mut usize) -> Option<String> fails { HttpError } {
+    pub(super) fn line(&mut self, left: &mut usize) -> Option<String> fails { HttpError } {
         let mut end = self.at;
         loop {
             while end < self.bytes.len() {
@@ -353,7 +494,7 @@ impl Reader {
         }
     }
 
-    fn exactly(&mut self, n: usize, out: &mut Vec<u8>) fails { HttpError } {
+    pub(super) fn exactly(&mut self, n: usize, out: &mut Vec<u8>) fails { HttpError } {
         let mut left = n;
         while left > 0 {
             if self.at == self.bytes.len() && !self.more()? {
@@ -366,7 +507,7 @@ impl Reader {
         }
     }
 
-    fn headers(&mut self, left: &mut usize) -> Headers fails { HttpError } {
+    pub(super) fn headers(&mut self, left: &mut usize) -> Headers fails { HttpError } {
         let mut out = Headers::new();
         loop {
             let Some(line) = self.line(left)? else { fail HttpError::Io(IoError::Closed) };
@@ -434,14 +575,15 @@ impl Reader {
         }
     }
 
-    fn send(&mut self, bytes: &[u8]) fails { HttpError } {
+    pub(super) fn send(&mut self, bytes: &[u8]) fails { HttpError } {
         self.stream.write(bytes) catch {
             e => fail HttpError::Io(e),
         };
     }
 
-    /// The next request, or `None` if there is no other. Also says whether to go on after it.
-    fn request(&mut self, limits: &Limits) -> Option<(Request, bool)> fails { HttpError } {
+    /// The next request, or `None` if there is no other. Also says whether to go on after it, and
+    /// whether the client is one of the old ones that do not know bodies in parts.
+    fn request(&mut self, limits: &Limits) -> Option<(Request, bool, bool)> fails { HttpError } {
         let mut left = limits.head;
         let Some(first) = self.line(&mut left)? else { return None };
         let parts: Vec<&str> = first.split(" ").collect();
@@ -456,31 +598,37 @@ impl Reader {
         let mut out = Request::new(method, target);
         out.headers = self.headers(&mut left)?;
         if out.headers.lists("Expect", "100-continue") {
-            self.send(&"HTTP/1.1 100 Continue\r\n\r\n".bytes().collect())?;
+            self.send("HTTP/1.1 100 Continue\r\n\r\n".as_bytes())?;
         }
         out.body = self.body(&out.headers, limits.body)?.unwrap_or(Vec::new());
-        let stays = if *version == "HTTP/1.0" {
+        let old = *version == "HTTP/1.0";
+        let stays = if old {
             out.headers.lists("Connection", "keep-alive")
         } else {
             !out.headers.lists("Connection", "close")
         };
-        Some((out, stays))
+        Some((out, stays, old))
     }
 
-    /// Sends an answer. `whole` is `false` for one that goes without its body.
-    fn respond(&mut self, r: &Response, whole: bool, stays: bool) fails { HttpError } {
+    /// Sends an answer. `whole` is `false` for one that goes without its body, and `parts` says
+    /// whether the client knows bodies in parts.
+    fn respond(&mut self, r: &Response, whole: bool, stays: bool, parts: bool) fails { HttpError } {
         let mut head = "HTTP/1.1 {r.status} {reason(r.status)}\r\n";
         for (name, value) in r.headers.iter() {
             head.push_str("{name}: {value}\r\n");
         }
-        if r.status != 204 && r.status != 304 {
+        if r.rest.code.is_some() {
+            if r.status != 101 && parts {
+                head.push_str("Transfer-Encoding: chunked\r\n");
+            }
+        } else if r.status != 204 && r.status != 304 {
             head.push_str("Content-Length: {r.body.len()}\r\n");
         }
-        if !stays {
+        if !stays && r.status != 101 {
             head.push_str("Connection: close\r\n");
         }
         head.push_str("\r\n");
-        let mut bytes: Vec<u8> = head.bytes().collect();
+        let mut bytes = head.into_bytes();
         if whole {
             bytes.extend_from_slice(&r.body);
         }
@@ -494,15 +642,34 @@ fn converse<F: Fn(&Request) -> Response>(stream: Box<dyn Stream>, limits: &Limit
     stream.set_patience(limits.idle);
     let mut r = Reader { stream, bytes: Vec::new(), at: 0 };
     let done = try {
-        while let Some((request, stays)) = r.request(limits)? {
+        while let Some((request, stays, old)) = r.request(limits)? {
             // A mistake in the answer to one request is no reason to drop all others.
             let answer = catch_panic(|| handler(&request));
             let mut answer = answer.unwrap_or(Response::error(500, reason(500)));
+            let whole = request.method != "HEAD";
+            let mut rest = answer.rest.take();
+            // The end of the connection ends a body for clients that do not know parts.
+            let stays = stays && (rest.is_none() || !old && answer.status != 101);
             // Older clients only count on it if the answer says so.
             if stays && request.headers.lists("Connection", "keep-alive") {
                 answer.headers.set("Connection", "keep-alive");
             }
-            r.respond(&answer, request.method != "HEAD", stays)?;
+            r.respond(&answer, whole, stays, !old)?;
+            if let Some(mut code) = rest.take() && whole {
+                let twin = r.stream.twin();
+                match catch_panic(move || code.answer(r, !old)) {
+                    Ok(Some(back)) => r = back,
+                    Ok(None) => return,
+                    Err(_) => {
+                        // What a panic left behind still has the connection.
+                        twin.map(|t| {
+                            let mut t = t;
+                            t.end();
+                        });
+                        return;
+                    }
+                }
+            }
             if !stays {
                 break;
             }
@@ -514,7 +681,7 @@ fn converse<F: Fn(&Request) -> Response>(stream: Box<dyn Stream>, limits: &Limit
         Err(HttpError::TooLarge) => 413,
         _ => return,
     };
-    let _ = try { r.respond(&Response::error(status, reason(status)), true, false)? };
+    let _ = try { r.respond(&Response::error(status, reason(status)), true, false, false)? };
 }
 
 /// Answers requests, each connection in a task of its own, until this task has to stop. If the
@@ -577,7 +744,7 @@ pub fn send(address: &str, request: &Request) -> Response needs { Net } fails { 
         head.push_str("{name}: {value}\r\n");
     }
     head.push_str("Content-Length: {request.body.len()}\r\nConnection: close\r\n\r\n");
-    let mut bytes: Vec<u8> = head.bytes().collect();
+    let mut bytes = head.into_bytes();
     bytes.extend_from_slice(&request.body);
     let mut r = Reader { stream, bytes: Vec::new(), at: 0 };
     r.send(&bytes)?;

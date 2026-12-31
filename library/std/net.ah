@@ -1,6 +1,7 @@
 //! Connections to other programs.
 
 use super::os::{IoError, call, taken, text};
+use super::sync::Shared;
 
 /// Bytes that go both ways.
 pub trait Stream: Owned {
@@ -13,6 +14,15 @@ pub trait Stream: Owned {
 
     /// How many milliseconds reading and writing wait for the other side.
     fn set_patience(&mut self, _ms: u64) {}
+
+    /// The same connection once more, so that one task can read while another one writes. It ends
+    /// when both are gone.
+    fn twin(&self) -> Option<Box<dyn Stream>> {
+        None
+    }
+
+    /// Ends the connection, also for its twins.
+    fn end(&mut self) {}
 }
 
 /// Waits for others to connect.
@@ -33,52 +43,67 @@ pub service Net {
 
 pub layer Net::host {
     fn connect(address: &str) -> Box<dyn Stream> fails { IoError } {
-        let socket = Socket { at: call(20, address, &[], 0)? };
+        let socket = Shared::new(Socket { number: call(20, address, &[], 0)? });
         Box::new(TcpStream { socket, patience: 0 })
     }
 
     fn listen(address: &str) -> Box<dyn Listener> fails { IoError } {
-        let socket = Socket { at: call(21, address, &[], 0)? };
-        let port = call(22, "", &[], socket.at)? as u16;
+        let socket = Socket { number: call(21, address, &[], 0)? };
+        let port = call(22, "", &[], socket.number)? as u16;
         Box::new(TcpListener { socket, port })
     }
 }
 
 /// A number that the runtime knows a connection by.
 struct Socket {
-    at: i64,
+    number: i64,
+}
+
+impl Socket {
+    /// The number never means another connection, so this can happen twice.
+    fn end(&self) {
+        let _ = try { call(26, "", &[], self.number)? };
+    }
 }
 
 impl Drop for Socket {
     fn drop(&mut self) {
-        let _ = try { call(26, "", &[], self.at)? };
+        self.end();
     }
 }
 
 struct TcpStream {
-    socket: Socket,
+    socket: Shared<Socket>,
     /// 0 for any time.
     patience: u64,
 }
 
 impl Stream for TcpStream {
     fn read(&mut self, most: usize) -> Vec<u8> fails { IoError } {
-        call(24, "{most} {self.patience}", &[], self.socket.at)?;
+        call(24, "{most} {self.patience}", &[], self.socket.get().number)?;
         taken()
     }
 
     fn write(&mut self, bytes: &[u8]) fails { IoError } {
-        call(25, "0 {self.patience}", bytes, self.socket.at)?;
+        call(25, "0 {self.patience}", bytes, self.socket.get().number)?;
     }
 
     fn set_patience(&mut self, ms: u64) {
         self.patience = ms;
     }
+
+    fn twin(&self) -> Option<Box<dyn Stream>> {
+        Some(Box::new(TcpStream { socket: self.socket.clone(), patience: self.patience }))
+    }
+
+    fn end(&mut self) {
+        self.socket.get().end();
+    }
 }
 
 /// The connection to a program that was started.
 pub(super) fn to_program(at: i64) -> Box<dyn Stream> {
-    Box::new(TcpStream { socket: Socket { at }, patience: 0 })
+    Box::new(TcpStream { socket: Shared::new(Socket { number: at }), patience: 0 })
 }
 
 struct TcpListener {
@@ -88,7 +113,7 @@ struct TcpListener {
 
 impl Listener for TcpListener {
     fn accept(&self) -> Box<dyn Stream> fails { IoError } {
-        let socket = Socket { at: call(23, "", &[], self.socket.at)? };
+        let socket = Shared::new(Socket { number: call(23, "", &[], self.socket.number)? });
         Box::new(TcpStream { socket, patience: 0 })
     }
 

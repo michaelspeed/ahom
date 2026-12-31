@@ -1,0 +1,170 @@
+//# messages_go_both_ways: run
+use std::http::{Limits, Request, Response, serve};
+use std::net::Net;
+use std::sync::{Lock, Shared};
+use std::websocket::{Message, Sender, WebSocket};
+
+/// Everyone gets what anyone says.
+fn chat(r: &Request, all: &Shared<Lock<Vec<Sender>>>) -> Response {
+    let all = all.clone();
+    WebSocket::accept(r, move |s| {
+        all.get().with(|a| a.push(s.sender()));
+        s.send("welcome");
+        while let Some(m) = s.receive() {
+            match m {
+                Message::Text(t) if t == "bye" => break,
+                Message::Text(t) => {
+                    all.get().with(|a| a.retain(|o| o.send(&t)));
+                }
+                Message::Bytes(b) => {
+                    s.send_bytes(&b);
+                }
+            }
+        }
+    })
+}
+
+fn main() {
+    let all = Shared::new(Lock::new(Vec::new()));
+    println("{chat(&Request::get("/"), &all).status}");
+    let l = Net::listen("127.0.0.1:0") catch {
+        e => panic("{e}"),
+    };
+    let at = "ws://127.0.0.1:{l.port()}/chat";
+    race {
+        serve(&*l, &Limits::usual(), |r| chat(r, &all)),
+        {
+            let mut a = WebSocket::connect(&at) catch {
+                e => panic("{e}"),
+            };
+            println("{a.receive():?}");
+            let mut b = WebSocket::connect(&at) catch {
+                e => panic("{e}"),
+            };
+            println("{b.receive():?}");
+            a.send("hello ü");
+            println("{a.receive():?} {b.receive():?}");
+            for n in [0, 125, 126, 65535, 65536, 200000] {
+                let bytes: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+                b.send_bytes(&bytes);
+                println("{n} {b.receive() == Some(Message::Bytes(bytes))}");
+            }
+            b.send("bye");
+            println("{b.receive():?} {b.receive():?}");
+            a.send("alone");
+            println("{a.receive():?}");
+            a.sender().close();
+            println("{a.receive():?} {a.send("x")}");
+            let refused = try { WebSocket::connect(&at.replace("ws:", "http:"))? };
+            println("{refused.err():?}");
+        },
+    };
+}
+
+//= 426
+//= Some(Text("welcome"))
+//= Some(Text("welcome"))
+//= Some(Text("hello ü")) Some(Text("hello ü"))
+//= 0 true
+//= 125 true
+//= 126 true
+//= 65535 true
+//= 65536 true
+//= 200000 true
+//= None None
+//= Some(Text("alone"))
+//= None false
+//= Some(BadAddress)
+
+//# what_does_not_follow_the_protocol: run
+use std::http::{HttpError, Limits, serve};
+use std::net::{Net, Stream};
+use std::websocket::{Message, WebSocket};
+
+const HEAD: &str = "GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+
+/// Reads until the end, and gives what came after the head.
+fn rest(s: &mut Box<dyn Stream>) -> Vec<u8> {
+    let mut all: Vec<u8> = Vec::new();
+    while let Ok(part) = (try { s.read(1000)? }) && !part.is_empty() {
+        all.extend_from_slice(&part);
+    }
+    let at = all.windows(4).position(|w| *w == [13, 10, 13, 10]).unwrap();
+    all[at + 4..].to_vec()
+}
+
+fn main() {
+    let l = Net::listen("127.0.0.1:0") catch {
+        e => panic("{e}"),
+    };
+    let at = "127.0.0.1:{l.port()}";
+    race {
+        serve(
+            &*l,
+            &Limits::usual(),
+            |r| WebSocket::accept(r, |s| {
+                while let Some(Message::Text(t)) = s.receive() {
+                    s.send(&t);
+                }
+            }),
+        ),
+        for (
+            what,
+            bytes,
+        ) in [
+            (
+                "in parts",
+                &[
+                    1,
+                    129,
+                    0,
+                    0,
+                    0,
+                    0,
+                    97,
+                    137,
+                    128,
+                    0,
+                    0,
+                    0,
+                    0,
+                    128,
+                    129,
+                    0,
+                    0,
+                    0,
+                    0,
+                    98,
+                    136,
+                    128,
+                    0,
+                    0,
+                    0,
+                    0,
+                ][..],
+            ),
+            ("no mask", &[129, 1, 97]),
+            ("not text", &[129, 129, 0, 0, 0, 0, 255]),
+            ("too large", &[130, 255, 255, 255, 255, 255, 255, 255, 255, 255]),
+            ("no start", &[128, 128, 0, 0, 0, 0]),
+            ("unknown", &[131, 128, 0, 0, 0, 0]),
+        ] {
+            // The mask is all zeros here.
+            let mut s = Net::connect(&at) catch {
+                e => panic("{e}"),
+            };
+            let sent = try {
+                s.write(&HEAD.bytes().collect())?;
+                s.write(bytes)?;
+            };
+            println("{what} {sent.is_ok()} {rest(&mut s):?}");
+        },
+    };
+}
+
+//= in parts true [138, 0, 129, 2, 97, 98, 136, 2, 3, 232]
+//= no mask true [136, 2, 3, 234]
+//= not text true [136, 2, 3, 239]
+//= too large true [136, 2, 3, 241]
+//= no start true [136, 2, 3, 234]
+//= unknown true [136, 2, 3, 234]
