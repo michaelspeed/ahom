@@ -331,10 +331,23 @@ fn simplify(code: &mut Code) {
             }
         }
     }
+    let order = forwards(code);
+    let mut ways = repeat(&(0 as u32), code.blocks.len());
+    for b in &order {
+        for n in after(&code.blocks[*b]) {
+            if let Some(n) = n {
+                ways[n.0 as usize] += 1;
+            }
+        }
+    }
+    ways[0] += 1;
+    // What holds at the start of the blocks that only one way leads to.
+    let mut starts: Vec<Vec<(Value, Value)>> = repeat(&Vec::new(), code.blocks.len());
     let mut blocks = take(&mut code.blocks);
-    for steps in blocks.iter_mut() {
+    for b in order {
+        let steps = &mut blocks[b];
         // Copies of values that change, until they do.
-        let mut lent: Vec<(Value, Value)> = Vec::new();
+        let mut lent = take(&mut starts[b]);
         for s in steps.iter_mut() {
             s.rename(|v| {
                 let mut v = v;
@@ -359,6 +372,13 @@ fn simplify(code: &mut Code) {
                     same[out.0 as usize] = Some(v);
                 } else if v != out && lent.len() < 32 {
                     lent.push((out, v));
+                }
+            }
+        }
+        if !lent.is_empty() {
+            for n in after(steps) {
+                if let Some(n) = n && ways[n.0 as usize] == 1 {
+                    starts[n.0 as usize] = lent.clone();
                 }
             }
         }
@@ -1206,6 +1226,7 @@ fn is_costly(op: &Op, n: u64) -> bool {
         },
         Op::Over(op, ..) => *op == Two::Mul,
         Op::Int(..) => n >= 4096,
+        Op::Store(..) | Op::StoreAt(..) => n != 0,
         Op::Float(..) => true,
         _ => false,
     }
@@ -1498,21 +1519,34 @@ fn addresses(code: &mut Code) {
     for _ in 0..2 {
         changes.clear();
         for (i, steps) in code.blocks.iter().enumerate() {
+            // Those made from something that changes, which only hold until it does.
+            let mut brief: Vec<(Value, Value)> = Vec::new();
             for (j, s) in steps.iter().enumerate() {
                 if let (Some(out), true) = (s.out, s.out.is_some_and(|o| once(o))) {
+                    let mut from: [Option<Value>; 2] = [None, None];
                     match &s.op {
-                        Op::Two(Two::Shl, v, n) if once(*v) && code.type_of(out) == Type::I64 => {
+                        Op::Two(Two::Shl, v, n) if code.type_of(out) == Type::I64 => {
                             if let Some(n) = code.known(*n) {
                                 scaled[out.0 as usize] = Some((*v, n as u32));
+                                from = [Some(*v), None];
                             }
                         }
-                        Op::Two(Two::Add, a, b) if once(*a) && once(*b) => {
+                        Op::Two(Two::Add, a, b) if code.type_of(out) == Type::I64 => {
                             if let Some((v, n)) = scaled[b.0 as usize] {
                                 changes.push((i, j, Op::Scaled(*a, v, n)));
                                 sums[out.0 as usize] = Some((*a, v, n));
+                                from = [Some(*a), Some(v)];
+                            } else if code.known(*a).is_none() && code.known(*b).is_none() {
+                                sums[out.0 as usize] = Some((*a, *b, 0));
+                                from = [Some(*a), Some(*b)];
                             }
                         }
                         _ => {}
+                    }
+                    for v in from {
+                        if let Some(v) = v && !once(v) {
+                            brief.push((out, v));
+                        }
                     }
                 }
                 let fits = |t: Type, n: u32| t.bytes() == 1u64 << n;
@@ -1534,6 +1568,19 @@ fn addresses(code: &mut Code) {
                     }
                     _ => {}
                 }
+                if let Some(out) = s.out && !brief.is_empty() {
+                    brief.retain(|b| {
+                        if b.1 == out {
+                            scaled[b.0.0 as usize] = None;
+                            sums[b.0.0 as usize] = None;
+                        }
+                        b.1 != out
+                    });
+                }
+            }
+            for (v, _) in brief {
+                scaled[v.0 as usize] = None;
+                sums[v.0 as usize] = None;
             }
         }
     }
