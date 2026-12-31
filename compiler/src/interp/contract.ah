@@ -1,0 +1,566 @@
+//! Checks contracts while a program runs.
+//!
+//! Nothing is checked during the check of a contract: a function that is used in its own contract
+//! would never come to an end.
+
+use super::value::{Place, Proj, Value, same, slot};
+use crate::check::{last_position, repeat, without_sign};
+use std::collections::VecDeque;
+use super::{Flow, Frame, Panic, Res, Vm, ops, stop};
+use crate::check::tir::{Clause, Contract, Expr, Fn, FnId, LocalId, LoopCheck, Shape};
+use crate::check::ty::{AdtId, IntTy};
+use crate::source::Span;
+
+/// The longest text that a message shows for one value.
+const LONGEST: usize = 80;
+
+#[derive(Default)]
+pub struct Watch {
+    /// Above zero while a contract is checked.
+    pub quiet: usize,
+    /// The struct with invariants whose function is running.
+    pub own: Option<AdtId>,
+    /// What `decreases` gave for each call that has not returned yet.
+    measures: Vec<(FnId, Vec<(i128, IntTy)>)>,
+    /// The items that made a `forall` false, the innermost first.
+    witnesses: Vec<String>,
+}
+
+fn refuse<T>(message: String, span: Span, note: &str, at: Span) -> Res<T> {
+    Err(Box::new(Flow::Panic(Panic { message, span, note: Some((note.to_string(), at)) })))
+}
+
+/// A contract during a call.
+struct Held {
+    contract: &Contract,
+    frame: Frame,
+    /// What each `&mut` parameter pointed to at the start: its name, its place and a copy.
+    before: Vec<(&str, Place, Place)>,
+    allowed: Vec<Place>,
+}
+
+struct Before {
+    held: Vec<Held>,
+    /// How many contracts have a `decreases`.
+    measured: usize,
+    /// The values whose invariants have to hold again.
+    kept: Vec<Value>,
+}
+
+impl Vm {
+    pub fn call_watched(
+        &mut self,
+        id: FnId,
+        args: Vec<Value>,
+        caller: Option<AdtId>,
+        span: Span,
+    ) -> Res<Value> {
+        let program = self.program;
+        let f = &program.fns[id];
+        let mut before = self.before(f, id, &args, caller, span)?;
+        let result = self.call_plain(f, args);
+        self.after(f, &mut before, result, caller, span)
+    }
+
+    /// Checks what has to hold when a call starts, and keeps what its end is compared with.
+    fn before(
+        &mut self,
+        f: &Fn,
+        id: FnId,
+        args: &[Value],
+        caller: Option<AdtId>,
+        span: Span,
+    ) -> Res<Box<Before>> from f {
+        let mut held = Vec::new();
+        let mut measured = 0;
+        for c in &f.contracts {
+            let mut frame: Frame = repeat(&None, c.locals);
+            for (p, v) in c.params.iter().zip(args) {
+                self.bind(p, &Place::new(v.clone()), &mut frame, true)?;
+            }
+            for r in &c.requires {
+                if !self.holds(r, &mut frame)? {
+                    let shown = self.shown(r, &mut frame);
+                    let message = "`{f.name}` requires `{r.text}`{shown}";
+                    return refuse(message, span, "required here", r.expr.span);
+                }
+            }
+            if let Some(d) = &c.decreases {
+                let now = self.measure(d, &mut frame)?;
+                let last = last_position(&self.watch.measures, |m| m.0 == id);
+                if let Some(last) = last.map(|i| &self.watch.measures[i].1) && !less(&now, last) {
+                    let message = "`{f.name}` calls itself, but `{d.text}` does not decrease: it was {list(last)} and is {list(&now)}";
+                    return refuse(message, span, "declared here", d.expr.span);
+                }
+                self.watch.measures.push((id, now));
+                measured += 1;
+            }
+            self.fill_olds(&c.olds, &mut frame)?;
+            let (mut before, mut allowed) = (Vec::new(), Vec::new());
+            if let Some(m) = &c.modifies {
+                for (i, name) in &m.params {
+                    if let Value::Ref(p) = &args[*i] {
+                        let p = Place { view: None, ..p.clone() };
+                        let copy = p.with(|v| v.clone()).unwrap_or(Value::Moved);
+                        before.push((name.as_str(), p, Place::new(snapshot(&copy))));
+                    }
+                }
+                self.watch.quiet += 1;
+                for e in &m.places {
+                    let mut p = self.place(e, &mut frame)?;
+                    // `self` stands for everything behind it.
+                    if let Some(Some(target)) = p.with(|v| match v {
+                            Value::Ref(p) => Some(p.clone()),
+                            _ => None,
+                        }) {
+                        p = target;
+                    }
+                    allowed.push(p);
+                }
+                self.watch.quiet -= 1;
+            }
+            held.push(Held { contract: c, frame, before, allowed });
+        }
+        // Calls between functions of the same type may see an invariant that does not hold yet.
+        let kept: Vec<Value> = match f.own {
+            Some(own) if caller != Some(own) => f.keeps.iter().map(|i| args[*i].clone()).collect(),
+            _ => Vec::new(),
+        };
+        Ok(Box::new(Before { held, measured, kept }))
+    }
+
+    /// Checks what has to hold when a call ends.
+    fn after(
+        &mut self,
+        f: &Fn,
+        before: &mut Before,
+        result: Res<Value>,
+        caller: Option<AdtId>,
+        span: Span,
+    ) -> Res<Value> {
+        let result = result?;
+        for _ in 0..before.measured {
+            self.watch.measures.pop();
+        }
+        if f.own.is_some() && caller != f.own {
+            for v in &before.kept {
+                if let Value::Ref(p) = v {
+                    self.keeps(p, &f.name, span)?;
+                }
+            }
+            self.keeps_all(&result, f.own.unwrap(), &f.name, span)?;
+        }
+        let result = slot(result);
+        for h in &mut before.held {
+            if let Some(id) = h.contract.result {
+                h.frame[id] = Some(result.clone());
+            }
+            for e in &h.contract.ensures {
+                if !self.holds(e, &mut h.frame)? {
+                    let shown = self.shown(e, &mut h.frame);
+                    let message = "`{f.name}` did not ensure `{e.text}`{shown}";
+                    return refuse(message, e.expr.span, "called here", span);
+                }
+            }
+            for (name, now, before) in &h.before {
+                for a in &h.allowed {
+                    let inside = same(&a.root, &now.root) && starts(&a.path, &now.path);
+                    if inside && let Some(v) = a.with(|v| v.clone()) {
+                        let path = a.path[now.path.len()..].to_vec();
+                        Place { path, ..before.clone() }.set(snapshot(&v));
+                    }
+                }
+                let (a, b) = (before.with(|v| v.clone()), now.with(|v| snapshot(v)));
+                let (Some(a), Some(b)) = (a, b) else { continue };
+                if let Some(path) = self.difference(&a, &b) {
+                    let message = "`{f.name}` changed `{name}{path}`, which its `modifies` does not list";
+                    let at = h.contract.modifies.as_ref().unwrap().span;
+                    return refuse(message, at, "called here", span);
+                }
+            }
+        }
+        Ok(result.get().with(|v| replace(v, Value::Moved)))
+    }
+
+    fn holds(&mut self, c: &Clause, f: &mut Frame) -> Res<bool> {
+        self.watch.witnesses.clear();
+        self.watch.quiet += 1;
+        let v = self.eval(&c.expr, f)?;
+        self.watch.quiet -= 1;
+        Ok(v.bool())
+    }
+
+    /// Whether the function's contracts let it be called like this.
+    pub fn admits(&mut self, id: FnId, args: &[Value]) -> bool {
+        let program = self.program;
+        for c in &program.fns[id].contracts {
+            let mut frame: Frame = repeat(&None, c.locals);
+            for (p, v) in c.params.iter().zip(args) {
+                if self.bind(p, &Place::new(v.clone()), &mut frame, true).is_err() {
+                    return false;
+                }
+            }
+            for r in &c.requires {
+                match self.holds(r, &mut frame) {
+                    Ok(true) => {}
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
+
+    /// Whether every struct in a value keeps its invariants.
+    pub fn sound(&mut self, v: &Value) -> bool {
+        match v {
+            Value::Adt(
+                _,
+                _,
+                vs,
+            ) => {
+                vs.iter().all(|v| self.sound(v))
+                    && self.keeps(&Place::new(v.clone()), "", Span::default()).is_ok()
+            }
+            Value::Tuple(vs)
+            | Value::Array(vs)
+            | Value::Vec(vs) => { vs.iter().all(|v| self.sound(v)) }
+            Value::Box(v) => self.sound(v),
+            Value::Ref(p) => p.with(|v| v.clone()).is_some_and(|v| self.sound(&v)),
+            _ => true,
+        }
+    }
+
+    pub fn example(&mut self, c: &Clause, name: &str, f: &mut Frame) -> Res<()> {
+        self.watch.witnesses.clear();
+        if self.eval(&c.expr, f)?.bool() {
+            return Ok(());
+        }
+        stop("this example of `{name}` is false: `{c.text}`", c.expr.span)
+    }
+
+    pub fn fill_olds(&mut self, olds: &[(LocalId, Expr)], f: &mut Frame) -> Res<()> {
+        self.watch.quiet += 1;
+        for (id, e) in olds {
+            let p = self.place(e, f)?;
+            let v = self.read(&p, false, e.span)?;
+            f[*id] = Some(slot(snapshot(&v)));
+        }
+        self.watch.quiet -= 1;
+        Ok(())
+    }
+
+    fn measure(&mut self, c: &Clause, f: &mut Frame) -> Res<Vec<(i128, IntTy)>> {
+        self.watch.quiet += 1;
+        let v = self.eval(&c.expr, f)?;
+        self.watch.quiet -= 1;
+        let parts = if let Value::Tuple(vs) = v { vs } else { Vec::from([v]) };
+        let mut out = Vec::new();
+        for v in parts {
+            let Value::Int(v, t) = v else { panic("checked to be integers") };
+            if t.signed() && v < 0 {
+                let message = "`decreases {c.text}` went below zero, to {v}";
+                return stop(message, c.expr.span);
+            }
+            out.push((v, t));
+        }
+        Ok(out)
+    }
+
+    pub fn loop_check(&mut self, c: &LoopCheck, f: &mut Frame) -> Res<()> {
+        for i in &c.invariants {
+            if !self.holds(i, f)? {
+                let shown = self.shown(i, f);
+                return stop("the loop broke `invariant {i.text}`{shown}", i.expr.span);
+            }
+        }
+        if let Some(d) = &c.decreases {
+            let now = self.measure(d, f)?;
+            if let Some(last) = &f[c.last] && let Value::Tuple(last) = last.get().get() {
+                let last = last
+                    .iter()
+                    .map(|v| if let Value::Int(v, t) = v { (*v, *t) } else { panic("unreachable") })
+                    .collect();
+                if !less(&now, &last) {
+                    let (text, last, now) = (&d.text, list(&last), list(&now));
+                    let message = "the loop did not decrease `{text}`: it was {last} and is {now}";
+                    return stop(message, d.expr.span);
+                }
+            }
+            let now = now.into_iter().map(|(v, t)| Value::Int(v, t)).collect();
+            f[c.last] = Some(slot(Value::Tuple(now)));
+        }
+        Ok(())
+    }
+
+    /// Checks the invariants of a value that a struct literal made.
+    pub fn created(&mut self, v: Value, adt: AdtId, span: Span) -> Res<Value> {
+        if self.program.adts[adt].invariant.is_none() || self.watch.quiet > 0 {
+            return Ok(v);
+        }
+        let p = Place::new(v);
+        self.keeps(&p, "", span)?;
+        Ok(p.root.get().with(|v| replace(v, Value::Moved)))
+    }
+
+    /// `by` is the function that changed the value, or empty for a new one.
+    fn keeps(&mut self, p: &Place, by: &str, span: Span) -> Res<()> {
+        let adt = p.with(|v| if let Value::Adt(id, ..) = v { Some(*id) } else { None });
+        let program = self.program;
+        let Some(Some(adt)) = adt else { return Ok(()) };
+        let Some(c) = &program.adts[adt as usize].invariant else { return Ok(()) };
+        let mut frame: Frame = repeat(&None, c.locals);
+        self.bind(&c.params[0], &Place::new(Value::Ref(p.clone())), &mut frame, true)?;
+        for i in &c.requires {
+            if !self.holds(i, &mut frame)? {
+                let shown = self.shown(i, &mut frame);
+                let message = if by.is_empty() {
+                    "this `{c.name}` breaks `invariant {i.text}`{shown}"
+                } else {
+                    "`{by}` left a `{c.name}` that breaks `invariant {i.text}`{shown}"
+                };
+                return refuse(message, span, "declared here", i.expr.span);
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks every value of the struct `own` inside of `v`.
+    fn keeps_all(&mut self, v: &Value, own: AdtId, by: &str, span: Span) -> Res<()> {
+        match v {
+            Value::Adt(id, _, vs) => {
+                if *id as usize == own {
+                    self.keeps(&Place::new(v.clone()), by, span)?;
+                }
+                for v in vs {
+                    self.keeps_all(v, own, by, span)?;
+                }
+                Ok(())
+            }
+            Value::Tuple(vs) | Value::Array(vs) | Value::Vec(vs) => {
+                for v in vs {
+                    self.keeps_all(v, own, by, span)?;
+                }
+                Ok(())
+            }
+            Value::Box(v) => self.keeps_all(v, own, by, span),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn quantify(&mut self, all: bool, items: Value, f: Value, span: Span) -> Res<bool> {
+        let start = self.watch.witnesses.len();
+        let mut found = false;
+        self.walk(
+            items,
+            span,
+            &mut |s, v| {
+                let holds = s.call_value(f.clone(), Vec::from([v.clone()]), span)?.bool();
+                found = holds != all;
+                if found && all {
+                    let text = s.brief(&v);
+                    s.watch.witnesses.push(text);
+                } else {
+                    s.watch.witnesses.truncate(start);
+                }
+                Ok(found)
+            },
+        )?;
+        Ok(found != all)
+    }
+
+    /// The values that a false condition talks about.
+    pub fn shown(&mut self, c: &Clause, f: &mut Frame) -> String {
+        let mut out = Vec::new();
+        self.watch.quiet += 1;
+        for (text, e) in &c.shown {
+            let Ok(p) = self.place(e, f) else { continue };
+            let Some(v) = p.with(|v| v.clone()) else { continue };
+            // A part of a list is behind its reference already.
+            let v = if p.view.is_some() { Value::Ref(p) } else { v };
+            if !(match v {
+                    Value::Moved => true,
+                    _ => false,
+                }) {
+                out.push("{text} = {self.brief(&v)}");
+            }
+        }
+        self.watch.quiet -= 1;
+        let mut witnesses = take(&mut self.watch.witnesses);
+        if !witnesses.is_empty() {
+            witnesses.reverse();
+            out.push("false for {witnesses.join(", then ")}");
+        }
+        if out.is_empty() { String::new() } else { "; {out.join(", ")}" }
+    }
+
+    /// A short text for any value, which never runs code of the program.
+    pub fn brief(&self, v: &Value) -> String {
+        let mut out = String::new();
+        self.sketch(v, &mut out);
+        if out.chars().count() > LONGEST {
+            out = String::from_chars(out.chars().take(LONGEST - 2).chain("..".chars()));
+        }
+        out
+    }
+
+    fn sketch(&self, v: &Value, out: &mut String) {
+        // The rest would be cut off.
+        if out.len() > 4 * LONGEST {
+            return;
+        }
+        let list = |out: &mut String, open: &str, vs: &[Value], close: &str| {
+            out.push_str(open);
+            for (i, v) in vs.iter().enumerate().take(LONGEST) {
+                out.push_str(if i > 0 { ", " } else { "" });
+                self.sketch(v, out);
+            }
+            out.push_str(close);
+        };
+        match v {
+            Value::Int(v, IntTy::U128) => out.push_str(&without_sign(*v).to_string()),
+            Value::Int(v, _) => out.push_str(&"{v}"),
+            Value::Float(v) => out.push_str(&"{v:?}"),
+            Value::Bool(v) => out.push_str(&"{v}"),
+            Value::Char(v) => out.push_str(&"{v:?}"),
+            Value::Str(_) | Value::String(_) => out.push_str(&"{v.str():?}"),
+            Value::Tuple(vs) => list(out, "(", vs, if vs.len() == 1 { ",)" } else { ")" }),
+            Value::Array(vs) | Value::Vec(vs) => list(out, "[", vs, "]"),
+            Value::Iter(vs) => list(out, "[", &vs.iter().cloned().collect(), "]"),
+            Value::Adt(adt, variant, vs) => {
+                let v = &self.program.adts[*adt as usize].variants[*variant as usize];
+                out.push_str(&v.name);
+                match v.shape {
+                    Shape::Unit => {}
+                    Shape::Tuple => list(out, "(", vs, ")"),
+                    Shape::Named => {
+                        out.push_str(" {{ ");
+                        for (i, ((name, _), v)) in v.fields.iter().zip(vs).enumerate() {
+                            out.push_str(if i > 0 { ", " } else { "" });
+                            out.push_str(name);
+                            out.push_str(": ");
+                            self.sketch(v, out);
+                        }
+                        out.push_str(" }}");
+                    }
+                }
+            }
+            Value::Box(v) | Value::Dyn(v, _) => self.sketch(v, out),
+            Value::Ref(_) => match self.look(v, Span::default()) {
+                Ok(v) => self.sketch(&v, out),
+                Err(_) => out.push('?'),
+            },
+            Value::Range(r) => {
+                if let Some((v, t)) = r.get().0 {
+                    self.sketch(&Value::Int(v, t), out);
+                }
+                out.push_str(if r.get().2 { "..=" } else { ".." });
+                if let Some((v, t)) = r.get().1 {
+                    self.sketch(&Value::Int(v, t), out);
+                }
+            }
+            Value::Fn(_) | Value::Closure(..) => out.push_str("a function"),
+            Value::Moved => out.push_str("a moved value"),
+        }
+    }
+
+    /// Where two values differ, as text to put after the name of the first.
+    fn difference(&self, a: &Value, b: &Value) -> Option<String> {
+        let lists = |xs: &[Value], ys: &[Value], name: &dyn Fn(usize) -> String| {
+            if xs.len() != ys.len() {
+                return Some(String::new());
+            }
+            xs
+                .iter()
+                .zip(ys)
+                .enumerate()
+                .find_map(|(i, (x, y))| { self.difference(x, y).map(|rest| "{name(i)}{rest}") })
+        };
+        let differ = |same: bool| if same { None } else { Some(String::new()) };
+        match (a, b) {
+            (Value::Int(x, _), Value::Int(y, _)) => differ(x == y),
+            (Value::Float(x), Value::Float(y)) => differ(same_bits(*x, *y)),
+            (Value::Bool(x), Value::Bool(y)) => differ(x == y),
+            (Value::Char(x), Value::Char(y)) => differ(x == y),
+            (
+                Value::Str(_) | Value::String(_),
+                Value::Str(_) | Value::String(_),
+            ) => { differ(a.str() == b.str()) }
+            (Value::Tuple(xs), Value::Tuple(ys)) => lists(xs, ys, &|i| ".{i}"),
+            (Value::Array(xs), Value::Array(ys))
+            | (Value::Vec(xs), Value::Vec(ys)) => { lists(xs, ys, &|i| "[{i}]") }
+            (Value::Iter(xs), Value::Iter(ys)) => {
+                let xs: Vec<Value> = xs.iter().cloned().collect();
+                let ys: Vec<Value> = ys.iter().cloned().collect();
+                lists(&xs, &ys, &|i| "[{i}]")
+            }
+            (Value::Adt(id, v, xs), Value::Adt(_, w, ys)) => {
+                if v != w {
+                    return Some(String::new());
+                }
+                let fields = &self.program.adts[*id as usize].variants[*v as usize].fields;
+                lists(xs, ys, &|i| ".{fields[i].0}")
+            }
+            (Value::Box(x), Value::Box(y)) => self.difference(x, y),
+            (
+                Value::Dyn(x, t),
+                Value::Dyn(y, u),
+            ) => { if t == u { self.difference(x, y) } else { Some(String::new()) } }
+            (Value::Ref(_), Value::Ref(_)) => {
+                match (self.look(a, Span::default()), self.look(b, Span::default())) {
+                    (Ok(x), Ok(y)) => self.difference(&x, &y),
+                    _ => None,
+                }
+            }
+            (Value::Range(x), Value::Range(y)) => differ(*x.get() == *y.get()),
+            (Value::Fn(x), Value::Fn(y)) => differ(x == y),
+            (Value::Closure(x, a), Value::Closure(y, b)) => differ(x == y && same(a, b)),
+            (Value::Moved, Value::Moved) => None,
+            _ => Some(String::new()),
+        }
+    }
+}
+
+/// A copy that later changes cannot reach, with a copy of everything behind references too.
+pub fn snapshot(v: &Value) -> Value {
+    let all = |vs: &Vec<Value>| vs.iter().map(snapshot).collect();
+    match v {
+        Value::Tuple(vs) => Value::Tuple(all(vs)),
+        Value::Array(vs) => Value::Array(all(vs)),
+        Value::Vec(vs) => Value::Vec(all(vs)),
+        Value::Iter(vs) => Value::Iter(VecDeque::from(vs.iter().map(snapshot))),
+        Value::Adt(id, variant, vs) => Value::Adt(*id, *variant, all(vs)),
+        Value::Box(v) => Value::Box(Box::new(snapshot(v))),
+        Value::Dyn(v, t) => Value::Dyn(Box::new(snapshot(v)), *t),
+        Value::Ref(p) => {
+            let copy = p.with(|v| v.clone()).unwrap_or(Value::Moved);
+            Value::Ref(Place { view: p.view, ..Place::new(snapshot(&copy)) })
+        }
+        v => v.clone(),
+    }
+}
+
+fn starts(path: &[Proj], with: &[Proj]) -> bool {
+    path.len() >= with.len() && path.iter().zip(with).all(|(a, b)| a == b)
+}
+
+/// The first part that differs decides, as it does when words are sorted.
+fn less(a: &[(i128, IntTy)], b: &[(i128, IntTy)]) -> bool {
+    let parts = a.iter().zip(b).map(|((x, t), (y, _))| ops::order(*x, *y, *t));
+    parts.into_iter().find(|o| *o != Ordering::Equal) == Some(Ordering::Less)
+}
+
+fn list(m: &[(i128, IntTy)]) -> String {
+    let one = |(v, t): &(i128, IntTy)| match t {
+        IntTy::U128 => without_sign(*v).to_string(),
+        _ => "{v}",
+    };
+    match m {
+        [one_part] => one(one_part),
+        parts => "({parts.iter().map(one).collect().join(", ")})",
+    }
+}
+
+/// Whether two numbers are the same one, which `==` denies for NaN, and says about both zeros.
+fn same_bits(x: f64, y: f64) -> bool {
+    if x.is_nan() { y.is_nan() } else { x == y && 1.0 / x == 1.0 / y }
+}

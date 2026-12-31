@@ -1,0 +1,1245 @@
+//! Runs a checked program directly. This is the reference for what programs mean: the native
+//! backends are tested against it.
+
+pub mod builtins;
+pub mod contract;
+pub mod generate;
+pub mod glue;
+pub mod ops;
+pub mod value;
+
+pub use generate::{Trial, try_function, try_test};
+
+use crate::check::tir::{
+    Arm,
+    Base,
+    Bind,
+    Builtin,
+    Capture,
+    Clause,
+    ConstId,
+    Example,
+    Expr,
+    ExprKind,
+    Fn,
+    FnId,
+    LocalId,
+    LoopCheck,
+    LoopId,
+    Pat,
+    PatKind,
+    Program,
+    Stmt,
+    TextPart,
+    UnOp,
+};
+use crate::check::ty::{AdtId, IntTy, Ty};
+use crate::source::Span;
+use crate::ast::BinOp;
+use crate::check::repeat;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Shared;
+use value::{Place, Proj, Slot, Value, View, slot};
+
+/// Takes what a program writes.
+pub type Writer = &mut dyn FnMut(&str);
+
+/// What a program is told when it does something that only native code can.
+pub const NATIVE: &str = "raw pointers, destructors and functions of C only work in native programs";
+
+pub struct Panic {
+    pub message: String,
+    pub span: Span,
+    /// Another place that has to do with it, and how.
+    pub note: Option<(String, Span)>,
+}
+
+/// Runs one example or test.
+pub fn run_example(
+    program: &Program,
+    example: &Example,
+    out: Writer,
+    errors: Writer,
+    stack: usize,
+) -> Result<(), Panic> {
+    let mut out = |text: &str| out(text);
+    let mut errors = |text: &str| errors(text);
+    let mut vm = Vm::new(program, &mut out, &mut errors, stack);
+    let mut frame = repeat(&None, example.locals);
+    let result = match (&example.clause, &example.body) {
+        (Some(c), _) => vm.example(c, &example.name, &mut frame),
+        (_, Some(e)) => match vm.eval(e, &mut frame) {
+            Ok(_) => Ok(()),
+            Err(e) => match *e {
+                Flow::Return(_) => Ok(()),
+                e => Err(Box::new(e)),
+            },
+        },
+        _ => Ok(()),
+    };
+    ended(result)
+}
+
+/// Returns the exit status.
+pub fn run(program: &Program, out: Writer, errors: Writer, stack: usize) -> Result<u8, Panic> {
+    run_for(program, out, errors, stack, None)
+}
+
+/// Like `run`, but gives up after a number of calls and turns of loops.
+pub fn run_for(
+    program: &Program,
+    out: Writer,
+    errors: Writer,
+    stack: usize,
+    fuel: Option<u64>,
+) -> Result<u8, Panic> {
+    let mut out = |text: &str| out(text);
+    let mut errors = |text: &str| errors(text);
+    let mut vm = Vm::new(program, &mut out, &mut errors, stack);
+    vm.fuel = fuel;
+    let result = vm.call(program.main, Vec::new(), Span::default());
+    match result {
+        Ok(Value::Int(v, _)) => Ok(v as u8),
+        Ok(_) => Ok(0),
+        Err(e) => match *e {
+            Flow::Panic(p) => Err(p),
+            _ => panic("loops and calls catch their own jumps"),
+        },
+    }
+}
+
+enum Flow {
+    Break(LoopId, Value),
+    Continue(LoopId),
+    Return(Value),
+    Panic(Panic),
+}
+
+/// The jump is in a box to keep results small: a recursion has many of them on the stack.
+type Res<T> = Result<T, Box<Flow>>;
+
+struct Vm {
+    program: &Program,
+    out: Writer,
+    /// The standard error.
+    errors: Writer,
+    /// The lowest address that the stack may reach.
+    floor: usize,
+    /// What contracts need to know between calls.
+    watch: contract::Watch,
+    /// How many more calls and turns of loops may run, when that is limited.
+    fuel: Option<u64>,
+    /// The values of statics that were used already.
+    statics: HashMap<usize, Slot>,
+}
+
+type Frame = Vec<Option<Slot>>;
+
+fn stop<T>(message: impl Display, span: Span) -> Res<T> {
+    Err(Box::new(Flow::Panic(Panic { message: message.to_string(), span, note: None })))
+}
+
+/// What `!` or `-` makes of a value.
+fn changed(op: UnOp, v: Value, span: Span) -> Res<Value> {
+    Ok(match (op, v) {
+        (UnOp::Not, Value::Bool(b)) => Value::Bool(!b),
+        (UnOp::Not, Value::Int(v, t)) => Value::Int(ops::wrap(!v, t), t),
+        (UnOp::Neg, Value::Float(v)) => Value::Float(-v),
+        (UnOp::Neg, Value::Int(v, t)) => match ops::int(BinOp::Sub, 0, v, t) {
+            Some(v) => Value::Int(v, t),
+            None => return stop("`-` overflows `{t.name()}`", span),
+        },
+        _ => panic("unreachable"),
+    })
+}
+
+/// What a call gives: `return` ends here.
+fn returned(result: Res<Value>) -> Res<Value> {
+    match result {
+        Ok(v) => Ok(v),
+        Err(e) => match *e {
+            Flow::Return(v) => Ok(v),
+            e => Err(Box::new(e)),
+        },
+    }
+}
+
+/// Whether something came to its end, by whatever other than a panic.
+fn ended(result: Res<()>) -> Result<(), Panic> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) => match *e {
+            Flow::Panic(p) => Err(p),
+            _ => Ok(()),
+        },
+    }
+}
+
+impl Vm {
+    fn new(
+        program: &Program,
+        out: Writer,
+        errors: Writer,
+        stack: usize,
+    ) -> Vm from { program, out, errors } {
+        let marker = 0u8;
+        // Some room is kept for what runs between two checks.
+        let floor = (&marker as *const u8 as usize).saturating_sub(stack - (1 << 20));
+        Vm {
+            program,
+            out,
+            errors,
+            floor,
+            watch: Default::default(),
+            fuel: None,
+            statics: HashMap::new(),
+        }
+    }
+
+    fn call(&mut self, f: FnId, args: Vec<Value>, span: Span) -> Res<Value> {
+        self.room(span)?;
+        let program = self.program;
+        let def = &program.fns[f];
+        if def.foreign.is_some() {
+            return stop(NATIVE, span);
+        }
+        let outer = replace(&mut self.watch.own, def.own);
+        let watched = !def.contracts.is_empty() || def.own.is_some();
+        let result = if watched && self.watch.quiet == 0 {
+            self.call_watched(f, args, outer, span)
+        } else {
+            self.call_plain(def, args)
+        };
+        self.watch.own = outer;
+        result
+    }
+
+    fn call_plain(&mut self, f: &Fn, args: Vec<Value>) -> Res<Value> {
+        let mut frame: Frame = repeat(&None, f.body.locals);
+        if !f.olds.is_empty() && self.watch.quiet == 0 {
+            self.bind_all(&f.params, args.clone(), &mut frame)?;
+            self.fill_olds(&f.olds, &mut frame)?;
+        }
+        self.enter(&f.params, args, &f.body.expr, frame)
+    }
+
+    /// Gives the parameters of a call their values.
+    fn bind_all(&mut self, params: &[Pat], args: Vec<Value>, f: &mut Frame) -> Res<()> {
+        for (p, v) in params.iter().zip(args) {
+            self.bind(p, &Place::new(v), f, true)?;
+        }
+        Ok(())
+    }
+
+    fn enter(
+        &mut self,
+        params: &[Pat],
+        args: Vec<Value>,
+        body: &Expr,
+        mut frame: Frame,
+    ) -> Res<Value> {
+        self.bind_all(params, args, &mut frame)?;
+        returned(self.eval(body, &mut frame))
+    }
+
+    /// Calls a function or closure, or what a reference or box to one leads to.
+    fn call_value(&mut self, mut f: Value, args: Vec<Value>, span: Span) -> Res<Value> {
+        loop {
+            f = match f {
+                Value::Fn(id) => return self.call(id, args, span),
+                Value::Closure(id, kept) => {
+                    self.room(span)?;
+                    let program = self.program;
+                    let code = &program.closures[id];
+                    // The captured variables may come after the end of a range that is empty.
+                    let count = kept.get().iter().fold(end_of(&code.locals), |n, k| n.max(k.0 + 1));
+                    let mut frame: Frame = repeat(&None, count);
+                    for (local, slot) in kept.get() {
+                        frame[*local] = Some(slot.clone());
+                    }
+                    return self.enter(&code.params, args, &code.body, frame);
+                }
+                Value::Box(v) | Value::Dyn(v, _) => *v,
+                Value::Moved => return stop("this value was already moved", span),
+                v => self.look(&v, span)?,
+            };
+        }
+    }
+
+    /// Ends a run with made-up arguments that takes too long.
+    fn burn(&mut self, span: Span) -> Res<()> {
+        match &mut self.fuel {
+            None => Ok(()),
+            Some(0) => stop(generate::TOO_LONG, span),
+            Some(left) => {
+                *left -= 1;
+                Ok(())
+            }
+        }
+    }
+
+    /// Stops a recursion before it fills the stack.
+    fn room(&mut self, span: Span) -> Res<()> {
+        self.burn(span)?;
+        let marker = 0u8;
+        if (&marker as *const u8 as usize) < self.floor {
+            return stop("the stack is full; this recursion is too deep", span);
+        }
+        Ok(())
+    }
+
+    fn read(&self, p: &Place, moves: bool, span: Span) -> Res<Value> {
+        let v = p.with(|v| if moves { replace(v, Value::Moved) } else { v.clone() });
+        match v {
+            Some(Value::Moved) => stop("this value was already moved", span),
+            Some(v) => Ok(v),
+            None => stop("this reference points to a value that is gone", span),
+        }
+    }
+
+    /// The last expression of a block, an `if` or a `match` takes the place of the whole one, so
+    /// that they do not use up the stack.
+    fn eval(&mut self, e: &Expr, f: &mut Frame) -> Res<Value> {
+        let mut e = e;
+        loop {
+            match &e.kind {
+                ExprKind::Block(stmts, tail) => {
+                    for s in stmts {
+                        self.stmt(s, f)?;
+                    }
+                    match tail {
+                        Some(tail) => e = tail,
+                        None => return Ok(Value::unit()),
+                    }
+                }
+                ExprKind::If(c, a, Some(b)) => e = if self.holds_now(c, f)? { a } else { b },
+                ExprKind::Match(subject, arms) => e = self.pick(subject, arms, f, e.span)?,
+                _ => return self.eval_one(e, f),
+            }
+        }
+    }
+
+    /// This function only chooses another one, because it takes part in every recursion of a
+    /// program: the room that a call takes on the stack is that of all variables in the function.
+    fn eval_one(&mut self, e: &Expr, f: &mut Frame) -> Res<Value> {
+        let span = e.span;
+        match &e.kind {
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) => self.simple(e),
+            ExprKind::Char(_) | ExprKind::Str(_) | ExprKind::FnValue(..) => self.simple(e),
+            ExprKind::Text(parts) => self.parts(parts, f),
+            ExprKind::Const(id, _) => self.constant(*id),
+            ExprKind::Static(id) => self.fixed(*id),
+            ExprKind::Tuple(es) => self.group(es, false, f),
+            ExprKind::Array(es) => self.group(es, true, f),
+            ExprKind::Param(_) => panic("numbers have replaced them"),
+            ExprKind::Repeat(of) => self.repeated(of, &e.ty, f),
+            ExprKind::Adt { adt, .. } if self.program.adts[*adt].destructor.is_some() => {
+                stop(NATIVE, span)
+            }
+            ExprKind::Adt {
+                adt,
+                variant,
+                fields,
+                base,
+            } => { self.adt(*adt, *variant, fields, base, f, span) }
+            ExprKind::Unary(op, e) => self.unary(*op, e, f, span),
+            ExprKind::Binary(
+                op @ (BinOp::And | BinOp::Or | BinOp::Implies),
+                a,
+                b,
+            ) => { self.lazy(*op, a, b, f) }
+            ExprKind::Binary(op, a, b) => self.binary(*op, a, b, &e.ty, f, span),
+            ExprKind::Assign(op, place, value) => self.assign(*op, place, value, f, span),
+            ExprKind::Range { lo, hi, inclusive } => self.range(lo, hi, *inclusive, f),
+            ExprKind::Cast(inner) => self.cast(inner, &e.ty, f, span),
+            ExprKind::Builtin(b, _) if b.only_native() => stop(NATIVE, span),
+            ExprKind::Call(id, _, args) => self.call_named(*id, args, f, span),
+            ExprKind::CallValue(callee, args) => self.call_found(callee, args, f, span),
+            ExprKind::CallDyn(slot, args) => self.call_dyn(*slot, args, f, span),
+            ExprKind::Closure { id, captures, .. } => self.closure(*id, captures, f),
+            ExprKind::ToDyn(e, table) => self.to_dyn(e, *table, f),
+            ExprKind::Builtin(b, args) => self.call_builtin(*b, args, &e.ty, f, span),
+            ExprKind::Local(_)
+            | ExprKind::Field(..)
+            | ExprKind::Index(..)
+            | ExprKind::Slice(..)
+            | ExprKind::Deref(_) => self.taken(e, f),
+            ExprKind::Ref(_, inner) => self.reference(inner, f, span),
+            ExprKind::Unsize(e) => self.unsize(e, f),
+            ExprKind::Let(pat, e) => self.test(pat, e, f, span),
+            ExprKind::Block(..) | ExprKind::Match(..) => panic("handled by the caller"),
+            ExprKind::If(c, a, _) => self.branch(c, a, f),
+            ExprKind::Loop(id, body) => self.repeat_loop(*id, body, f),
+            ExprKind::While(id, cond, body) => self.while_loop(*id, cond, body, f),
+            ExprKind::For { id, pat, iter, body } => self.for_loop(*id, pat, iter, body, f),
+            ExprKind::LoopStart(last) => self.loop_start(*last, f),
+            ExprKind::LoopCheck(c) => self.loop_checked(c, f),
+            ExprKind::Assert(c) => self.assertion(c, f, span),
+            ExprKind::Break(..) | ExprKind::Continue(_) | ExprKind::Return(_) => self.leave(e, f),
+            ExprKind::Error => panic("programs with errors do not run"),
+        }
+    }
+
+    fn simple(&mut self, e: &Expr) -> Res<Value> {
+        Ok(match &e.kind {
+            ExprKind::Int(v) => {
+                let Ty::Int(t) = &e.ty else { panic("unreachable") };
+                Value::Int(*v, *t)
+            }
+            ExprKind::Float(v) => ops::float(*v, &e.ty),
+            ExprKind::Bool(b) => Value::Bool(*b),
+            ExprKind::Char(c) => Value::Char(*c),
+            ExprKind::Str(s) => Value::Str(Shared::new(s.clone())),
+            ExprKind::FnValue(id, _) => Value::Fn(*id),
+            _ => panic("unreachable"),
+        })
+    }
+
+    fn group(&mut self, es: &[Expr], array: bool, f: &mut Frame) -> Res<Value> {
+        let vs = self.all(es, f)?;
+        Ok(if array { Value::Array(vs) } else { Value::Tuple(vs) })
+    }
+
+    fn loop_start(&mut self, last: LocalId, f: &mut Frame) -> Res<Value> {
+        f[last] = None;
+        Ok(Value::unit())
+    }
+
+    fn loop_checked(&mut self, c: &LoopCheck, f: &mut Frame) -> Res<Value> {
+        if self.watch.quiet == 0 {
+            self.loop_check(c, f)?;
+        }
+        Ok(Value::unit())
+    }
+
+    /// `break`, `continue` and `return`.
+    fn leave(&mut self, e: &Expr, f: &mut Frame) -> Res<Value> {
+        Err(
+            Box::new(match &e.kind {
+                ExprKind::Break(id, v) => Flow::Break(*id, self.given(v, f)?),
+                ExprKind::Continue(id) => Flow::Continue(*id),
+                ExprKind::Return(v) => Flow::Return(self.given(v, f)?),
+                _ => panic("unreachable"),
+            }),
+        )
+    }
+
+    fn call_named(&mut self, id: FnId, args: &[Expr], f: &mut Frame, span: Span) -> Res<Value> {
+        let args = self.all(args, f)?;
+        self.call(id, args, span)
+    }
+
+    fn call_found(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        f: &mut Frame,
+        span: Span,
+    ) -> Res<Value> {
+        let args = self.all(args, f)?;
+        let callee = self.eval(callee, f)?;
+        self.call_value(callee, args, span)
+    }
+
+    fn call_builtin(
+        &mut self,
+        b: Builtin,
+        args: &[Expr],
+        ty: &Ty,
+        f: &mut Frame,
+        span: Span,
+    ) -> Res<Value> {
+        let args = self.all(args, f)?;
+        self.builtin(b, args, ty, span)
+    }
+
+    /// The value of an expression that can be left out.
+    fn given(&mut self, e: &Option<Box<Expr>>, f: &mut Frame) -> Res<Value> {
+        match e {
+            Some(e) => self.eval(e, f),
+            None => Ok(Value::unit()),
+        }
+    }
+
+    /// An `if` without `else`.
+    fn branch(&mut self, c: &Expr, a: &Expr, f: &mut Frame) -> Res<Value> {
+        if self.holds_now(c, f)? {
+            self.eval(a, f)?;
+        }
+        Ok(Value::unit())
+    }
+
+    fn repeat_loop(&mut self, id: LoopId, body: &Expr, f: &mut Frame) -> Res<Value> {
+        loop {
+            if let Some(v) = self.turn(id, body, f)? {
+                return Ok(v);
+            }
+        }
+    }
+
+    fn while_loop(&mut self, id: LoopId, cond: &Expr, body: &Expr, f: &mut Frame) -> Res<Value> {
+        while self.holds_now(cond, f)? {
+            if self.turn(id, body, f)?.is_some() {
+                break;
+            }
+        }
+        Ok(Value::unit())
+    }
+
+    /// The value of a condition.
+    fn holds_now(&mut self, e: &Expr, f: &mut Frame) -> Res<bool> {
+        Ok(self.eval(e, f)?.bool())
+    }
+
+    fn parts(&mut self, parts: &[TextPart], f: &mut Frame) -> Res<Value> {
+        let mut out = String::new();
+        for p in parts {
+            match p {
+                TextPart::Text(s) => out.push_str(s),
+                TextPart::Value { expr, debug } => {
+                    let v = self.eval(expr, f)?;
+                    self.text(&v, *debug, &mut out, expr.span)?;
+                }
+            }
+        }
+        Ok(Value::String(out))
+    }
+
+    fn constant(&mut self, id: ConstId) -> Res<Value> {
+        let program = self.program;
+        let body = &program.consts[id];
+        self.eval(&body.expr, &mut repeat(&None, body.locals))
+    }
+
+    fn fixed(&mut self, id: ConstId) -> Res<Value> {
+        let known = self.statics.get(&id).cloned();
+        let root = match known {
+            Some(slot) => slot,
+            None => {
+                let slot = slot(self.constant(id)?);
+                self.statics.insert(id, slot.clone());
+                slot
+            }
+        };
+        Ok(Value::Ref(Place { root, path: Vec::new(), view: None }))
+    }
+
+    fn repeated(&mut self, of: &Expr, ty: &Ty, f: &mut Frame) -> Res<Value> {
+        let v = self.eval(of, f)?;
+        Ok(Value::Array(repeat(&v, ty.len().unwrap() as usize)))
+    }
+
+    fn adt(
+        &mut self,
+        adt: AdtId,
+        variant: usize,
+        fields: &[(usize, Expr)],
+        base: &Option<Base>,
+        f: &mut Frame,
+        span: Span,
+    ) -> Res<Value> {
+        let n = self.program.adts[adt].variants[variant].fields.len();
+        let mut out = repeat(&Value::Moved, n);
+        for (i, e) in fields {
+            out[*i] = self.eval(e, f)?;
+        }
+        if let Some(b) = base {
+            let p = self.place(&b.expr, f)?;
+            for (i, _, moves) in &b.fields {
+                out[*i] = self.read(&p.then(Proj::Field(*i)), *moves, span)?;
+            }
+        }
+        self.created(Value::Adt(adt as u32, variant as u32, out), adt, span)
+    }
+
+    fn unary(&mut self, op: UnOp, e: &Expr, f: &mut Frame, span: Span) -> Res<Value> {
+        changed(op, self.eval(e, f)?, span)
+    }
+
+    /// `&&`, `||` or `==>`, where the left side may decide.
+    fn lazy(&mut self, op: BinOp, a: &Expr, b: &Expr, f: &mut Frame) -> Res<Value> {
+        match (op, self.holds_now(a, f)?) {
+            (BinOp::And, false) => Ok(Value::Bool(false)),
+            (BinOp::Or, true) | (BinOp::Implies, false) => Ok(Value::Bool(true)),
+            _ => self.eval(b, f),
+        }
+    }
+
+    fn binary(
+        &mut self,
+        op: BinOp,
+        a: &Expr,
+        b: &Expr,
+        ty: &Ty,
+        f: &mut Frame,
+        span: Span,
+    ) -> Res<Value> {
+        let a = self.eval(a, f)?;
+        let b = self.eval(b, f)?;
+        self.combine(op, &a, &b, ty, span)
+    }
+
+    fn combine(&mut self, op: BinOp, a: &Value, b: &Value, ty: &Ty, span: Span) -> Res<Value> {
+        if op.is_comparison() {
+            return self.compare(op, a, b, span).map(Value::Bool);
+        }
+        self.arith(op, a, b, ty, span)
+    }
+
+    fn assign(
+        &mut self,
+        op: Option<BinOp>,
+        place: &Expr,
+        value: &Expr,
+        f: &mut Frame,
+        span: Span,
+    ) -> Res<Value> {
+        let mut v = self.eval(value, f)?;
+        let p = self.place(place, f)?;
+        if let Some(op) = op {
+            let old = self.read(&p, false, span)?;
+            v = self.arith(op, &old, &v, &place.ty, span)?;
+        }
+        match p.set(v) {
+            Some(_) => Ok(Value::unit()),
+            None => stop("this reference points to a value that is gone", span),
+        }
+    }
+
+    fn range(
+        &mut self,
+        lo: &Option<Box<Expr>>,
+        hi: &Option<Box<Expr>>,
+        inclusive: bool,
+        f: &mut Frame,
+    ) -> Res<Value> {
+        let lo = self.end(lo, f)?;
+        let hi = self.end(hi, f)?;
+        Ok(Value::Range(Shared::new((lo, hi, inclusive))))
+    }
+
+    fn end(&mut self, e: &Option<Box<Expr>>, f: &mut Frame) -> Res<Option<(i128, IntTy)>> {
+        Ok(match e {
+            Some(e) => match self.eval(e, f)? {
+                Value::Int(v, t) => Some((v, t)),
+                _ => panic("unreachable"),
+            },
+            None => None,
+        })
+    }
+
+    fn cast(&mut self, inner: &Expr, to: &Ty, f: &mut Frame, span: Span) -> Res<Value> {
+        let v = self.eval(inner, f)?;
+        if let Ty::Ptr(..) = to {
+            return stop(NATIVE, span);
+        }
+        match ops::cast(&v, to) {
+            Some(v) => Ok(v),
+            None => {
+                let mut s = String::new();
+                self.text(&v, false, &mut s, span)?;
+                let ty = match to {
+                    Ty::Int(t) => t.name(),
+                    _ => "char",
+                };
+                stop("`{s}` does not fit in `{ty}`", span)
+            }
+        }
+    }
+
+    fn call_dyn(&mut self, slot: usize, args: &[Expr], f: &mut Frame, span: Span) -> Res<Value> {
+        let mut args = self.all(args, f)?;
+        let Value::Ref(p) = &mut args[0] else { panic("unreachable") };
+        let Some(View::Dyn(table)) = p.view.take() else { panic("unreachable") };
+        self.call(self.program.tables[table][slot], args, span)
+    }
+
+    fn closure(&mut self, id: usize, captures: &[Capture], f: &mut Frame) -> Res<Value> {
+        let mut kept = Vec::new();
+        for c in captures {
+            let Some(root) = f[c.local].clone() else {
+                return stop("this value was already moved", c.span);
+            };
+            let of = match c.how {
+                Bind::Ref(_) => root,
+                how => {
+                    let p = Place { root, path: Vec::new(), view: None };
+                    slot(self.read(&p, how == Bind::Move, c.span)?)
+                }
+            };
+            kept.push((c.local, of));
+        }
+        Ok(Value::Closure(id, Shared::new(kept)))
+    }
+
+    fn to_dyn(&mut self, e: &Expr, table: usize, f: &mut Frame) -> Res<Value> {
+        Ok(match self.eval(e, f)? {
+            Value::Ref(p) => Value::Ref(Place { view: Some(View::Dyn(table)), ..p }),
+            v => Value::Dyn(Box::new(v), table),
+        })
+    }
+
+    /// The value at a place.
+    fn taken(&mut self, e: &Expr, f: &mut Frame) -> Res<Value> {
+        let p = self.place(e, f)?;
+        self.read(&p, e.moves, e.span)
+    }
+
+    fn reference(&mut self, inner: &Expr, f: &mut Frame, span: Span) -> Res<Value> {
+        let p = self.place(inner, f)?;
+        // Text is handed around by value.
+        if inner.ty == Ty::Str {
+            return self.read(&p, false, span);
+        }
+        let moved = p.with(|v| match v {
+            Value::Moved => true,
+            _ => false,
+        });
+        match moved {
+            Some(false) => Ok(Value::Ref(p)),
+            Some(true) => stop("this value was already moved", span),
+            None if p.view.is_some() => Ok(Value::Ref(p)),
+            None => stop("this reference points to a value that is gone", span),
+        }
+    }
+
+    fn unsize(&mut self, e: &Expr, f: &mut Frame) -> Res<Value> {
+        Ok(match self.eval(e, f)? {
+            Value::Ref(p) => {
+                let text = p.with(|v| match v {
+                    Value::String(s) => Some(Value::Str(Shared::new(s.clone()))),
+                    _ => None,
+                });
+                match text.flatten() {
+                    Some(s) => s,
+                    None => Value::Ref(p),
+                }
+            }
+            v => v,
+        })
+    }
+
+    /// Tests a pattern, and binds its names if it matches.
+    fn test(&mut self, pat: &Pat, e: &Expr, f: &mut Frame, span: Span) -> Res<Value> {
+        let p = self.place(e, f)?;
+        let hit = self.matches(pat, &p, span)?;
+        if hit {
+            self.bind(pat, &p, f, true)?;
+        }
+        Ok(Value::Bool(hit))
+    }
+
+    /// The code of the arm that fits.
+    fn pick(
+        &mut self,
+        subject: &Expr,
+        arms: &[Arm],
+        f: &mut Frame,
+        span: Span,
+    ) -> Res<&Expr> from arms {
+        let p = self.place(subject, f)?;
+        match self.arm(arms, &p, f, span)? {
+            Some(body) => Ok(body),
+            None => stop("no arm matches", span),
+        }
+    }
+
+    fn assertion(&mut self, c: &Clause, f: &mut Frame, span: Span) -> Res<Value> {
+        if !self.eval(&c.expr, f)?.bool() {
+            let shown = self.shown(c, f);
+            let message = match &c.refined {
+                Some((alias, _)) => {
+                    let needed = c.text.rsplit_once("` where `").map_or(c.text.as_str(), |x| x.1);
+                    "this value is not a `{alias}`, which needs `{needed}`{shown}"
+                }
+                None => "assertion failed: {c.text}{shown}",
+            };
+            return stop(message, span);
+        }
+        Ok(Value::unit())
+    }
+
+    fn all(&mut self, es: &[Expr], f: &mut Frame) -> Res<Vec<Value>> {
+        let mut out = Vec::new();
+        for e in es {
+            out.push(self.eval(e, f)?);
+        }
+        Ok(out)
+    }
+
+    /// The items of the list that a reference points to.
+    fn whole(&self, v: &Value, span: Span) -> Res<Vec<Value>> {
+        match self.look(v, span)? {
+            Value::Vec(vs) | Value::Array(vs) => Ok(vs),
+            _ => stop("this value was already moved", span),
+        }
+    }
+
+    fn arith(&self, op: BinOp, a: &Value, b: &Value, ty: &Ty, span: Span) -> Res<Value> {
+        Ok(match (a, b) {
+            (Value::Bool(a), Value::Bool(b)) => Value::Bool(match op {
+                BinOp::BitAnd => *a & *b,
+                BinOp::BitOr => *a | *b,
+                _ => *a ^ *b,
+            }),
+            (Value::Float(a), Value::Float(b)) => ops::float(
+                match op {
+                    BinOp::Add => a + b,
+                    BinOp::Sub => a - b,
+                    BinOp::Mul => a * b,
+                    BinOp::Div => a / b,
+                    _ => a % b,
+                },
+                ty,
+            ),
+            (Value::Int(a, t), Value::Int(b, bt)) => {
+                let (a, t, b, bt) = (*a, *t, *b, *bt);
+                // A huge shift by a `u128` must not look negative.
+                let b = if bt == IntTy::U128 && b < 0 && t != bt { i128::MAX } else { b };
+                match ops::int(op, a, b, t) {
+                    Some(v) => Value::Int(v, t),
+                    None if (match op {
+                        BinOp::Div | BinOp::Rem => true,
+                        _ => false,
+                    })
+                        && b == 0 => {
+                        return stop("division by zero", span);
+                    }
+                    None => {
+                        return stop("`{op.text()}` overflows `{t.name()}`", span);
+                    }
+                }
+            }
+            _ => panic("unreachable"),
+        })
+    }
+
+    fn stmt(&mut self, s: &Stmt, f: &mut Frame) -> Res<()> {
+        match s {
+            Stmt::Expr(e) if e.kind.is_place() && !e.moves => {
+                self.place(e, f)?;
+            }
+            Stmt::Expr(e) => {
+                self.eval(e, f)?;
+            }
+            Stmt::Defer(..) | Stmt::RunDefers(_) => panic("gone after checking"),
+            Stmt::Declare { local, .. } => {
+                f[*local] = Some(slot(Value::Moved));
+            }
+            Stmt::Let { pat, init, els } => {
+                let p = self.place(init, f)?;
+                if let Some(els) = els && !self.matches(pat, &p, init.span)? {
+                    self.eval(els, f)?;
+                    return Ok(());
+                }
+                self.bind(pat, &p, f, true)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs a loop's body once. A value means that the loop is over.
+    fn turn(&mut self, id: LoopId, body: &Expr, f: &mut Frame) -> Res<Option<Value>> {
+        self.burn(body.span)?;
+        match self.eval(body, f) {
+            Ok(_) => Ok(None),
+            Err(e) => match *e {
+                Flow::Continue(at) if at == id => Ok(None),
+                Flow::Break(at, v) if at == id => Ok(Some(v)),
+                other => Err(Box::new(other)),
+            },
+        }
+    }
+
+    fn for_loop(
+        &mut self,
+        id: LoopId,
+        pat: &Pat,
+        iter: &Expr,
+        body: &Expr,
+        f: &mut Frame,
+    ) -> Res<Value> {
+        let source = self.eval(iter, f)?;
+        self.walk(
+            source,
+            iter.span,
+            &mut |s, v| {
+                s.bind(pat, &Place::new(v), f, true)?;
+                Ok(s.turn(id, body, f)?.is_some())
+            },
+        )?;
+        Ok(Value::unit())
+    }
+
+    /// Hands out each item until `turn` gives `true`.
+    fn walk(
+        &mut self,
+        source: Value,
+        span: Span,
+        turn: &mut dyn FnMut(&mut Self, Value) -> Res<bool>,
+    ) -> Res<()> {
+        match source {
+            Value::Range(r) => {
+                let (lo, t) = r.get().0.expect("checked to have a start");
+                let mut at = lo;
+                loop {
+                    if let Some((hi, _)) = r.get().1 {
+                        let order = ops::order(at, hi, t);
+                        if order == Ordering::Greater || order == Ordering::Equal && !r.get().2 {
+                            return Ok(());
+                        }
+                    }
+                    if turn(self, Value::Int(at, t))? {
+                        return Ok(());
+                    }
+                    match ops::int(BinOp::Add, at, 1, t) {
+                        Some(next) => at = next,
+                        // `0..=u8::MAX` ends after its last value.
+                        None if r.get().1.is_some() => return Ok(()),
+                        None => {
+                            return stop("this range overflows `{t.name()}`", span);
+                        }
+                    }
+                }
+            }
+            Value::Iter(vs) => return self.walk(Value::Vec(vs.into_iter().collect()), span, turn),
+            Value::Array(vs) | Value::Vec(vs) => {
+                for v in vs {
+                    if turn(self, v)? {
+                        break;
+                    }
+                }
+            }
+            Value::Ref(p) => {
+                let (start, len) = p.items().unwrap_or((0, 0));
+                let whole = Place { view: None, ..p };
+                for i in start..start + len {
+                    if turn(self, Value::Ref(whole.then(Proj::Index(i))))? {
+                        break;
+                    }
+                }
+            }
+            _ => panic("unreachable"),
+        }
+        Ok(())
+    }
+
+    /// The place that an expression names, or a new one that holds its value.
+    fn place(&mut self, e: &Expr, f: &mut Frame) -> Res<Place> {
+        let span = e.span;
+        match &e.kind {
+            ExprKind::Local(id) => match &f[*id] {
+                Some(slot) => Ok(Place { root: slot.clone(), path: Vec::new(), view: None }),
+                None => stop("this value was already moved", span),
+            },
+            ExprKind::Field(inner, i) => self.place(inner, f).map(|p| p.then(Proj::Field(*i))),
+            ExprKind::Deref(inner) => self.behind(inner, f, span),
+            ExprKind::Index(base, i) => self.index(base, i, f, span),
+            ExprKind::Slice(base, range) => self.slice(base, range, f, span),
+            _ => self.eval(e, f).map(Place::new),
+        }
+    }
+
+    /// Where a reference or a box leads.
+    fn behind(&mut self, inner: &Expr, f: &mut Frame, span: Span) -> Res<Place> {
+        let p = self.place(inner, f)?;
+        if let Ty::Box(_) = &inner.ty {
+            let table = p.with(|v| match v {
+                Value::Dyn(_, t) => Some(View::Dyn(*t)),
+                _ => None,
+            });
+            return Ok(Place { view: table.flatten(), ..p.then(Proj::Unbox) });
+        }
+        match self.read(&p, false, span)? {
+            Value::Ref(target) => Ok(target),
+            Value::Str(s) => Ok(Place::new(Value::Str(s))),
+            _ => panic("unreachable"),
+        }
+    }
+
+    fn index(&mut self, base: &Expr, i: &Expr, f: &mut Frame, span: Span) -> Res<Place> {
+        let p = self.place(base, f)?;
+        let Value::Int(i, _) = self.eval(i, f)? else { panic("unreachable") };
+        let Some((start, len)) = p.items() else {
+            return stop("this value was already moved", span);
+        };
+        if i as usize >= len {
+            return stop("index {i} is out of bounds; the length is {len}", span);
+        }
+        Ok(p.then(Proj::Index(start + i as usize)))
+    }
+
+    fn slice(&mut self, base: &Expr, range: &Expr, f: &mut Frame, span: Span) -> Res<Place> {
+        let p = self.place(base, f)?;
+        let Value::Range(r) = self.eval(range, f)? else { panic("unreachable") };
+        let text = p.with(|v| match v {
+            Value::String(s) => Some(Shared::new(s.clone())),
+            Value::Str(s) => Some(s.clone()),
+            _ => None,
+        });
+        let text = text.flatten();
+        let (start, len) = match &text {
+            Some(s) => (0, s.get().len()),
+            None => match p.items() {
+                Some(x) => x,
+                None => return stop("this value was already moved", span),
+            },
+        };
+        let r = r.get();
+        let lo = r.0.map_or(0, |v| v.0) as usize;
+        let hi = match r.1 {
+            Some((v, _)) if r.2 => (v as usize).saturating_add(1),
+            Some((v, _)) => v as usize,
+            None => len,
+        };
+        if lo > hi || hi > len {
+            return stop("range {lo}..{hi} is out of bounds; the length is {len}", span);
+        }
+        match text {
+            Some(s) => match part(s.get(), lo, hi) {
+                Some(part) => Ok(Place::new(Value::Str(Shared::new(part.to_string())))),
+                None => {
+                    let at = if s.get().is_char_boundary(lo) { hi } else { lo };
+                    stop("byte {at} is inside a character", span)
+                }
+            },
+            None => Ok(Place { view: Some(View::Part(start + lo, hi - lo)), ..p }),
+        }
+    }
+
+    // Patterns
+
+    fn arm(
+        &mut self,
+        arms: &[Arm],
+        p: &Place,
+        f: &mut Frame,
+        span: Span,
+    ) -> Res<Option<&Expr>> from arms {
+        for a in arms {
+            if !self.matches(&a.pat, p, span)? {
+                continue;
+            }
+            if let Some(g) = &a.guard {
+                // Nothing is moved until the guard agrees.
+                self.bind(&a.pat, p, f, false)?;
+                if !self.eval(g, f)?.bool() {
+                    continue;
+                }
+            }
+            self.bind(&a.pat, p, f, true)?;
+            return Ok(Some(&a.body));
+        }
+        Ok(None)
+    }
+
+    /// Where a reference that is stored in `p` leads.
+    fn target(&self, p: &Place, span: Span) -> Res<Place> {
+        match self.read(p, false, span)? {
+            Value::Ref(t) => Ok(t),
+            v => Ok(Place::new(v)),
+        }
+    }
+
+    fn matches(&mut self, pat: &Pat, p: &Place, span: Span) -> Res<bool> {
+        let gone = "this value was already moved";
+        Ok(match &pat.kind {
+            PatKind::Wild | PatKind::Bind(_, _, None) => true,
+            PatKind::Bind(_, _, Some(sub)) => self.matches(sub, p, span)?,
+            PatKind::Lit(l) => {
+                let l = ops::lit(l, &pat.ty);
+                let v = self.read(p, false, span)?;
+                self.compare(BinOp::Eq, &v, &l, span)?
+            }
+            PatKind::Range(a, b, inclusive) => {
+                let (a, b) = (ops::lit(a, &pat.ty), ops::lit(b, &pat.ty));
+                let last = if *inclusive { BinOp::Le } else { BinOp::Lt };
+                let v = self.read(p, false, span)?;
+                self.compare(BinOp::Ge, &v, &a, span)? && self.compare(last, &v, &b, span)?
+            }
+            PatKind::Deref(sub) => {
+                let t = self.target(p, span)?;
+                self.matches(sub, &t, span)?
+            }
+            PatKind::Tuple(ps) => {
+                for (i, sub) in ps.iter().enumerate() {
+                    if !self.matches(sub, &p.then(Proj::Field(i)), span)? {
+                        return Ok(false);
+                    }
+                }
+                true
+            }
+            PatKind::Variant(_, variant, ps) => {
+                let found = p.with(|v| match v {
+                    Value::Adt(_, v, _) => Some(*v as usize),
+                    _ => None,
+                });
+                match found.flatten() {
+                    None => return stop(gone, span),
+                    Some(v) if v != *variant => return Ok(false),
+                    _ => {}
+                }
+                for (i, sub) in ps.iter().enumerate() {
+                    if !self.matches(sub, &p.then(Proj::Field(i)), span)? {
+                        return Ok(false);
+                    }
+                }
+                true
+            }
+            PatKind::Slice(front, back) => {
+                let Some((start, len)) = p.items() else { return stop(gone, span) };
+                let after = back.as_ref().map_or(0, |(_, b)| b.len());
+                if len < front.len() + after || back.is_none() && len != front.len() {
+                    return Ok(false);
+                }
+                for (i, sub) in slice_parts(front, back, len) {
+                    let item = Place { view: None, ..p.clone() }.then(Proj::Index(start + i));
+                    if !self.matches(sub, &item, span)? {
+                        return Ok(false);
+                    }
+                }
+                true
+            }
+            PatKind::Or(ps) => {
+                for sub in ps {
+                    if self.matches(sub, p, span)? {
+                        return Ok(true);
+                    }
+                }
+                false
+            }
+        })
+    }
+
+    /// Binds the names of a pattern that matches. Without `take`, moved values are only copied.
+    fn bind(&mut self, pat: &Pat, p: &Place, f: &mut Frame, take: bool) -> Res<()> {
+        match &pat.kind {
+            PatKind::Wild | PatKind::Lit(_) | PatKind::Range(..) => {}
+            PatKind::Bind(id, how, sub) => {
+                if let Some(sub) = sub {
+                    self.bind(sub, p, f, take)?;
+                }
+                let v = match how {
+                    Bind::Copy => self.read(p, false, pat.span)?,
+                    Bind::Move => self.read(p, take, pat.span)?,
+                    Bind::Ref(_) if pat.ty == Ty::Str => self.read(p, false, pat.span)?,
+                    Bind::Ref(_) => Value::Ref(p.clone()),
+                };
+                f[*id] = Some(slot(v));
+            }
+            PatKind::Deref(sub) => {
+                let t = self.target(p, pat.span)?;
+                self.bind(sub, &t, f, take)?;
+            }
+            PatKind::Tuple(ps) | PatKind::Variant(_, _, ps) => {
+                for (i, sub) in ps.iter().enumerate() {
+                    self.bind(sub, &p.then(Proj::Field(i)), f, take)?;
+                }
+            }
+            PatKind::Slice(front, back) => {
+                let Some((start, len)) = p.items() else {
+                    return stop("this value was already moved", pat.span);
+                };
+                for (i, sub) in slice_parts(front, back, len) {
+                    let item = Place { view: None, ..p.clone() }.then(Proj::Index(start + i));
+                    self.bind(sub, &item, f, take)?;
+                }
+                if let Some((Some(middle), b)) = back {
+                    let view = Some(View::Part(start + front.len(), len - front.len() - b.len()));
+                    self.bind(middle, &Place { view, ..p.clone() }, f, take)?;
+                }
+            }
+            PatKind::Or(ps) => {
+                for sub in ps {
+                    if self.matches(sub, p, pat.span)? {
+                        return self.bind(sub, p, f, take);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn builtin(&mut self, b: Builtin, mut args: Vec<Value>, ty: &Ty, span: Span) -> Res<Value> {
+        match b {
+            Builtin::Eprint => {
+                (self.errors)(args[0].str());
+                Ok(Value::unit())
+            }
+            Builtin::Print => {
+                (self.out)(args[0].str());
+                Ok(Value::unit())
+            }
+            Builtin::Panic => stop(args[0].str(), span),
+            Builtin::ForAll | Builtin::Exists => {
+                let f = args.remove(1);
+                Ok(Value::Bool(self.quantify(b == Builtin::ForAll, args.remove(0), f, span)?))
+            }
+            Builtin::Clone => {
+                let v = self.look(&args[0], span)?;
+                self.clone_value(&v, span)
+            }
+            Builtin::ToString => {
+                let mut out = String::new();
+                self.text(&args[0], false, &mut out, span)?;
+                Ok(Value::String(out))
+            }
+            Builtin::Cmp => {
+                let Ty::Adt(ordering, _) = ty else { panic("unreachable") };
+                // Floats without an order count as equal, as they do when sorting.
+                let o = self.order(&args[0], &args[1], false, span)?;
+                let variant = o.map_or(1, |o| o as u32);
+                Ok(Value::Adt(*ordering as u32, variant, Vec::new()))
+            }
+            Builtin::Has => {
+                for v in &self.whole(&args[0], span)? {
+                    if self.compare(BinOp::Eq, v, &args[1], span)? {
+                        return Ok(Value::Bool(true));
+                    }
+                }
+                Ok(Value::Bool(false))
+            }
+            Builtin::ToVec => {
+                let vs = self.whole(&args[0], span)?;
+                Ok(Value::Vec(self.clone_values(&vs, span)?))
+            }
+            Builtin::Sort => {
+                let vs = self.whole(&args[0], span)?;
+                let vs = self.sort(vs, span)?;
+                let Value::Ref(p) = args.remove(0) else { panic("unreachable") };
+                p.list(|old| {
+                    for (i, v) in vs.into_iter().enumerate() {
+                        old[i] = v;
+                    }
+                });
+                Ok(Value::unit())
+            }
+            _ => builtins::call(
+                b,
+                args,
+                ty,
+            ).map_err(|message| Box::new(Flow::Panic(Panic { message, span, note: None }))),
+        }
+    }
+}
+
+type Back = Option<(Option<Box<Pat>>, Vec<Pat>)>;
+
+/// The patterns for single items, each with the item's position.
+fn slice_parts(front: &[Pat], back: &Back, len: usize) -> Vec<(usize, &Pat)> from { front, back } {
+    let mut out = front.iter().enumerate().collect();
+    if let Some((_, b)) = back {
+        out.extend(b.iter().enumerate().map(|(i, p)| (len - b.len() + i, p)));
+    }
+    out
+}
+
+/// A part of a text, or `None` if an end of it is inside a character.
+fn part(s: &str, lo: usize, hi: usize) -> Option<&str> {
+    if s.is_char_boundary(lo) && s.is_char_boundary(hi) { Some(&s[lo..hi]) } else { None }
+}
+
+/// The number after the last one of a range, or 0 if there is none.
+fn end_of(r: &Range<usize>) -> usize {
+    r.clone().rev().next().map_or(0, |last| last + 1)
+}

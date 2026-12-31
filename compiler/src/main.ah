@@ -6,8 +6,10 @@ mod command;
 mod diag;
 mod doc;
 mod format;
+mod interp;
 mod lexer;
 mod loader;
+mod lsp;
 mod native;
 mod package;
 mod parser;
@@ -38,12 +40,18 @@ fn main() -> u8 {
 fn dev(args: &[String]) needs { Env, Files, Programs, Random, Stdio } {
     if args.len() < 2 {
         eprintln(
-            "usage: ahom dev tokens|tree|format|load|check|found|prove FILE.., or ahom dev objects FOLDER FILE..",
+            "usage: ahom dev tokens|tree|format|load|check|found|prove|outcomes FILE.., or ahom dev objects FOLDER FILE..",
         );
         return;
     }
     if args[0] == "check" || args[0] == "found" {
         return check_files(&args[1..], args[0] == "found");
+    }
+    if args[0] == "outcomes" {
+        for path in &args[1..] {
+            outcomes(path);
+        }
+        return;
     }
     if args[0] == "prove" {
         return prove_files(&args[1..]);
@@ -102,6 +110,78 @@ fn dev(args: &[String]) needs { Env, Files, Programs, Random, Stdio } {
             print(&d.render(&map));
         }
     }
+}
+
+/// Runs a program and everything that `ahom test` would, and prints for each what it wrote and
+/// how it ended.
+fn outcomes(path: &str) needs { Env, Files, Programs, Random, Stdio } {
+    println("== {path}");
+    checked(path, |p, map| {
+        if p.native {
+            println("native");
+            return Ok(());
+        }
+        let mut out = String::new();
+        let mut err = String::new();
+        let ended = interp::run_for(
+            p,
+            &mut |text| out.push_str(text),
+            &mut |text| err.push_str(text),
+            command::STACK,
+            None,
+        );
+        let status = match ended {
+            Ok(status) => status,
+            Err(p) => {
+                err.push_str(&command::describe(&p, map));
+                101
+            }
+        };
+        println("main {status} {out:?} {err:?}");
+        let tried = |name: &str, trial: Option<interp::Trial>, err: &str| match trial {
+            None => println("tried {name} never"),
+            Some(t) => {
+                let failure = t.failure.map(|f| (f.0, command::describe(&f.1, map)));
+                println("tried {name} {t.ran} {t.cut} {failure:?} {err:?}");
+            }
+        };
+        for x in &p.examples {
+            let mut out = String::new();
+            let mut err = String::new();
+            if !x.params.is_empty() {
+                let trial = interp::try_test(
+                    p,
+                    x,
+                    0,
+                    &mut |text| err.push_str(text),
+                    command::STACK,
+                );
+                tried(&x.name, trial, &err);
+                continue;
+            }
+            let ended = interp::run_example(
+                p,
+                x,
+                &mut |text| out.push_str(text),
+                &mut |text| err.push_str(text),
+                command::STACK,
+            );
+            let failure = ended.err().map(|p| command::describe(&p, map));
+            println("example {x.name} {out:?} {err:?} {failure:?}");
+        }
+        for s in &p.subjects {
+            let mut err = String::new();
+            let trial = interp::try_function(
+                p,
+                s,
+                0,
+                &mut |text| err.push_str(text),
+                command::STACK,
+            );
+            tried(&p.fns[s.id].name, trial, &err);
+        }
+        Ok(())
+    });
 }
 
 /// Checks a program, and does something with it if nothing is wrong.
