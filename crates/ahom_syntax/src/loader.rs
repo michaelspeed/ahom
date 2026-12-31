@@ -65,7 +65,7 @@ impl Loaded {
         let Some(root) = self.manifest(home, None, read) else { return };
         let mut store = Store::new(home, fetch);
         // The folder of each package, and what it may do. The first one is the program itself.
-        let mut folders = vec![home.join(".").canonicalize().unwrap_or(home.to_path_buf())];
+        let mut folders = vec![package::real(&home.join(".")).unwrap_or(home.to_path_buf())];
         let mut manifests: Vec<Option<Manifest>> = vec![Some(root)];
         let mut rights = vec![[true; 2]];
         let mut uses: Vec<Vec<(String, usize)>> = vec![Vec::new()];
@@ -118,7 +118,7 @@ impl Loaded {
         }
         // A program next to a library of the same package uses it by its name.
         let own = home.join("src/lib.ah");
-        let same = |p: &Path| p.canonicalize().ok();
+        let same = |p: &Path| package::real(p);
         let is_own = same(path) == same(&own);
         let name = manifests[0].as_ref().map_or(String::new(), |m| m.name.clone());
         let beside = own.is_file() && !is_own;

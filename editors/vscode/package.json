@@ -20,6 +20,7 @@
     "grammars": [
       { "language": "ahom", "scopeName": "source.ahom", "path": "./syntaxes/ahom.tmLanguage.json" }
     ],
+    "breakpoints": [{ "language": "ahom" }],
     "configuration": {
       "title": "Ahom",
       "properties": {

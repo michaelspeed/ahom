@@ -19,6 +19,8 @@ Commands:
   test [PATH] [--only TEXT] [--seed N]
                           check a program and run its examples and tests; --only picks those
                           with a text in their name, --seed makes up other values
+  bench [PATH] [--only TEXT]
+                          check a program and measure its tests that are marked `#[bench]`
   verify [PATH] [--only TEXT] [--all]
                           prove that contracts hold for all arguments, with the solver Z3;
                           --all also proves that functions without one do not panic
@@ -86,6 +88,17 @@ fn command(args: &[String]) -> u8 {
             }
             one_path(&paths, |p| match check(p) {
                 Some((mut program, map)) => test(&mut program, &map, &only, seed),
+                None => 1,
+            })
+        }
+        Some("bench") => {
+            let (only, rest) = match rest {
+                [a, text, rest @ ..] if a == "--only" => (text.clone(), rest),
+                [path, a, text] if a == "--only" => (text.clone(), std::slice::from_ref(path)),
+                _ => (String::new(), rest),
+            };
+            one_path(rest, |p| match check(p) {
+                Some((mut program, map)) => bench(&mut program, &map, &only),
                 None => 1,
             })
         }
@@ -456,7 +469,10 @@ fn build(args: &[String]) -> u8 {
     let Some((mut program, map)) = check(path) else { return 1 };
     // A folder gives its own name to the program.
     let full = path.canonicalize().unwrap_or(path.to_path_buf());
-    let out = out.unwrap_or_else(|| PathBuf::from(full.file_stem().unwrap_or("main".as_ref())));
+    let mut out = out.unwrap_or_else(|| PathBuf::from(full.file_stem().unwrap_or("main".as_ref())));
+    if cfg!(windows) && out.extension().is_none() {
+        out.set_extension("exe");
+    }
     if out.is_dir() {
         eprintln!("error: {} is a folder; choose another name with `-o`", out.display());
         return 1;
@@ -479,6 +495,44 @@ fn describe(p: &ahom_interp::Panic, map: &SourceMap) -> String {
         out += &format!("  {note}: {}:{}:{}\n", at.file, at.line, at.column);
     }
     out
+}
+
+fn bench(program: &mut ahom_check::tir::Program, map: &SourceMap, only: &str) -> u8 {
+    program.examples.retain(|x| x.bench && x.name.contains(only));
+    let names: Vec<String> = program.examples.iter().map(|x| x.name.clone()).collect();
+    let ran = match ahom_native::test(program, map, true) {
+        Ok(r) => r,
+        Err(message) => {
+            eprintln!("error: {message}");
+            return 70;
+        }
+    };
+    let time = |ns: f64| match ns {
+        0.0..1e3 => format!("{ns:.1} ns"),
+        1e3..1e6 => format!("{:.2} us", ns / 1e3),
+        1e6..1e9 => format!("{:.2} ms", ns / 1e6),
+        _ => format!("{:.2} s", ns / 1e9),
+    };
+    let mut failed = false;
+    let width = names.iter().map(|n| n.chars().count()).max().unwrap_or(0);
+    for (name, (_, status, message)) in names.iter().zip(ran) {
+        let last = message.trim_end().rsplit('\n').next().unwrap_or("");
+        let times: Vec<f64> = last.split(' ').skip(1).filter_map(|n| n.parse().ok()).collect();
+        match times[..] {
+            [usual, least, most] if status == Some(0) => {
+                let (usual, least, most) = (time(usual), time(least), time(most));
+                println!("{name:width$}  {usual:>10}  (from {least} to {most})");
+            }
+            _ => {
+                failed = true;
+                print!("FAILED {name}\n{message}");
+            }
+        }
+    }
+    if names.is_empty() {
+        println!("no test is marked `#[bench]`");
+    }
+    failed as u8
 }
 
 fn test(program: &mut ahom_check::tir::Program, map: &SourceMap, only: &str, seed: u64) -> u8 {
@@ -524,7 +578,7 @@ fn test(program: &mut ahom_check::tir::Program, map: &SourceMap, only: &str, see
                 format!("{kind} `{}`", x.name)
             })
             .collect();
-        let ran = match ahom_native::test(program, map) {
+        let ran = match ahom_native::test(program, map, false) {
             Ok(r) => r,
             Err(message) => {
                 eprintln!("error: {message}");

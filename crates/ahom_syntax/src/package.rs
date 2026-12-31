@@ -303,6 +303,28 @@ pub fn read(
     }
 }
 
+/// The path of a file without any detours, if it is there.
+pub fn real(path: &Path) -> Option<PathBuf> {
+    let full = path.canonicalize().ok()?;
+    // Windows gives a long form that few programs understand.
+    let short =
+        full.to_str().and_then(|p| p.strip_prefix(r"\\?\")).filter(|p| !p.starts_with("UNC"));
+    Some(short.map(PathBuf::from).unwrap_or(full))
+}
+
+/// Where programs of this user keep what they can make again.
+pub fn caches() -> Option<PathBuf> {
+    let var = |name| std::env::var_os(name).map(PathBuf::from);
+    if cfg!(windows) {
+        return var("LOCALAPPDATA");
+    }
+    let home = var("HOME")?;
+    if cfg!(target_os = "macos") {
+        return Some(home.join("Library/Caches"));
+    }
+    Some(var("XDG_CACHE_HOME").unwrap_or(home.join(".cache")))
+}
+
 /// The folder of the package that a file belongs to.
 pub fn home(file: &Path) -> Option<PathBuf> {
     let find = |file: &Path| {
@@ -348,13 +370,7 @@ fn cache() -> Option<PathBuf> {
     if let Some(d) = std::env::var_os("AHOM_CACHE") {
         return Some(PathBuf::from(d).join("packages"));
     }
-    let home = PathBuf::from(std::env::var_os("HOME")?);
-    let dir = match std::env::var_os("XDG_CACHE_HOME") {
-        _ if cfg!(target_os = "macos") => home.join("Library/Caches"),
-        Some(d) => PathBuf::from(d),
-        None => home.join(".cache"),
-    };
-    Some(dir.join("ahom/packages"))
+    Some(caches()?.join("ahom").join("packages"))
 }
 
 /// Finds the folders of packages, and fetches those that are missing.
@@ -375,7 +391,7 @@ impl Store {
     pub fn folder(&mut self, d: &Dependency) -> Result<PathBuf, String> {
         let (url, rev) = match &d.origin {
             Origin::Path(p) => {
-                return p.canonicalize().map_err(|_| format!("there is no folder {}", p.display()));
+                return real(p).ok_or_else(|| format!("there is no folder {}", p.display()));
             }
             Origin::Git(url, rev) => (url, rev),
         };

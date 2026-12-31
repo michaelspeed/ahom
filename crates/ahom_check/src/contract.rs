@@ -265,6 +265,7 @@ pub fn check_examples(ck: &mut Checker, id: FnId) -> Vec<tir::Example> {
             params,
             names,
             orders: false,
+            bench: false,
         });
     }
     out
@@ -311,7 +312,9 @@ pub fn check_test<'a>(
     };
     let (span, locals) = (test.name.span, body.locals);
     let orders = ck.orders.contains(&test.name.span);
-    tir::Example { name, span, locals, clause: None, body: Some(body.expr), params, names, orders }
+    let bench = ck.benches.contains(&test.name.span);
+    let body = Some(body.expr);
+    tir::Example { name, span, locals, clause: None, body, params, names, orders, bench }
 }
 
 /// The parameters are checked again for a contract, and would report the same mistakes.

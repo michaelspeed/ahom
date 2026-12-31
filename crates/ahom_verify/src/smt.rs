@@ -47,14 +47,7 @@ impl Cache {
     pub fn usual() -> Option<PathBuf> {
         let dir = match std::env::var_os("AHOM_CACHE") {
             Some(d) => PathBuf::from(d),
-            None => {
-                let home = PathBuf::from(std::env::var_os("HOME")?);
-                match std::env::var_os("XDG_CACHE_HOME") {
-                    _ if cfg!(target_os = "macos") => home.join("Library/Caches/ahom"),
-                    Some(d) => PathBuf::from(d).join("ahom"),
-                    None => home.join(".cache/ahom"),
-                }
-            }
+            None => ahom_syntax::package::caches()?.join("ahom"),
         };
         Some(dir.join("proofs"))
     }

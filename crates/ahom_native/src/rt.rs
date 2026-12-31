@@ -292,6 +292,9 @@ unsafe extern "C" {
 fn run(end: usize) -> ! {
     unsafe {
         *(*ahom_first.0.get()).floor.get() = end + (1 << 20);
+        if std::env::var_os("AHOM_BENCH").is_some() {
+            bench(|| _ = ahom_start());
+        }
         #[cfg(count)]
         let status = count::watch(|| ahom_start());
         #[cfg(not(count))]
@@ -299,6 +302,31 @@ fn run(end: usize) -> ! {
         flush();
         std::process::exit(status as u8 as i32)
     }
+}
+
+/// Runs something many times, and says how long it takes.
+fn bench(f: impl Fn()) -> ! {
+    use std::time::{Duration, Instant};
+    let time = |n: u64| {
+        let start = Instant::now();
+        (0..n).for_each(|_| f());
+        start.elapsed()
+    };
+    // The first times are slower than the rest.
+    let mut n = 1;
+    let mut once = time(1);
+    while once < Duration::from_millis(5) {
+        n *= 2;
+        once = time(n);
+    }
+    let (start, mut all) = (Instant::now(), Vec::new());
+    while all.len() < 100 && (all.len() < 3 || start.elapsed() < Duration::from_secs(1)) {
+        all.push(time(n).as_nanos() as f64 / n as f64);
+    }
+    all.sort_by(f64::total_cmp);
+    flush();
+    eprintln!("bench {} {} {}", all[all.len() / 2], all[0], all[all.len() - 1]);
+    std::process::exit(0)
 }
 
 /// Which test to run.
@@ -2446,19 +2474,113 @@ mod order {
     }
 
     unsafe extern "C" {
-        fn fork() -> i32;
-        fn waitpid(id: i32, status: *mut i32, options: i32) -> i32;
-        fn mmap(at: *mut u8, len: usize, may: i32, how: i32, file: i32, from: i64) -> *mut u8;
-        fn open(path: *const std::ffi::c_char, how: i32, ...) -> i32;
-        fn dup2(from: i32, to: i32) -> i32;
         fn _exit(status: i32) -> !;
+    }
+
+    /// Each run is a process, which shares the board with the first one.
+    #[cfg(unix)]
+    mod run {
+        use super::*;
+
+        unsafe extern "C" {
+            fn fork() -> i32;
+            fn waitpid(id: i32, status: *mut i32, options: i32) -> i32;
+            fn mmap(at: *mut u8, len: usize, may: i32, how: i32, file: i32, from: i64) -> *mut u8;
+            fn open(path: *const std::ffi::c_char, how: i32, ...) -> i32;
+            fn dup2(from: i32, to: i32) -> i32;
+        }
+
+        pub fn board() -> *mut u8 {
+            let anywhere = if cfg!(target_os = "macos") { 0x1001 } else { 0x21 };
+            let p = unsafe { mmap(null_mut(), size_of::<Board>(), 3, anywhere, -1, 0) };
+            if p as isize == -1 { null_mut() } else { p }
+        }
+
+        /// Gives the status of a run, or `None` if none can start.
+        pub fn once(loud: bool) -> Option<i32> {
+            let id = unsafe { fork() };
+            if id < 0 {
+                return None;
+            }
+            if id == 0 {
+                if !loud {
+                    unsafe {
+                        let nowhere = open(c"/dev/null".as_ptr(), 1);
+                        dup2(nowhere, 1);
+                        dup2(nowhere, 2);
+                    }
+                }
+                attempt(loud);
+            }
+            let mut status = 0;
+            while unsafe { waitpid(id, &mut status, 0) } != id {}
+            // Zero for an end without an error, else the status or the signal.
+            Some(if status & 127 != 0 { 128 + (status & 127) } else { status >> 8 & 255 })
+        }
+    }
+
+    /// Windows cannot copy a process, so the program starts again, and finds the board by its name.
+    #[cfg(windows)]
+    mod run {
+        use super::*;
+        use std::process::{Command, Stdio};
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateFileMappingW(
+                file: isize,
+                rights: *const u8,
+                how: u32,
+                high: u32,
+                low: u32,
+                name: *const u16,
+            ) -> isize;
+            fn MapViewOfFile(map: isize, how: u32, high: u32, low: u32, len: usize) -> *mut u8;
+        }
+
+        fn map(name: &str) -> *mut u8 {
+            let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+            let size = size_of::<Board>() as u32;
+            unsafe {
+                // 4 is `PAGE_READWRITE`, and 6 allows to read and write.
+                let map = CreateFileMappingW(-1, std::ptr::null(), 4, 0, size, name.as_ptr());
+                if map == 0 { null_mut() } else { MapViewOfFile(map, 6, 0, 0, 0) }
+            }
+        }
+
+        fn name(process: u32) -> String {
+            format!("Local\\ahom-orders-{process}")
+        }
+
+        pub fn board() -> *mut u8 {
+            // In a run, this is where it begins.
+            if let Ok(of) = std::env::var("AHOM_BOARD") {
+                let board = map(&of);
+                if !board.is_null() {
+                    BOARD.store(board as *mut Board, SeqCst);
+                    attempt(std::env::var_os("AHOM_LOUD").is_some());
+                }
+                return board;
+            }
+            map(&name(std::process::id()))
+        }
+
+        pub fn once(loud: bool) -> Option<i32> {
+            let mut c = Command::new(std::env::current_exe().ok()?);
+            c.env("AHOM_BOARD", name(std::process::id()));
+            if loud {
+                c.env("AHOM_LOUD", "1");
+            } else {
+                c.stdout(Stdio::null()).stderr(Stdio::null());
+            }
+            Some(c.status().ok()?.code().unwrap_or(70))
+        }
     }
 
     /// Runs the test again and again. Only returns in the processes that do so.
     pub fn explore() {
-        let anywhere = if cfg!(target_os = "macos") { 0x1001 } else { 0x21 };
-        let board = unsafe { mmap(null_mut(), size_of::<Board>(), 3, anywhere, -1, 0) };
-        if board as isize == -1 {
+        let board = run::board();
+        if board.is_null() {
             super::stop("there is no memory for the choices of a test", std::ptr::null(), None);
         }
         let b = unsafe { &mut *(board as *mut Board) };
@@ -2466,10 +2588,10 @@ mod order {
         let start = std::time::Instant::now();
         let (mut orders, mut whole) = (0, true);
         loop {
-            let status = attempt(b, false);
+            let status = try_order(b, false);
             if status != 0 && !b.same {
                 // Once more, now for people.
-                let status = attempt(b, true);
+                let status = try_order(b, true);
                 eprintln!("order {} of its tasks fails", orders + 1);
                 unsafe { _exit(if status == 0 { 101 } else { status }) }
             }
@@ -2499,36 +2621,25 @@ mod order {
         unsafe { _exit(0) }
     }
 
-    fn attempt(b: &mut Board, loud: bool) -> i32 {
+    fn try_order(b: &mut Board, loud: bool) -> i32 {
         if loud {
             b.given = b.count;
         }
         (b.count, b.same, b.long) = (0, false, false);
-        let id = unsafe { fork() };
-        if id < 0 {
-            super::stop("the system cannot start another process", std::ptr::null(), None);
-        }
-        if id == 0 {
-            if !loud {
-                unsafe {
-                    let nowhere = open(c"/dev/null".as_ptr(), 1);
-                    dup2(nowhere, 1);
-                    dup2(nowhere, 2);
-                }
-            }
-            LOUD.store(loud, SeqCst);
-            let mut o = Order::default();
-            o.tasks.push(One::new());
-            *lock(&ORDER) = Some(o);
-            ON.store(true, SeqCst);
-            // The rest of this process is the test.
-            super::begin();
-            unsafe { _exit(70) }
-        }
-        let mut status = 0;
-        while unsafe { waitpid(id, &mut status, 0) } != id {}
-        // Zero for an end without an error, else the status or the signal.
-        if status & 127 != 0 { 128 + (status & 127) } else { status >> 8 & 255 }
+        run::once(loud).unwrap_or_else(|| {
+            super::stop("the system cannot start another process", std::ptr::null(), None)
+        })
+    }
+
+    /// The rest of this process is the test.
+    fn attempt(loud: bool) -> ! {
+        LOUD.store(loud, SeqCst);
+        let mut o = Order::default();
+        o.tasks.push(One::new());
+        *lock(&ORDER) = Some(o);
+        ON.store(true, SeqCst);
+        super::begin();
+        unsafe { _exit(70) }
     }
 
     impl One {
@@ -2726,7 +2837,10 @@ mod os {
     use super::*;
     use std::io::{BufRead, Error, ErrorKind, Read, Write};
     use std::net::{TcpListener, TcpStream};
-    use std::os::fd::AsRawFd;
+    #[cfg(unix)]
+    use std::os::fd::AsRawFd as Raw;
+    #[cfg(windows)]
+    use std::os::windows::io::AsRawSocket as Raw;
     use std::sync::Arc;
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -2744,11 +2858,15 @@ mod os {
 
     #[repr(C)]
     struct Poll {
+        #[cfg(unix)]
         fd: i32,
+        #[cfg(windows)]
+        fd: std::os::windows::io::RawSocket,
         wanted: i16,
         found: i16,
     }
 
+    #[cfg(unix)]
     unsafe extern "C" {
         #[cfg(target_os = "macos")]
         fn poll(all: *mut Poll, count: u32, ms: i32) -> i32;
@@ -2756,11 +2874,29 @@ mod os {
         fn poll(all: *mut Poll, count: usize, ms: i32) -> i32;
     }
 
+    #[cfg(windows)]
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        #[link_name = "WSAPoll"]
+        fn poll(all: *mut Poll, count: u32, ms: i32) -> i32;
+    }
+
+    /// `POLLIN` and `POLLOUT`
+    const EVENTS: (i16, i16) = if cfg!(windows) { (0x300, 0x10) } else { (1, 4) };
+
+    fn number(on: &impl Raw) -> Poll {
+        #[cfg(unix)]
+        let fd = on.as_raw_fd();
+        #[cfg(windows)]
+        let fd = on.as_raw_socket();
+        Poll { fd, wanted: 0, found: 0 }
+    }
+
     /// Waits until something can be read or written, or this task has to stop.
-    fn ready(on: &impl AsRawFd, write: bool, ms: u64) -> Result<(), i64> {
+    fn ready(on: &impl Raw, write: bool, ms: u64) -> Result<(), i64> {
         let start = Instant::now();
-        // The numbers of `POLLIN` and `POLLOUT` are the same everywhere.
-        let mut p = Poll { fd: on.as_raw_fd(), wanted: if write { 4 } else { 1 }, found: 0 };
+        let mut p = number(on);
+        p.wanted = if write { EVENTS.1 } else { EVENTS.0 };
         loop {
             if task::stopped() {
                 return Err(-6);
@@ -2898,8 +3034,15 @@ mod os {
             }
             11 => {
                 let mut bytes = [0; 4];
-                let mut file = std::fs::File::open("/dev/urandom").map_err(wrong)?;
-                file.read_exact(&mut bytes).map_err(wrong)?;
+                #[cfg(unix)]
+                {
+                    let mut file = std::fs::File::open("/dev/urandom").map_err(wrong)?;
+                    file.read_exact(&mut bytes).map_err(wrong)?;
+                }
+                #[cfg(windows)]
+                if !crypto::random(&mut bytes) {
+                    return Err(wrong(Error::last_os_error()));
+                }
                 Ok(u32::from_le_bytes(bytes) as i64)
             }
             12 => {
@@ -3096,7 +3239,67 @@ mod crypto {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+mod crypto {
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        fn BCryptGenRandom(from: usize, out: *mut u8, len: u32, how: u32) -> i32;
+        fn BCryptHash(
+            kind: usize,
+            key: *const u8,
+            key_len: u32,
+            data: *const u8,
+            len: u32,
+            out: *mut u8,
+            out_len: u32,
+        ) -> i32;
+        fn BCryptDeriveKeyPBKDF2(
+            kind: usize,
+            password: *const u8,
+            password_len: u32,
+            salt: *const u8,
+            salt_len: u32,
+            rounds: u64,
+            out: *mut u8,
+            out_len: u32,
+            how: u32,
+        ) -> i32;
+    }
+
+    // Numbers that stand for algorithms which are always open.
+    const SHA256: usize = 0x41;
+    const HMAC_SHA256: usize = 0xb1;
+
+    pub fn random(out: &mut [u8]) -> bool {
+        // 2 asks for the generator of the system.
+        unsafe { BCryptGenRandom(0, out.as_mut_ptr(), out.len() as u32, 2) == 0 }
+    }
+
+    fn hash(kind: usize, key: &[u8], data: &[u8], out: &mut [u8]) -> bool {
+        let (Ok(k), Ok(n)) = (key.len().try_into(), data.len().try_into()) else { return false };
+        let (o, len) = (out.as_mut_ptr(), out.len() as u32);
+        unsafe { BCryptHash(kind, key.as_ptr(), k, data.as_ptr(), n, o, len) == 0 }
+    }
+
+    pub fn sha256(data: &[u8], out: &mut [u8]) -> bool {
+        hash(SHA256, &[], data, out)
+    }
+
+    pub fn hmac(key: &[u8], data: &[u8], out: &mut [u8]) -> bool {
+        hash(HMAC_SHA256, key, data, out)
+    }
+
+    pub fn pbkdf2(password: &[u8], salt: &[u8], rounds: u32, out: &mut [u8]) -> bool {
+        let (Ok(p), Ok(s)) = (password.len().try_into(), salt.len().try_into()) else {
+            return false;
+        };
+        let (o, n) = (out.as_mut_ptr(), out.len() as u32);
+        let (password, salt, rounds) = (password.as_ptr(), salt.as_ptr(), rounds as u64);
+        unsafe { BCryptDeriveKeyPBKDF2(HMAC_SHA256, password, p, salt, s, rounds, o, n, 0) == 0 }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 mod crypto {
     use std::ffi::{CStr, c_char, c_int, c_void};
     use std::mem::transmute;

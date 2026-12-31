@@ -13,3 +13,6 @@ cranelift-module = { version = "0.132", default-features = false, features = ["s
 cranelift-object = { version = "0.132", default-features = false }
 gimli = { version = "0.33", default-features = false, features = ["std", "write"] }
 object = { version = "0.39", default-features = false, features = ["std", "read_core", "macho"] }
+
+[target.'cfg(windows)'.dependencies]
+find-msvc-tools = "0.1"

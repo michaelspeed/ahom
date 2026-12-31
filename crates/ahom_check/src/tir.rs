@@ -264,6 +264,8 @@ pub struct Example {
     pub params: Vec<Pat>,
     /// It runs in every order that its tasks can have.
     pub orders: bool,
+    /// Whether `ahom bench` measures it.
+    pub bench: bool,
     pub names: Vec<String>,
 }
 

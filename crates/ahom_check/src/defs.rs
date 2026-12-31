@@ -291,6 +291,8 @@ pub struct Checker<'a> {
     pub examples: Vec<tir::Example>,
     /// The names of tests that run in every order.
     pub orders: Vec<Span>,
+    /// The names of tests whose time counts.
+    pub benches: Vec<Span>,
     pub libraries: Vec<tir::Library>,
     pub dyn_checks: Vec<(TraitId, Vec<String>, Span)>,
     /// The bounds that are in force.
@@ -379,6 +381,7 @@ impl<'a> Checker<'a> {
             packages: Vec::new(),
             examples: Vec::new(),
             orders: Vec::new(),
+            benches: Vec::new(),
             libraries: Vec::new(),
             dyn_checks: Vec::new(),
             env: Vec::new(),
@@ -765,10 +768,11 @@ impl<'a> Checker<'a> {
                     marks.verified = true;
                     marks.total |= name == "total";
                 }
-                ("every_order", AttrArgs::None) if matches!(&item.kind, ItemKind::Test(t) if t.params.is_none()) =>
+                ("every_order" | "bench", AttrArgs::None) if matches!(&item.kind, ItemKind::Test(t) if t.params.is_none()) =>
                 {
                     let ItemKind::Test(t) = &item.kind else { unreachable!() };
-                    self.orders.push(t.name.span);
+                    let list = if name == "bench" { &mut self.benches } else { &mut self.orders };
+                    list.push(t.name.span);
                 }
                 _ => self.error("E0101", a.span, "this attribute has no meaning here"),
             }

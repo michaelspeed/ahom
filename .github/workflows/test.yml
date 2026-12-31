@@ -10,9 +10,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
@@ -29,10 +32,14 @@ jobs:
           echo "AHOM_TEST_DB=postgres://ahom:pw@127.0.0.1:54329/ahom" >> "$GITHUB_ENV"
       - name: Install the solver
         run: |
-          python3 -m venv "$RUNNER_TEMP/z3"
-          "$RUNNER_TEMP/z3/bin/pip" install --only-binary :all: z3-solver==5.5.0.0
-          "$RUNNER_TEMP/z3/bin/z3" --version
-          echo "AHOM_Z3=$RUNNER_TEMP/z3/bin/z3" >> "$GITHUB_ENV"
+          python -m venv "$RUNNER_TEMP/z3" || python3 -m venv "$RUNNER_TEMP/z3"
+          bin="$RUNNER_TEMP/z3/bin"
+          if [ "$RUNNER_OS" = Windows ]; then bin="$RUNNER_TEMP/z3/Scripts"; fi
+          "$bin/pip" install --only-binary :all: z3-solver==5.5.0.0
+          z3="$bin/z3"
+          if [ "$RUNNER_OS" = Windows ]; then z3="$(cygpath -m "$(find "$RUNNER_TEMP/z3" -name z3.exe | head -1)")"; fi
+          "$z3" --version
+          echo "AHOM_Z3=$z3" >> "$GITHUB_ENV"
       - name: Install a debugger
         if: runner.os == 'Linux'
         run: |

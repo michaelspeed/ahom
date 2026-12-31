@@ -98,7 +98,7 @@ fn judge(case: &Case) -> Result<(), String> {
         let mut failed = None;
         let tests = program.examples.len();
         if program.native {
-            for (_, status, message) in ahom_native::test(&mut program, &map)? {
+            for (_, status, message) in ahom_native::test(&mut program, &map, false)? {
                 failed = failed.or((status != Some(0)).then_some(message));
             }
             program.examples.retain(|x| !x.params.is_empty());
@@ -169,9 +169,14 @@ fn interpret(program: &ahom_check::tir::Program, map: &SourceMap, fuel: Option<u
 
 fn native(exe: &Path, number: usize) -> Outcome {
     // A wrong program may never end.
-    let mut child = Command::new("sh")
-        .args(["-c", "ulimit -t 10; exec \"$0\""])
-        .arg(exe)
+    let mut child = if cfg!(windows) {
+        Command::new(exe)
+    } else {
+        let mut sh = Command::new("sh");
+        sh.args(["-c", "ulimit -t 10; exec \"$0\""]).arg(exe);
+        sh
+    };
+    let mut child = child
         // Freed memory is overwritten, and what is never freed is reported.
         .envs([("AHOM_COUNT", "1"), ("MallocScribble", "1"), ("MallocNanoZone", "0")])
         .env("AHOM_PROGRAM", number.to_string())
@@ -459,7 +464,7 @@ impl Folder {
     fn new(name: &str) -> Folder {
         let dir = std::env::temp_dir().join(format!("ahom-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        Folder(dir.canonicalize().unwrap())
+        Folder(ahom_syntax::package::real(&dir).unwrap())
     }
 
     fn write(&self, name: &str, text: &str) {
@@ -653,6 +658,21 @@ fn packages_come_from_git() {
     let (status, _, err) = f.ahom(&["update", "app"]);
     assert_eq!(status, 0, "{err}");
     assert_eq!(run().1, "2\n");
+}
+
+#[test]
+fn tests_are_measured() {
+    let f = Folder::new("bench");
+    let text = "#[bench]\ntest \"sum\" {\n    let mut n = 0u64;\n    for i in 0..1000u64 { n += i; }\n    \
+                assert(n == 499500);\n}\n\ntest \"other\" {}\n\nfn main() {}\n";
+    f.write("b.ah", text);
+    let (status, out, err) = f.ahom(&["bench", "b.ah"]);
+    assert!(status == 0 && err.is_empty() && out.lines().count() == 1, "{out}{err}");
+    assert!(out.starts_with("sum ") && out.contains("s  (from "), "{out}");
+    assert_eq!(f.ahom(&["bench", "b.ah", "--only", "x"]).1, "no test is marked `#[bench]`\n");
+    f.write("b.ah", &text.replace("499500", "1"));
+    let (status, out, _) = f.ahom(&["bench", "b.ah"]);
+    assert!(status == 1 && out.contains("assertion failed"), "{out}");
 }
 
 #[test]

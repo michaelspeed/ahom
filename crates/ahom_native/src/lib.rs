@@ -45,10 +45,13 @@ fn object_for(
     let mut flags = settings::builder();
     let mut set = |name, value| flags.set(name, value).map_err(|e| e.to_string());
     set("opt_level", if debug { "none" } else { "speed" })?;
-    set("is_pic", "true")?;
+    // Object files of Windows have no table for addresses in other files, but can hold them.
+    set("is_pic", if cfg!(windows) { "false" } else { "true" })?;
     set("preserve_frame_pointers", "true")?;
-    // The stack is one large piece that nothing else uses, and calls look after its end.
-    set("enable_probestack", "false")?;
+    // The stack is one large piece that nothing else uses, and calls look after its end. Windows
+    // only hands it out piece by piece, in order.
+    set("enable_probestack", if cfg!(windows) { "true" } else { "false" })?;
+    set("probestack_strategy", "inline")?;
     if !cfg!(debug_assertions) {
         set("enable_verifier", "false")?;
     }
@@ -84,6 +87,9 @@ pub fn build(
     out: &Path,
     debug: bool,
 ) -> Result<(), String> {
+    if debug && cfg!(windows) {
+        return Err("programs for debuggers cannot be made on Windows yet".into());
+    }
     let object = object_for(program, map, "ahom_start", &[], debug)?;
     link(&[("program.o", &object)], &program.libraries, has_windows(program), out, debug)
 }
@@ -109,8 +115,7 @@ pub fn bundle(objects: &[(usize, Vec<u8>)], out: &Path) -> Result<(), String> {
 
 /// Makes a native program, and runs it at once. Gives the status that it ends with.
 pub fn run(program: &mut Program, map: &SourceMap, args: &[String]) -> Result<i32, String> {
-    let name = format!("ahom-run-{}-{}", std::process::id(), unique());
-    let exe = std::env::temp_dir().join(name);
+    let exe = temp_exe("run");
     build(program, map, &exe, false)?;
     let status = Command::new(&exe).args(args).status();
     let _ = std::fs::remove_file(&exe);
@@ -125,8 +130,10 @@ pub fn run(program: &mut Program, map: &SourceMap, args: &[String]) -> Result<i3
 /// How a test ended: what it printed, its status, and what it said about itself.
 pub type Ending = (Vec<u8>, Option<i32>, String);
 
-/// Runs all examples and tests without parameters, each in a process of its own.
-pub fn test(program: &mut Program, map: &SourceMap) -> Result<Vec<Ending>, String> {
+/// Runs all examples and tests without parameters, each in a process of its own. With `bench`, they
+/// run one after the other and many times, and say last how many nanoseconds they took: the usual
+/// time, the shortest and the longest.
+pub fn test(program: &mut Program, map: &SourceMap, bench: bool) -> Result<Vec<Ending>, String> {
     let (mut tests, mut orders) = (Vec::new(), Vec::new());
     for x in program.examples.iter().filter(|x| x.params.is_empty()) {
         let expr = match (&x.clause, &x.body) {
@@ -163,7 +170,7 @@ pub fn test(program: &mut Program, map: &SourceMap) -> Result<Vec<Ending>, Strin
         return Ok(Vec::new());
     }
     let object = object_for(program, map, "ahom_start", &tests, false)?;
-    let exe = std::env::temp_dir().join(format!("ahom-test-{}-{}", std::process::id(), unique()));
+    let exe = temp_exe("test");
     link(&[("program.o", &object)], &program.libraries, has_windows(program), &exe, false)?;
     let next = AtomicUsize::new(0);
     let work = || {
@@ -178,12 +185,16 @@ pub fn test(program: &mut Program, map: &SourceMap) -> Result<Vec<Ending>, Strin
             if orders[i] {
                 run.env("AHOM_ORDERS", "1");
             }
+            if bench {
+                run.env("AHOM_BENCH", "1");
+            }
             let ran = run.output();
             out.push((i, ran));
         }
     };
     let mut all: Vec<_> = std::thread::scope(|s| {
-        let count = std::thread::available_parallelism().map_or(4, |n| n.get()).min(tests.len());
+        let most = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let count = if bench { 1 } else { most.min(tests.len()) };
         let threads: Vec<_> = (0..count).map(|_| s.spawn(work)).collect();
         threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
     });
@@ -194,6 +205,12 @@ pub fn test(program: &mut Program, map: &SourceMap) -> Result<Vec<Ending>, Strin
         Ok((o.stdout, o.status.code(), String::from_utf8_lossy(&o.stderr).into_owned()))
     };
     all.into_iter().map(|(_, ran)| ending(ran)).collect()
+}
+
+fn temp_exe(what: &str) -> PathBuf {
+    let end = std::env::consts::EXE_SUFFIX;
+    let name = format!("ahom-{what}-{}-{}{end}", std::process::id(), unique());
+    std::env::temp_dir().join(name)
 }
 
 fn unique() -> usize {
@@ -208,9 +225,9 @@ fn has_windows(p: &Program) -> bool {
 /// The library for windows, which is too large to be a part of `ahom`. It stands next to it, or in
 /// `lib` next to its directory.
 fn window_library() -> Result<PathBuf, String> {
-    let name = "libahom_ui.a";
+    let name = if cfg!(windows) { "ahom_ui.lib" } else { "libahom_ui.a" };
     let exe = std::env::current_exe().map_err(|e| format!("cannot find `ahom` itself: {e}"))?;
-    let exe = exe.canonicalize().unwrap_or(exe);
+    let exe = ahom_syntax::package::real(&exe).unwrap_or(exe);
     let mut places =
         exe.ancestors().skip(1).take(2).flat_map(|d| [d.join(name), d.join("lib").join(name)]);
     places
@@ -290,6 +307,55 @@ fn link(
     done
 }
 
+/// Links with the tools of Visual Studio, wherever they are.
+#[cfg(windows)]
+fn run_linker(
+    files: Vec<PathBuf>,
+    libraries: &[Library],
+    more: &[&str],
+    out: &Path,
+) -> Result<(), String> {
+    let target = env!("AHOM_TARGET");
+    let tool = |name: &str| {
+        let missing = "programs are linked with the C++ build tools of Visual Studio, and these \
+                       are not found";
+        let mut c = find_msvc_tools::find(target, name).ok_or(missing)?;
+        c.arg("/nologo");
+        Ok::<Command, String>(c)
+    };
+    let done = |mut c: Command| {
+        let o = c.output().map_err(|e| format!("cannot run the linker: {e}"))?;
+        if o.status.success() {
+            return Ok(());
+        }
+        Err(format!("the linker failed:\n{}", String::from_utf8_lossy(&o.stdout)))
+    };
+    let mut objects = Vec::new();
+    for f in files {
+        if f.extension().is_none_or(|e| e != "c") {
+            objects.push(f);
+            continue;
+        }
+        let object = f.with_extension("c.obj");
+        let mut c = tool("cl.exe")?;
+        c.args(["/c", "/MD"]).arg(&f).arg(format!("/Fo{}", object.display()));
+        done(c)?;
+        objects.push(object);
+    }
+    let mut c = tool("link.exe")?;
+    c.args(["/OPT:REF", "/DEFAULTLIB:msvcrt", "/SUBSYSTEM:CONSOLE"]);
+    c.arg(format!("/OUT:{}", out.display())).args(objects).args(more);
+    c.args(["kernel32.lib", "ntdll.lib", "userenv.lib", "ws2_32.lib", "dbghelp.lib", "bcrypt.lib"]);
+    for l in libraries {
+        if l.framework {
+            return Err(format!("`{}` is a framework, which only macOS has", l.name));
+        }
+        c.arg(format!("{}.lib", l.name));
+    }
+    done(c)
+}
+
+#[cfg(not(windows))]
 fn run_linker(
     files: Vec<PathBuf>,
     libraries: &[Library],

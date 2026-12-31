@@ -27,22 +27,22 @@ fn main() {
 
 ## Status
 
-Ahom is at an early stage, and nothing is stable yet. `ahom run` interprets a program, and `ahom build` turns it into a native one. The [plan](docs/plan.md) has eight steps, and the first six are done:
+Ahom is at an early stage, and nothing is stable yet. `ahom run` interprets a program, and `ahom build` turns it into a native one. The [plan](docs/plan.md) has eight steps, and the first seven are done:
 
 1. **Core (done):** the specification, parser, formatter, type checker and interpreter.
 2. **Native and safe (done):** traits, closures, iterators, move and borrow checking, destructors, linear structs, `const fn`, constant type parameters, derives, native code, `unsafe`, C calls and a language server.
 3. **Effects and tests (done):** typed failures, `defer`, services with `provide`, contracts, `ahom test`, tasks, locks, channels, and the core of the standard library.
 4. **Backend (done):** the application layer, HTTP, JSON, PostgreSQL. Connections are not encrypted yet, so put a proxy in front of a service.
-5. **UI (done):** windows with one look everywhere, drawn on the GPU, for macOS and Linux. Windows comes with the toolchain of step 7.
+5. **UI (done):** windows with one look everywhere, drawn on the GPU, for macOS, Linux and Windows.
 6. **Proofs (done):** proving contracts with the Z3 solver, so that they hold for every input, and running tests in every order of their tasks.
-7. **Toolchain 1.0:** packages, API checks, documentation, debugging.
+7. **Toolchain 1.0 (done):** packages with permissions, API checks, documentation, debugging, benchmarks, and fixes in the editor.
 8. **Self-hosting:** the compiler rewritten in Ahom.
 
 The parser already accepts the syntax of later steps. The checker refuses it with error `E0900`, which names the step that adds it.
 
 ## Try it
 
-You need [Rust](https://rustup.rs) 1.93 or newer, and a C toolchain, whose `cc` links native programs. Cargo downloads [Cranelift](https://cranelift.dev), which writes the machine code.
+You need [Rust](https://rustup.rs) 1.93 or newer, and a C toolchain that links native programs: `cc` on macOS and Linux, and the C++ build tools of Visual Studio on Windows. Cargo downloads [Cranelift](https://cranelift.dev), which writes the machine code.
 
 ```sh
 cargo build --release
@@ -52,10 +52,16 @@ target/release/ahom build examples/hello.ah && ./hello
 
 | Command | What it does |
 |---|---|
+| `ahom new NAME [--lib]` | starts a package |
 | `ahom run [PATH] [-- ARGS]` | checks a program and runs it |
-| `ahom build [PATH] [-o FILE]` | makes a native program |
+| `ahom build [PATH] [-o FILE] [--debug]` | makes a native program, with `--debug` one for a [debugger](#debugging) |
 | `ahom check [PATH]` | only checks it |
 | `ahom test [PATH] [--only TEXT] [--seed N]` | runs its examples and tests, and searches for inputs that break a contract |
+| `ahom bench [PATH] [--only TEXT]` | measures the tests that are marked `#[bench]` |
+| `ahom verify [PATH] [--only TEXT]` | [proves](#proofs) contracts |
+| `ahom update [PATH]` | looks for new commits of the packages it uses |
+| `ahom api [PATH]`, `ahom api check [PATH]` | writes down what a library offers, and finds changes that break its users |
+| `ahom doc [PATH] [-o FILE]`, `ahom doc --std` | makes a page from the comments of a library |
 | `ahom fmt PATH...` | rewrites files in the standard layout |
 | `ahom fmt --check PATH...` | lists the files that need it |
 | `ahom lsp` | talks to an editor |
@@ -205,6 +211,29 @@ test "saves the name" {
     }
 }
 ```
+
+## Packages
+
+`ahom new hello` makes a folder with a program and an `ahom.toml`, which names the packages it uses:
+
+```toml
+[package]
+name = "hello"
+
+[dependencies]
+shapes = { path = "../shapes" }
+codecs = { git = "https://example.com/codecs", rev = "v1.2", allow = ["unsafe"] }
+```
+
+`use shapes::Circle;` then works. `ahom.lock` keeps the exact commits, so everyone builds the same program until `ahom update`.
+
+A package cannot use `unsafe` code, C functions or the system unless `allow` gives it the right to: `"unsafe"` or `"system"`. A function that needs files or the network says so in its header, and without `"system"` a package cannot get around that.
+
+`ahom api` writes down what a library offers. After a change, `ahom api check` compares the library with that, and fails if programs that use it could break, unless the version says so.
+
+## Debugging
+
+`ahom build --debug` makes a program that `lldb` and `gdb` understand: lines, breakpoints, functions and variables with their types. In VS Code, an extension such as CodeLLDB runs it, and breakpoints can be set in `.ah` files. This does not work on Windows yet.
 
 ## Services
 
@@ -377,7 +406,7 @@ fn main() {
 ## In an editor
 
 `ahom lsp` is a language server. It shows errors while you type, suggests names, fields and methods,
-shows types, comments and the parameters of a call, finds declarations and uses, gives things new
+offers fixes such as a missing `use`, shows types, comments and the parameters of a call, finds declarations and uses, gives things new
 names in all files, formats, and colours.
 
 For VS Code, [`editors/vscode`](editors/vscode) is an extension. Run `npm install` in it, and link the folder into

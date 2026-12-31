@@ -48,7 +48,7 @@ fn update(s: &mut Counter, msg: Msg) needs { Store } fails { IoError }
 4. **Backend:** `app`, `http`, JSON, a PostgreSQL client, Linux builds. Ends with a small real service.
 5. **UI:** layout, text fields, lists, theming, keyboard, accessibility and headless UI tests, on macOS, then Windows and Linux. Ends with a desktop client for step 4's service.
 6. **Proofs:** `ahom verify` for integers, structs, loops, borrows and sequences, plus the model checker.
-7. **Toolchain 1.0:** API checks, editions, packages with permissions, cached incremental checks, docs, debugger support, installers. A basic language server ships from step 2.
+7. **Toolchain 1.0:** API checks, editions, packages with permissions, docs, debugger support, benchmarks, installers, Windows. A basic language server ships from step 2. Incremental checks were planned here too, but checking the largest example from nothing takes a tenth of a second, so they wait until a program needs them.
 8. **Self-hosting:** rewrite the compiler in Ahom, and require it to rebuild itself with identical output.
 
 **Later:** iOS, Android, web UI. **Not planned:** machine-code proofs, our own proof assistant, our own cryptography (we wrap an audited library).
