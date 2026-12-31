@@ -1,15 +1,20 @@
 //! What the whole program shares, and what each task knows about itself.
 
 use crate::order::{Board, Order};
-use crate::socket::Socket;
+use crate::socket::{Socket, Waits};
 use crate::system::{Cond, Mutex};
-use crate::task::{Group, Waiter};
+use crate::task::{Group, Place};
+use crate::timers::Timers;
 use crate::types::*;
+use crate::workers::{Link, Note, Pool, Worker};
 
 extern "C" {
     fn ahom_raw_data() -> usize;
     fn ahom_raw_add(p: *mut usize, n: usize) -> usize;
     fn ahom_raw_swap(p: *mut usize, n: usize) -> usize;
+    fn ahom_raw_load(p: *const usize) -> usize;
+    fn ahom_raw_store(p: *mut usize, v: usize) -> usize;
+    fn ahom_raw_change(p: *mut usize, from: usize, to: usize) -> usize;
 }
 
 /// Whether memory that is never given back is counted, for the tests of the compiler.
@@ -51,10 +56,35 @@ pub struct Local {
     pub group: *mut Group,
     /// Its number in a test that runs in every order.
     pub number: usize,
-    pub woken: usize,
-    pub wake: Cond,
     pub mine: usize,
     pub kept: usize,
+
+    /// The thread that runs this task now. The first task has none, since it has its own thread.
+    pub worker: *mut Worker,
+    /// Its place among those that are ready.
+    pub link: Link,
+    /// What it starts with.
+    pub note: *mut Note,
+    /// Where its stack ends while it does not run, and the memory of the stack.
+    pub sp: usize,
+    pub stack: usize,
+    pub stack_size: usize,
+
+    /// Whether it runs, waits, or was woken. See `task::wait`.
+    pub state: usize,
+    /// Whether another task has to wake it, and not the system or the time.
+    pub inner: bool,
+    /// What it waits for, and its neighbours in the table of those who wait.
+    pub at: usize,
+    pub listed: bool,
+    pub before: *mut Local,
+    pub after: *mut Local,
+    /// Its neighbours among those that end their wait when the group stops.
+    pub group_before: *mut Local,
+    pub group_after: *mut Local,
+    /// When its wait ends in any case, and its place among those who have such a time, from one.
+    pub due: usize,
+    pub timer: usize,
 }
 
 /// This is all zeros at the start.
@@ -71,28 +101,35 @@ pub struct World {
     pub out_lock: Mutex,
     pub ending: Mutex,
 
-    pub waiting: Vec<Waiter>,
-    /// How many tasks are neither waiting nor over.
+    /// How many tasks run, or wait for the system or the time.
     pub running: usize,
-    pub waiting_lock: Mutex,
-    /// The length of `waiting`, for those who only want to know whether anyone waits.
-    pub waiting_count: usize,
+    /// What the threads that run tasks share, once there is a task.
+    pub pool: *mut Pool,
+    pub timers: Timers,
+    /// The tasks that wait for something at an address.
+    pub places: *mut Place,
+    /// How the first task waits.
+    pub first_lock: Mutex,
+    pub first_wake: Cond,
 
     /// Who computes the value of a `static`, and how many of them inside of each other.
     pub maker: usize,
     pub making: usize,
-    pub maker_lock: Mutex,
-    pub made: Cond,
 
     pub order: Option<Order>,
     pub order_lock: Mutex,
-    pub turn: Cond,
     pub ordered: usize,
     pub loud: usize,
     pub board: *mut Board,
 
+    /// What waits for the system, and what lets it stop to do so.
+    pub events: usize,
+    pub poked: usize,
+    /// How many stacks tasks ever had.
+    pub stacks: usize,
     pub sockets: Vec<Socket>,
     pub sockets_lock: Mutex,
+    pub spare_waits: *mut Waits,
     pub typed: Vec<u8>,
     pub typed_at: usize,
     pub typed_lock: Mutex,
@@ -117,6 +154,19 @@ pub fn me() -> &mut Local {
 #[export_name = "ahom_task"]
 fn task() -> *const u8 {
     me() as *mut Local as *const u8
+}
+
+pub fn load(p: *const usize) -> usize {
+    unsafe { ahom_raw_load(p) }
+}
+
+pub fn store(p: *mut usize, v: usize) {
+    unsafe { ahom_raw_store(p, v) };
+}
+
+/// Sets a number that several tasks see if it is `from`. Gives what it was.
+pub fn change(p: *mut usize, from: usize, to: usize) -> usize {
+    unsafe { ahom_raw_change(p, from, to) }
 }
 
 /// Changes a number that several tasks see. Gives what it was.

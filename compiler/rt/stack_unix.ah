@@ -1,0 +1,79 @@
+//! The stacks of tasks, and how a thread goes from one to another.
+
+use crate::own;
+use crate::types::*;
+use crate::workers::{Worker, live};
+use crate::world::{Local, add, world};
+
+extern "C" {
+    fn mmap(at: usize, len: usize, may: i32, how: i32, file: i32, from: i64) -> P;
+    fn mprotect(at: usize, len: usize, may: i32) -> i32;
+    fn ahom_raw_switch(from: *mut usize, to: usize) -> usize;
+    fn ahom_raw_processor() -> i64;
+}
+
+/// Only the pages that a task touches take memory. The prover of the compiler needs a lot.
+const SIZE: usize = 256 << 20;
+/// If there are not enough addresses for that.
+const LEAST: usize = 4 << 20;
+/// The end that nobody can touch. This is a multiple of the pages of any system.
+const GUARD: usize = 1 << 16;
+/// What is left for functions that do not look how full the stack is.
+const REST: usize = 1 << 20;
+
+pub fn begin_worker(_: &mut Worker) {}
+
+pub fn end_worker() {}
+
+/// Stores where this stack ends, and goes on where another one ends.
+pub fn switch(from: *mut usize, to: usize) {
+    unsafe { ahom_raw_switch(from, to) };
+}
+
+/// Prepares the stack of a task, so that `switch` starts `live` on it. Gives `false` if there is no
+/// room for one.
+pub fn make(t: &mut Local) -> bool {
+    if t.stack == 0 {
+        let mut size = SIZE;
+        loop {
+            let p = unsafe { mmap(0, size, 3, own::STACK, -1, 0) } as usize;
+            if p != usize::MAX {
+                t.stack = p;
+                break;
+            }
+            size /= 4;
+            if size < LEAST {
+                return false;
+            }
+        }
+        t.stack_size = size;
+        t.floor = t.stack + REST;
+        own::prepare_stack(t.stack, size);
+        // Each of these takes a place in a table of the system, which is small on Linux.
+        if add(&mut world().stacks, 1) < own::GUARDS {
+            unsafe { mprotect(t.stack, GUARD, 0) };
+        }
+    }
+    let code: fn() = live;
+    let start = unsafe { *(&code as *const fn() as *const usize) };
+    let top = t.stack + t.stack_size;
+    unsafe {
+        // What `ahom_raw_switch` loads is all zeros, but for the place to go to.
+        if ahom_raw_processor() == 1 {
+            t.sp = top - 72;
+            *(t.sp as *mut u32) = 0x1f80;
+            *((t.sp + 4) as *mut u32) = 0x37f;
+            *((t.sp + 56) as *mut usize) = start;
+        } else {
+            t.sp = top - 160;
+            *((t.sp + 88) as *mut usize) = start;
+        }
+    }
+    true
+}
+
+/// Gives the memory of a stack back that no task uses. `make` prepares it again.
+pub fn empty(t: &mut Local) {
+    t.sp = 0;
+    own::empty_stack(t.stack, t.stack_size);
+}

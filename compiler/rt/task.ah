@@ -1,38 +1,39 @@
-//! Tasks, and how they wait for each other.
+//! Tasks, and how they wait for each other. `workers` runs them.
 
 use crate::memory::{give_back, obtain};
 use crate::order;
 use crate::order::Op;
 use crate::start::stop;
-use crate::system::{Cond, Mutex, join_thread, now, set_word, start_thread};
+use crate::system::{Mutex, now};
+use crate::timers;
 use crate::types::*;
-use crate::world::{Local, add, me, world};
+use crate::workers::{Link, Note, forever, give_way, park, ready_note, ready_task};
+use crate::world::{Local, add, change, load, me, store, swap, world};
 
 extern "C" {
-    fn ahom_raw_load(p: *const usize) -> usize;
-    fn ahom_raw_store(p: *mut usize, v: usize) -> usize;
-    fn ahom_raw_change(p: *mut usize, from: usize, to: usize) -> usize;
-    fn ahom_raw_stack() -> usize;
     fn memset(p: P, byte: i32, n: usize) -> P;
 }
 
-/// Only the pages that a task touches take memory. The prover of the compiler needs a lot.
-pub const STACK: usize = 256 << 20;
-
 const STUCK: &str = "every task waits for another one";
 
-/// Something that waits for a change at an address.
-#[derive(Copy, Clone)]
-pub struct Waiter {
-    at: usize,
-    who: *mut Local,
+// The states of a task.
+const RUNS: usize = 0;
+/// It is about to wait, but still on its worker.
+const WAITING: usize = 1;
+/// It left its worker, and needs one to go on.
+const RESTS: usize = 2;
+const WOKEN: usize = 3;
+
+/// Those who wait for a change at an address, in the order they came. The addresses are divided
+/// among several of these.
+pub struct Place {
+    lock: Mutex,
+    first: *mut Local,
+    last: *mut Local,
+    count: usize,
 }
 
-struct Thread {
-    id: usize,
-    /// Whether it does nothing anymore.
-    over: usize,
-}
+const PLACES: usize = 1024;
 
 /// A group of tasks that can be told to stop. One that is inside another stops with it.
 pub struct Group {
@@ -41,16 +42,14 @@ pub struct Group {
     left: usize,
     owners: usize,
     parent: *mut Group,
-    threads: Vec<*mut Thread>,
+    /// Protects what follows.
     lock: Mutex,
-}
-
-fn load(p: *const usize) -> usize {
-    unsafe { ahom_raw_load(p) }
-}
-
-fn store(p: *mut usize, v: usize) {
-    unsafe { ahom_raw_store(p, v) };
+    /// Its tasks that wait for something, and stop to do so when the group stops.
+    waiting: *mut Local,
+    /// The groups inside of it, and its neighbours in the one around it.
+    inside: *mut Group,
+    before: *mut Group,
+    after: *mut Group,
 }
 
 fn name() -> usize {
@@ -74,90 +73,241 @@ pub fn stopped() -> bool {
     has_stopped(me().group)
 }
 
-fn forget(this: *mut Local) {
-    let all = &mut world().waiting;
-    let mut i = 0;
-    while i < all.len() {
-        if all[i].who == this {
-            all.swap_remove(i);
-            add(&mut world().waiting_count, usize::MAX);
-        } else {
-            i += 1;
+// Waiting
+
+/// Where those stand who wait for something at an address. A lock is at an even one, and those who
+/// wait for a change of what is in it stand at the odd one after it, which is in the same place.
+fn place(at: usize) -> &mut Place {
+    let w = world();
+    if w.places.is_null() {
+        // There is only one task yet.
+        w.places = forever(size_of::<Place>() * PLACES) as *mut Place;
+        for i in 0..PLACES {
+            unsafe { (*w.places.add(i)).lock.start() };
         }
     }
+    let i = (at >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54;
+    unsafe { &mut *w.places.add(i) }
 }
 
-/// Waits until `wake` is called for the address, unless `ready` holds already. A limit in
-/// nanoseconds may end it sooner.
-fn wait(at: usize, ready: &dyn Fn() -> bool, limit: Option<u64>) {
+/// Makes what waiting needs, before there is a second task.
+pub fn begin() {
+    place(0);
+}
+
+fn enlist(this: &mut Local, at: usize) {
+    let p = place(at);
+    p.lock.lock();
+    this.at = at;
+    this.after = 0 as *mut Local;
+    this.before = p.last;
+    if p.first.is_null() {
+        p.first = &mut *this;
+    } else {
+        unsafe { (*p.last).after = &mut *this };
+    }
+    p.last = &mut *this;
+    this.listed = true;
+    add(&mut p.count, 1);
+    p.lock.unlock();
+}
+
+/// The lock has to be held.
+fn unlink(p: &mut Place, t: &mut Local) {
+    if t.before.is_null() {
+        p.first = t.after;
+    } else {
+        unsafe { (*t.before).after = t.after };
+    }
+    if t.after.is_null() {
+        p.last = t.before;
+    } else {
+        unsafe { (*t.after).before = t.before };
+    }
+    t.listed = false;
+    add(&mut p.count, usize::MAX);
+}
+
+/// Afterwards, nobody who saw the task there will wake it anymore.
+fn delist(this: &mut Local) {
+    let p = place(this.at);
+    p.lock.lock();
+    if this.listed {
+        unlink(p, this);
+    }
+    p.lock.unlock();
+}
+
+fn join_group(this: &mut Local, g: &mut Group) {
+    g.lock.lock();
+    this.group_before = 0 as *mut Local;
+    this.group_after = g.waiting;
+    if !g.waiting.is_null() {
+        unsafe { (*g.waiting).group_before = &mut *this };
+    }
+    g.waiting = &mut *this;
+    g.lock.unlock();
+}
+
+fn leave_group(this: &mut Local, g: &mut Group) {
+    g.lock.lock();
+    if this.group_before.is_null() {
+        g.waiting = this.group_after;
+    } else {
+        unsafe { (*this.group_before).group_after = this.group_after };
+    }
+    if !this.group_after.is_null() {
+        unsafe { (*this.group_after).group_before = this.group_before };
+    }
+    g.lock.unlock();
+}
+
+/// Waits until `wake` is called for the address, unless `ready` holds already. This can also end
+/// without a reason. With `stops`, it ends when the group stops. A limit in nanoseconds may end it
+/// sooner, and `inner` says that only another task can end it.
+fn wait(at: usize, stops: bool, inner: bool, limit: Option<u64>, ready: &dyn Fn() -> bool) {
     let w = world();
     let this = me();
-    w.waiting_lock.lock();
-    this.woken = 0;
-    w.waiting.push(Waiter { at, who: &mut *this });
-    add(&mut w.waiting_count, 1);
-    if ready() {
-        forget(this);
-        w.waiting_lock.unlock();
-        return;
+    let group = this.group;
+    this.inner = inner;
+    store(&mut this.state, WAITING);
+    if at != 0 {
+        enlist(this, at);
     }
-    if let Some(limit) = limit {
-        // This one goes on by itself, so it still counts as running.
-        let end = now().saturating_add(limit);
-        while this.woken == 0 {
-            let at = now();
-            if at >= end {
-                break;
-            }
-            this.wake.wait_for(&mut w.waiting_lock, end - at);
+    let joins = stops && !group.is_null();
+    if joins {
+        join_group(this, unsafe { &mut *group });
+    }
+    // Whoever changes something looks for those who wait after that. So one of both sees the other.
+    let rests = !ready();
+    if rests {
+        if inner && add(&mut w.running, usize::MAX) == 1 {
+            stop(STUCK, nowhere());
         }
-        if this.woken == 0 {
-            forget(this);
+        if is_first(this) {
+            first_waits(limit);
+        } else if let Some(limit) = limit {
+            this.due = now().saturating_add(limit) as usize;
+            timers::add(this);
+            park();
+            timers::remove(this);
         } else {
-            w.running -= 1;
+            park();
         }
-        w.waiting_lock.unlock();
-        return;
     }
-    w.running -= 1;
-    if w.running == 0 {
-        w.waiting_lock.unlock();
-        stop(STUCK, nowhere());
+    if at != 0 {
+        delist(this);
     }
-    while this.woken == 0 {
-        this.wake.wait(&mut w.waiting_lock);
+    if joins {
+        leave_group(this, unsafe { &mut *group });
     }
-    w.waiting_lock.unlock();
-}
-
-/// Wakes those that wait for an address, or all at odd ones for 0. The lock has to be held.
-fn wake_all(at: usize) {
-    let w = world();
-    let mut i = 0;
-    while i < w.waiting.len() {
-        let x = w.waiting[i];
-        if x.at == at || at == 0 && x.at % 2 == 1 {
-            w.waiting.swap_remove(i);
-            add(&mut w.waiting_count, usize::MAX);
-            // It counts as running from here on, not only once it notices.
-            w.running += 1;
-            unsafe {
-                (*x.who).woken = 1;
-                (*x.who).wake.wake_one();
-            }
-        } else {
-            i += 1;
-        }
+    // Whoever woke it counted it as running, although it had not stopped.
+    if swap(&mut this.state, RUNS) == WOKEN && inner && !rests {
+        add(&mut w.running, usize::MAX);
     }
 }
 
-fn wake(at: usize) {
+/// Waits for the system, which calls `wake`.
+pub fn wait_outside(at: usize, limit: Option<u64>, ready: &dyn Fn() -> bool) {
+    wait(at, true, false, limit, ready);
+}
+
+fn is_first(t: &mut Local) -> bool {
+    t as *mut Local as usize == &mut world().first as *mut Local as usize
+}
+
+/// The first task keeps its thread while it waits.
+fn first_waits(limit: Option<u64>) {
     let w = world();
-    if load(&w.waiting_count) > 0 {
-        w.waiting_lock.lock();
-        wake_all(at);
-        w.waiting_lock.unlock();
+    let end = limit.map(|l| now().saturating_add(l));
+    w.first_lock.lock();
+    while load(&w.first.state) != WOKEN {
+        match end {
+            None => w.first_wake.wait(&mut w.first_lock),
+            Some(end) => {
+                let at = now();
+                if at >= end {
+                    break;
+                }
+                w.first_wake.wait_for(&mut w.first_lock, end - at);
+            }
+        }
     }
+    w.first_lock.unlock();
+}
+
+/// Lets a task go on that waits. It must still be listed where the caller found it, and stay there
+/// until this is done.
+pub fn rouse(t: *mut Local) {
+    let w = world();
+    let t = unsafe { &mut *t };
+    let inner = t.inner;
+    let was = swap(&mut t.state, WOKEN);
+    if was == RUNS || was == WOKEN {
+        return;
+    }
+    if inner {
+        // It counts as running from here on, not only once it notices.
+        add(&mut w.running, 1);
+    }
+    if is_first(t) {
+        w.first_lock.lock();
+        w.first_wake.wake_one();
+        w.first_lock.unlock();
+    } else if was == RESTS {
+        ready_task(t);
+    }
+}
+
+/// Says that a task has left its worker. Gives `false` if it can go on already.
+pub fn rests(t: *mut Local) -> bool {
+    change(unsafe { &mut (*t).state }, WAITING, RESTS) == WAITING
+}
+
+/// Lets others go on until `rouse` is called, which the lock prevents before that.
+pub fn wait_with(lock: &mut Mutex) {
+    let this = me();
+    this.inner = false;
+    store(&mut this.state, WAITING);
+    lock.unlock();
+    if is_first(this) {
+        first_waits(None)
+    } else {
+        park()
+    }
+    lock.lock();
+    store(&mut this.state, RUNS);
+}
+
+/// Wakes those that wait at an address, or only the first of them. With `more`, those at the odd
+/// address after it, too.
+fn wake_some(at: usize, one: bool, more: bool) {
+    if world().places.is_null() {
+        return;
+    }
+    let p = place(at);
+    if load(&p.count) == 0 {
+        return;
+    }
+    p.lock.lock();
+    let mut one = one;
+    let mut done = false;
+    let mut t = p.first;
+    while !t.is_null() {
+        let this = unsafe { &mut *t };
+        t = this.after;
+        let fits = this.at == at && !done;
+        if fits || more && this.at == at + 1 {
+            unlink(p, this);
+            rouse(this);
+            done = done || fits && one;
+        }
+    }
+    p.lock.unlock();
+}
+
+pub fn wake(at: usize) {
+    wake_some(at, false, false);
 }
 
 /// A lock is two words: the task that holds it, and how often it was given back.
@@ -177,14 +327,14 @@ fn enter(p: *mut usize) -> bool {
         );
     }
     loop {
-        let was = unsafe { ahom_raw_change(p, 0, mine) };
+        let was = change(p, 0, mine);
         if was == 0 {
             return true;
         }
         if was == mine {
             return false;
         }
-        wait(p as usize, &|| load(p) == 0, None);
+        wait(p as usize, false, true, None, &|| load(p) == 0);
     }
 }
 
@@ -192,11 +342,11 @@ fn enter(p: *mut usize) -> bool {
 fn leave(p: *mut usize) {
     unsafe {
         add(&mut *p.add(1), 1);
-        // This order counts as one with that of `waiting_count`, which is looked at next.
-        crate::world::swap(&mut *p, 0);
+        // This order counts as one with that of `Place::count`, which is looked at next.
+        swap(&mut *p, 0);
     }
-    wake(p as usize);
-    wake(p as usize | 1);
+    // One is enough, because it does the same later.
+    wake_some(p as usize, true, true);
 }
 
 /// A layer that is called while this task runs another call of it stops the program itself.
@@ -216,7 +366,7 @@ fn changed(p: *mut usize) -> bool {
     let count = unsafe { p.add(1) };
     let before = load(count);
     let group = me().group;
-    unsafe { crate::world::swap(&mut *p, 0) };
+    unsafe { swap(&mut *p, 0) };
     if order::on() {
         let op = Op::write(p as usize, order::LOOKS).or_stop();
         order::step(
@@ -227,9 +377,9 @@ fn changed(p: *mut usize) -> bool {
         store(p, name());
         return !stopped();
     }
-    wake(p as usize);
-    // Odd addresses are for waits that a stop ends.
-    wait(p as usize | 1, &|| load(count) != before || has_stopped(group), None);
+    wake_some(p as usize, true, false);
+    let ready = || load(count) != before || has_stopped(group);
+    wait(p as usize + 1, true, true, None, &ready);
     enter(p);
     !stopped()
 }
@@ -250,9 +400,6 @@ fn sync_load(p: *const usize) -> usize {
 #[export_name = "ahom_sync_group"]
 fn new_group() -> P {
     let parent = me().group;
-    if !parent.is_null() {
-        unsafe { add(&mut (*parent).owners, 1) };
-    }
     let g = obtain(size_of::<Group>(), 8);
     unsafe {
         memset(g, 0, size_of::<Group>());
@@ -260,6 +407,17 @@ fn new_group() -> P {
         to.owners = 1;
         to.parent = parent;
         to.lock.start();
+        if !parent.is_null() {
+            let around = &mut *parent;
+            add(&mut around.owners, 1);
+            around.lock.lock();
+            to.after = around.inside;
+            if !to.after.is_null() {
+                (*to.after).before = &mut *to;
+            }
+            around.inside = &mut *to;
+            around.lock.unlock();
+        }
     }
     g
 }
@@ -268,32 +426,29 @@ fn new_group() -> P {
 fn let_go(g: *mut Group) {
     let mut g = g;
     while !g.is_null() {
-        unsafe {
-            if add(&mut (*g).owners, usize::MAX) != 1 {
-                return;
-            }
-            let old = (g as *const Group).read();
-            give_back(g as P, size_of::<Group>());
-            join(&old.threads, true);
-            g = old.parent;
+        let this = unsafe { &mut *g };
+        if add(&mut this.owners, usize::MAX) != 1 {
+            return;
         }
-    }
-}
-
-/// Waits for the end of threads. Gives those that still run, unless all of them have to end.
-fn join(threads: &Vec<*mut Thread>, all: bool) -> Vec<*mut Thread> {
-    let mut rest = Vec::new();
-    for t in threads {
-        unsafe {
-            if all || load(&(**t).over) != 0 {
-                join_thread((**t).id);
-                give_back(*t as P, size_of::<Thread>());
-            } else {
-                rest.push(*t);
+        let parent = this.parent;
+        if !parent.is_null() {
+            unsafe {
+                (*parent).lock.lock();
+                if this.before.is_null() {
+                    (*parent).inside = this.after;
+                } else {
+                    (*this.before).after = this.after;
+                }
+                if !this.after.is_null() {
+                    (*this.after).before = this.before;
+                }
+                (*parent).lock.unlock();
             }
         }
+        this.lock.end();
+        give_back(g as P, size_of::<Group>());
+        g = parent;
     }
-    rest
 }
 
 #[export_name = "ahom_sync_group_free"]
@@ -306,91 +461,69 @@ fn group_stop(g: P) {
     if order::on() {
         order::step(Op::write(0, "decides a race").or_stop(), None, &|| true);
     }
-    let w = world();
-    w.waiting_lock.lock();
-    unsafe { store(&mut (*(g as *mut Group)).stopped, 1) };
-    // The others only look whether they should stop, and go on waiting. Those that wait for a
-    // lock or for the end of a task do not even look.
-    wake_all(0);
-    w.waiting_lock.unlock();
+    let g = unsafe { &mut *(g as *mut Group) };
+    store(&mut g.stopped, 1);
+    // The others only look whether they should stop. Those that wait for a lock or for the end of a
+    // task do not even look.
+    rouse_group(g);
 }
 
-/// What a new thread starts with.
-#[derive(Copy, Clone)]
-struct Start {
-    code: fn(P),
-    data: P,
-    group: *mut Group,
-    thread: *mut Thread,
-    number: usize,
-}
-
-fn run(from: P) -> P {
-    let w = world();
-    let s = unsafe { *(from as *const Start) };
-    give_back(from, size_of::<Start>());
-    let room = obtain(size_of::<Local>(), 8);
-    unsafe {
-        memset(room, 0, size_of::<Local>());
-        set_word(room);
+fn rouse_group(g: &mut Group) {
+    g.lock.lock();
+    let mut t = g.waiting;
+    while !t.is_null() {
+        rouse(t);
+        t = unsafe { (*t).group_after };
     }
-    let this = unsafe { &mut *(room as *mut Local) };
-    this.wake.start();
-    this.floor = unsafe { ahom_raw_stack() } - STACK + (1 << 20);
-    this.number = s.number;
+    let mut inside = g.inside;
+    while !inside.is_null() {
+        rouse_group(unsafe { &mut *inside });
+        inside = unsafe { (*inside).after };
+    }
+    g.lock.unlock();
+}
+
+/// A task from its start to its end, on its own stack.
+pub fn run(this: &mut Local) {
+    let w = world();
+    let from = this.note;
+    let (code, data, group) = unsafe { ((*from).code, (*from).data, (*from).group) };
+    this.number = unsafe { (*from).number };
+    give_back(from as P, size_of::<Note>());
     order::begin_task();
-    this.group = s.group;
-    (s.code)(s.data);
+    this.group = group;
+    code(data);
     this.group = 0 as *mut Group;
-    w.waiting_lock.lock();
-    w.running -= 1;
+    (this.quiet, this.own, this.site) = (0, 0, 0);
+    this.witnesses = Vec::new();
+    this.shown = Vec::new();
+    this.measures = Vec::new();
+    this.left = Vec::new();
     unsafe {
-        let left = &mut (*s.group).left;
-        if add(left, usize::MAX) == 1 {
-            wake_all(left as *mut usize as usize);
+        // Once this is done, the group may be gone.
+        let left = &mut (*group).left as *mut usize;
+        if add(&mut *left, usize::MAX) == 1 {
+            wake(left as usize);
         }
     }
-    let stuck = w.running == 0;
-    w.waiting_lock.unlock();
-    if stuck {
+    if add(&mut w.running, usize::MAX) == 1 {
         stop(STUCK, nowhere());
     }
     order::end();
-    unsafe {
-        this.wake.end();
-        let _old = (room as *const Local).read();
-        set_word(none());
-    }
-    give_back(room, size_of::<Local>());
-    unsafe { store(&mut (*s.thread).over, 1) };
-    none()
 }
 
 /// Runs `code(data)` in a new task of the group.
 #[export_name = "ahom_sync_spawn"]
 fn spawn(code: fn(P), data: P, group: P) {
-    let w = world();
-    let g = unsafe { &mut *(group as *mut Group) };
-    add(&mut g.left, 1);
-    w.waiting_lock.lock();
-    w.running += 1;
-    w.waiting_lock.unlock();
+    let group = group as *mut Group;
+    add(unsafe { &mut (*group).left }, 1);
+    add(&mut world().running, 1);
+    let number = order::add();
+    let note = obtain(size_of::<Note>(), 8) as *mut Note;
     unsafe {
-        let thread = obtain(size_of::<Thread>(), 8) as *mut Thread;
-        *thread = Thread { id: 0, over: 0 };
-        let start = obtain(size_of::<Start>(), 8);
-        let number = order::add();
-        *(start as *mut Start) = Start { code, data, group: group as *mut Group, thread, number };
-        (*thread).id = start_thread(run, start, STACK);
-        if (*thread).id == 0 {
-            stop("the system cannot start another task", nowhere());
-        }
-        // Those that are over need no place anymore.
-        g.lock.lock();
-        g.threads = join(&g.threads, false);
-        g.threads.push(thread);
-        g.lock.unlock();
+        *note = Note { link: Link::new(), code, data, group, number };
     }
+    ready_note(note);
 }
 
 /// Waits until all tasks of the group are over.
@@ -403,13 +536,8 @@ fn finish(g: P) {
         order::step(op, None, &|| load(left) == 0);
     }
     while load(left) != 0 {
-        wait(left as usize, &|| load(left) == 0, None);
+        wait(left as usize, false, true, None, &|| load(left) == 0);
     }
-    // The last of them may still hold the lock.
-    g.lock.lock();
-    let threads = take(&mut g.threads);
-    g.lock.unlock();
-    join(&threads, true);
 }
 
 /// Says that something is over, for `ahom_sync_await`.
@@ -418,7 +546,7 @@ fn over(done: *mut usize) {
     if order::on() {
         order::step(Op::write(done as usize, "is done"), None, &|| true);
     }
-    unsafe { crate::world::swap(&mut *done, 1) };
+    unsafe { swap(&mut *done, 1) };
     wake(done as usize);
 }
 
@@ -428,7 +556,7 @@ fn wait_for(done: *mut usize) {
         order::step(Op::read(done as usize, "joins a task"), None, &|| load(done) != 0);
     }
     while load(done) == 0 {
-        wait(done as usize, &|| load(done) != 0, None);
+        wait(done as usize, false, true, None, &|| load(done) != 0);
     }
 }
 
@@ -437,18 +565,26 @@ fn is_stopped() -> bool {
     if order::on() {
         order::step(Op::look("looks whether to stop"), None, &|| true);
     }
-    stopped()
+    if stopped() {
+        return true;
+    }
+    // Whoever asks may do nothing else.
+    give_way();
+    false
 }
 
 /// Gives `false` if this task should stop, which also ends the sleep early.
 #[export_name = "ahom_sync_sleep"]
-fn sleep(ms: u64) -> bool {
+pub fn sleep(ms: u64) -> bool {
     if order::on() {
         let group = me().group;
         order::step(Op::look("wakes up"), Some(ms), &|| has_stopped(group));
         return !stopped();
     }
     let end = now().saturating_add(ms.saturating_mul(1_000_000));
+    if ms == 0 {
+        give_way();
+    }
     loop {
         if stopped() {
             return false;
@@ -457,7 +593,7 @@ fn sleep(ms: u64) -> bool {
         if at >= end {
             return true;
         }
-        wait(1, &|| stopped(), Some(end - at));
+        wait(0, true, false, Some(end - at), &|| stopped());
     }
 }
 
@@ -466,25 +602,26 @@ fn sleep(ms: u64) -> bool {
 fn static_enter() {
     let w = world();
     let mine = name();
-    w.maker_lock.lock();
-    while w.maker != 0 && w.maker != mine {
-        w.made.wait(&mut w.maker_lock);
+    let maker = &mut w.maker as *mut usize;
+    while load(maker) != mine && change(maker, 0, mine) != 0 {
+        if order::on() {
+            let op = Op::write(maker as usize, "waits for a `static`");
+            order::step(op, None, &|| load(maker) == 0);
+            continue;
+        }
+        wait(maker as usize, false, true, None, &|| load(maker) == 0);
     }
-    w.maker = mine;
     w.making += 1;
-    w.maker_lock.unlock();
 }
 
 #[export_name = "ahom_static_leave"]
 fn static_leave() {
     let w = world();
-    w.maker_lock.lock();
     w.making -= 1;
     if w.making == 0 {
-        w.maker = 0;
-        w.made.wake_all();
+        swap(&mut w.maker, 0);
+        wake(&mut w.maker as *mut usize as usize);
     }
-    w.maker_lock.unlock();
 }
 
 #[export_name = "ahom_sync_new"]

@@ -1,0 +1,64 @@
+//! The stacks of tasks, and how a thread goes from one to another. The system does this with fibers,
+//! because it has to know where the stack of a thread is.
+
+use crate::types::*;
+use crate::workers::{Worker, live};
+use crate::world::{Local, me};
+
+extern "C" {
+    fn ConvertThreadToFiberEx(data: usize, how: u32) -> usize;
+    fn ConvertFiberToThread() -> i32;
+    fn CreateFiberEx(first: usize, size: usize, how: u32, code: fn(P), data: P) -> usize;
+    fn SwitchToFiber(to: usize);
+    fn DeleteFiber(which: usize);
+    fn ahom_raw_stack() -> usize;
+}
+
+/// Only the pages that a task touches take memory. The prover of the compiler needs a lot.
+const SIZE: usize = 256 << 20;
+/// If there are not enough addresses for that.
+const LEAST: usize = 4 << 20;
+/// What is left for functions that do not look how full the stack is.
+const REST: usize = 1 << 20;
+/// `FIBER_FLAG_FLOAT_SWITCH`
+const FLOATS: u32 = 1;
+
+pub fn begin_worker(w: &mut Worker) {
+    w.sp = unsafe { ConvertThreadToFiberEx(0, FLOATS) };
+}
+
+pub fn end_worker() {
+    unsafe { ConvertFiberToThread() };
+}
+
+/// Goes to another stack. The system stores where this one ends.
+pub fn switch(_: *mut usize, to: usize) {
+    unsafe { SwitchToFiber(to) };
+}
+
+fn start(_: P) {
+    let t = me();
+    t.floor = unsafe { ahom_raw_stack() } - t.stack_size + REST;
+    live();
+}
+
+/// Prepares the stack of a task, so that `switch` starts `live` on it. Gives `false` if there is no
+/// room for one.
+pub fn make(t: &mut Local) -> bool {
+    let mut size = SIZE;
+    while size >= LEAST {
+        t.stack_size = size;
+        t.sp = unsafe { CreateFiberEx(1 << 14, size, FLOATS, start, none()) };
+        if t.sp != 0 {
+            return true;
+        }
+        size /= 4;
+    }
+    false
+}
+
+/// Gives the memory of a stack back that no task uses. `make` prepares it again.
+pub fn empty(t: &mut Local) {
+    unsafe { DeleteFiber(t.sp) };
+    t.sp = 0;
+}

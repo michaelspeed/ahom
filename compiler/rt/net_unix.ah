@@ -1,11 +1,12 @@
 //! The calls of the system that `socket` is made of.
 
-use crate::os::{failed, other};
+use crate::os::{failed, failed_with, other};
 use crate::own;
 use crate::own::Address;
 use crate::pieces::lossy;
 use crate::system::{c_text, wrong};
 use crate::types::*;
+use crate::workers::blocking;
 
 extern "C" {
     fn poll(all: *mut Poll, count: usize, ms: i32) -> i32;
@@ -20,6 +21,8 @@ extern "C" {
     #[link_name = "listen"]
     fn c_listen(s: i32, most: i32) -> i32;
     fn setsockopt(s: i32, level: i32, name: i32, value: *const i32, len: u32) -> i32;
+    fn getsockopt(s: i32, level: i32, name: i32, value: *mut i32, len: *mut u32) -> i32;
+    fn getpeername(s: i32, out: P, len: *mut u32) -> i32;
     fn getsockname(s: i32, out: P, len: *mut u32) -> i32;
     #[link_name = "read"]
     fn c_read(s: i32, to: P, n: usize) -> isize;
@@ -113,7 +116,8 @@ pub fn each(
         next: 0 as *const Address,
     };
     let mut found: usize = 0;
-    let status = unsafe { getaddrinfo(host.as_ptr(), port.as_ptr(), &how, &mut found) };
+    let to = &mut found as *mut usize;
+    let status = blocking(&|| unsafe { getaddrinfo(host.as_ptr(), port.as_ptr(), &how, to) });
     if status != 0 {
         let mut why: Vec<u8> = Vec::new();
         lossy(c_text(unsafe { gai_strerror(status) }), &mut why);
@@ -136,8 +140,18 @@ pub fn each(
     out
 }
 
-/// A socket that connects to an address, or listens there.
-pub fn attempt(a: &Address, listens: bool) -> Result<File, i64> {
+/// Whether the last call would have to wait.
+pub fn later() -> bool {
+    wrong() == own::AGAIN
+}
+
+/// A socket that connects to an address, or listens there. `ready` waits until something can be
+/// written, which is when it is connected.
+pub fn attempt(
+    a: &Address,
+    listens: bool,
+    ready: &dyn Fn(File) -> Result<(), i64>,
+) -> Result<File, i64> {
     unsafe {
         let s = socket(a.family, 1 | own::ALONE, 0);
         if s < 0 {
@@ -148,13 +162,31 @@ pub fn attempt(a: &Address, listens: bool) -> Result<File, i64> {
         if listens {
             let yes: i32 = 1;
             setsockopt(s, own::SOCKET, own::REUSE, &yes, 4);
-            fine = bind(s, a.at, a.len) == 0 && c_listen(s, 128) == 0;
+            // The system has a limit of its own for how many may wait there.
+            fine = bind(s, a.at, a.len) == 0 && c_listen(s, 4096) == 0;
         } else {
+            set_waits(s, false);
             fine = c_connect(s, a.at, a.len) == 0;
-            while !fine && wrong() == 4 {
-                // The system goes on by itself after a signal.
-                look(s, WRITE, -1);
-                fine = c_connect(s, a.at, a.len) == 0 || wrong() == own::CONNECTED;
+            // The system goes on by itself, after a signal, too.
+            while !fine && (wrong() == own::CONNECTS || wrong() == 4) {
+                if let Err(e) = ready(s) {
+                    close(s);
+                    return Err(e);
+                }
+                let mut why: i32 = 0;
+                let mut len: u32 = 4;
+                getsockopt(s, own::SOCKET, own::ERROR, &mut why, &mut len);
+                if why != 0 {
+                    close(s);
+                    return Err(failed_with(why));
+                }
+                // It was too early if there is nobody on the other side.
+                let mut room = [0 as u8; 128];
+                let mut len: u32 = 128;
+                fine = getpeername(s, room.as_mut_ptr(), &mut len) == 0;
+                if !fine {
+                    *own::wrong_place() = own::CONNECTS;
+                }
             }
         }
         if fine {

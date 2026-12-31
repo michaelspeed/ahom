@@ -1,0 +1,148 @@
+//! Tasks whose wait ends at some time. They are in a heap: no task has an earlier time than the one
+//! at half of its place.
+
+use crate::memory::copy;
+use crate::system::{Mutex, now};
+use crate::task::rouse;
+use crate::types::*;
+use crate::workers::{forever, sooner};
+use crate::world::{Local, load, store, world};
+
+extern "C" {
+    fn free(p: P);
+}
+
+pub const NEVER: usize = usize::MAX;
+
+pub struct Timers {
+    lock: Mutex,
+    /// The place at 0 is empty.
+    all: *mut *mut Local,
+    count: usize,
+    room: usize,
+    /// The first time, or `NEVER`.
+    next: usize,
+}
+
+pub fn begin() {
+    let t = &mut world().timers;
+    t.lock.start();
+    t.next = NEVER;
+}
+
+/// When the first wait ends, in nanoseconds of `now`.
+pub fn next_due() -> usize {
+    load(&world().timers.next)
+}
+
+impl Timers {
+    fn at(&self, i: usize) -> *mut Local {
+        unsafe { *self.all.add(i) }
+    }
+
+    fn put(&mut self, i: usize, t: *mut Local) {
+        unsafe {
+            *self.all.add(i) = t;
+            (*t).timer = i;
+        }
+    }
+
+    fn due(&self, i: usize) -> usize {
+        unsafe { (*self.at(i)).due }
+    }
+
+    fn up(&mut self, from: usize) {
+        let mut i = from;
+        let t = self.at(i);
+        while i > 1 && self.due(i / 2) > unsafe { (*t).due } {
+            self.put(i, self.at(i / 2));
+            i /= 2;
+        }
+        self.put(i, t);
+    }
+
+    fn down(&mut self, from: usize) {
+        let mut i = from;
+        let t = self.at(i);
+        while i * 2 <= self.count {
+            let mut least = i * 2;
+            if least < self.count && self.due(least + 1) < self.due(least) {
+                least += 1;
+            }
+            if unsafe { (*t).due } <= self.due(least) {
+                break;
+            }
+            self.put(i, self.at(least));
+            i = least;
+        }
+        self.put(i, t);
+    }
+
+    fn take(&mut self, i: usize) {
+        let last = self.at(self.count);
+        unsafe { (*self.at(i)).timer = 0 };
+        self.count -= 1;
+        if i <= self.count {
+            self.put(i, last);
+            self.up(i);
+            self.down(unsafe { (*last).timer });
+        }
+        let next = if self.count == 0 { NEVER } else { self.due(1) };
+        if next != self.next {
+            store(&mut self.next, next);
+        }
+    }
+}
+
+/// Lets the wait of a task end when its time `due` comes.
+pub fn add(this: &mut Local) {
+    let t = &mut world().timers;
+    t.lock.lock();
+    if t.count + 1 >= t.room {
+        let room = if t.room == 0 { 64 } else { t.room * 2 };
+        let new = forever(room * 8);
+        if t.room > 0 {
+            copy(t.all as *const u8, new, t.room * 8);
+            unsafe { free(t.all as P) };
+        }
+        t.all = new as *mut *mut Local;
+        t.room = room;
+    }
+    t.count += 1;
+    t.put(t.count, &mut *this);
+    t.up(t.count);
+    let first = this.timer == 1;
+    if first {
+        store(&mut t.next, this.due);
+    }
+    t.lock.unlock();
+    if first {
+        sooner(this.due);
+    }
+}
+
+pub fn remove(this: &mut Local) {
+    let t = &mut world().timers;
+    t.lock.lock();
+    if this.timer != 0 {
+        t.take(this.timer);
+    }
+    t.lock.unlock();
+}
+
+/// Wakes those whose time has come.
+pub fn ring() {
+    let t = &mut world().timers;
+    let next = next_due();
+    if next == NEVER || next as u64 > now() {
+        return;
+    }
+    t.lock.lock();
+    let at = now() as usize;
+    while t.count > 0 && t.due(1) <= at {
+        let one = t.at(1);
+        t.take(1);
+        rouse(one);
+    }
+    t.lock.unlock();
+}

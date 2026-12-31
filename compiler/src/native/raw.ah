@@ -17,6 +17,12 @@ type Raw = (&str, u32, &str, &str);
 // umulh x0, x0, x1
 // clz x0, x0
 // mov x0, #2
+//
+// A function called `ahom_raw_switch` stores what a call must not change on the stack, and the end of
+// the stack at x0. Then it goes on where another call of it stopped, whose stack ends at x1:
+// sub sp, sp, #160; stp x19, x20, [sp]; stp x21, x22, [sp, #16]; .. stp x29, x30, [sp, #80];
+// stp d8, d9, [sp, #96]; .. stp d14, d15, [sp, #144]; mov x9, sp; str x9, [x0]; mov sp, x1;
+// the same with ldp; add sp, sp, #160
 const ARM64: &[Raw] = &[
     ("ahom_raw_add", 2, "f8e10000", ""),
     ("ahom_raw_swap", 2, "f8e18000", ""),
@@ -27,7 +33,10 @@ const ARM64: &[Raw] = &[
     ("ahom_raw_high", 2, "9bc17c00", ""),
     ("ahom_raw_zeros", 1, "dac01000", ""),
     ("ahom_raw_processor", 0, "d2800040", ""),
+    ("ahom_raw_switch", 2, ARM64_SWITCH, ""),
 ];
+
+const ARM64_SWITCH: &str = "d10283ff a90053f3 a9015bf5 a90263f7 a9036bf9 a90473fb a9057bfd 6d0627e8 6d072fea 6d0837ec 6d093fee 910003e9 f9000009 9100003f a94053f3 a9415bf5 a94263f7 a9436bf9 a94473fb a9457bfd 6d4627e8 6d472fea 6d4837ec 6d493fee 910283ff";
 
 // These take a varying number of arguments, which lie on the stack on macOS:
 // sub sp, sp, #32; stp x29, x30, [sp, #16]; add x29, sp, #16; str x2, [sp]; the call;
@@ -53,6 +62,9 @@ const ARM64_LINUX: &[Raw] = &[
 // mov rax, rdi; mul rsi; mov rax, rdx
 // mov ecx, 127; bsr rax, rdi; cmovz rax, rcx; xor rax, 63
 // mov eax, 1
+// push rbp; push rbx; push r12; push r13; push r14; push r15; sub rsp, 8; stmxcsr [rsp];
+// fnstcw [rsp+4]; mov [rdi], rsp; mov rsp, rsi; ldmxcsr [rsp]; fldcw [rsp+4]; add rsp, 8; pop r15;
+// pop r14; pop r13; pop r12; pop rbx; pop rbp
 // xor eax, eax, since no floats are among the arguments that vary; jmp to it
 const X86_64_UNIX: &[Raw] = &[
     ("ahom_raw_add", 2, "48 89 f0 f0 48 0f c1 07", ""),
@@ -64,11 +76,14 @@ const X86_64_UNIX: &[Raw] = &[
     ("ahom_raw_high", 2, "48 89 f8 48 f7 e6 48 89 d0", ""),
     ("ahom_raw_zeros", 1, "b9 7f 00 00 00 48 0f bd c7 48 0f 44 c1 48 83 f0 3f", ""),
     ("ahom_raw_processor", 0, "b8 01 00 00 00", ""),
+    ("ahom_raw_switch", 2, X86_64_SWITCH, ""),
     ("ahom_raw_open", 3, "31 c0 e9 call", "open"),
     ("ahom_raw_fcntl", 3, "31 c0 e9 call", "fcntl"),
 ];
 
-// The same, with arguments in `rcx`, `rdx` and `r8`.
+const X86_64_SWITCH: &str = "55 53 41 54 41 55 41 56 41 57 48 83 ec 08 0f ae 1c 24 d9 7c 24 04 48 89 27 48 89 f4 0f ae 14 24 d9 6c 24 04 48 83 c4 08 41 5f 41 5e 41 5d 41 5c 5b 5d";
+
+// The same, with arguments in `rcx`, `rdx` and `r8`. Windows itself can go to another stack.
 const X86_64_WINDOWS: &[Raw] = &[
     ("ahom_raw_add", 2, "48 89 d0 f0 48 0f c1 01", ""),
     ("ahom_raw_swap", 2, "48 89 d0 48 87 01", ""),

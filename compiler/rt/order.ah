@@ -13,8 +13,9 @@ use crate::number::shifted;
 use crate::start::{begin, complain, stop};
 use crate::system;
 use crate::system::now;
+use crate::task::{rouse, wait_with};
 use crate::types::*;
-use crate::world::{me, world};
+use crate::world::{Local, me, world};
 
 pub const TAKES: &str = "takes a lock";
 pub const LOOKS: &str = "looks at a lock again";
@@ -69,6 +70,8 @@ impl Op {
 }
 
 struct One {
+    /// Null until it runs for the first time.
+    who: *mut Local,
     over: bool,
     op: Op,
     /// Whether it can go on. This belongs to the task, which stays where it is. Without one, it
@@ -208,6 +211,9 @@ fn attempt(loud: bool) {
         changes: Vec::new(),
         story: Vec::new(),
     });
+    if let Some(o) = &mut w.order {
+        o.tasks[0].who = &mut w.first;
+    }
     w.ordered = 1;
     begin()
 }
@@ -215,6 +221,7 @@ fn attempt(loud: bool) {
 impl One {
     fn new() -> One {
         One {
+            who: 0 as *mut Local,
             over: false,
             op: Op { at: 0, write: false, stop: false, what: name("starts") },
             ready: Fat { ptr: none(), meta: 0 },
@@ -294,14 +301,19 @@ fn wait() {
     let w = world();
     let mine = me().number;
     while current() != mine {
-        w.turn.wait(&mut w.order_lock);
+        wait_with(&mut w.order_lock);
     }
     w.order_lock.unlock();
 }
 
 pub fn begin_task() {
     if on() {
-        world().order_lock.lock();
+        let w = world();
+        w.order_lock.lock();
+        if let Some(o) = &mut w.order {
+            let this = me();
+            o.tasks[this.number].who = &mut *this;
+        }
         wait();
     }
 }
@@ -435,7 +447,9 @@ fn pick(o: &mut Order) {
         o.story.push((taken, op));
     }
     o.current = taken;
-    w.turn.wake_all();
+    if !o.tasks[taken].who.is_null() {
+        rouse(o.tasks[taken].who);
+    }
 }
 
 /// The steps that led here, for a test that failed.

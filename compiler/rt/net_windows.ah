@@ -3,10 +3,11 @@
 use crate::os::{failed, failed_with, other};
 use crate::system::wrong;
 use crate::types::*;
+use crate::workers::blocking;
 
 extern "C" {
-    fn WSAStartup(version: u16, out: P) -> i32;
-    fn WSAPoll(all: *mut Poll, count: u32, ms: i32) -> i32;
+    pub fn WSAStartup(version: u16, out: P) -> i32;
+    pub fn WSAPoll(all: *mut Poll, count: u32, ms: i32) -> i32;
     fn WSASocketW(family: i32, kind: i32, protocol: i32, info: usize, group: u32, how: u32) -> File;
     fn getaddrinfo(host: *const u8, port: *const u8, how: *const Address, out: *mut usize) -> i32;
     fn freeaddrinfo(all: usize);
@@ -30,10 +31,10 @@ pub type File = usize;
 /// `INVALID_SOCKET`
 const NONE: File = usize::MAX;
 
-struct Poll {
-    file: File,
-    wanted: i16,
-    found: i16,
+pub struct Poll {
+    pub file: File,
+    pub wanted: i16,
+    pub found: i16,
 }
 
 /// `addrinfo` of C.
@@ -116,7 +117,8 @@ pub fn each(
         next: 0 as *const Address,
     };
     let mut found: usize = 0;
-    let status = unsafe { getaddrinfo(host.as_ptr(), port.as_ptr(), &how, &mut found) };
+    let to = &mut found as *mut usize;
+    let status = blocking(&|| unsafe { getaddrinfo(host.as_ptr(), port.as_ptr(), &how, to) });
     if status != 0 {
         return Err(failed_with(status));
     }
@@ -136,8 +138,19 @@ pub fn each(
     out
 }
 
-/// A socket that connects to an address, or listens there.
-pub fn attempt(a: &Address, listens: bool) -> Result<File, i64> {
+/// Whether the last call would have to wait.
+pub fn later() -> bool {
+    // `WSAEWOULDBLOCK`
+    wrong() == 10035
+}
+
+/// A socket that connects to an address, or listens there. Older versions of `WSAPoll` do not say
+/// when that fails, so this keeps the thread.
+pub fn attempt(
+    a: &Address,
+    listens: bool,
+    _: &dyn Fn(File) -> Result<(), i64>,
+) -> Result<File, i64> {
     unsafe {
         // `WSA_FLAG_OVERLAPPED` and `WSA_FLAG_NO_HANDLE_INHERIT`: other programs do not get it.
         let s = WSASocketW(a.family, 1, 0, 0, 0, 0x81);
@@ -146,9 +159,9 @@ pub fn attempt(a: &Address, listens: bool) -> Result<File, i64> {
         }
         let len = a.len as i32;
         let fine = if listens {
-            bind(s, a.at, len) == 0 && c_listen(s, 128) == 0
+            bind(s, a.at, len) == 0 && c_listen(s, 0x7fff_ffff) == 0
         } else {
-            connect(s, a.at, len) == 0
+            blocking(&|| connect(s, a.at, len)) == 0
         };
         if fine {
             return Ok(s);

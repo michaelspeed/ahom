@@ -194,7 +194,7 @@ fn native(exe: &[&Path], number: usize) -> Outcome {
         Command::new(exe[0])
     } else {
         let mut sh = Command::new("sh");
-        sh.args(["-c", "ulimit -t 10; exec \"$0\" \"$@\""]).args(exe);
+        sh.args(["-c", "ulimit -t 10; ulimit -n 4096; exec \"$0\" \"$@\""]).args(exe);
         sh
     };
     let mut child = child
@@ -221,7 +221,8 @@ fn native(exe: &[&Path], number: usize) -> Outcome {
         if let Some(s) = child.try_wait().unwrap() {
             break s.code().unwrap_or(-2);
         }
-        if start.elapsed() > Duration::from_secs(20) {
+        // Connections take long when the other tests keep all processors busy, with any runtime.
+        if start.elapsed() > Duration::from_secs(120) {
             child.kill().unwrap();
             child.wait().unwrap();
             break -3;
@@ -617,6 +618,144 @@ fn both_command_lines_do_the_same() {
         assert_eq!(a, b);
     }
     assert!(ours.1 == theirs.1, "the files differ");
+}
+
+/// So many tasks can only wait at the same time if none of them holds a thread.
+const MANY_SLEEP: &str = r#"
+use std::time::{Clock, sleep};
+
+fn main() {
+    let start = Clock::ticks();
+    scope {
+        for _ in 0..10000 {
+            spawn(|| sleep(1000));
+        }
+    }
+    let ms = (Clock::ticks() - start) / 1000000;
+    println(&(if ms >= 1000 && ms < 30000 { "in time" } else { "too late" }));
+}
+"#;
+
+/// A server that answers a thousand clients, all of which stay connected.
+const MANY_TALK: &str = r#"
+use std::net::{Net, Stream};
+use std::os::IoError;
+
+fn echo(stream: Box<dyn Stream>) fails { IoError } {
+    let mut s = stream;
+    loop {
+        let bytes = s.read(100)?;
+        if bytes.is_empty() {
+            return;
+        }
+        s.write(&bytes)?;
+    }
+}
+
+fn ask(stream: Box<dyn Stream>, n: u8) -> Box<dyn Stream> {
+    let mut s = stream;
+    let answer = try {
+        s.write(&[n, 1, 2])?;
+        s.read(100)?
+    };
+    assert(answer == Ok(Vec::from([n, 1, 2])));
+    s
+}
+
+fn main() fails { IoError } {
+    let listener = Net::listen("127.0.0.1:0")?;
+    let address = "127.0.0.1:{listener.port()}";
+    scope {
+        spawn(|| scope {
+            for _ in 0..1000 {
+                let s = listener.accept() catch { e => panic("{e:?}") };
+                spawn(move || echo(s) catch { e => panic("{e:?}") });
+            }
+        });
+        // The system only lets some wait until they are accepted, so at most 50 ask at once.
+        let to = &address;
+        let mut open = Vec::new();
+        for _ in 0..20 {
+            let mut some = Vec::new();
+            for i in 0..50 {
+                some.push(spawn(move || {
+                    ask(Net::connect(to) catch { e => panic("{e:?}") }, i)
+                }));
+            }
+            for t in some {
+                let s = t.join();
+                open.push(spawn(move || s));
+            }
+        }
+        for turn in 0..3 {
+            let all: Vec<Box<dyn Stream>> = open.into_iter().map(|t| t.join()).collect();
+            assert(all.len() == 1000);
+            open = Vec::new();
+            for s in all {
+                open.push(spawn(move || ask(s, turn)));
+            }
+        }
+    }
+    println("done");
+}
+"#;
+
+/// The first task and another one take turns, and a third one has a time limit again and again.
+const MANY_TURNS: &str = r#"
+use std::sync::channel;
+use std::time::sleep;
+
+fn main() {
+    let (ask, asked) = channel::<u64>(1);
+    let (say, said) = channel::<u64>(1);
+    scope {
+        spawn(move || for x in asked {
+            let _ = say.send(x + 1);
+        });
+        spawn(|| for _ in 0..200 {
+            race {
+                drop(sleep(1)),
+                drop(sleep(100000)),
+            };
+        });
+        let mut x = 0;
+        while x < 50000 {
+            let _ = ask.send(x);
+            x = said.recv().unwrap();
+        }
+        drop(ask);
+    }
+    println("done");
+}
+"#;
+
+/// This also passes with `AHOM_WORKERS=1`, which lets one thread run all tasks but the first.
+#[test]
+fn many_tasks_can_wait() {
+    if !OWN_CODE {
+        return;
+    }
+    let sources = [(0, MANY_SLEEP), (1, MANY_TALK), (2, MANY_TURNS)];
+    let check = |target: &str, got: Vec<Outcome>| {
+        assert_eq!(got.len(), 3);
+        for (got, wanted) in got.iter().zip(["in time\n", "done\n", "done\n"]) {
+            assert_eq!(*got, (wanted.to_string(), 0, String::new()), "{target}");
+        }
+    };
+    let make = |target| (own_objects(&sources, target, false), own_runtime(true, target));
+    let (objects, runtime) = make(OWN);
+    check(OWN, run_all(&objects, Some(&runtime)));
+    for target in ["x86_64-macos", "arm64-linux", "x86_64-linux", "x86_64-windows"] {
+        if !RUNS_OTHERS
+            || target.starts_with("x86") && !has_rosetta()
+            || !target.contains("macos") && linker().is_none()
+        {
+            println!("{target} was left out, because something for it is missing");
+            continue;
+        }
+        let (objects, runtime) = make(target);
+        check(target, run_all_for(target, &objects, &runtime));
+    }
 }
 
 /// The compiler in Ahom makes itself. What comes out makes exactly the same once more.

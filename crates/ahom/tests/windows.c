@@ -365,6 +365,70 @@ W static struct handle *w_CreateThread(void *safety, u64 stack, void *code, void
     return h;
 }
 
+// Fibers.
+
+struct fiber { void *sp; W void (*code)(void *); void *data; uint8_t *stack; u64 size; };
+static _Thread_local struct fiber *running;
+
+// Stores the registers that a call must not change on the stack, whose end goes to the first address,
+// and goes on at the second one.
+void change_stack(void **from, void *to);
+__asm__(".globl _change_stack\n_change_stack:\n"
+        "push %rbp\npush %rbx\npush %r12\npush %r13\npush %r14\npush %r15\n"
+        "mov %rsp, (%rdi)\nmov %rsi, %rsp\n"
+        "pop %r15\npop %r14\npop %r13\npop %r12\npop %rbx\npop %rbp\nret\n");
+
+W static struct fiber *w_ConvertThreadToFiberEx(void *data, u32 how) {
+    if (data || how != 1 || running) die("ConvertThreadToFiberEx with unknown arguments");
+    return running = calloc(1, sizeof *running);
+}
+
+W static int w_ConvertFiberToThread(void) {
+    if (!running || running->stack) die("ConvertFiberToThread outside of the first fiber");
+    free(running);
+    running = 0;
+    return 1;
+}
+
+static __attribute__((noinline)) struct fiber *this_fiber(void) {
+    __asm__ volatile("");
+    return running;
+}
+
+static void enter(void) {
+    struct fiber *f = this_fiber();
+    f->code(f->data);
+    die("a fiber that ends");
+}
+
+W static struct fiber *w_CreateFiberEx(u64 first, u64 size, u32 how, void *code, void *data) {
+    if (how != 1 || !size || first > size) die("CreateFiberEx with unknown arguments");
+    uint8_t *stack = mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (stack == MAP_FAILED) return fail(), NULL;
+    struct fiber *f = calloc(1, sizeof *f);
+    f->code = code;
+    f->data = data;
+    f->stack = stack;
+    f->size = size;
+    void **top = (void **)(stack + size) - 8;
+    top[6] = enter;
+    f->sp = top;
+    return f;
+}
+
+W static void w_SwitchToFiber(struct fiber *to) {
+    struct fiber *from = this_fiber();
+    if (!from || from == to) die("SwitchToFiber in a wrong place");
+    running = to;
+    change_stack(&from->sp, to->sp);
+}
+
+W static void w_DeleteFiber(struct fiber *f) {
+    if (!f->stack || f == running) die("DeleteFiber of a fiber that runs");
+    munmap(f->stack, f->size);
+    free(f);
+}
+
 W static u32 w_WaitForSingleObject(struct handle *h, u32 ms) {
     int status;
     if (ms != ~0u) die("WaitForSingleObject with a limit");
@@ -606,12 +670,21 @@ W static int w_WSAStartup(u16 version, uint8_t *out) {
 struct poll { u64 file; short wanted, found; };
 
 W static int w_WSAPoll(struct poll *all, u32 count, int ms) {
-    if (count != 1) die("WSAPoll with many sockets");
-    if (all->wanted != 0x300 && all->wanted != 0x10) die("WSAPoll with an unknown event");
-    struct pollfd p = {(int)all->file, all->wanted == 0x10 ? POLLOUT : POLLIN, 0};
-    int n = poll(&p, 1, ms);
+    struct pollfd *p = calloc(count, sizeof *p);
+    for (u32 i = 0; i < count; i++) {
+        short w = all[i].wanted;
+        if (!w || w & ~0x310) die("WSAPoll with an unknown event");
+        p[i].fd = (int)all[i].file;
+        p[i].events = (w & 0x300 ? POLLIN : 0) | (w & 0x10 ? POLLOUT : 0);
+    }
+    int n = poll(p, count, ms);
     if (n < 0) fail();
-    all->found = p.revents ? 1 : 0;
+    for (u32 i = 0; i < count; i++) {
+        short r = n < 0 ? 0 : p[i].revents;
+        all[i].found = (r & POLLIN ? 0x100 : 0) | (r & POLLOUT ? 0x10 : 0) | (r & POLLERR ? 1 : 0) |
+                       (r & POLLHUP ? 2 : 0) | (r & POLLNVAL ? 4 : 0);
+    }
+    free(p);
     return n;
 }
 
@@ -626,8 +699,8 @@ static int family_from(int f) { return f == 23 ? AF_INET6 : f; }
 static u16 family_to(int f) { return f == AF_INET6 ? 23 : f; }
 
 W static u64 w_WSASocketW(int family, int kind, int protocol, void *info, u32 group, u32 how) {
-    if (kind != 1 || protocol || info || group || how != 0x81) die("WSASocketW with unknown arguments");
-    int s = socket(family_from(family), SOCK_STREAM, 0);
+    if ((kind != 1 && kind != 2) || protocol || info || group || how != 0x81) die("WSASocketW with unknown arguments");
+    int s = socket(family_from(family), kind == 1 ? SOCK_STREAM : SOCK_DGRAM, 0);
     return s < 0 ? fail() - 1ull : calm(s);
 }
 
@@ -763,7 +836,8 @@ W static char *w_getenv(const char *s) { return getenv(s); }
 #define F(name) {#name, w_##name}
 static const struct { const char *name; void *at; } names[] = {
     F(AcquireSRWLockExclusive), F(BCryptDeriveKeyPBKDF2), F(BCryptGenRandom), F(BCryptHash),
-    F(CloseHandle), F(CreateDirectoryW), F(CreateFileMappingW), F(CreateFileW), F(CreatePipe),
+    F(CloseHandle), F(ConvertFiberToThread), F(ConvertThreadToFiberEx), F(CreateFiberEx),
+    F(DeleteFiber), F(SwitchToFiber), F(CreateDirectoryW), F(CreateFileMappingW), F(CreateFileW), F(CreatePipe),
     F(CreateProcessW), F(CreateThread), F(DeleteFileW), F(FindClose), F(FindFirstFileW),
     F(FindNextFileW), F(FormatMessageW), F(FreeEnvironmentStringsW), F(GetActiveProcessorCount),
     F(GetCommandLineW), F(GetConsoleMode), F(GetCurrentProcessId), F(GetEnvironmentStringsW),

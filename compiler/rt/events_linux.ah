@@ -1,0 +1,116 @@
+//! What the system says about sockets, by way of `epoll`.
+//!
+//! Each socket is added once, when a task first waits for it. From then on the system says each time
+//! when there is something new. So a task has to try again before it waits, see `socket::Waits`.
+
+use crate::net::File;
+use crate::socket::Waits;
+use crate::system::{now, wrong};
+use crate::timers::NEVER;
+use crate::types::*;
+use crate::workers::pass_on;
+use crate::world::world;
+
+extern "C" {
+    fn epoll_create1(how: i32) -> i32;
+    fn epoll_ctl(q: i32, what: i32, file: i32, event: P) -> i32;
+    fn epoll_wait(q: i32, out: P, most: i32, ms: i32) -> i32;
+    fn eventfd(start: u32, how: i32) -> i32;
+    fn write(to: i32, from: *const u8, n: usize) -> isize;
+    fn ahom_raw_processor() -> i64;
+}
+
+const READS: u32 = 1;
+const WRITES: u32 = 4;
+/// `EPOLLERR` and `EPOLLHUP`, which always come, and `EPOLLRDHUP`
+const ENDS: u32 = 0x2018;
+/// `EPOLLET`: only when something changes.
+const CHANGES: u32 = 0x8000_0000;
+
+const MOST: usize = 64;
+
+/// `struct epoll_event` of C has 32 bits for what happens, and 64 that say to whom. Nothing is
+/// between them on x86, and 32 bits elsewhere.
+fn gap() -> usize {
+    if (unsafe { ahom_raw_processor() }) == 1 { 4 } else { 8 }
+}
+
+fn add(q: i32, file: i32, what: u32, who: usize) -> bool {
+    let mut room = [0 as u64; 2];
+    let p = room.as_mut_ptr() as P;
+    unsafe {
+        *(p as *mut u32) = what;
+        (p.add(gap()) as *mut [u8; 8]).write(*(&who as *const usize as *const [u8; 8]));
+        // `EPOLL_CTL_ADD`
+        epoll_ctl(q, 1, file, p) == 0
+    }
+}
+
+/// Gives `false` if the system cannot do this.
+pub fn begin() -> bool {
+    unsafe {
+        // `EPOLL_CLOEXEC`
+        let q = epoll_create1(0x8_0000);
+        // `EFD_NONBLOCK` and `EFD_CLOEXEC`
+        let own = eventfd(0, 0x8_0800);
+        world().events = q as usize;
+        world().poked = own as usize;
+        q >= 0 && own >= 0 && add(q, own, READS | CHANGES, 0)
+    }
+}
+
+/// Makes `look` come back.
+pub fn poke() {
+    let one: u64 = 1;
+    unsafe { write(world().poked as i32, &one as *const u64 as *const u8, 8) };
+}
+
+/// Lets `look` tell a socket when it can be read or written. Gives `false` if that does not work.
+pub fn want(file: File, w: &mut Waits, _: i16) -> bool {
+    let who = &mut *w as *mut Waits as usize;
+    w.known || add(world().events as i32, file, READS | WRITES | ENDS | CHANGES, who)
+}
+
+/// Waits for the system until a time, and says who can go on. Only one worker at a time may wait, for
+/// which `poke` is meant. Others may look with 0.
+pub fn look(until: usize, waits: bool) {
+    let mut room = [0 as u64; 128];
+    let p = room.as_mut_ptr() as P;
+    let mut ms: i32 = if until == NEVER { -1 } else { 0 };
+    if until > 0 && until != NEVER {
+        // It must not come back too early.
+        let left = ((until as u64).saturating_sub(now()) + 999_999) / 1_000_000;
+        ms = if left > 1_000_000_000 { 1_000_000_000 } else { left as i32 };
+    }
+    let n = unsafe { epoll_wait(world().events as i32, p, MOST as i32, ms) };
+    if n < 0 {
+        if wrong() != 4 {
+            crate::start::stop("the system cannot say what happens to sockets", nowhere());
+        }
+        return;
+    }
+    let mut poked = false;
+    for i in 0..n as usize {
+        unsafe {
+            let e = p.add(i * (gap() + 8));
+            let what = *(e as *const u32);
+            let who = (*(e.add(gap()) as *const [u8; 8]));
+            let mut at: usize = 0;
+            for j in 0..8 {
+                at |= (who[j] as usize) << (j * 8);
+            }
+            if at == 0 {
+                poked = true;
+            } else {
+                let ends = what & ENDS != 0;
+                (*(at as *mut Waits)).happens(
+                    ends || what & READS != 0,
+                    ends || what & WRITES != 0,
+                );
+            }
+        }
+    }
+    if poked && !waits {
+        pass_on();
+    }
+}
