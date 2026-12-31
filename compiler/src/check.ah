@@ -155,7 +155,7 @@ pub fn check(std: &Library, map: &mut SourceMap, root: &File, how: Options) -> C
     let id = map.add("<prelude>".to_string(), std.prelude.clone());
     let mut prelude = parse(id, &std.prelude);
     assert(prelude.diags.is_empty());
-    standard(std, map, &mut prelude.file.items, wanted.as_deref());
+    standard(std, map, &mut prelude.file.items, wanted.as_ref().map(|w| &w[..]));
     let mut checker = Checker::new(std, map);
     checker.notes = if how.notes { Some(Notes::default()) } else { None };
     checker.whole = how.whole;

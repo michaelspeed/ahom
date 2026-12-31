@@ -276,7 +276,7 @@ pub fn check_test(
 ) -> tir::Example {
     ck.enter(&[]);
     let unit = Ty::unit();
-    let given = test.params.as_deref().unwrap_or(&[]);
+    let given = test.params.as_ref().map(|ps| &ps[..]).unwrap_or(&[]);
     let mut tys = Vec::new();
     for p in given {
         let ParamKind::Typed(_, t) = &p.kind else {
@@ -298,7 +298,7 @@ pub fn check_test(
         params.push(b.pattern(pat, ty, &mut bound));
     }
     b.scopes.push(bound);
-    b.handlers.push(Handler::Panic { what: "the test", row: None });
+    b.handlers.push(Handler::Panic { what: "the test".to_string(), row: None });
     let e = b.block(&test.body, Some(&unit));
     let expr = b.coerce(e, &unit);
     let expr = b.with_host(expr);

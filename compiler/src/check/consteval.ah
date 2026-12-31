@@ -58,7 +58,7 @@ fn fits(v: i128, t: IntTy) -> bool {
 
 struct Eval {
     ck: &mut Checker,
-    generics: &[Generic],
+    generics: Vec<Generic>,
     module: ModId,
     vars: Vec<(String, Val, Option<IntTy>)>,
     depth: usize,
@@ -106,7 +106,7 @@ impl Checker {
         module: ModId,
         generics: &[Generic],
     ) -> Option<Val> {
-        let mut eval = Eval { ck: self, generics, module, vars: Vec::new(), depth: 0, steps: 0 };
+        let mut eval = Eval { ck: self, generics: generics.to_vec(), module, vars: Vec::new(), depth: 0, steps: 0 };
         let v = eval.expr(e).and_then(|v| match of {
             Some(of) => eval.typed(v, of, e.span),
             None => Ok(v),

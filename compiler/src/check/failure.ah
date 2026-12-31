@@ -22,7 +22,7 @@ pub enum Handler {
     /// Out of the function, which lists these types.
     Row(Vec<Ty>),
     /// It ends the program. Only a test may fail with any type.
-    Panic { what: &str, row: Option<Vec<Ty>> },
+    Panic { what: String, row: Option<Vec<Ty>> },
     /// Out of a `try`. The types are found on the way. One with a single type gives a `Result`.
     Try { id: LoopId, row: Vec<Ty>, single: Option<Ty>, value: Ty, defers: usize },
 }

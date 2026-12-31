@@ -65,6 +65,8 @@ pub enum Own {
     Holder,
     /// Behind a `&mut`.
     Exact,
+    /// Stands for the references of a struct that also has a `&mut`, and maybe some behind it.
+    Firm,
     /// The hidden type of an `impl Trait`.
     Hidden,
 }
@@ -406,7 +408,7 @@ impl<'c, 'a> Flow<'c, 'a> {
             Ty::Adt(id, args) => {
                 let shape = self.shared.shape(self.ck, *id);
                 if shape.refs {
-                    out.push(own(self, kind));
+                    out.push(own(self, if shape.firm && shape.holder && !exact { Own::Firm } else { kind }));
                 }
                 if shape.holder {
                     out.push(own(self, holder));
@@ -627,11 +629,15 @@ impl<'c, 'a> Flow<'c, 'a> {
         };
         let mut all: Regs = Vec::new();
         let mut inner: Regs = Vec::new();
+        let mut firm: Regs = Vec::new();
         for &i in &sources {
             let Some(regs) = params.get(i) else { continue };
             all.extend(regs);
             let skip = usize::from(matches!(f.params[i], Ty::Ref(..)));
             inner.extend(&regs[skip.min(regs.len())..]);
+            // A `&mut` goes into the `&mut` of the result.
+            let skip = usize::from(matches!(f.params[i], Ty::Ref(true, _)));
+            firm.extend(&regs[skip.min(regs.len())..]);
         }
         let every: Regs = params.iter().chain(&inst.regs).flatten().copied().collect();
         self.gives = true;
@@ -640,6 +646,10 @@ impl<'c, 'a> Flow<'c, 'a> {
             match kind {
                 Own::Plain | Own::Holder => all.iter().for_each(|a| s.link(*a, r)),
                 Own::Exact => inner.iter().for_each(|a| s.same(*a, r)),
+                Own::Firm => {
+                    firm.iter().for_each(|a| s.link(*a, r));
+                    inner.iter().for_each(|a| s.same(*a, r));
+                }
                 Own::Hidden => every.iter().for_each(|a| s.link(*a, r)),
             }
             r
@@ -822,6 +832,7 @@ impl<'c, 'a> Flow<'c, 'a> {
         let fixed = wanted.is_some_and(|w| !self.shared.has_own(ck, &ck.fns[w].ret));
         let mut all: Regs = Vec::new();
         let mut inner: Regs = Vec::new();
+        let mut firm: Regs = Vec::new();
         let sources = match self.shared.source(ck, decl) {
             _ if fixed => vec![0],
             Source::Params(ps) => ps,
@@ -840,6 +851,8 @@ impl<'c, 'a> Flow<'c, 'a> {
             let skip = usize::from(borrow).min(regs.len());
             all.extend(&regs[if fixed { skip } else { 0 }..]);
             inner.extend(&regs[skip..]);
+            let outer = !fixed && !matches!(params[i], Ty::Ref(true, _));
+            firm.extend(&regs[if outer { 0 } else { skip }..]);
         }
         let every: Regs = out.iter().flatten().copied().chain([general]).collect();
         let result = self.walk(ret, &mut inst, &mut |s, kind| {
@@ -847,12 +860,13 @@ impl<'c, 'a> Flow<'c, 'a> {
             s.results.push(r);
             let from = match kind {
                 Own::Plain | Own::Holder => &all,
+                Own::Firm => &firm,
                 Own::Exact => &inner,
                 Own::Hidden => &every,
             };
             s.allowed.extend(from.iter().map(|a| (*a, r)));
-            if kind == Own::Exact {
-                s.allowed.extend(from.iter().map(|a| (r, *a)));
+            if matches!(kind, Own::Exact | Own::Firm) {
+                s.allowed.extend(inner.iter().map(|a| (r, *a)));
             }
             r
         });

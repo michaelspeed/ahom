@@ -5,6 +5,7 @@
 //! when it was made. The parameters of a layer are its state. A call takes the state out, uses it
 //! like variables of its own, and puts it back.
 
+use super::derive::lasting;
 use super::derive;
 use crate::check::body::{Body, mk};
 use crate::check::builtins::OPTION;
@@ -89,6 +90,7 @@ impl Checker {
     }
 
     pub fn declare_service(&mut self, module: ModId, item: &Item, s: &ServiceItem) {
+        let s = lasting(s);
         if let Some(p) = s.generics.params.first() {
             self.error("E0002", p.name.span, "a service has no type parameters");
         }
@@ -110,6 +112,7 @@ impl Checker {
     }
 
     pub fn declare_layer(&mut self, module: ModId, item: &Item, l: &LayerItem) {
+        let l = lasting(l);
         let name = &l.path.segments.last().unwrap().ident;
         let adt = self.add_adt(module, item, name, Vec::new());
         let visible = self.visible(item.vis, module);
@@ -270,6 +273,8 @@ impl Checker {
         of.map(|f| Def::Fn(*f)).or(layer.map(|l| Def::Layer(l.1)))
     }
 }
+
+const NO_ARGS: &[ast::Expr] = &[];
 
 impl Body {
     /// What a path that starts with a service leads to.
@@ -548,7 +553,7 @@ impl Body {
 
     fn layer(&mut self, e: &ast::Expr, stmts: &mut Vec<Stmt>) {
         let (path, args) = match &e.kind {
-            ast::ExprKind::Path(p) => (p, &[][..]),
+            ast::ExprKind::Path(p) => (p, NO_ARGS),
             ast::ExprKind::Call(f, args) if (match f.kind { ast::ExprKind::Path(_) => true, _ => false }) => {
                 let ast::ExprKind::Path(p) = &f.kind else { panic("unreachable") };
                 (p, &args[..])

@@ -3,6 +3,7 @@
 //! The editor's server puts a name that contains `MARK` there. When the checker looks that name
 //! up, it lists what it would have accepted.
 
+use super::defs::NO_IMPLS;
 use super::Library;
 use super::dedup_by;
 use std::collections::{BTreeSet};
@@ -66,7 +67,7 @@ pub fn kind_of(def: Def) -> Kind {
 }
 
 /// The one that someone most likely meant by a name that does not exist.
-pub fn similar(name: &str, all: impl IntoIterator<Item = &str>) -> Option<&str> {
+pub fn similar(name: &str, all: impl IntoIterator<Item = &str>) -> Option<&str> from all {
     let most = (name.chars().count() / 3).max(1);
     let near = all.into_iter().filter(|n| *n != name && !marked(n)).map(|n| (distance(name, n), n));
     near.filter(|(d, n)| *d <= most && *d < n.chars().count()).min().map(|(_, n)| n)
@@ -352,7 +353,7 @@ impl Body {
             for ty in [Some(&ty), view.as_ref()].into_iter().flatten() {
                 let all = match home(ty) {
                     Some(h) => self.ck.impls_of(h),
-                    None => &[],
+                    None => NO_IMPLS,
                 };
                 let all = all.iter().filter(|i| !(match i.ty { Ty::Int(_) => true, _ => false }) || i.ty == *ty);
                 for f in all.flat_map(|i| i.fns.values()) {
@@ -372,7 +373,7 @@ impl Body {
                 out.push(choice(name, Kind::Method, String::new(), Span::default()));
             }
             let names: BTreeSet<String> =
-                self.ck.traits.iter().flat_map(|t| t.fns.keys().cloned()).collect();
+                BTreeSet::from(self.ck.traits.iter().flat_map(|t| t.fns.keys().cloned()));
             for name in names {
                 for tr in self.find_trait(&ty, &name, true, base.span) {
                     let f = self.ck.traits[tr.id].function(&name);

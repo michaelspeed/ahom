@@ -516,7 +516,7 @@ impl Checker {
                     args.push(self.generic_arg(a, of, within));
                 }
                 GenericArg::Assoc(name, t) => {
-                    let known = self.assoc_names(id).any(|n| n == name.name);
+                    let known = self.assoc_names(id).contains(&name.name.as_str());
                     if !known {
                         let message =
                             "`{self.traits[id].name}` has no type `{name.name}`";
@@ -550,12 +550,13 @@ impl Checker {
         Some(Pred { ty: on.clone(), tr: TraitRef { id, args }, assoc })
     }
 
-    fn assoc_names(&self, id: TraitId) -> impl Iterator<Item = &str> {
+    fn assoc_names(&self, id: TraitId) -> Vec<&str> {
         let ast = self.traits[id].ast;
-        ast.members.iter().filter_map(|m| match &m.kind {
+        let names = ast.members.iter().filter_map(|m| match &m.kind {
             ItemKind::TypeAlias(t) => Some(t.name.name.as_str()),
             _ => None,
-        })
+        });
+        names.collect()
     }
 
     /// The bounds that generics state, after the ones that are in force around them.
@@ -587,7 +588,7 @@ impl Checker {
         }
         let env = self.elaborate(within.preds.clone());
         for p in env.iter().filter(|p| p.ty == base) {
-            if self.assoc_names(p.tr.id).any(|n| n == name.name) {
+            if self.assoc_names(p.tr.id).contains(&name.name.as_str()) {
                 return Ty::Assoc(Box::new(base), p.tr.clone(), name.name.clone());
             }
         }
@@ -971,7 +972,7 @@ fn not_dyn(ck: &Checker, id: TraitId) -> Option<String> {
             _ => None,
         });
         for t in typed.chain(&ast.ret) {
-            let inner = if let TypeKind::Ref(_, t) = &t.kind { t } else { t };
+            let inner = if let TypeKind::Ref(_, t) = &t.kind { &**t } else { t };
             if this(inner) {
                 return Some("`{name}` mentions `Self`");
             }

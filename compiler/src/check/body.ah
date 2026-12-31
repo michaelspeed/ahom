@@ -184,7 +184,7 @@ pub fn check_fn(ck: &mut Checker, id: FnId) -> tir::Fn {
     if is_main {
         // Without `fails`, it says so like any other function.
         let row = Some(row);
-        b.handlers.push(Handler::Panic { what: "`main`", row });
+        b.handlers.push(Handler::Panic { what: "`main`".to_string(), row });
     } else if !row.is_empty() {
         b.handlers.push(Handler::Row(row));
     }
@@ -575,7 +575,7 @@ impl Body {
         }
         let ty = self.ck.normalize(&ty);
         let mut open = Vec::new();
-        let vars = &mut self.vars;
+        let (vars, ck) = (&mut self.vars, &*self.ck);
         let out = ty.map(&mut |t| match t {
             Ty::Assoc(on, tr, name) if on.is_open() || tr.args.iter().any(Ty::is_open) => {
                 vars.push(Var { kind: VarKind::Any, value: None, span });
@@ -585,7 +585,7 @@ impl Body {
                 Some(out)
             }
             // The missing trait is reported by the goal that comes with the bound.
-            Ty::Assoc(on, tr, _) if self.ck.solve(on, tr) == Answer::No => Some(Ty::Error),
+            Ty::Assoc(on, tr, _) if ck.solve(on, tr) == Answer::No => Some(Ty::Error),
             _ => None,
         });
         self.goals.extend(open);
@@ -1559,7 +1559,7 @@ impl Body {
             }
             A::Path(p) => self.path(p, span),
             A::Struct { path, fields, base } => {
-                self.struct_lit(path, fields, base.as_deref(), span)
+                self.struct_lit(path, fields, base.as_ref().map(|b| &**b), span)
             }
             A::Tuple(es) => {
                 let wanted = wanted.map(|t| self.at(t));

@@ -1,5 +1,6 @@
 //! Collects items, resolves paths, and works out the types in item headers.
 
+use super::derive::lasting;
 use super::dedup_by;
 use super::last_position;
 use std::collections::{Hash, HashMap, HashSet};
@@ -333,6 +334,14 @@ pub struct TyScope {
     pub infer: Option<&mut dyn FnMut(Span) -> Ty>,
 }
 
+const NO_EXPRS: &[Expr] = &[];
+const NO_FIELDS: &[Field] = &[];
+pub const NO_IMPLS: &[ImplDef] = &[];
+/// The traits that others need.
+const COPY_NEEDS: &[Cap] = &[Cap::Clone];
+const ORD_NEEDS: &[Cap] = &[Cap::Eq];
+const NO_CAPS: &[Cap] = &[];
+
 impl TyScope {
     pub fn new(module: ModId, generics: &[Generic]) -> TyScope {
         TyScope {
@@ -368,7 +377,7 @@ impl AdtDef {
 }
 
 impl Checker {
-    pub fn new(std: &Library, map: &SourceMap) -> Checker {
+    pub fn new(std: &Library, map: &SourceMap) -> Checker from {std, map} {
         let module =
             || Module { parent: None, block: false, items: HashMap::new(), uses: Vec::new() };
         Checker {
@@ -870,6 +879,7 @@ impl Checker {
     }
 
     fn declare_item(&mut self, module: ModId, item: &Item) {
+        let item = lasting(item);
         let vis = item.vis;
         let caps = self.attrs(item);
         match &item.kind {
@@ -909,7 +919,7 @@ impl Checker {
                     values: Vec::new(),
                     module,
                     linear: false,
-                    invariants: &[],
+                    invariants: NO_EXPRS,
                     span: e.name.span,
                     invariant: None,
                     refined: Vec::new(),
@@ -942,7 +952,7 @@ impl Checker {
             ItemKind::Mod(m) => {
                 let id = self.add_module(module, false);
                 self.add(module, Ns::Type, &m.name, vis, Def::Mod(id));
-                self.declare(id, m.items.as_deref().unwrap_or(&[]));
+                self.declare(id, m.items.as_ref().map(|is| &is[..]).unwrap_or(&[]));
             }
             ItemKind::Use(tree) => {
                 let visible = self.visible(vis, module);
@@ -991,6 +1001,7 @@ impl Checker {
         name: &Ident,
         caps: Vec<Cap>,
     ) -> AdtId {
+        let item = lasting(item);
         self.adts.push(AdtDef {
             name: name.name.clone(),
             is_enum: false,
@@ -1001,7 +1012,7 @@ impl Checker {
             values: Vec::new(),
             module,
             linear: false,
-            invariants: &[],
+            invariants: NO_EXPRS,
             span: name.span,
             invariant: None,
             refined: Vec::new(),
@@ -1012,6 +1023,7 @@ impl Checker {
     }
 
     pub fn add_trait(&mut self, module: ModId, t: &TraitItem) -> TraitId {
+        let t = lasting(t);
         let generics = self.generics(&t.generics, &[Generic::of_type("Self")]);
         self.traits.push(TraitDef {
             name: t.name.name.clone(),
@@ -1039,7 +1051,8 @@ impl Checker {
         global: bool,
         visible: Visible,
     ) {
-        let mut path = prefix.to_vec();
+        let tree = lasting(tree);
+        let mut path: Vec<&Ident> = prefix.iter().map(|i| lasting(*i)).collect();
         path.extend(tree.path.segments.iter().map(|s| &s.ident));
         let name = match &tree.kind {
             UseKind::List(trees) => {
@@ -1561,6 +1574,7 @@ impl Checker {
         outer: &[Generic],
         self_ty: Option<Ty>,
     ) -> FnId {
+        let ast = lasting(ast);
         let generics = self.generics(&ast.generics, outer);
         let visible = self.visible(vis, module);
         self.fns.push(FnDef {
@@ -1602,6 +1616,7 @@ impl Checker {
         vis: Vis,
         self_ty: Option<Ty>,
     ) -> ConstId {
+        let ast = lasting(ast);
         let visible = self.visible(vis, module);
         self.consts.push(ConstDef {
             ast,
@@ -1792,7 +1807,7 @@ impl Checker {
                 self.error("E0102", name.span, "`{name.name}` is defined twice");
             }
             let list = match fields {
-                Fields::Unit => &[][..],
+                Fields::Unit => NO_FIELDS,
                 Fields::Tuple(fs) | Fields::Named(fs) => fs,
             };
             let mut defs: Vec<FieldDef> = Vec::new();
@@ -1850,9 +1865,9 @@ impl Checker {
         }
         for &cap in &adt.caps {
             for need in match cap {
-                Cap::Copy => &[Cap::Clone][..],
-                Cap::Ord => &[Cap::Eq],
-                _ => &[],
+                Cap::Copy => COPY_NEEDS,
+                Cap::Ord => ORD_NEEDS,
+                _ => NO_CAPS,
             } {
                 if !adt.caps.contains(need) {
                     let message = "`{cap.name()}` needs `{need.name()}` as well";
@@ -2241,7 +2256,7 @@ impl Checker {
     pub fn impls_of(&self, home: AdtId) -> &[ImplDef] {
         match self.impls.get(&home) {
             Some(is) => &is[..],
-            None => &[],
+            None => NO_IMPLS,
         }
     }
 
@@ -2512,7 +2527,7 @@ impl Checker {
                 self.error("E0204", n.span, "only a trait takes named types");
                 continue;
             }
-            let ty = self.generic_arg(a, kinds.get(tys.len()).copied().flatten(), within);
+            let ty = self.generic_arg(a, kinds.get(tys.len()).and_then(|k| *k), within);
             // What a box holds can have any size.
             if let GenericArg::Type(t) = a
                 && def != Def::Box

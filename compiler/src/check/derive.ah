@@ -28,6 +28,14 @@ pub fn keep(made: Item) -> &Item {
     }
 }
 
+/// The same reference, for as long as one likes. The checker keeps many references to the syntax
+/// trees, and nothing else says that those stay. They do: `check` ends its checker before the
+/// trees, nothing changes them in between, and what `keep` gets never ends. It must not be used
+/// for anything but parts of these trees.
+pub fn lasting<T>(part: *const T) -> &T {
+    unsafe { &*part }
+}
+
 /// A field, or a variant with its fields.
 struct Part {
     name: String,
@@ -134,9 +142,11 @@ fn is_name(e: &Expr, name: &str) -> bool {
         && (match &p.segments[..] { [one] if one.ident.name == name && one.args.is_empty() => true, _ => false }) => true, _ => false })
 }
 
+const NO_FIELDS: &[Field] = &[];
+
 fn fields(f: &Fields) -> &[Field] {
     match f {
-        Fields::Unit => &[],
+        Fields::Unit => NO_FIELDS,
         Fields::Tuple(fs) | Fields::Named(fs) => fs,
     }
 }
@@ -196,7 +206,8 @@ impl Template {
                 let ExprKind::Path(p) = &f.kind else { return false };
                 let [one] = &p.segments[..] else { return false };
                 let on_self = (match &args[..] { [one] if is_name(one, "self") => true, _ => false }) && self.has_self;
-                match (&one.ident.name[..], &mut args[..]) {
+                let args = args.clone();
+                match (&one.ident.name[..], &args[..]) {
                     ("type_name", []) => e.kind = ExprKind::Lit(string(self.name, span)),
                     ("variant_names", []) => {
                         let names = self.parts.iter();
@@ -214,18 +225,17 @@ impl Template {
                             self.error(span, "an enum needs the name of a variant", help);
                             return true;
                         }
-                        let make = make.clone();
-                        if let Some(v) = self.build(0, &make, span) {
+                        if let Some(v) = self.build(0, make, span) {
                             e.kind = v.kind;
                         }
                     }
                     ("build", [name, make]) => {
-                        walk::expr(name, &mut |e| self.expr(e));
-                        let (name, make) = (name.clone(), make.clone());
+                        let mut name = name.clone();
+                        walk::expr(&mut name, &mut |e| self.expr(e));
                         let some = |name: &str| at(ExprKind::Path(path(&[name], span)), span);
                         let mut arms = Vec::new();
                         for i in 0..self.parts.len() {
-                            let Some(v) = self.build(i, &make, span) else { return true };
+                            let Some(v) = self.build(i, make, span) else { return true };
                             let lit = string(&self.parts[i].name, span);
                             let kind = PatKind::Lit(PatLit { negative: false, lit });
                             let body = ExprKind::Call(Box::new(some("Some")), Vec::from([v]));
