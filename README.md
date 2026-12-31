@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="https://ahom-lang.org">Website and docs</a> ·
+  <a href="https://www.ahom-lang.org">Website and docs</a> ·
   <a href="docs/guide.md">Guide</a> ·
   <a href="docs/spec/README.md">Specification</a> ·
   <a href="examples">Examples</a>

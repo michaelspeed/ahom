@@ -251,7 +251,7 @@ impl Response {
     }
 }
 
-fn reason(status: u16) -> &str {
+pub fn reason(status: u16) -> &str {
     match status {
         100 => "Continue",
         200 => "OK",

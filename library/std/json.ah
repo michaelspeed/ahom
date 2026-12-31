@@ -37,7 +37,23 @@ fn wrong(message: &str) -> JsonError {
 pub trait ToJson {
     fn to_json(&self) -> Json;
 
+    /// What all values look like, as JSON Schema. An empty object says that it is not known.
+    fn json_shape(all: &mut Shapes) -> Json {
+        anything()
+    }
+
     derive {
+        fn json_shape(all: &mut Shapes) -> Json {
+            if let Some(known) = all.begin(type_number(), is_generic(), type_name()) {
+                return known;
+            }
+            let mut parts = Vec::new();
+            for f in fields(Self) {
+                parts.push((f.variant, f.name, shape_out::<f>(all)));
+            }
+            all.end(type_number(), is_generic(), type_name(), &variant_names(), parts)
+        }
+
         fn to_json(&self) -> Json {
             let mut all: HashMap<String, Json> = HashMap::new();
             for f in fields(self) {
@@ -63,7 +79,23 @@ pub trait ToJson {
 pub trait FromJson {
     fn from_json(json: &Json) -> Self fails { JsonError };
 
+    /// The same as in `ToJson`, for types that are only read.
+    fn json_shape(all: &mut Shapes) -> Json {
+        anything()
+    }
+
     derive {
+        fn json_shape(all: &mut Shapes) -> Json {
+            if let Some(known) = all.begin(type_number(), is_generic(), type_name()) {
+                return known;
+            }
+            let mut parts = Vec::new();
+            for f in fields(Self) {
+                parts.push((f.variant, f.name, shape_in::<f>(all)));
+            }
+            all.end(type_number(), is_generic(), type_name(), &variant_names(), parts)
+        }
+
         fn from_json(json: &Json) -> Self fails { JsonError } {
             let whole = variant_names().len() == 1 && variant_names()[0] == type_name();
             let (name, inner) = if whole { (type_name(), json) } else { json.variant()? };
@@ -73,6 +105,189 @@ pub trait FromJson {
             }
         }
     }
+}
+
+/// The shapes of types that have a name, which others refer to by it.
+pub struct Shapes {
+    /// Such as `#/$defs/`, which comes before a name where one is used.
+    place: String,
+    /// The number of each type, its name here, and its shape once that is known.
+    all: Vec<(usize, String, Option<Json>)>,
+    /// Types with parameters that are being described. They are written out where they are used.
+    open: Vec<usize>,
+}
+
+impl Shapes {
+    pub fn new(place: &str) -> Shapes {
+        Shapes { place: place.to_string(), all: Vec::new(), open: Vec::new() }
+    }
+
+    /// The shapes under their names.
+    pub fn named(&self) -> HashMap<String, Json> {
+        let mut out = HashMap::new();
+        for (_, name, shape) in &self.all {
+            out.insert(name.clone(), shape.clone().unwrap_or(anything()));
+        }
+        out
+    }
+
+    fn used(&self, name: &str) -> Json {
+        object(Vec::from([("$ref", Json::Text("{self.place}{name}"))]))
+    }
+
+    /// What is known about a type already. If that is nothing, `end` has to follow.
+    pub fn begin(&mut self, number: usize, generic: bool, name: &str) -> Option<Json> {
+        if generic {
+            if self.open.contains(&number) {
+                return Some(anything());
+            }
+            self.open.push(number);
+            return None;
+        }
+        if let Some(known) = self.all.iter().find(|t| t.0 == number) {
+            return Some(self.used(&known.1));
+        }
+        // Two modules can have a type with the same name.
+        let mut free = name.to_string();
+        let mut n = 2;
+        while self.all.iter().any(|t| t.1 == free) {
+            free = "{name}{n}";
+            n += 1;
+        }
+        self.all.push((number, free, None));
+        None
+    }
+
+    /// Adds a type. `parts` has the variant, the name and the shape of each field.
+    pub fn end(
+        &mut self,
+        number: usize,
+        generic: bool,
+        name: &str,
+        variants: &[&str],
+        parts: Vec<(&str, &str, Json)>,
+    ) -> Json {
+        let shape = whole(name, variants, parts);
+        if generic {
+            self.open.pop();
+            return shape;
+        }
+        let mut name = String::new();
+        for t in &mut self.all {
+            if t.0 == number {
+                name = t.1.clone();
+                t.2 = Some(shape.clone());
+            }
+        }
+        self.used(&name)
+    }
+}
+
+/// The shape of a type, from its fields.
+fn whole(name: &str, variants: &[&str], parts: Vec<(&str, &str, Json)>) -> Json {
+    if variants.len() == 1 && variants[0] == name {
+        return members(parts.into_iter().map(|p| (p.1, p.2)).collect());
+    }
+    let mut plain = Vec::new();
+    let mut all = Vec::new();
+    for v in variants {
+        let own: Vec<
+            (&str, Json),
+        > = parts.iter().filter(|p| p.0 == *v).map(|p| (p.1, p.2.clone())).collect();
+        if own.is_empty() {
+            plain.push(Json::Text(v.to_string()));
+        } else {
+            all.push(members(Vec::from([(*v, members(own))])));
+        }
+    }
+    if !plain.is_empty() {
+        let one = Vec::from([("type", text("string")), ("enum", Json::List(plain))]);
+        all.insert(0, object(one));
+    }
+    if all.len() == 1 { all.remove(0) } else { object(Vec::from([("oneOf", Json::List(all))])) }
+}
+
+fn members(all: Vec<(&str, Json)>) -> Json {
+    let mut shapes = HashMap::new();
+    let mut required = Vec::new();
+    for (name, shape) in all {
+        if !may_be_null(&shape) {
+            required.push(text(name));
+        }
+        shapes.insert(name.to_string(), shape);
+    }
+    let mut out = Vec::from([("type", text("object")), ("properties", Json::Object(shapes))]);
+    if !required.is_empty() {
+        out.push(("required", Json::List(required)));
+    }
+    object(out)
+}
+
+fn text(s: &str) -> Json {
+    Json::Text(s.to_string())
+}
+
+fn object(all: Vec<(&str, Json)>) -> Json {
+    let mut out = HashMap::new();
+    for (name, value) in all {
+        out.insert(name.to_string(), value);
+    }
+    Json::Object(out)
+}
+
+fn anything() -> Json {
+    Json::Object(HashMap::new())
+}
+
+fn typed(name: &str) -> Json {
+    object(Vec::from([("type", text(name))]))
+}
+
+fn whole_number(least: Option<i64>, most: Option<i64>) -> Json {
+    let mut out = Vec::from([("type", text("integer"))]);
+    if let Some(n) = least {
+        out.push(("minimum", Json::Int(n)));
+    }
+    if let Some(n) = most {
+        out.push(("maximum", Json::Int(n)));
+    }
+    object(out)
+}
+
+fn list_of(item: Json) -> Json {
+    object(Vec::from([("type", text("array")), ("items", item)]))
+}
+
+fn map_of(value: Json) -> Json {
+    object(Vec::from([("type", text("object")), ("additionalProperties", value)]))
+}
+
+fn or_null(shape: Json) -> Json {
+    if may_be_null(&shape) {
+        return shape;
+    }
+    object(Vec::from([("anyOf", Json::List(Vec::from([shape, typed("null")])))]))
+}
+
+/// Whether `or_null` made it.
+fn may_be_null(shape: &Json) -> bool {
+    match shape {
+        Json::Object(m) => match m.get(&"anyOf".to_string()) {
+            Some(Json::List(all)) => all.last() == Some(&typed("null")),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// The shape of what `to_json` gives for a type.
+pub fn shape_out<T: ToJson>(all: &mut Shapes) -> Json {
+    T::json_shape(all)
+}
+
+/// The shape of what `from_json` reads for a type.
+pub fn shape_in<T: FromJson>(all: &mut Shapes) -> Json {
+    T::json_shape(all)
 }
 
 /// What stands for a member that is not there.
@@ -491,6 +706,10 @@ impl ToJson for bool {
     fn to_json(&self) -> Json {
         Json::Bool(*self)
     }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        typed("boolean")
+    }
 }
 
 impl FromJson for bool {
@@ -500,11 +719,19 @@ impl FromJson for bool {
             _ => fail json.not("`true` or `false`"),
         }
     }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        typed("boolean")
+    }
 }
 
 impl ToJson for f64 {
     fn to_json(&self) -> Json {
         Json::Float(*self)
+    }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        typed("number")
     }
 }
 
@@ -516,17 +743,29 @@ impl FromJson for f64 {
             _ => fail json.not("a number"),
         }
     }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        typed("number")
+    }
 }
 
 impl ToJson for str {
     fn to_json(&self) -> Json {
         Json::Text(self.to_string())
     }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        typed("string")
+    }
 }
 
 impl ToJson for String {
     fn to_json(&self) -> Json {
         Json::Text(self.clone())
+    }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        typed("string")
     }
 }
 
@@ -537,11 +776,19 @@ impl FromJson for String {
             _ => fail json.not("a text"),
         }
     }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        typed("string")
+    }
 }
 
 impl<T: ToJson> ToJson for &T {
     fn to_json(&self) -> Json {
         (**self).to_json()
+    }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        T::json_shape(all)
     }
 }
 
@@ -549,11 +796,19 @@ impl<T: ToJson> ToJson for Box<T> {
     fn to_json(&self) -> Json {
         (**self).to_json()
     }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        T::json_shape(all)
+    }
 }
 
 impl<T: FromJson> FromJson for Box<T> {
     fn from_json(json: &Json) -> Box<T> fails { JsonError } {
         Box::new(T::from_json(json)?)
+    }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        T::json_shape(all)
     }
 }
 
@@ -564,6 +819,10 @@ impl<T: ToJson> ToJson for Option<T> {
             None => Json::Null,
         }
     }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        or_null(T::json_shape(all))
+    }
 }
 
 impl<T: FromJson> FromJson for Option<T> {
@@ -573,11 +832,19 @@ impl<T: FromJson> FromJson for Option<T> {
             _ => Some(T::from_json(json)?),
         }
     }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        or_null(T::json_shape(all))
+    }
 }
 
 impl<T: ToJson> ToJson for Vec<T> {
     fn to_json(&self) -> Json {
         Json::List(self.iter().map(|x| x.to_json()).collect())
+    }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        list_of(T::json_shape(all))
     }
 }
 
@@ -593,6 +860,10 @@ impl<T: FromJson> FromJson for Vec<T> {
         }
         out
     }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        list_of(T::json_shape(all))
+    }
 }
 
 impl<T: ToJson> ToJson for HashMap<String, T> {
@@ -602,6 +873,10 @@ impl<T: ToJson> ToJson for HashMap<String, T> {
             out.insert(k.clone(), v.to_json());
         }
         Json::Object(out)
+    }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        map_of(T::json_shape(all))
     }
 }
 
@@ -617,11 +892,19 @@ impl<T: FromJson> FromJson for HashMap<String, T> {
         }
         out
     }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        map_of(T::json_shape(all))
+    }
 }
 
 impl ToJson for i8 {
     fn to_json(&self) -> Json {
         Json::Int(*self as i64)
+    }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        whole_number(Some(-128), Some(127))
     }
 }
 
@@ -633,11 +916,19 @@ impl FromJson for i8 {
             _ => fail json.not("a whole number"),
         }
     }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        whole_number(Some(-128), Some(127))
+    }
 }
 
 impl ToJson for i16 {
     fn to_json(&self) -> Json {
         Json::Int(*self as i64)
+    }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        whole_number(Some(-32768), Some(32767))
     }
 }
 
@@ -649,11 +940,19 @@ impl FromJson for i16 {
             _ => fail json.not("a whole number"),
         }
     }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        whole_number(Some(-32768), Some(32767))
+    }
 }
 
 impl ToJson for i32 {
     fn to_json(&self) -> Json {
         Json::Int(*self as i64)
+    }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        whole_number(Some(-2147483648), Some(2147483647))
     }
 }
 
@@ -665,11 +964,19 @@ impl FromJson for i32 {
             _ => fail json.not("a whole number"),
         }
     }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        whole_number(Some(-2147483648), Some(2147483647))
+    }
 }
 
 impl ToJson for i64 {
     fn to_json(&self) -> Json {
         Json::Int(*self as i64)
+    }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        whole_number(None, None)
     }
 }
 
@@ -680,11 +987,19 @@ impl FromJson for i64 {
             _ => fail json.not("a whole number"),
         }
     }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        whole_number(None, None)
+    }
 }
 
 impl ToJson for isize {
     fn to_json(&self) -> Json {
         Json::Int(*self as i64)
+    }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        whole_number(None, None)
     }
 }
 
@@ -695,11 +1010,19 @@ impl FromJson for isize {
             _ => fail json.not("a whole number"),
         }
     }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        whole_number(None, None)
+    }
 }
 
 impl ToJson for u8 {
     fn to_json(&self) -> Json {
         Json::Int(*self as i64)
+    }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        whole_number(Some(0), Some(255))
     }
 }
 
@@ -711,11 +1034,19 @@ impl FromJson for u8 {
             _ => fail json.not("a whole number"),
         }
     }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        whole_number(Some(0), Some(255))
+    }
 }
 
 impl ToJson for u16 {
     fn to_json(&self) -> Json {
         Json::Int(*self as i64)
+    }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        whole_number(Some(0), Some(65535))
     }
 }
 
@@ -727,11 +1058,19 @@ impl FromJson for u16 {
             _ => fail json.not("a whole number"),
         }
     }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        whole_number(Some(0), Some(65535))
+    }
 }
 
 impl ToJson for u32 {
     fn to_json(&self) -> Json {
         Json::Int(*self as i64)
+    }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        whole_number(Some(0), Some(4294967295))
     }
 }
 
@@ -743,6 +1082,10 @@ impl FromJson for u32 {
             _ => fail json.not("a whole number"),
         }
     }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        whole_number(Some(0), Some(4294967295))
+    }
 }
 
 impl ToJson for u64 {
@@ -752,6 +1095,10 @@ impl ToJson for u64 {
         } else {
             Json::Float(*self as f64)
         }
+    }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        whole_number(Some(0), None)
     }
 }
 
@@ -763,6 +1110,10 @@ impl FromJson for u64 {
             _ => fail json.not("a whole number"),
         }
     }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        whole_number(Some(0), None)
+    }
 }
 
 impl ToJson for usize {
@@ -773,6 +1124,10 @@ impl ToJson for usize {
             Json::Float(*self as f64)
         }
     }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        whole_number(Some(0), None)
+    }
 }
 
 impl FromJson for usize {
@@ -782,5 +1137,9 @@ impl FromJson for usize {
             Json::Int(n) => fail wrong("{n} does not fit `usize`"),
             _ => fail json.not("a whole number"),
         }
+    }
+
+    fn json_shape(all: &mut Shapes) -> Json {
+        whole_number(Some(0), None)
     }
 }

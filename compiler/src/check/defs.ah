@@ -2584,6 +2584,14 @@ impl Checker {
                 let args = within.generics.iter().enumerate().map(|(i, g)| g.param(i));
                 Ty::Adt(*id, args.collect())
             }
+            TypeKind::FieldOf(id, variant, i) => {
+                self.adts[*id].variants[*variant].fields[*i].ty.clone()
+            }
+            TypeKind::PartOf(id, Some(i)) => self.fns[*id].params[*i].clone(),
+            TypeKind::PartOf(id, None) => match &self.fns[*id].ret {
+                Ty::Adt(crate::check::builtins::TRIED, args) => args[0].clone(),
+                ret => ret.clone(),
+            },
             TypeKind::Infer => match &mut within.infer {
                 Some(f) => f(t.span),
                 None => {

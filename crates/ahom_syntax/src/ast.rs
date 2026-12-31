@@ -320,6 +320,8 @@ pub enum TypeKind {
     Infer,
     /// A struct or an enum by its number. No source has this; derives use it.
     Known(usize),
+    /// The type of a field: the number of the struct or enum, the variant, and the field.
+    FieldOf(usize, usize, usize),
 }
 
 #[derive(Clone, Debug)]

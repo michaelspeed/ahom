@@ -796,12 +796,28 @@ impl Body {
         let e = self.block(&whole, Some(&ty));
         let e = self.coerce(e, &ty);
         self.change_place(outer);
+        let whole = ast.body.span;
+        let inside = |at: Span| at.file == whole.file && at.lo >= whole.lo && at.hi <= whole.hi;
+        // An attribute can use a type in several places, and one message about it is enough. One
+        // about the code of the program itself is the best.
+        let found = self.ck.diags.split_off(before);
+        let mut kept: Vec<Diagnostic> = Vec::new();
+        for d in found {
+            let same = kept.iter().position(|k| k.message == d.message && k.code == d.code);
+            match same {
+                Some(i) if inside(kept[i].span) => {
+                    if !inside(d.span) {
+                        kept[i] = d;
+                    }
+                }
+                Some(_) if inside(d.span) => {}
+                _ => kept.push(d),
+            }
+        }
+        self.ck.diags.extend(kept);
         for d in &mut self.ck.diags[before..] {
             let at = d.span;
-            let inside = at.file == ast.body.span.file
-                && at.lo >= ast.body.span.lo
-                && at.hi <= ast.body.span.hi;
-            if inside {
+            if inside(at) {
                 // Who uses an attribute can do something about it, so that place comes first.
                 d.span = span;
                 d.notes.push((Some(at), "in what the attribute stands for".to_string()));
@@ -967,18 +983,22 @@ impl Body {
         f: &FnItem,
     ) -> bool {
         let span = e.span;
-        let help = "a function has `name`, `index`, `attributes` and `call(|p| ..)`";
+        let help = "a function has `name`, `index`, `attributes`, `parameters` and `call(|p| ..)`";
+        if let ExprKind::Path(p) = &mut e.kind && let Some(id) = self.described_id(d, f) {
+            derive::put_type(p, var, &TypeKind::PartOf(id, None));
+        }
         match &e.kind {
             ExprKind::For { pat, iter, body, .. } => {
                 let ExprKind::Field(on, what) = &iter.kind else { return false };
-                if !is_name(on, var) || what.name != "attributes" {
+                if !is_name(on, var) || what.name != "attributes" && what.name != "parameters" {
                     return false;
                 }
+                let about = what.name.clone();
                 let PatKind::Bind { name, sub: None, .. } = &pat.kind else {
                     self.wrong(
                         pat.span,
                         "this loop has one plain name",
-                        "write `for a in f.attributes`",
+                        &"write `for a in f.{about}`",
                     );
                     return true;
                 };
@@ -986,12 +1006,16 @@ impl Body {
                 if derive::leaves(&body) {
                     self.wrong(
                         span,
-                        "a loop over attributes cannot be left early",
+                        &"a loop over {about} cannot be left early",
                         "use `if` instead",
                     );
                     return true;
                 }
                 walk::block(&mut body, &mut |e| self.template_fn(d, e, var, i, item, f));
+                if about == "parameters" {
+                    e.kind = self.each_parameter(d, f, &name, &body, span);
+                    return true;
+                }
                 let own: Vec<&Attr> = item.attrs.iter().filter(|a| !is_known(a)).collect();
                 let mut stmts = Vec::new();
                 self.each_value(d, &own, d.module, &name, &body, &mut stmts);
@@ -1060,6 +1084,89 @@ impl Body {
         }
     }
 
+    /// The number of a described function.
+    fn described_id(&self, d: &Described, f: &FnItem) -> Option<usize> {
+        let all = self.ck.impls.get(&d.adt)?;
+        all.iter().filter_map(|i| i.fns.get(&f.name.name)).next().copied()
+    }
+
+    /// The body of a loop over the parameters of a function, once for each.
+    fn each_parameter(
+        &mut self,
+        d: &Described,
+        f: &FnItem,
+        var: &str,
+        body: &Block,
+        span: Span,
+    ) -> ExprKind {
+        let mut stmts = Vec::new();
+        let id = self.described_id(d, f).unwrap_or(0);
+        for (k, param) in f.params.iter().enumerate() {
+            let ParamKind::Typed(pat, _) = &param.kind else { continue };
+            let word = self.ck.source(pat.span);
+            let word = word.strip_prefix("mut ").unwrap_or(&word).to_string();
+            let ty = TypeKind::PartOf(id, Some(k));
+            let mut b = body.clone();
+            walk::block(
+                &mut b,
+                &mut |e| {
+                    if let ExprKind::Path(p) = &mut e.kind {
+                        derive::put_type(p, var, &ty);
+                    }
+                    if let ExprKind::MethodCall { recv, name, args, .. } = &e.kind
+                        && is_name(recv, var) && name.name == "describe" && args.len() == 1 {
+                        let mut usual = args[0].clone();
+                        walk::expr(
+                            &mut usual,
+                            &mut |e| {
+                                if let ExprKind::Path(p) = &mut e.kind {
+                                    derive::put_type(p, var, &ty);
+                                }
+                                self.template_param(e, var, &word, k, param.span)
+                            },
+                        );
+                        *e = self.description(d, usual, param.attrs.first());
+                        return true;
+                    }
+                    self.template_param(e, var, &word, k, param.span)
+                },
+            );
+            let expr = at(ExprKind::Block(b), span);
+            stmts.push(Stmt { kind: StmtKind::Expr { expr, semi: true }, span });
+        }
+        ExprKind::Block(block(stmts, None, span))
+    }
+
+    /// `p.describe(usual(..))`: `Some` of that call for a parameter without an attribute. For one
+    /// with `#[body]`, a function `describe_body` beside `body` takes the place of `usual`, and
+    /// without such a function it is `None`.
+    fn description(&mut self, d: &Described, usual: Expr, a: Option<&Attr>) -> Expr {
+        let span = usual.span;
+        let option = |name: &str| at(ExprKind::Path(plain(&[name], span)), span);
+        let some = |e: Expr| at(ExprKind::Call(Box::new(option("Some")), Vec::from([e])), span);
+        let Some(a) = a else { return some(usual) };
+        let ExprKind::Call(f, mut args) = usual.kind else {
+            let help = "write `p.describe(f::<p>(p.name))`, so that attributes can replace `f`";
+            self.wrong(span, "a call belongs here", help);
+            return option("None");
+        };
+        let Ok((Def::Fn(id), _)) = self.ck.resolve(d.module, &a.path, Ns::Value) else {
+            return option("None");
+        };
+        let ExprKind::Path(mut path) = f.kind else { return option("None") };
+        let home = self.ck.fns[id].module;
+        let mut last = path.segments.pop().unwrap();
+        last.ident.name = "describe_{self.ck.fns[id].name}";
+        path.segments = Vec::from([last]);
+        path.global = false;
+        path.within = Some(home);
+        let Ok((Def::Fn(_), _)) = self.ck.resolve(home, &path, Ns::Value) else {
+            return option("None");
+        };
+        args.extend(self.attribute_args(a, d.module));
+        some(at(ExprKind::Call(Box::new(at(ExprKind::Path(path), span)), args), span))
+    }
+
     /// Replaces what is asked of a parameter.
     fn template_param(
         &mut self,
@@ -1069,7 +1176,7 @@ impl Body {
         i: usize,
         from: Span,
     ) -> bool {
-        let help = "a parameter has `name` and `index`";
+        let help = "a parameter has `name` and `index`, and `describe(..)` in `f.parameters`";
         match &e.kind {
             ExprKind::Field(on, what) if is_name(on, var) => {
                 match what.name.as_str() {

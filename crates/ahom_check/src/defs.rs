@@ -2354,6 +2354,9 @@ impl<'a> Checker<'a> {
                 let args = scope.generics.iter().enumerate().map(|(i, g)| g.param(i));
                 Ty::Adt(*id, args.collect())
             }
+            TypeKind::FieldOf(id, variant, i) => {
+                self.adts[*id].variants[*variant].fields[*i].ty.clone()
+            }
             TypeKind::Infer => match &mut scope.infer {
                 Some(f) => f(t.span),
                 None => {

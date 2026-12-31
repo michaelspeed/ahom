@@ -797,7 +797,7 @@ impl Formatter {
             TypeKind::Impl(ts) => cat(Vec::from([text("impl "), self.bounds(ts)])),
             TypeKind::Never => text("!"),
             TypeKind::Infer => text("_"),
-            TypeKind::Known(_) => panic("no source has this"),
+            TypeKind::Known(_) | TypeKind::FieldOf(..) | TypeKind::PartOf(..) => panic("no source has this"),
         }
     }
 

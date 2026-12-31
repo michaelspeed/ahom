@@ -6,7 +6,11 @@
 //!   it, `f.name` is a text, `f.index` a number, and `f.value` the field itself.
 //! - `build(|f| x)` makes a struct out of a value for each field, and `build(name, |f| x)` gives
 //!   `Some` of the variant with that name, or `None`.
-//! - `type_name()`, `variant_name(self)` and `variant_names()` give names.
+//! - `for f in fields(Self)` needs no value, and is about the fields of all variants. There,
+//!   `f.variant` is the name of the variant, and `f` as a type, as in `size_of::<f>()`, is the type
+//!   of the field.
+//! - `type_name()`, `variant_name(self)` and `variant_names()` give names, `type_number()` is
+//!   different for each type, and `is_generic()` says whether it has parameters.
 
 use crate::ty::AdtId;
 use ahom_syntax::ast::*;
@@ -35,6 +39,8 @@ struct Part {
 
 struct Template<'t> {
     name: &'t str,
+    id: AdtId,
+    is_generic: bool,
     is_enum: bool,
     parts: Vec<Part>,
     /// Whether the function that is being written has `&self` or `&mut self`.
@@ -58,6 +64,8 @@ pub fn expand(item: &Item, id: AdtId, of: &TraitItem, code: &[Item], span: Span)
     };
     let mut t = Template {
         name: &name.name,
+        id,
+        is_generic: !generics.params.is_empty(),
         is_enum,
         parts,
         by_ref: false,
@@ -128,6 +136,29 @@ fn string(s: &str, span: Span) -> Lit {
     Lit { kind: LitKind::Str(s.to_string()), span }
 }
 
+fn number(n: usize, span: Span) -> Lit {
+    Lit { kind: LitKind::Int(n as u128, Some("usize".into())), span }
+}
+
+/// Puts `to` in the place of the type `var` in what stands between `::<` and `>`.
+pub fn put_type(p: &mut Path, var: &str, to: &TypeKind) {
+    for s in &mut p.segments {
+        for a in &mut s.args {
+            let GenericArg::Type(t) = a else { continue };
+            if let TypeKind::Path(inner) = &mut t.kind {
+                if inner.segments.len() == 1
+                    && inner.segments[0].ident.name == var
+                    && inner.segments[0].args.is_empty()
+                {
+                    t.kind = to.clone();
+                } else {
+                    put_type(inner, var, to);
+                }
+            }
+        }
+    }
+}
+
 fn is_name(e: &Expr, name: &str) -> bool {
     matches!(&e.kind, ExprKind::Path(p) if !p.global
         && matches!(&p.segments[..], [one] if one.ident.name == name && one.args.is_empty()))
@@ -164,8 +195,9 @@ impl Template<'_> {
                     self.error(pat.span, "a loop over fields has one plain name", help);
                     return true;
                 };
-                if !matches!(&args[..], [one] if is_name(one, "self")) || !self.has_self {
-                    let message = "only `fields(self)` works, in a function that takes `self`";
+                let all = args.len() == 1 && is_name(&args[0], "Self");
+                if !all && !(args.len() == 1 && is_name(&args[0], "self") && self.has_self) {
+                    let message = "only `fields(Self)` works, or `fields(self)` in a function that takes `self`";
                     self.error(iter.span, message, "other values may be of any type");
                     return true;
                 }
@@ -175,6 +207,10 @@ impl Template<'_> {
                     return true;
                 }
                 let (name, body) = (name.name.clone(), body.clone());
+                if all {
+                    e.kind = self.every_field(&name, &body, span);
+                    return true;
+                }
                 e.kind = self.choose(span, |t, part, place| {
                     let of = &t.parts[part].fields;
                     let count = fields(of).len();
@@ -197,6 +233,10 @@ impl Template<'_> {
                 let on_self = matches!(&args[..], [one] if is_name(one, "self")) && self.has_self;
                 match (&one.ident.name[..], &mut args[..]) {
                     ("type_name", []) => e.kind = ExprKind::Lit(string(self.name, span)),
+                    ("type_number", []) => e.kind = ExprKind::Lit(number(self.id, span)),
+                    ("is_generic", []) => {
+                        e.kind = ExprKind::Lit(Lit { kind: LitKind::Bool(self.is_generic), span });
+                    }
                     ("variant_names", []) => {
                         let names = self.parts.iter();
                         let names = names.map(|p| at(ExprKind::Lit(string(&p.name, span)), span));
@@ -247,6 +287,37 @@ impl Template<'_> {
             }
             _ => false,
         }
+    }
+
+    /// Writes a body for the fields of all variants, which have no values here.
+    fn every_field(&mut self, var: &str, body: &Block, span: Span) -> ExprKind {
+        let mut stmts = Vec::new();
+        for part in 0..self.parts.len() {
+            let variant = self.parts[part].name.clone();
+            let names: Vec<String> =
+                fields(&self.parts[part].fields).iter().map(|f| f.name.name.clone()).collect();
+            for (i, f) in names.iter().enumerate() {
+                let ty = TypeKind::FieldOf(self.id, part, i);
+                let mut b = body.clone();
+                walk::block(&mut b, &mut |e| {
+                    if let ExprKind::Path(p) = &mut e.kind {
+                        put_type(p, var, &ty);
+                    }
+                    if let ExprKind::Field(on, what) = &e.kind
+                        && is_name(on, var)
+                        && what.name == "variant"
+                    {
+                        e.kind = ExprKind::Lit(string(&variant, span));
+                        return true;
+                    }
+                    self.field(e, var, f, i, None)
+                });
+                walk::block(&mut b, &mut |e| self.expr(e));
+                let expr = at(ExprKind::Block(b), span);
+                stmts.push(Stmt { kind: StmtKind::Expr { expr, semi: true }, span });
+            }
+        }
+        ExprKind::Block(Block { stmts, tail: None, span })
     }
 
     /// Writes code for the struct, or for each variant of the enum. The code gets a way to name
@@ -329,10 +400,7 @@ impl Template<'_> {
         {
             e.kind = match (&what.name[..], v) {
                 ("name", _) => ExprKind::Lit(string(name, span)),
-                ("index", _) => {
-                    let kind = LitKind::Int(i as u128, Some("usize".into()));
-                    ExprKind::Lit(Lit { kind, span })
-                }
+                ("index", _) => ExprKind::Lit(number(i, span)),
                 ("value", Some(v)) => v.kind,
                 ("value", None) => {
                     let help = "say in the closure how to make it";

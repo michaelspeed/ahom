@@ -724,7 +724,7 @@ impl<'a> Formatter<'a> {
             TypeKind::Impl(ts) => cat(vec![text("impl "), self.bounds(ts)]),
             TypeKind::Never => text("!"),
             TypeKind::Infer => text("_"),
-            TypeKind::Known(_) => unreachable!("no source has this"),
+            TypeKind::Known(_) | TypeKind::FieldOf(..) => unreachable!("no source has this"),
         }
     }
 

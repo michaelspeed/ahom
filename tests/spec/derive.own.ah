@@ -240,6 +240,124 @@ struct A;
 
 fn main() {}
 
+//# without_a_value: run
+trait Names {
+    fn names() -> Vec<String>;
+
+    derive {
+        fn names() -> Vec<String> {
+            let mut out = Vec::from(["{type_name()} {is_generic()}"]);
+            for f in fields(Self) {
+                out.push("{f.variant}.{f.name} {f.index} {size_of::<f>()} {of::<Option<f>>()}");
+            }
+            out
+        }
+    }
+}
+
+trait Sized {
+    fn size() -> usize;
+}
+
+impl<T> Sized for Option<T> {
+    fn size() -> usize {
+        size_of::<T>()
+    }
+}
+
+fn of<T: Sized>() -> usize {
+    T::size()
+}
+
+mod inner {
+    pub struct Hidden(u16);
+
+    #[derive(super::Names)]
+    pub struct User {
+        pub id: i64,
+        hidden: Hidden,
+    }
+}
+
+#[derive(Names)]
+enum Shape {
+    Dot,
+    Circle(u8),
+    Box { w: i32, h: (i32, u8) },
+}
+
+struct Any;
+
+impl Names for i16 {
+    fn names() -> Vec<String> {
+        Vec::new()
+    }
+}
+
+#[derive(Names)]
+struct Pair<T> {
+    one: T,
+    all: Vec<T>,
+}
+
+fn show<T: Names>() needs { Stdio } {
+    println("{T::names().join(", ")}");
+}
+
+fn main() {
+    show::<inner::User>();
+    show::<Shape>();
+    show::<Pair<i16>>();
+}
+
+//= User false, User.id 0 8 8, User.hidden 1 2 2
+//= Shape false, Circle.0 0 1 1, Box.w 0 4 4, Box.h 1 8 8
+//= Pair true, Pair.one 0 2 2, Pair.all 1 24 24
+
+//# numbers_differ: run
+trait Number {
+    fn number() -> usize;
+
+    derive {
+        fn number() -> usize {
+            type_number()
+        }
+    }
+}
+
+#[derive(Number)]
+struct A;
+
+#[derive(Number)]
+struct B;
+
+fn main() {
+    println("{A::number() == B::number()} {A::number() == A::number()}");
+}
+
+//= false true
+
+//# no_value_here: error E0413 the field has no value yet
+trait Names {
+    fn names() -> Vec<String>;
+
+    derive {
+        fn names() -> Vec<String> {
+            for f in fields(Self) {
+                f.value;
+            }
+            Vec::new()
+        }
+    }
+}
+
+#[derive(Names)]
+struct A {
+    x: i32,
+}
+
+fn main() {}
+
 //# left_early: error E0413 a loop over fields cannot be left early
 trait First {
     fn first(&self) -> i32;

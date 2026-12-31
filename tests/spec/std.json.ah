@@ -44,3 +44,31 @@ struct A {}
 fn main() {
     let _ = try { json::read::<A>("{{}}")? };
 }
+
+//# shapes: run
+use std::json::{self, FromJson, Json, JsonError, Shapes, ToJson};
+#[derive(ToJson, FromJson)]
+struct Note { id: i64, text: String, tags: Vec<String>, by: Option<Person>, more: Page<Person> }
+#[derive(ToJson, FromJson)]
+struct Person { name: String, age: u8, friends: Vec<Person>, mood: Mood }
+#[derive(ToJson, FromJson)]
+struct Page<T> { items: Vec<T>, next: Option<i64> }
+#[derive(ToJson, FromJson)]
+enum Mood { Good, Bad, Other { why: String }, Rated(f64) }
+struct Own;
+impl ToJson for Own { fn to_json(&self) -> Json { Json::Null } }
+#[derive(ToJson)]
+struct Last { own: Own, map: HashMap<String, bool> }
+fn main() {
+    let mut all = Shapes::new("#/$defs/");
+    println("{json::shape_in::<Note>(&mut all).text()}");
+    println("{json::shape_out::<Last>(&mut all).text()}");
+    for (n, s) in all.named().iter() { println("{n}: {s.text()}"); }
+}
+
+//= {"$ref":"#/$defs/Note"}
+//= {"$ref":"#/$defs/Last"}
+//= Note: {"type":"object","properties":{"id":{"type":"integer"},"text":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},"by":{"anyOf":[{"$ref":"#/$defs/Person"},{"type":"null"}]},"more":{"type":"object","properties":{"items":{"type":"array","items":{"$ref":"#/$defs/Person"}},"next":{"anyOf":[{"type":"integer"},{"type":"null"}]}},"required":["items"]}},"required":["id","text","tags","more"]}
+//= Person: {"type":"object","properties":{"name":{"type":"string"},"age":{"type":"integer","minimum":0,"maximum":255},"friends":{"type":"array","items":{"$ref":"#/$defs/Person"}},"mood":{"$ref":"#/$defs/Mood"}},"required":["name","age","friends","mood"]}
+//= Mood: {"oneOf":[{"type":"string","enum":["Good","Bad"]},{"type":"object","properties":{"Other":{"type":"object","properties":{"why":{"type":"string"}},"required":["why"]}},"required":["Other"]},{"type":"object","properties":{"Rated":{"type":"object","properties":{"0":{"type":"number"}},"required":["0"]}},"required":["Rated"]}]}
+//= Last: {"type":"object","properties":{"own":{},"map":{"type":"object","additionalProperties":{"type":"boolean"}}},"required":["own","map"]}

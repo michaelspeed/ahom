@@ -656,3 +656,130 @@ module App {
 }
 
 fn main() {}
+
+//# types_and_parameters: run
+trait Kind {
+    fn kind() -> &str;
+}
+
+impl Kind for i64 {
+    fn kind() -> &str {
+        "number"
+    }
+}
+
+impl Kind for String {
+    fn kind() -> &str {
+        "text"
+    }
+}
+
+impl Kind for () {
+    fn kind() -> &str {
+        "nothing"
+    }
+}
+
+mod from {
+    pub fn upper(s: &str) -> String {
+        s.to_ascii_uppercase()
+    }
+
+    pub fn word(s: &str, n: i64) -> String {
+        "{s}{n}"
+    }
+
+    // Nobody has to import it.
+    fn describe_word<T: super::Kind>(name: &str, n: i64) -> String {
+        "{name}: {T::kind()} of {n}"
+    }
+}
+
+use from::{upper, word};
+
+fn mark() {}
+
+fn plain<T: Kind>(name: &str) -> String {
+    "{name}: {T::kind()}"
+}
+
+fn result<T: Kind>() -> String {
+    T::kind().to_string()
+}
+
+struct Refused;
+
+attribute table() -> Vec<String> {
+    let mut out = Vec::new();
+    for f in functions(Self) {
+        let mut parts = Vec::new();
+        for p in f.parameters {
+            match p.describe(plain::<p>(p.name)) {
+                Some(s) => parts.push("{p.index} {s}"),
+                None => parts.push("{p.index} hidden"),
+            }
+        }
+        out.push("{f.name}({parts.join(", ")}) {result::<f>()}");
+    }
+    out
+}
+
+struct Things;
+
+#[table]
+impl Things {
+    #[mark]
+    fn none() {}
+
+    #[mark]
+    fn some(a: i64, #[word(3)] b: String, #[upper] c: String) -> String fails { Refused } {
+        b
+    }
+}
+
+module App {
+    controllers { Things }
+}
+
+fn main() {
+    provide { all = App } {
+        for t in all {
+            println(&t.join("; "));
+        }
+    }
+}
+
+//= none() nothing; some(0 a: number, 1 b: text of 3, 2 hidden) text
+
+//# said_once: error E0205 `Odd` does not have `Kind`
+trait Kind {}
+
+struct Odd;
+
+fn mark() {}
+
+fn result<T: Kind>() {}
+
+attribute table() -> i64 {
+    for f in functions(Self) {
+        result::<f>();
+        result::<f>();
+    }
+    1
+}
+
+struct Things;
+
+#[table]
+impl Things {
+    #[mark]
+    fn odd() -> Odd {
+        Odd
+    }
+}
+
+module App {
+    controllers { Things }
+}
+
+fn main() {}

@@ -1,6 +1,6 @@
 # Guide
 
-The parts of Ahom, one after another. The [website](https://ahom-lang.org) has the same in more detail, and the [specification](spec/README.md) every rule.
+The parts of Ahom, one after another. The [website](https://www.ahom-lang.org) has the same in more detail, and the [specification](spec/README.md) every rule.
 
 ## Contracts
 
@@ -211,12 +211,12 @@ A handler is a function from a request to a response, so its tests call it with 
 A `module` groups the layers of a program. It lists the modules that it builds on, what it makes, and what others get from it:
 
 ```rust
-module Storage needs { Env } fails { DbError } {
+module Storage needs { Env, Net } fails { DbError } {
     provide { Db::postgres(connect()?), Store::database }
     exports { Store }
 }
 
-module App fails { DbError } {
+module App {
     imports { Storage }
     provide { Mail::smtp(settings()) }
     exports { Store, Mail }
