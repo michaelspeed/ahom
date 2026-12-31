@@ -5,6 +5,7 @@ use crate::native::layout::{Layouts, captured, is_nothing, is_unsized, reg};
 use crate::native::scan::{FrameId, Info, Scan, circles};
 use crate::check::tir::{Expr, Program, Shape};
 use crate::native::arm64;
+use crate::native::improve::improve;
 use crate::native::code::{DataId, FuncId, Param, Signature, Type};
 use crate::native::macho;
 use crate::native::object::{Blob, Module};
@@ -335,7 +336,8 @@ impl Cx {
     >(&mut self, id: FuncId, sig: Signature, body: F) -> Result<(), String> {
         let mut g = Gen::new(self, &sig);
         body(&mut g)?;
-        let code = g.end()?;
+        let mut code = g.end()?;
+        improve(&mut code);
         let (bytes, relocs) = arm64::write(&self.module, &sig, &code);
         self.module.define(id, &bytes, &relocs);
         Ok(())

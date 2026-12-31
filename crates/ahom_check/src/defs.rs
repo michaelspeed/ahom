@@ -270,6 +270,8 @@ pub struct Checker<'a> {
     pub diags: Vec<Diagnostic>,
     mods: Vec<Module<'a>>,
     pub adts: Vec<AdtDef<'a>>,
+    /// The same types as the program has them, once somebody asked. See `take_shapes`.
+    pub shapes: Option<Vec<tir::Adt>>,
     pub fns: Vec<FnDef<'a>>,
     pub consts: Vec<ConstDef<'a>>,
     pub aliases: Vec<AliasDef<'a>>,
@@ -391,6 +393,7 @@ impl<'a> Checker<'a> {
             arena,
             derives: Vec::new(),
             whole: false,
+            shapes: None,
             prove: Default::default(),
             offer: None,
             marks: HashMap::new(),
@@ -586,6 +589,15 @@ impl<'a> Checker<'a> {
     pub fn source(&self, span: Span) -> String {
         let text = &self.map.file(span.file).text[span.lo as usize..span.hi as usize];
         text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// The types as `tir_adts` gives them, without making them again each time. Whoever takes them
+    /// has to put them back.
+    pub fn take_shapes(&mut self) -> Vec<tir::Adt> {
+        match self.shapes.take() {
+            Some(all) if all.len() == self.adts.len() => all,
+            _ => self.tir_adts(),
+        }
     }
 
     pub fn tir_adts(&self) -> Vec<tir::Adt> {
@@ -1820,6 +1832,7 @@ impl<'a> Checker<'a> {
             out.push(VariantDef { name: name.name.clone(), shape: shape(fields), fields: defs });
         }
         self.adts[id].variants = out;
+        self.shapes = None;
         self.adts[id].preds = preds;
     }
 

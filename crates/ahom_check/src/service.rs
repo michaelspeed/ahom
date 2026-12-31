@@ -242,6 +242,7 @@ impl<'a> Checker<'a> {
         }
         fields.push(field("lock", Ty::array(Ty::Int(IntTy::Usize), 2)));
         let name = self.adts[adt].name.clone();
+        self.shapes = None;
         self.adts[adt].variants = vec![VariantDef { name, shape: Shape::Named, fields }];
         self.layers[id].needs = needs;
     }

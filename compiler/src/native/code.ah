@@ -79,6 +79,21 @@ pub enum IntCC {
 }
 
 impl IntCC {
+    /// The same question with the sides swapped.
+    pub fn turned(self) -> IntCC {
+        match self {
+            IntCC::SignedLessThan => IntCC::SignedGreaterThan,
+            IntCC::SignedLessThanOrEqual => IntCC::SignedGreaterThanOrEqual,
+            IntCC::SignedGreaterThan => IntCC::SignedLessThan,
+            IntCC::SignedGreaterThanOrEqual => IntCC::SignedLessThanOrEqual,
+            IntCC::UnsignedLessThan => IntCC::UnsignedGreaterThan,
+            IntCC::UnsignedLessThanOrEqual => IntCC::UnsignedGreaterThanOrEqual,
+            IntCC::UnsignedGreaterThan => IntCC::UnsignedLessThan,
+            IntCC::UnsignedGreaterThanOrEqual => IntCC::UnsignedLessThanOrEqual,
+            cc => cc,
+        }
+    }
+
     /// The same question about numbers without signs.
     pub fn unsigned(self) -> IntCC {
         match self {
@@ -92,7 +107,7 @@ impl IntCC {
 }
 
 /// Compares two known numbers.
-fn compare(cc: IntCC, a: u64, b: u64, bits: u64) -> bool {
+pub fn compare(cc: IntCC, a: u64, b: u64, bits: u64) -> bool {
     // With the top bit changed, numbers with signs are in the right order.
     let top = 1u64 << (bits - 1);
     let (x, y) = (a ^ top, b ^ top);
@@ -177,6 +192,8 @@ pub enum Two {
 pub enum One {
     /// The same value.
     Copy,
+    /// The same bits, as an integer instead of a float or the other way around.
+    Bits,
     Not,
     /// From a smaller integer.
     UExtend,
@@ -214,6 +231,11 @@ pub enum Op {
     StackStore(Value, StackSlot, i32),
     Load(Value, i32),
     Store(Value, Value, i32),
+    /// The first one, and the second one times this power of two.
+    Scaled(Value, Value, u32),
+    /// The same as an address.
+    LoadAt(Value, Value, u32),
+    StoreAt(Value, Value, Value, u32),
     AtomicLoad(Value),
     AtomicStore(Value, Value),
     StackPointer,
@@ -250,6 +272,15 @@ impl Step {
                 f(*a);
                 f(*b);
             }
+            Op::Scaled(a, b, _) | Op::LoadAt(a, b, _) => {
+                f(*a);
+                f(*b);
+            }
+            Op::StoreAt(a, b, c, _) => {
+                f(*a);
+                f(*b);
+                f(*c);
+            }
             Op::Select(a, b, c) | Op::Over(_, _, a, b, c) => {
                 f(*a);
                 f(*b);
@@ -259,6 +290,37 @@ impl Step {
             Op::CallPtr(_, p, args) => {
                 f(*p);
                 args.iter().for_each(|a| f(*a));
+            }
+            _ => {}
+        }
+    }
+
+    /// Reads other values instead.
+    pub fn rename<F: FnMut(Value) -> Value>(&mut self, f: F) {
+        let mut f = f;
+        match &mut self.op {
+            Op::One(_, a)
+            | Op::StackStore(a, ..)
+            | Op::Load(a, _)
+            | Op::AtomicLoad(a) => *a = f(*a),
+            Op::Branch(a, ..) | Op::Return(Some(a)) => *a = f(*a),
+            Op::Two(_, a, b) | Op::Int(_, a, b) | Op::Float(_, a, b) | Op::Store(a, b, _) => {
+                *a = f(*a);
+                *b = f(*b);
+            }
+            Op::AtomicStore(a, b) | Op::Scaled(a, b, _) | Op::LoadAt(a, b, _) => {
+                *a = f(*a);
+                *b = f(*b);
+            }
+            Op::Select(a, b, c) | Op::Over(_, _, a, b, c) | Op::StoreAt(a, b, c, _) => {
+                *a = f(*a);
+                *b = f(*b);
+                *c = f(*c);
+            }
+            Op::Call(_, args) => args.iter_mut().for_each(|a| *a = f(*a)),
+            Op::CallPtr(_, p, args) => {
+                *p = f(*p);
+                args.iter_mut().for_each(|a| *a = f(*a));
             }
             _ => {}
         }
@@ -278,6 +340,8 @@ pub struct Code {
     pub types: Vec<Type>,
     /// The bits of the values that never change.
     pub consts: Vec<Option<u64>>,
+    /// Whether each one is a variable, which can be written more than once.
+    pub changes: Vec<bool>,
     /// The size and the alignment of each piece of the stack.
     pub slots: Vec<(u64, u64)>,
     pub blocks: Vec<Vec<Step>>,
@@ -294,6 +358,7 @@ impl Code {
         let mut out = Code {
             types: Vec::new(),
             consts: Vec::new(),
+            changes: Vec::new(),
             slots: Vec::new(),
             blocks: Vec::new(),
             given: Vec::new(),
@@ -325,6 +390,7 @@ impl Code {
     fn fresh(&mut self, t: Type) -> Value {
         self.types.push(t);
         self.consts.push(None);
+        self.changes.push(false);
         Value(self.types.len() as u32 - 1)
     }
 
@@ -353,6 +419,7 @@ impl Code {
 
     pub fn append_block_param(&mut self, b: Block, t: Type) {
         let v = self.fresh(t);
+        self.changes[v.0 as usize] = true;
         self.given[b.0 as usize] = Some(v);
     }
 
@@ -481,6 +548,9 @@ impl Code {
 
     /// The result, and whether it does not fit.
     pub fn checked(&mut self, op: Two, signed: bool, a: Value, b: Value) -> (Value, Value) {
+        // A known number fits into the instruction if it comes second.
+        let swap = op != Two::Sub && self.known(a).is_some();
+        let (a, b) = if swap { (b, a) } else { (a, b) };
         let v = self.step(self.type_of(a), Op::Two(op, a, b));
         (v, self.step(Type::I8, Op::Over(op, signed, a, b, v)))
     }
@@ -627,7 +697,9 @@ impl Code {
     // Variables
 
     pub fn declare_var(&mut self, t: Type) -> Variable {
-        Variable(self.fresh(t))
+        let v = self.fresh(t);
+        self.changes[v.0 as usize] = true;
+        Variable(v)
     }
 
     pub fn def_var(&mut self, x: Variable, v: Value) {

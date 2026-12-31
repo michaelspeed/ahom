@@ -9,6 +9,7 @@ pub mod contract;
 pub mod data;
 pub mod expr;
 pub mod frame;
+pub mod improve;
 pub mod layout;
 pub mod macho;
 pub mod object;

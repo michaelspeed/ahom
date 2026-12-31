@@ -45,7 +45,7 @@ fn next_blocks(steps: &[Step]) -> (Option<Block>, Option<Block>) {
 }
 
 /// Puts the blocks that can be reached in a row. What follows an `if` comes after both of its
-/// sides, and blocks that only stop the program come last.
+/// sides.
 fn in_order(code: &Code) -> Vec<Block> {
     let mut seen = repeat(&false, code.blocks.len());
     let mut out: Vec<Block> = Vec::new();
@@ -71,22 +71,48 @@ fn in_order(code: &Code) -> Vec<Block> {
         }
     }
     out.reverse();
+    out
+}
+
+/// The same blocks with those last that can only stop the program.
+fn cold_last(code: &Code, order: &[Block], places: &[usize]) -> (Vec<Block>, Vec<bool>) {
+    let mut ends = repeat(&false, order.len());
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in (0..order.len()).rev() {
+            if ends[i] {
+                continue;
+            }
+            let steps = &code.blocks[order[i].0 as usize];
+            let (a, b) = next_blocks(steps);
+            let on = |n: Option<Block>| n.is_some_and(|n| ends[places[n.0 as usize]]);
+            let returns = match steps.last().map(|s| &s.op) {
+                Some(Op::Return(_)) => true,
+                _ => false,
+            };
+            if returns || on(a) || on(b) {
+                ends[i] = true;
+                changed = true;
+            }
+        }
+    }
+    let mut warm: Vec<Block> = Vec::from([order[0]]);
     let mut cold: Vec<Block> = Vec::new();
-    let mut warm: Vec<Block> = Vec::new();
-    for b in &out {
-        let stops = match code.blocks[b.0 as usize].last().map(|s| &s.op) {
-            Some(Op::Trap) => b.0 != 0,
-            _ => false,
-        };
-        if stops { cold.push(*b) } else { warm.push(*b) }
+    for (i, b) in order.iter().enumerate().skip(1) {
+        if ends[i] { warm.push(*b) } else { cold.push(*b) }
     }
     warm.extend(cold);
-    warm
+    (warm, ends)
 }
 
 /// A set of small numbers.
 fn has(set: &[u64], i: usize) -> bool {
     set[i / 64] >> (i % 64) & 1 == 1
+}
+
+fn clear(set: &mut [u64], i: usize) {
+    set[i / 64] &= !(1 << (i % 64));
 }
 
 fn put(set: &mut [u64], i: usize) {
@@ -117,11 +143,12 @@ pub fn homes(code: &Code, regs: &Registers) -> Homes {
         p
     };
 
+    let (code_order, ends) = cold_last(code, &order, &places);
+
     // Most values are only used in the block that makes them. The others get a small number.
     let mut maker = repeat(&NEVER, count);
     let mut wide = repeat(&NEVER, count);
     let mut wides: Vec<usize> = Vec::new();
-    let mut calls: Vec<usize> = Vec::new();
     let mut starts: Vec<usize> = Vec::new();
     let mut at = 0;
     for (i, b) in order.iter().enumerate() {
@@ -142,9 +169,6 @@ pub fn homes(code: &Code, regs: &Registers) -> Homes {
             });
             if let Some(v) = s.out {
                 note(v.0 as usize);
-            }
-            if s.is_call() {
-                calls.push(at);
             }
             at += 2;
         }
@@ -201,6 +225,43 @@ pub fn homes(code: &Code, regs: &Registers) -> Homes {
         }
     }
 
+    // The values that are needed after a call.
+    let mut over = repeat(&false, count);
+    for (i, b) in order.iter().enumerate() {
+        let steps = &code.blocks[b.0 as usize];
+        if !steps.iter().any(|s| s.is_call()) {
+            continue;
+        }
+        let mut live = after[i].clone();
+        let mut own: Vec<usize> = Vec::new();
+        for s in steps.iter().rev() {
+            if let Some(v) = s.out {
+                let v = v.0 as usize;
+                if wide[v] == NEVER { own.retain(|o| *o != v) } else { clear(&mut live, wide[v]) }
+            }
+            if s.is_call() {
+                own.iter().for_each(|v| over[*v] = true);
+                for w in 0..words {
+                    if live[w] != 0 {
+                        for j in 0..64 {
+                            if live[w] >> j & 1 == 1 {
+                                over[wides[w * 64 + j]] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            s.reads(|v| {
+                let v = v.0 as usize;
+                if wide[v] != NEVER {
+                    put(&mut live, wide[v]);
+                } else if code.consts[v].is_none() && !own.contains(&v) {
+                    own.push(v);
+                }
+            });
+        }
+    }
+
     // How many loops there are around each block.
     let mut depth: Vec<u32> = repeat(&(0 as u32), order.len());
     for i in 0..order.len() {
@@ -220,7 +281,7 @@ pub fn homes(code: &Code, regs: &Registers) -> Homes {
         Stretch,
     > = (0..count).map(|value| Stretch { value, lo: NEVER, hi: 0, weight: 0 }).collect();
     for (i, b) in order.iter().enumerate() {
-        let cost = 8u64.pow(if depth[i] > 5 { 5 } else { depth[i] });
+        let cost = if ends[i] { 8u64.pow(if depth[i] > 5 { 5 } else { depth[i] }) } else { 0 };
         for (w, value) in wides.iter().enumerate() {
             if has(&before[i], w) {
                 grow(&mut all[*value], starts[i]);
@@ -260,7 +321,7 @@ pub fn homes(code: &Code, regs: &Registers) -> Homes {
             free,
             kept,
         ) = if float { (&regs.floats, &regs.kept_floats) } else { (&regs.ints, &regs.kept_ints) };
-        share(code, &all, &calls, &hints, (float, free, kept), &mut homes, &mut spilled);
+        share(code, &all, &over, &hints, (float, free, kept), &mut homes, &mut spilled);
     }
 
     // Values on the stack can share their places, too.
@@ -288,7 +349,7 @@ pub fn homes(code: &Code, regs: &Registers) -> Homes {
             kept.push(Home::Float(*r));
         }
     }
-    Homes { order, at: homes, spills: ends.len(), kept }
+    Homes { order: code_order, at: homes, spills: ends.len(), kept }
 }
 
 fn grow(x: &mut Stretch, at: usize) {
@@ -317,22 +378,11 @@ fn hints(code: &Code, order: &[Block], count: usize) -> Vec<usize> {
     out
 }
 
-/// Whether there is a call inside of the stretch.
-fn over_call(calls: &[usize], x: &Stretch) -> bool {
-    // The first call that is not before it.
-    let (mut lo, mut hi) = (0, calls.len());
-    while lo < hi {
-        let mid = (lo + hi) / 2;
-        if calls[mid] < x.lo { lo = mid + 1 } else { hi = mid }
-    }
-    lo < calls.len() && calls[lo] < x.hi
-}
-
 /// Gives registers to all integers, or to all floats.
 fn share(
     code: &Code,
     all: &[Stretch],
-    calls: &[usize],
+    over_calls: &[bool],
     hints: &[usize],
     regs: (bool, &[u8], &[u8]),
     homes: &mut [Home],
@@ -350,7 +400,7 @@ fn share(
                 *r = None;
             }
         }
-        let over = over_call(calls, x);
+        let over = over_calls[x.value];
         let mut found: Option<u8> = None;
         let hint = hints[x.value];
         if hint != NEVER {

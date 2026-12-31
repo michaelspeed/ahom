@@ -303,6 +303,21 @@ impl Asm {
         }
     }
 
+    /// Reads or writes memory at `n`, and `m` times the size of the value.
+    fn indexed(&mut self, write: bool, t: Type, r: u32, n: u32, m: u32, by: u32) {
+        let kind: u32 = match t {
+            Type::I8 => 0,
+            Type::I16 => 1 << 30,
+            Type::I32 => 2 << 30,
+            Type::I64 => 3 << 30,
+            Type::F32 => 2 << 30 | 1 << 26,
+            Type::F64 => 3 << 30 | 1 << 26,
+        };
+        let load: u32 = if write { 0 } else { 1 << 22 };
+        let scale: u32 = if by == 0 { 0 } else { 1 << 12 };
+        self.op(0x3820_6800 | kind | load | scale, r, n, m);
+    }
+
     fn address(&mut self, d: u32, to: Target) {
         let here = self.m.is_here(to);
         let at = self.words.len() as u64 * 4;
@@ -451,10 +466,14 @@ impl Asm {
             for j in 0..steps.len() {
                 // A comparison that only the jump after it reads is a part of that.
                 let joined = j + 2 == steps.len() && self.joins(&steps[j], &steps[j + 1]);
-                if let Some(Op::Over(op, signed, a, b, _)) = steps.get(j + 1).map(|s| &s.op) {
+                if let Some(Op::Over(op, signed, a, b, v)) = steps.get(j + 1).map(|s| &s.op) {
                     // Both are made in one go.
                     let t = self.code.type_of(*a);
-                    if *op != Two::Mul && (t == Type::I64 || t == Type::I32) {
+                    let own = match &steps[j].op {
+                        Op::Two(..) => steps[j].out == Some(*v),
+                        _ => false,
+                    };
+                    if own && *op != Two::Mul && (t == Type::I64 || t == Type::I32) {
                         let v = steps[j].out.expect("it gives the result");
                         self.sum(*op, *signed, *a, *b, self.target(v));
                         self.done(v);
@@ -673,7 +692,8 @@ impl Asm {
                 };
                 let (x, y) = (self.int(a, T0), self.int(b, T1));
                 self.op(w | big, d, x, y);
-                if small {
+                // The others cannot make a number larger than its type.
+                if small && (op == Two::Add || op == Two::Sub || op == Two::Mul) {
                     self.trim(t, d, d);
                 }
             }
@@ -779,6 +799,16 @@ impl Asm {
             One::Copy
             | One::UExtend => {
                 if to.is_float() { self.float_to(d, v) } else { self.int_to(d, v) }
+            }
+            One::Bits => {
+                let big = if from.bytes() == 8 { 0x8040_0000 as u32 } else { 0 };
+                if to.is_float() {
+                    let r = self.int(v, T0);
+                    self.op(0x1e27_0000 | big, d, r, 0);
+                } else {
+                    let r = self.float(v, F0);
+                    self.op(0x1e26_0000 | big, d, r, 0);
+                }
             }
             One::Reduce => {
                 let r = self.int(v, T0);
@@ -919,6 +949,12 @@ impl Asm {
                 let p = self.base(*p, T1);
                 return self.memory(true, t, r, p, *at as i64);
             }
+            Op::StoreAt(v, a, b, n) => {
+                let t = self.code.type_of(*v);
+                let (a, b) = (self.base(*a, T1), self.int(*b, T2));
+                let r = if t.is_float() { self.float(*v, F0) } else { self.int(*v, T0) };
+                return self.indexed(true, t, r, a, b, *n);
+            }
             Op::AtomicStore(v, p) => {
                 let (r, p) = (self.int(*v, T0), self.base(*p, T1));
                 return self.op(0xc89f_fc00, r, p, 0);
@@ -982,6 +1018,14 @@ impl Asm {
             Op::Load(p, at) => {
                 let p = self.base(*p, T1);
                 self.memory(false, t, d, p, *at as i64);
+            }
+            Op::Scaled(a, b, n) => {
+                let (x, y) = (self.int(*a, T0), self.int(*b, T1));
+                self.op(0x8b00_0000 | *n << 10, d, x, y);
+            }
+            Op::LoadAt(a, b, n) => {
+                let (a, b) = (self.base(*a, T0), self.int(*b, T1));
+                self.indexed(false, t, d, a, b, *n);
             }
             Op::AtomicLoad(p) => {
                 let p = self.base(*p, T1);

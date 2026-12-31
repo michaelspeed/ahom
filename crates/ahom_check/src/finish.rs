@@ -600,9 +600,14 @@ impl Body<'_, '_> {
         if has_error(&p.ty) || self.has_errors() {
             return;
         }
-        let adts = self.ck.tir_adts();
+        let row = vec![lower(p)];
+        if let P::Wild = row[0] {
+            return;
+        }
+        let adts = self.ck.take_shapes();
         let cx = Cx { adts: &adts };
-        let missed = cx.useful(&[vec![lower(p)]], &[P::Wild], std::slice::from_ref(&p.ty));
+        let missed = cx.useful(&[row], &[P::Wild], std::slice::from_ref(&p.ty));
+        self.ck.shapes = Some(adts);
         if let Some(w) = missed {
             let message =
                 format!("{place} needs a pattern that always matches, but `{}` does not", w[0]);
@@ -622,7 +627,7 @@ impl Body<'_, '_> {
         if has_error(ty) || self.has_errors() {
             return;
         }
-        let adts = self.ck.tir_adts();
+        let adts = self.ck.take_shapes();
         let cx = Cx { adts: &adts };
         let tys = std::slice::from_ref(ty);
         let mut rows: Vec<Vec<P>> = Vec::new();
@@ -637,7 +642,9 @@ impl Body<'_, '_> {
                 rows.push(row);
             }
         }
-        if let Some(w) = cx.useful(&rows, &[P::Wild], tys) {
+        let missed = cx.useful(&rows, &[P::Wild], tys);
+        self.ck.shapes = Some(adts);
+        if let Some(w) = missed {
             let what = match ty {
                 Ty::Adt(crate::builtins::TRIED, _) => "`catch`",
                 _ => "`match`",

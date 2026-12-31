@@ -1,0 +1,700 @@
+//! Makes the steps of a function fewer and cheaper before they get registers.
+//!
+//! The most important part: pieces of the stack that are only read and written become variables,
+//! which can live in registers. Then values that are known, or the same as others, take the place
+//! of what is read, and steps whose result nobody reads go away.
+
+use crate::check::repeat;
+use std::collections::HashMap;
+use crate::native::code::{Block, Code, IntCC, One, Op, Step, Two, Type, Value, compare};
+
+pub fn improve(code: &mut Code) {
+    simplify(code);
+    sweep(code);
+    // An address that was kept in one piece may be what held back another one.
+    let mut rounds = 0;
+    while rounds < 4 && slots(code) {
+        simplify(code);
+        simplify(code);
+        sweep(code);
+        rounds += 1;
+    }
+    share(code);
+    simplify(code);
+    sweep(code);
+    addresses(code);
+    sweep(code);
+}
+
+/// How often each value is written.
+fn writes(code: &Code) -> Vec<u32> {
+    let mut out = repeat(&(0 as u32), code.types.len());
+    for b in &code.blocks {
+        for s in b {
+            if let Some(v) = s.out {
+                out[v.0 as usize] += 1;
+            }
+        }
+    }
+    out
+}
+
+// Values that are the same
+
+/// Reads copies where they come from, and works out what is known.
+fn simplify(code: &mut Code) {
+    let writes = writes(code);
+    // Variables may still hold what an earlier turn of a loop wrote, so they are no such values.
+    let count = code.types.len();
+    let lasting: Vec<bool> = (0..count).map(|v| writes[v] <= 1 && !code.changes[v]).collect();
+    // Numbers that are added on the way last as well.
+    let once = |v: Value| v.0 as usize >= count || lasting[v.0 as usize];
+    // A value that is only written once, as a copy of one that never changes, is that one.
+    let mut same: Vec<Option<Value>> = repeat(&None, count);
+    // Whether a value is 0 or 1.
+    let mut flags = repeat(&false, count);
+    for b in &code.blocks {
+        for s in b {
+            let Some(out) = s.out else { continue };
+            if let (Op::One(One::Copy, v), 1) = (&s.op, writes[out.0 as usize]) {
+                if code.known(*v).is_some() {
+                    same[out.0 as usize] = Some(*v);
+                    continue;
+                }
+            }
+            if !once(out) {
+                continue;
+            }
+            match &s.op {
+                Op::One(One::Copy, v) if once(*v) => same[out.0 as usize] = Some(*v),
+                Op::Int(..) | Op::Float(..) | Op::Over(..) => flags[out.0 as usize] = true,
+                _ => {}
+            }
+        }
+    }
+    let mut blocks = take(&mut code.blocks);
+    for steps in blocks.iter_mut() {
+        // Copies of values that change, until they do.
+        let mut lent: Vec<(Value, Value)> = Vec::new();
+        for s in steps.iter_mut() {
+            s.rename(|v| {
+                let mut v = v;
+                loop {
+                    if v.0 as usize >= count {
+                        return v;
+                    }
+                    if let Some(from) = same[v.0 as usize] {
+                        v = from;
+                    } else if let Some(l) = lent.iter().find(|l| l.0 == v) {
+                        v = l.1;
+                    } else {
+                        return v;
+                    }
+                }
+            });
+            fold(code, s, &mut flags);
+            let Some(out) = s.out else { continue };
+            lent.retain(|l| l.0 != out && l.1 != out);
+            if let Op::One(One::Copy, v) = s.op {
+                if once(out) && once(v) {
+                    same[out.0 as usize] = Some(v);
+                } else if v != out && lent.len() < 32 {
+                    lent.push((out, v));
+                }
+            }
+        }
+    }
+    code.blocks = blocks;
+}
+
+/// Replaces a step by a simpler one.
+fn fold(code: &mut Code, s: &mut Step, flags: &mut [bool]) {
+    let known = |v: Value| code.known(v);
+    let new = match &s.op {
+        Op::Branch(v, yes, no) => match known(*v) {
+            Some(n) => Op::Jump(if n != 0 { *yes } else { *no }),
+            None => return,
+        },
+        Op::Two(op, a, b) => {
+            let t = code.type_of(*a);
+            let flag = |v: Value| match known(v) {
+                Some(n) => n < 2,
+                None => flags[v.0 as usize],
+            };
+            let (one, two) = (flag(*a), flag(*b));
+            if (*op == Two::And || *op == Two::Or || *op == Two::Xor) && one && two {
+                if let Some(out) = s.out {
+                    flags[out.0 as usize] = true;
+                }
+            }
+            // The other value, if one side is this number.
+            let other = |n: u64| {
+                if known(*b) == Some(n) {
+                    Some(*a)
+                } else if known(*a) == Some(n) {
+                    Some(*b)
+                } else {
+                    None
+                }
+            };
+            match op {
+                Two::And => {
+                    if other(0).is_some() {
+                        Op::One(One::Copy, code.iconst(t, 0))
+                    } else {
+                        match other(1) {
+                            Some(v) if one && two => Op::One(One::Copy, v),
+                            _ => return,
+                        }
+                    }
+                }
+                Two::Or | Two::Xor => match other(0) {
+                    Some(v) => Op::One(One::Copy, v),
+                    None => return,
+                },
+                Two::Add => match other(0) {
+                    Some(v) => Op::One(One::Copy, v),
+                    None => return,
+                },
+                Two::Mul => {
+                    if let Some(v) = other(1) {
+                        Op::One(One::Copy, v)
+                    } else if t == Type::I64 {
+                        let (v, n) = match (known(*a), known(*b)) {
+                            (_, Some(n)) => (*a, n),
+                            (Some(n), _) => (*b, n),
+                            _ => return,
+                        };
+                        let Some(i) = power(n) else { return };
+                        Op::Two(Two::Shl, v, code.iconst(t, i))
+                    } else {
+                        return;
+                    }
+                }
+                _ => return,
+            }
+        }
+        Op::Int(cc, a, b) => match (known(*a), known(*b)) {
+            (Some(x), Some(y)) => {
+                let holds = compare(*cc, x, y, code.type_of(*a).bytes() * 8);
+                Op::One(One::Copy, code.iconst(Type::I8, holds as i64))
+            }
+            // The other way around, numbers fit into the instruction.
+            (Some(_), None) => Op::Int(cc.turned(), *b, *a),
+            _ => return,
+        },
+        Op::Select(on, a, b) => match known(*on) {
+            Some(n) => Op::One(One::Copy, if n != 0 { *a } else { *b }),
+            None => return,
+        },
+        Op::One(One::UExtend, v) => match known(*v) {
+            Some(n) if n < 1 << 32 => {
+                let t = code.type_of(s.out.expect("it gives a value"));
+                Op::One(One::Copy, code.iconst(t, n as i64))
+            }
+            _ => return,
+        },
+        _ => return,
+    };
+    s.op = new;
+}
+
+/// Which power of two a number is.
+fn power(n: u64) -> Option<i64> {
+    if n == 0 || n & (n - 1) != 0 {
+        return None;
+    }
+    (0..64).find(|i| n >> *i == 1)
+}
+
+// The stack
+
+/// A piece of the stack that is always read and written as a whole.
+#[derive(Copy, Clone)]
+struct Part {
+    at: i64,
+    ty: Type,
+    var: Option<Value>,
+}
+
+/// The address of something on the stack: which piece, and how far from its start.
+type Spot = Option<(usize, i64)>;
+
+struct Slots {
+    /// For values that are such an address.
+    spots: Vec<Spot>,
+    /// `None` if the piece has to stay in memory.
+    parts: Vec<Option<Vec<Part>>>,
+}
+
+impl Slots {
+    fn spot(&self, v: Value) -> Spot {
+        self.spots[v.0 as usize]
+    }
+
+    /// Somebody else sees the address.
+    fn seen(&mut self, v: Value) {
+        if let Some((slot, _)) = self.spot(v) {
+            self.parts[slot] = None;
+        }
+    }
+
+    fn used(&mut self, slot: usize, at: i64, ty: Type) {
+        let Some(parts) = &mut self.parts[slot] else { return };
+        let mut fits = parts.len() < 24;
+        for p in parts.iter() {
+            let (size, own) = (ty.bytes() as i64, p.ty.bytes() as i64);
+            if p.at == at && own == size {
+                return;
+            }
+            if at < p.at + own && p.at < at + size {
+                fits = false;
+            }
+        }
+        if fits { parts.push(Part { at, ty, var: None }) } else { self.parts[slot] = None }
+    }
+}
+
+/// Turns pieces of the stack into variables where that makes no difference. Says whether it did.
+fn slots(code: &mut Code) -> bool {
+    let writes = writes(code);
+    let mut all = Slots {
+        spots: repeat(&None, code.types.len()),
+        parts: code.slots.iter().map(|_| Some(Vec::new())).collect(),
+    };
+    // Addresses, and those that are a known distance from them.
+    let mut more = true;
+    while more {
+        more = false;
+        for b in &code.blocks {
+            for s in b {
+                let Some(out) = s.out else { continue };
+                if all.spot(out).is_some() || writes[out.0 as usize] > 1 {
+                    continue;
+                }
+                let spot = match &s.op {
+                    Op::StackAddr(slot, at) => Some((slot.0 as usize, *at as i64)),
+                    Op::Two(Two::Add, a, b) => match (all.spot(*a), code.known(*b)) {
+                        (Some((slot, at)), Some(n)) if n < 1 << 24 => Some((slot, at + n as i64)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if spot.is_some() {
+                    all.spots[out.0 as usize] = spot;
+                    more = true;
+                }
+            }
+        }
+    }
+    for b in &code.blocks {
+        for s in b {
+            match &s.op {
+                Op::StackLoad(slot, at) => {
+                    let ty = code.type_of(s.out.expect("it gives a value"));
+                    all.used(slot.0 as usize, *at as i64, ty);
+                }
+                Op::StackStore(v, slot, at) => {
+                    all.seen(*v);
+                    all.used(slot.0 as usize, *at as i64, code.type_of(*v));
+                }
+                Op::Load(p, at) => {
+                    if let Some((slot, from)) = all.spot(*p) {
+                        let ty = code.type_of(s.out.expect("it gives a value"));
+                        all.used(slot, from + *at as i64, ty);
+                    }
+                }
+                Op::Store(v, p, at) => {
+                    all.seen(*v);
+                    if let Some((slot, from)) = all.spot(*p) {
+                        all.used(slot, from + *at as i64, code.type_of(*v));
+                    }
+                }
+                Op::Two(Two::Add, ..) if s.out.is_some_and(|o| all.spot(o).is_some()) => {}
+                _ => s.reads(|v| all.seen(v)),
+            }
+        }
+    }
+    let mut changed = false;
+    for parts in all.parts.iter_mut() {
+        if let Some(parts) = parts {
+            for p in parts.iter_mut() {
+                p.var = Some(code.declare_var(p.ty).0);
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return false;
+    }
+    let mut blocks = take(&mut code.blocks);
+    for steps in blocks.iter_mut() {
+        for s in steps.iter_mut() {
+            // What is written, and where; or only where, if it is read.
+            let (v, slot, at) = match &s.op {
+                Op::StackLoad(slot, at) => (None, slot.0 as usize, *at as i64),
+                Op::StackStore(v, slot, at) => (Some(*v), slot.0 as usize, *at as i64),
+                Op::Load(p, at) => match all.spot(*p) {
+                    Some((slot, from)) => (None, slot, from + *at as i64),
+                    None => continue,
+                },
+                Op::Store(v, p, at) => match all.spot(*p) {
+                    Some((slot, from)) => (Some(*v), slot, from + *at as i64),
+                    None => continue,
+                },
+                _ => continue,
+            };
+            let Some(parts) = &all.parts[slot] else { continue };
+            let part = parts.iter().find(|p| p.at == at).expect("it was found before");
+            let var = part.var.expect("each part has one");
+            let from = v.unwrap_or(var);
+            let to = if v.is_some() { Some(var) } else { s.out };
+            let to_type = code.type_of(to.expect("somebody gets the value"));
+            let how = if code.type_of(from).is_float() == to_type.is_float() {
+                One::Copy
+            } else {
+                One::Bits
+            };
+            *s = Step { op: Op::One(how, from), out: to };
+        }
+    }
+    code.blocks = blocks;
+    true
+}
+
+// Steps that were taken before
+
+/// What a step does, and with what. Two steps with the same key give the same value.
+#[derive(Copy, Clone, Eq, Hash)]
+struct Key {
+    kind: u64,
+    a: u64,
+    b: u64,
+    more: u64,
+}
+
+fn key(kind: u64, a: u64, b: u64, more: u64) -> Key {
+    Key { kind, a, b, more }
+}
+
+/// What is known on the way to a block. Everything that is added can be taken back, for the other
+/// ways.
+struct Seen {
+    all: HashMap<Key, Value>,
+    log: Vec<Key>,
+    /// Another number whenever memory or a variable may have changed.
+    memory: u64,
+    versions: Vec<u64>,
+    last: u64,
+    /// Variables have at least this version, because the way to here is not known.
+    start: u64,
+}
+
+impl Seen {
+    fn new_number(&mut self) -> u64 {
+        self.last += 1;
+        self.last
+    }
+
+    fn find(&self, k: Key) -> Option<Value> {
+        self.all.get(&k).copied()
+    }
+
+    fn add(&mut self, k: Key, v: Value) {
+        if self.all.get(&k).is_none() {
+            self.all.insert(k, v);
+            self.log.push(k);
+        }
+    }
+
+    fn undo(&mut self, to: usize) {
+        while self.log.len() > to {
+            let k = self.log.pop().expect("there are more");
+            self.all.remove(&k);
+        }
+    }
+}
+
+const LOAD: u64 = 1;
+const COPY: u64 = 2;
+const HOLDS: u64 = 3;
+const DATA: u64 = 4;
+const ONE: u64 = 100;
+const TWO: u64 = 200;
+const INT: u64 = 300;
+const FLOAT: u64 = 400;
+const OVER: u64 = 500;
+
+/// Takes the values of steps that were taken on the way already, and jumps where the answer is
+/// known from an earlier question.
+fn share(code: &mut Code) {
+    let writes = writes(code);
+    let count = code.types.len();
+    let lasting: Vec<bool> = (0..count).map(|v| writes[v] <= 1 && !code.changes[v]).collect();
+    // How many ways lead to each block.
+    let mut ways = repeat(&(0 as u32), code.blocks.len());
+    let reached = reached(code);
+    for (i, steps) in code.blocks.iter().enumerate() {
+        if reached[i] {
+            for n in after(steps) {
+                if let Some(n) = n {
+                    ways[n.0 as usize] += 1;
+                }
+            }
+        }
+    }
+    let mut seen = Seen {
+        all: HashMap::new(),
+        log: Vec::new(),
+        memory: 0,
+        versions: repeat(&(0 as u64), count),
+        last: 0,
+        start: 0,
+    };
+    let mut blocks = take(&mut code.blocks);
+    for i in 0..blocks.len() {
+        if !reached[i] || (i != 0 && ways[i] == 1) {
+            continue;
+        }
+        seen.undo(0);
+        seen.memory = seen.new_number();
+        seen.start = seen.memory;
+        // The blocks that only this way leads to. The answer is what the last jump knows.
+        let mut work: Vec<(usize, usize, u64, Option<(Value, bool)>)> = Vec::new();
+        work.push((i, 0, seen.memory, None));
+        while let Some((b, log, memory, answer)) = work.pop() {
+            seen.undo(log);
+            seen.memory = memory;
+            if let Some((v, holds)) = answer {
+                seen.add(key(HOLDS, v.0 as u64, 0, 0), Value(if holds { 1 } else { 0 }));
+            }
+            look(code, &mut blocks[b], &mut seen, &lasting);
+            let log = seen.log.len();
+            let question = match blocks[b].last().map(|s| &s.op) {
+                Some(Op::Branch(v, yes, no)) if lasting[v.0 as usize] && *yes != *no => Some(*v),
+                _ => None,
+            };
+            for (n, holds) in after(&blocks[b]).into_iter().zip([true, false]) {
+                if let Some(n) = n {
+                    let n = n.0 as usize;
+                    if ways[n] == 1 && n != 0 {
+                        work.push((n, log, seen.memory, question.map(|v| (v, holds))));
+                    }
+                }
+            }
+        }
+    }
+    code.blocks = blocks;
+}
+
+/// The blocks that may follow.
+fn after(steps: &[Step]) -> [Option<Block>; 2] {
+    match steps.last().map(|s| &s.op) {
+        Some(Op::Jump(a)) => [Some(*a), None],
+        Some(Op::Branch(_, a, b)) => [Some(*a), Some(*b)],
+        _ => [None, None],
+    }
+}
+
+/// Shares the steps of one block.
+fn look(code: &mut Code, steps: &mut [Step], seen: &mut Seen, lasting: &[bool]) {
+    for s in steps.iter_mut() {
+        // A value for a key: known ones by their bits, and others only if they last.
+        let part = |v: Value| match code.known(v) {
+            Some(n) => Some((n, 1 as u64)),
+            None => if lasting[v.0 as usize] { Some((v.0 as u64, 0 as u64)) } else { None },
+        };
+        let both = |kind: u64, a: Value, b: Value| -> Option<Key> {
+            let ((x, p), (y, q)) = (part(a)?, part(b)?);
+            let t = code.type_of(a) as u64;
+            Some(key(kind, x, y, p | q << 1 | t << 2))
+        };
+        let mut question = false;
+        let own = match &s.op {
+            Op::Two(op, a, b) => both(TWO + *op as u64, *a, *b),
+            Op::Int(cc, a, b) => {
+                question = true;
+                both(INT + *cc as u64, *a, *b)
+            }
+            Op::Float(cc, a, b) => {
+                question = true;
+                both(FLOAT + *cc as u64, *a, *b)
+            }
+            Op::Over(op, signed, a, b, _) => {
+                question = true;
+                both(OVER + *op as u64 * 2 + *signed as u64, *a, *b)
+            }
+            Op::One(One::Copy, v) => {
+                if code.changes[v.0 as usize] {
+                    let version = seen.versions[v.0 as usize].max(seen.start);
+                    Some(key(COPY, v.0 as u64, version, 0))
+                } else {
+                    None
+                }
+            }
+            Op::One(op, v) => match (part(*v), s.out) {
+                (Some((x, p)), Some(out)) => {
+                    let types = code.type_of(*v) as u64 * 8 + code.type_of(out) as u64;
+                    Some(key(ONE + *op as u64, x, p, types))
+                }
+                _ => None,
+            },
+            Op::Load(p, at) => match (part(*p), s.out) {
+                (Some((x, 0)), Some(out)) => {
+                    let place = (*at as i64 + (1 << 32)) as u64 * 8 + code.type_of(out) as u64;
+                    Some(key(LOAD, x, seen.memory, place))
+                }
+                _ => None,
+            },
+            Op::Data(id) => Some(key(DATA, id.0 as u64, 0, 0)),
+            _ => None,
+        };
+        match &s.op {
+            Op::Store(..)
+            | Op::StackStore(..)
+            | Op::StoreAt(..)
+            | Op::Call(..)
+            | Op::CallPtr(..) => {
+                seen.memory = seen.new_number();
+            }
+            Op::AtomicLoad(_) | Op::AtomicStore(..) => seen.memory = seen.new_number(),
+            _ => {}
+        }
+        let Some(out) = s.out else { continue };
+        if code.changes[out.0 as usize] {
+            seen.versions[out.0 as usize] = seen.new_number();
+            continue;
+        }
+        let Some(own) = own else { continue };
+        if !lasting[out.0 as usize] {
+            continue;
+        }
+        match seen.find(own) {
+            Some(v) if question => {
+                // The same question is only worth it if the answer is known.
+                if let Some(Value(n)) = seen.find(key(HOLDS, v.0 as u64, 0, 0)) {
+                    s.op = Op::One(One::Copy, code.iconst(Type::I8, n as i64));
+                }
+            }
+            Some(v) => s.op = Op::One(One::Copy, v),
+            None => seen.add(own, out),
+        }
+    }
+}
+
+// Addresses
+
+/// Finds addresses of items in lists, which a processor can work out while it reads.
+fn addresses(code: &mut Code) {
+    let writes = writes(code);
+    let count = code.types.len();
+    let once = |v: Value| writes[v.0 as usize] == 1 && !code.changes[v.0 as usize];
+    // Values that are another one times a power of two, and sums with these.
+    let mut scaled: Vec<Option<(Value, u32)>> = repeat(&None, count);
+    let mut sums: Vec<Option<(Value, Value, u32)>> = repeat(&None, count);
+    let mut changes: Vec<(usize, usize, Op)> = Vec::new();
+    for _ in 0..2 {
+        changes.clear();
+        for (i, steps) in code.blocks.iter().enumerate() {
+            for (j, s) in steps.iter().enumerate() {
+                if let (Some(out), true) = (s.out, s.out.is_some_and(|o| once(o))) {
+                    match &s.op {
+                        Op::Two(Two::Shl, v, n) if once(*v) && code.type_of(out) == Type::I64 => {
+                            if let Some(n) = code.known(*n) {
+                                scaled[out.0 as usize] = Some((*v, n as u32));
+                            }
+                        }
+                        Op::Two(Two::Add, a, b) if once(*a) && once(*b) => {
+                            if let Some((v, n)) = scaled[b.0 as usize] {
+                                changes.push((i, j, Op::Scaled(*a, v, n)));
+                                sums[out.0 as usize] = Some((*a, v, n));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let fits = |t: Type, n: u32| t.bytes() == 1u64 << n;
+                match &s.op {
+                    Op::Load(p, 0) => {
+                        let t = code.type_of(s.out.expect("it gives a value"));
+                        if let Some((a, b, n)) = sums[p.0 as usize] {
+                            if fits(t, n) {
+                                changes.push((i, j, Op::LoadAt(a, b, n)));
+                            }
+                        }
+                    }
+                    Op::Store(v, p, 0) => {
+                        if let Some((a, b, n)) = sums[p.0 as usize] {
+                            if fits(code.type_of(*v), n) {
+                                changes.push((i, j, Op::StoreAt(*v, a, b, n)));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for (i, j, op) in changes {
+        code.blocks[i][j].op = op;
+    }
+}
+
+// What nobody needs
+
+/// Removes steps whose value nobody reads.
+fn sweep(code: &mut Code) {
+    let mut reads = repeat(&(0 as u32), code.types.len());
+    let reached = reached(code);
+    for (i, steps) in code.blocks.iter_mut().enumerate() {
+        if !reached[i] {
+            steps.clear();
+        }
+        for s in steps.iter() {
+            s.reads(|v| reads[v.0 as usize] += 1);
+        }
+    }
+    let mut more = true;
+    while more {
+        more = false;
+        for steps in code.blocks.iter_mut().rev() {
+            let mut drops = false;
+            let mut keep = repeat(&true, steps.len());
+            for j in (0..steps.len()).rev() {
+                let s = &steps[j];
+                let idle = s.out.is_some_and(|v| reads[v.0 as usize] == 0);
+                if idle && !s.is_call() {
+                    s.reads(|v| reads[v.0 as usize] -= 1);
+                    keep[j] = false;
+                    drops = true;
+                }
+            }
+            if drops {
+                let mut j = 0;
+                steps.retain(|_| {
+                    j += 1;
+                    keep[j - 1]
+                });
+                more = true;
+            }
+        }
+    }
+}
+
+/// Which blocks the program can get to.
+fn reached(code: &Code) -> Vec<bool> {
+    let mut out = repeat(&false, code.blocks.len());
+    let mut work: Vec<Block> = Vec::from([Block(0)]);
+    out[0] = true;
+    while let Some(b) = work.pop() {
+        for n in after(&code.blocks[b.0 as usize]) {
+            if let Some(n) = n {
+                if !out[n.0 as usize] {
+                    out[n.0 as usize] = true;
+                    work.push(n);
+                }
+            }
+        }
+    }
+    out
+}

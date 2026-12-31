@@ -646,9 +646,14 @@ impl Body {
         if has_error(&p.ty) || self.has_errors() {
             return;
         }
-        let adts = self.ck.tir_adts();
+        let row = Vec::from([lower(p)]);
+        if let P::Wild = row[0] {
+            return;
+        }
+        let adts = self.ck.take_shapes();
         let cx = Cx { adts: &adts };
-        let missed = cx.useful(&[Vec::from([lower(p)])], &[P::Wild], &[p.ty.clone()]);
+        let missed = cx.useful(&[row], &[P::Wild], &[p.ty.clone()]);
+        self.ck.shapes = Some(adts);
         if let Some(w) = missed {
             let message = "{place} needs a pattern that always matches, but `{w[0]}` does not";
             let mut d = Diagnostic::error("E0302", p.span, message);
@@ -667,7 +672,7 @@ impl Body {
         if has_error(ty) || self.has_errors() {
             return;
         }
-        let adts = self.ck.tir_adts();
+        let adts = self.ck.take_shapes();
         let cx = Cx { adts: &adts };
         let tys = &[ty.clone()];
         let mut rows: Vec<Vec<P>> = Vec::new();
@@ -685,7 +690,9 @@ impl Body {
                 rows.push(row);
             }
         }
-        if let Some(w) = cx.useful(&rows, &[P::Wild], tys) {
+        let missed = cx.useful(&rows, &[P::Wild], tys);
+        self.ck.shapes = Some(adts);
+        if let Some(w) = missed {
             let what = match ty {
                 Ty::Adt(crate::check::builtins::TRIED, _) => "`catch`",
                 _ => "`match`",
