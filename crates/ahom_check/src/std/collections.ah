@@ -1,4 +1,4 @@
-//! Maps and sets.
+//! Maps, sets and queues.
 
 /// A type that can be a key. Equal values have to give the same hash.
 pub trait Hash {
@@ -94,6 +94,11 @@ impl<K, V> HashMap<K, V> {
         Values { all: self.iter() }
     }
 
+    /// The values, to change them.
+    pub fn values_mut(&mut self) -> ValuesMut<K, V> {
+        ValuesMut { items: self.items.iter_mut() }
+    }
+
     /// Calls `f` with every key, and with its value to change it.
     pub fn for_each_mut<F: FnMut(&K, &mut V)>(&mut self, mut f: F) {
         for e in self.items.iter_mut() {
@@ -146,7 +151,7 @@ impl<K, V> HashMap<K, V> {
 
 impl<K: Hash + Eq, V> HashMap<K, V> {
     /// A map with these entries. If a key comes twice, the last value counts.
-    pub fn from<I: Iterator<Item = (K, V)>>(entries: I) -> HashMap<K, V> {
+    pub fn from<I: IntoIterator<Item = (K, V)>>(entries: I) -> HashMap<K, V> {
         let mut out = HashMap::new();
         for (k, v) in entries {
             out.insert(k, v);
@@ -217,6 +222,18 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
         match &mut self.items[i] {
             Some(e) => &mut e.value,
             None => panic("a slot leads to a gap"),
+        }
+    }
+
+    /// The place of a key, to fill it if it is empty: `m.entry(k).or_insert(0)`.
+    pub fn entry(&mut self, key: K) -> Place<K, V> {
+        Place { map: self, key }
+    }
+
+    /// Sets the values of several keys.
+    pub fn extend<I: IntoIterator<Item = (K, V)>>(&mut self, entries: I) {
+        for (k, v) in entries {
+            self.insert(k, v);
         }
     }
 
@@ -299,6 +316,70 @@ impl<K: Debug, V: Debug> Debug for HashMap<K, V> {
     }
 }
 
+/// What `HashMap::entry` gives.
+pub struct Place<K, V> {
+    map: &mut HashMap<K, V>,
+    key: K,
+}
+
+impl<K: Hash + Eq, V> Place<K, V> {
+    pub fn or_insert(self, value: V) -> &mut V {
+        self.map.get_or_insert_with(self.key, || value)
+    }
+
+    pub fn or_insert_with<F: FnOnce() -> V>(self, f: F) -> &mut V from self {
+        self.map.get_or_insert_with(self.key, f)
+    }
+}
+
+impl<K: Hash + Eq, V: Default> Place<K, V> {
+    pub fn or_default(self) -> &mut V {
+        self.map.get_or_insert_with(self.key, || Default::default())
+    }
+}
+
+impl<K, V> Default for HashMap<K, V> {
+    fn default() -> HashMap<K, V> {
+        HashMap::new()
+    }
+}
+
+impl<K, V> IntoIterator for HashMap<K, V> {
+    type Item = (K, V);
+    type Iter = Items<(K, V)>;
+
+    fn into_iter(self) -> Items<(K, V)> {
+        self.into_entries().into_iter()
+    }
+}
+
+impl<K, V> IntoIterator for &HashMap<K, V> {
+    type Item = (&K, &V);
+    type Iter = Entries<K, V>;
+
+    fn into_iter(self) -> Entries<K, V> {
+        self.iter()
+    }
+}
+
+pub struct ValuesMut<K, V> {
+    items: Items<&mut Option<Entry<K, V>>>,
+}
+
+impl<K, V> Iterator for ValuesMut<K, V> {
+    type Item = &mut V;
+
+    fn next(&mut self) -> Option<&mut V> {
+        loop {
+            match self.items.next() {
+                Some(Some(e)) => return Some(&mut e.value),
+                Some(None) => {}
+                None => return None,
+            }
+        }
+    }
+}
+
 pub struct Entries<K, V> {
     items: &Vec<Option<Entry<K, V>>>,
     at: usize,
@@ -375,7 +456,7 @@ impl<T> HashSet<T> {
 }
 
 impl<T: Hash + Eq> HashSet<T> {
-    pub fn from<I: Iterator<Item = T>>(items: I) -> HashSet<T> {
+    pub fn from<I: IntoIterator<Item = T>>(items: I) -> HashSet<T> {
         let mut out = HashSet::new();
         for x in items {
             out.insert(x);
@@ -399,6 +480,45 @@ impl<T: Hash + Eq> HashSet<T> {
 
     pub fn is_subset(&self, other: &HashSet<T>) -> bool {
         self.iter().all(|x| other.contains(x))
+    }
+
+    pub fn extend<I: IntoIterator<Item = T>>(&mut self, items: I) {
+        for x in items {
+            self.insert(x);
+        }
+    }
+
+    /// Keeps the values for which `f` holds.
+    pub fn retain<F: FnMut(&T) -> bool>(&mut self, mut f: F) {
+        self.map.retain(|x, _| f(x));
+    }
+}
+
+impl<T> Default for HashSet<T> {
+    fn default() -> HashSet<T> {
+        HashSet::new()
+    }
+}
+
+impl<T> IntoIterator for HashSet<T> {
+    type Item = T;
+    type Iter = Items<T>;
+
+    fn into_iter(self) -> Items<T> {
+        let mut out = Vec::new();
+        for (x, _) in self.map {
+            out.push(x);
+        }
+        out.into_iter()
+    }
+}
+
+impl<T> IntoIterator for &HashSet<T> {
+    type Item = &T;
+    type Iter = Keys<T, ()>;
+
+    fn into_iter(self) -> Keys<T, ()> {
+        self.iter()
     }
 }
 
@@ -425,6 +545,631 @@ impl<T: Debug> Debug for HashSet<T> {
         }
         out.push('}');
         out
+    }
+}
+
+// Sorted
+
+/// No part of a `BTreeMap` holds more entries than this.
+const MOST: usize = 128;
+
+/// Finds values by their keys, and keeps the entries in the order of the keys.
+///
+/// The entries are in parts, so that a new one only moves the few after it. No part is empty.
+pub struct BTreeMap<K, V> {
+    parts: Vec<Vec<(K, V)>>,
+    len: usize,
+}
+
+impl<K, V> BTreeMap<K, V> {
+    pub fn new() -> BTreeMap<K, V> {
+        BTreeMap { parts: Vec::new(), len: 0 }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn clear(&mut self) {
+        self.parts.clear();
+        self.len = 0;
+    }
+
+    /// The keys and values, the smallest key first.
+    pub fn iter(&self) -> Sorted<K, V> {
+        Sorted { parts: &self.parts, part: 0, at: 0 }
+    }
+
+    pub fn keys(&self) -> SortedKeys<K, V> {
+        SortedKeys { all: self.iter() }
+    }
+
+    pub fn values(&self) -> SortedValues<K, V> {
+        SortedValues { all: self.iter() }
+    }
+
+    /// The entry with the smallest key.
+    pub fn first(&self) -> Option<(&K, &V)> {
+        self.iter().next()
+    }
+
+    /// The entry with the largest key.
+    pub fn last(&self) -> Option<(&K, &V)> {
+        let (e, _) = self.parts.last()?.split_last()?;
+        Some((&e.0, &e.1))
+    }
+
+    /// The keys and values themselves.
+    pub fn into_entries(self) -> Vec<(K, V)> {
+        self.parts.into_iter().flatten().collect()
+    }
+}
+
+impl<K: Ord, V> BTreeMap<K, V> {
+    /// A map with these entries. If a key comes twice, the last value counts.
+    pub fn from<I: IntoIterator<Item = (K, V)>>(entries: I) -> BTreeMap<K, V> {
+        let mut out = BTreeMap::new();
+        out.extend(entries);
+        out
+    }
+
+    /// Sets the values of several keys.
+    pub fn extend<I: IntoIterator<Item = (K, V)>>(&mut self, entries: I) {
+        for (k, v) in entries {
+            self.insert(k, v);
+        }
+    }
+
+    /// The part and the place in it where a key is, or where it belongs.
+    fn find(&self, key: &K) -> (usize, usize, bool) {
+        let part = self.parts.partition_point(|p| p[p.len() - 1].0 < *key);
+        if part == self.parts.len() {
+            // After all others, and so at the end of the last part.
+            return if part == 0 {
+                (0, 0, false)
+            } else {
+                (part - 1, self.parts[part - 1].len(), false)
+            };
+        }
+        let p = &self.parts[part];
+        let at = p.partition_point(|e| e.0 < *key);
+        (part, at, p[at].0 == *key)
+    }
+
+    pub fn contains_key(&self, key: &K) -> bool {
+        self.find(key).2
+    }
+
+    pub fn get(&self, key: &K) -> Option<&V> from self {
+        let (part, at, found) = self.find(key);
+        if found { Some(&self.parts[part][at].1) } else { None }
+    }
+
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> from self {
+        let (part, at, found) = self.find(key);
+        if found { Some(&mut self.parts[part][at].1) } else { None }
+    }
+
+    /// Sets the value of a key, and returns the one that it had.
+    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
+        let (part, at, found) = self.find(&key);
+        if found {
+            return Some(replace(&mut self.parts[part][at].1, value));
+        }
+        self.add(part, at, key, value);
+        None
+    }
+
+    /// Puts a new entry in, and gives the place where it is then.
+    fn add(&mut self, part: usize, at: usize, key: K, value: V) -> (usize, usize) {
+        self.len += 1;
+        if self.parts.is_empty() {
+            self.parts.push(Vec::new());
+        }
+        let p = &mut self.parts[part];
+        p.insert(at, (key, value));
+        if p.len() <= MOST {
+            return (part, at);
+        }
+        // Keys that come in order leave full parts behind.
+        let cut = if at == MOST { MOST } else { MOST / 2 };
+        let rest = p.split_off(cut);
+        self.parts.insert(part + 1, rest);
+        if at < cut { (part, at) } else { (part + 1, at - cut) }
+    }
+
+    /// The value of a key. If it has none yet, it gets what `f` gives.
+    pub fn get_or_insert_with<F: FnOnce() -> V>(&mut self, key: K, f: F) -> &mut V from self {
+        let (part, at, found) = self.find(&key);
+        let (part, at) = if found { (part, at) } else { self.add(part, at, key, f()) };
+        &mut self.parts[part][at].1
+    }
+
+    /// The place of a key, to fill it if it is empty: `m.entry(k).or_insert(0)`.
+    pub fn entry(&mut self, key: K) -> SortedPlace<K, V> {
+        SortedPlace { map: self, key }
+    }
+
+    /// Removes a key, and returns its value.
+    pub fn remove(&mut self, key: &K) -> Option<V> {
+        let (part, at, found) = self.find(key);
+        if !found {
+            return None;
+        }
+        let (_, value) = self.parts[part].remove(at);
+        self.len -= 1;
+        let n = self.parts[part].len();
+        if n == 0 {
+            self.parts.remove(part);
+        } else if part + 1 < self.parts.len() && n + self.parts[part + 1].len() <= MOST / 2 {
+            let mut next = self.parts.remove(part + 1);
+            self.parts[part].append(&mut next);
+        }
+        Some(value)
+    }
+
+    /// Takes the entry with the smallest key out.
+    pub fn pop_first(&mut self) -> Option<(K, V)> {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        let e = self.parts[0].remove(0);
+        if self.parts[0].is_empty() {
+            self.parts.remove(0);
+        }
+        Some(e)
+    }
+
+    /// Takes the entry with the largest key out.
+    pub fn pop_last(&mut self) -> Option<(K, V)> {
+        let last = self.parts.last_mut()?;
+        let e = last.pop();
+        if last.is_empty() {
+            self.parts.pop();
+        }
+        self.len -= 1;
+        e
+    }
+
+    /// Keeps the entries for which `f` holds.
+    pub fn retain<F: FnMut(&K, &V) -> bool>(&mut self, mut f: F) {
+        self.len = 0;
+        for mut p in replace(&mut self.parts, Vec::new()) {
+            p.retain(|e| f(&e.0, &e.1));
+            if !p.is_empty() {
+                self.len += p.len();
+                self.parts.push(p);
+            }
+        }
+    }
+}
+
+/// What `BTreeMap::entry` gives.
+pub struct SortedPlace<K, V> {
+    map: &mut BTreeMap<K, V>,
+    key: K,
+}
+
+impl<K: Ord, V> SortedPlace<K, V> {
+    pub fn or_insert(self, value: V) -> &mut V {
+        self.map.get_or_insert_with(self.key, || value)
+    }
+
+    pub fn or_insert_with<F: FnOnce() -> V>(self, f: F) -> &mut V from self {
+        self.map.get_or_insert_with(self.key, f)
+    }
+}
+
+impl<K: Ord, V: Default> SortedPlace<K, V> {
+    pub fn or_default(self) -> &mut V {
+        self.map.get_or_insert_with(self.key, || Default::default())
+    }
+}
+
+impl<K, V> Default for BTreeMap<K, V> {
+    fn default() -> BTreeMap<K, V> {
+        BTreeMap::new()
+    }
+}
+
+impl<K: Clone, V: Clone> Clone for BTreeMap<K, V> {
+    fn clone(&self) -> BTreeMap<K, V> {
+        BTreeMap { parts: self.parts.clone(), len: self.len }
+    }
+}
+
+impl<K: Eq, V: Eq> Eq for BTreeMap<K, V> {
+    fn eq(&self, other: &BTreeMap<K, V>) -> bool {
+        self.len == other.len && self.iter().zip(other.iter()).all(|(a, b)| a == b)
+    }
+}
+
+impl<K: Debug, V: Debug> Debug for BTreeMap<K, V> {
+    fn debug(&self) -> String {
+        let all: Vec<String> = self.iter().map(|(k, v)| "{k:?}: {v:?}").collect();
+        "{{{all.join(", ")}}}"
+    }
+}
+
+impl<K, V> IntoIterator for BTreeMap<K, V> {
+    type Item = (K, V);
+    type Iter = Items<(K, V)>;
+
+    fn into_iter(self) -> Items<(K, V)> {
+        self.into_entries().into_iter()
+    }
+}
+
+impl<K, V> IntoIterator for &BTreeMap<K, V> {
+    type Item = (&K, &V);
+    type Iter = Sorted<K, V>;
+
+    fn into_iter(self) -> Sorted<K, V> {
+        self.iter()
+    }
+}
+
+pub struct Sorted<K, V> {
+    parts: &Vec<Vec<(K, V)>>,
+    part: usize,
+    at: usize,
+}
+
+impl<K, V> Iterator for Sorted<K, V> {
+    type Item = (&K, &V);
+
+    fn next(&mut self) -> Option<(&K, &V)> {
+        let parts = self.parts;
+        if self.part == parts.len() {
+            return None;
+        }
+        let p = &parts[self.part];
+        let e = &p[self.at];
+        self.at += 1;
+        if self.at == p.len() {
+            self.at = 0;
+            self.part += 1;
+        }
+        Some((&e.0, &e.1))
+    }
+}
+
+pub struct SortedKeys<K, V> {
+    all: Sorted<K, V>,
+}
+
+impl<K, V> Iterator for SortedKeys<K, V> {
+    type Item = &K;
+
+    fn next(&mut self) -> Option<&K> {
+        let (k, _) = self.all.next()?;
+        Some(k)
+    }
+}
+
+pub struct SortedValues<K, V> {
+    all: Sorted<K, V>,
+}
+
+impl<K, V> Iterator for SortedValues<K, V> {
+    type Item = &V;
+
+    fn next(&mut self) -> Option<&V> {
+        let (_, v) = self.all.next()?;
+        Some(v)
+    }
+}
+
+/// Different values, the smallest first.
+pub struct BTreeSet<T> {
+    map: BTreeMap<T, ()>,
+}
+
+impl<T> BTreeSet<T> {
+    pub fn new() -> BTreeSet<T> {
+        BTreeSet { map: BTreeMap::new() }
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.len == 0
+    }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+    }
+
+    pub fn iter(&self) -> SortedKeys<T, ()> {
+        self.map.keys()
+    }
+
+    pub fn first(&self) -> Option<&T> {
+        self.iter().next()
+    }
+
+    pub fn last(&self) -> Option<&T> {
+        let (x, _) = self.map.last()?;
+        Some(x)
+    }
+}
+
+impl<T: Ord> BTreeSet<T> {
+    pub fn from<I: IntoIterator<Item = T>>(items: I) -> BTreeSet<T> {
+        let mut out = BTreeSet::new();
+        out.extend(items);
+        out
+    }
+
+    pub fn extend<I: IntoIterator<Item = T>>(&mut self, items: I) {
+        for x in items {
+            self.insert(x);
+        }
+    }
+
+    pub fn contains(&self, x: &T) -> bool {
+        self.map.contains_key(x)
+    }
+
+    /// Whether the value is new.
+    pub fn insert(&mut self, x: T) -> bool {
+        self.map.insert(x, ()).is_none()
+    }
+
+    /// Whether the value was there.
+    pub fn remove(&mut self, x: &T) -> bool {
+        self.map.remove(x).is_some()
+    }
+
+    pub fn pop_first(&mut self) -> Option<T> {
+        let (x, _) = self.map.pop_first()?;
+        Some(x)
+    }
+
+    pub fn pop_last(&mut self) -> Option<T> {
+        let (x, _) = self.map.pop_last()?;
+        Some(x)
+    }
+
+    pub fn is_subset(&self, other: &BTreeSet<T>) -> bool {
+        self.iter().all(|x| other.contains(x))
+    }
+
+    /// Keeps the values for which `f` holds.
+    pub fn retain<F: FnMut(&T) -> bool>(&mut self, mut f: F) {
+        self.map.retain(|x, _| f(x));
+    }
+}
+
+impl<T> Default for BTreeSet<T> {
+    fn default() -> BTreeSet<T> {
+        BTreeSet::new()
+    }
+}
+
+impl<T: Clone> Clone for BTreeSet<T> {
+    fn clone(&self) -> BTreeSet<T> {
+        BTreeSet { map: self.map.clone() }
+    }
+}
+
+impl<T: Eq> Eq for BTreeSet<T> {
+    fn eq(&self, other: &BTreeSet<T>) -> bool {
+        self.map == other.map
+    }
+}
+
+impl<T: Debug> Debug for BTreeSet<T> {
+    fn debug(&self) -> String {
+        let all: Vec<String> = self.iter().map(|x| "{x:?}").collect();
+        "{{{all.join(", ")}}}"
+    }
+}
+
+impl<T> IntoIterator for BTreeSet<T> {
+    type Item = T;
+    type Iter = Items<T>;
+
+    fn into_iter(self) -> Items<T> {
+        let mut out = Vec::new();
+        for (x, _) in self.map {
+            out.push(x);
+        }
+        out.into_iter()
+    }
+}
+
+impl<T> IntoIterator for &BTreeSet<T> {
+    type Item = &T;
+    type Iter = SortedKeys<T, ()>;
+
+    fn into_iter(self) -> SortedKeys<T, ()> {
+        self.iter()
+    }
+}
+
+// Queues
+
+/// A list that is fast at both ends.
+///
+/// The items stand in `slots` from `first` on, and go on at the start after the end.
+pub struct VecDeque<T> {
+    slots: Vec<Option<T>>,
+    first: usize,
+    len: usize,
+}
+
+impl<T> VecDeque<T> {
+    pub fn new() -> VecDeque<T> {
+        VecDeque { slots: Vec::new(), first: 0, len: 0 }
+    }
+
+    pub fn from<I: IntoIterator<Item = T>>(items: I) -> VecDeque<T> {
+        let mut out = VecDeque::new();
+        out.extend(items);
+        out
+    }
+
+    pub fn extend<I: IntoIterator<Item = T>>(&mut self, items: I) {
+        for x in items {
+            self.push_back(x);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn clear(&mut self) {
+        self.slots.clear();
+        self.first = 0;
+        self.len = 0;
+    }
+
+    fn slot(&self, i: usize) -> usize {
+        let at = self.first + i;
+        if at < self.slots.len() { at } else { at - self.slots.len() }
+    }
+
+    /// Makes sure that one more item fits.
+    fn grow(&mut self) {
+        if self.len < self.slots.len() {
+            return;
+        }
+        let mut old = replace(&mut self.slots, Vec::new());
+        let mut start = old.split_off(self.first);
+        self.slots.append(&mut start);
+        self.slots.append(&mut old);
+        self.first = 0;
+        for _ in 0..self.len.max(4) {
+            self.slots.push(None);
+        }
+    }
+
+    pub fn push_back(&mut self, x: T) {
+        self.grow();
+        let at = self.slot(self.len);
+        self.slots[at] = Some(x);
+        self.len += 1;
+    }
+
+    pub fn push_front(&mut self, x: T) {
+        self.grow();
+        self.first = if self.first == 0 { self.slots.len() - 1 } else { self.first - 1 };
+        self.slots[self.first] = Some(x);
+        self.len += 1;
+    }
+
+    pub fn pop_front(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return None;
+        }
+        let x = self.slots[self.first].take();
+        self.first = self.slot(1);
+        self.len -= 1;
+        x
+    }
+
+    pub fn pop_back(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        let at = self.slot(self.len);
+        self.slots[at].take()
+    }
+
+    pub fn get(&self, i: usize) -> Option<&T> {
+        if i < self.len { self.slots[self.slot(i)].as_ref() } else { None }
+    }
+
+    pub fn get_mut(&mut self, i: usize) -> Option<&mut T> {
+        let at = self.slot(i);
+        if i < self.len { self.slots[at].as_mut() } else { None }
+    }
+
+    pub fn front(&self) -> Option<&T> {
+        self.get(0)
+    }
+
+    pub fn back(&self) -> Option<&T> {
+        if self.len == 0 { None } else { self.get(self.len - 1) }
+    }
+
+    pub fn iter(&self) -> Queued<T> {
+        Queued { list: self, at: 0 }
+    }
+}
+
+pub struct Queued<T> {
+    list: &VecDeque<T>,
+    at: usize,
+}
+
+impl<T> Iterator for Queued<T> {
+    type Item = &T;
+
+    fn next(&mut self) -> Option<&T> {
+        self.at += 1;
+        self.list.get(self.at - 1)
+    }
+}
+
+impl<T> Default for VecDeque<T> {
+    fn default() -> VecDeque<T> {
+        VecDeque::new()
+    }
+}
+
+impl<T: Clone> Clone for VecDeque<T> {
+    fn clone(&self) -> VecDeque<T> {
+        VecDeque { slots: self.slots.clone(), first: self.first, len: self.len }
+    }
+}
+
+impl<T: Eq> Eq for VecDeque<T> {
+    fn eq(&self, other: &VecDeque<T>) -> bool {
+        self.len == other.len && self.iter().zip(other.iter()).all(|(a, b)| a == b)
+    }
+}
+
+impl<T: Debug> Debug for VecDeque<T> {
+    fn debug(&self) -> String {
+        let all: Vec<String> = self.iter().map(|x| "{x:?}").collect();
+        "[{all.join(", ")}]"
+    }
+}
+
+impl<T> IntoIterator for VecDeque<T> {
+    type Item = T;
+    type Iter = Items<T>;
+
+    fn into_iter(mut self) -> Items<T> {
+        let mut out = Vec::new();
+        while let Some(x) = self.pop_front() {
+            out.push(x);
+        }
+        out.into_iter()
+    }
+}
+
+impl<T> IntoIterator for &VecDeque<T> {
+    type Item = &T;
+    type Iter = Queued<T>;
+
+    fn into_iter(self) -> Queued<T> {
+        self.iter()
     }
 }
 

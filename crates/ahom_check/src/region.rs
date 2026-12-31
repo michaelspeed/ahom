@@ -657,8 +657,13 @@ impl<'c, 'a> Flow<'c, 'a> {
         let on = self.walk(&p.ty, inst, &mut |s, _| s.region());
         if !(FN..=FN_ONCE).contains(&p.tr.id) {
             self.tied(p, &on, inst);
-            for (_, ty) in &p.assoc {
+            for (name, ty) in &p.assoc {
                 let regs = self.walk(ty, inst, &mut |s, _| s.region());
+                let given = self.projected(&p.ty, &p.tr, name, inst, true);
+                if given.len() == regs.len() {
+                    given.iter().zip(&regs).for_each(|(g, r)| self.same(*g, *r));
+                    continue;
+                }
                 for r in &regs {
                     on.iter().for_each(|o| self.same(*o, *r));
                 }
