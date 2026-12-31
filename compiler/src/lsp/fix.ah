@@ -1,0 +1,137 @@
+//! Changes that the server offers for errors, and types that it shows next to names.
+
+use super::json::{Json, map, number, text};
+use super::{Program, Server, diagnostic, file_of, one_file, position, range, to_uri};
+use crate::ast::ItemKind;
+use crate::lexer::{Tok, Token, is, lex};
+use crate::parser;
+use crate::source::{FileId, SourceFile, Span};
+use std::fs::Files;
+
+impl Server {
+    /// What could be done about the errors in a part of a file.
+    pub fn fixes(&self, path: &str, params: &Json) -> Option<Json> needs { Files } {
+        let p = self.last.as_ref()?;
+        let id = file_of(&p.map, path)?;
+        let file = p.map.file(id);
+        // An edit of an older text would end up in the wrong place.
+        if self.text(path).ok()? != file.text {
+            return None;
+        }
+        let line = |end: &str| params.get(&"range.{end}.line").num();
+        let (first, last) = (line("start")?, line("end")?);
+        let mut out = Vec::new();
+        for d in p.diags.iter().filter(|d| d.span.file == id) {
+            let at = file.line(d.span.lo as usize).0;
+            if at < first || at > last {
+                continue;
+            }
+            for (_, help) in &d.notes {
+                let quoted = help.split("`").enumerate().filter(|p| p.0 % 2 == 1).map(|p| p.1);
+                let quoted: Vec<&str> = quoted.collect();
+                let edits: Vec<(String, Json)> = if help.starts_with("write `use ") {
+                    let one = |u: &&str| ("Add `{u}`", import(file, u));
+                    quoted.iter().map(one).collect()
+                } else if help.starts_with("did you mean `") {
+                    let new = quoted[0];
+                    let edit = map([("range", range(file, d.span)), ("newText", text(new))]);
+                    Vec::from([("Change it to `{new}`", edit)])
+                } else {
+                    continue;
+                };
+                for (title, edit) in edits {
+                    let changes = map([(to_uri(path).as_str(), Json::List(Vec::from([edit])))]);
+                    out.push(
+                        map([
+                            ("title", Json::Str(title)),
+                            ("kind", text("quickfix")),
+                            ("diagnostics", Json::List(Vec::from([diagnostic(d, &p.map)]))),
+                            ("edit", map([("changes", changes)])),
+                        ]),
+                    );
+                }
+            }
+        }
+        Some(Json::List(out))
+    }
+
+    /// The types of variables that are declared without one.
+    pub fn hints(&self, path: &str) -> Option<Json> needs { Files } {
+        let p = self.last.as_ref()?;
+        let id = file_of(&p.map, path)?;
+        let file = p.map.file(id);
+        if self.text(path).ok()? != file.text {
+            return None;
+        }
+        let tokens = lex(id, &file.text).tokens;
+        let word = |i: usize, w: &str| match tokens.get(i).map(|t| &t.tok) {
+            Some(Tok::Ident { name, raw: false }) => name == w,
+            _ => false,
+        };
+        let mut out = Vec::new();
+        for i in 0..tokens.len() {
+            let ends = if word(i, "let") {
+                "="
+            } else if word(i, "for") {
+                "in"
+            } else {
+                continue;
+            };
+            let start = i + 1;
+            let at = if word(start, "mut") { start + 1 } else { start };
+            let Some(name) = tokens.get(at).filter(|t| is_name(t)) else { continue };
+            if !tokens.get(at + 1).is_some_and(|t| is(&t.tok, ends)) && !word(at + 1, ends) {
+                continue;
+            }
+            let same = |s: Span| {
+                s.file == id
+                    && s.hi == name.span.hi
+                    && s.lo >= tokens[start].span.lo
+                    && s.lo <= name.span.lo
+            };
+            let Some((_, ty)) = p.notes.types.iter().find(|t| same(t.0)) else { continue };
+            let mut label = ": {ty}";
+            if label.chars().count() > 40 {
+                label = "{String::from_chars(label.chars().take(39))}…";
+            }
+            out.push(
+                map([
+                    ("position", position(file, name.span.hi as usize)),
+                    ("label", Json::Str(label)),
+                    ("kind", number(1)),
+                ]),
+            );
+        }
+        Some(Json::List(out))
+    }
+}
+
+fn is_name(t: &Token) -> bool {
+    match t.tok {
+        Tok::Ident { .. } => true,
+        _ => false,
+    }
+}
+
+/// Puts a `use` in front of the others, or in front of the first item with its comments.
+fn import(f: &SourceFile, line: &str) -> Json {
+    let parsed = parser::parse(FileId(0), &f.text);
+    let items = &parsed.file.items;
+    let first = items.iter().find(
+        |i| (match i.kind {
+            ItemKind::Use(_) => true,
+            _ => false,
+        }),
+    );
+    let mut at = first.or(items.first()).map_or(f.text.len(), |i| i.span.lo as usize);
+    at = f.line(at).1;
+    let mut text = "{line}\n";
+    if first.is_none() {
+        for above in f.text[..at].lines().rev().take_while(|l| l.trim_start().starts_with("///")) {
+            at -= above.len() + 1;
+        }
+        text.push('\n');
+    }
+    let f = one_file(&f.text);
+    map([("range", range(&f, Span::new(FileId(0), at, at))), ("newText", Json::Str(text))])
+}

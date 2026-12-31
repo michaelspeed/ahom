@@ -1,0 +1,743 @@
+//! The language server: errors, suggestions, layout, types, names and colours for an editor.
+//!
+//! Every change checks the whole program again, which takes milliseconds. Unlike the server in Rust,
+//! this one does not prove functions with `#[verified]` yet.
+
+mod edit;
+mod fix;
+pub mod json;
+
+use crate::ast::{File, Item, ItemKind, TypeKind};
+use crate::check::notes::Notes;
+use crate::check::{self, Library};
+use crate::diag::Diagnostic;
+use crate::format;
+use crate::loader;
+use crate::package;
+use crate::parser;
+use crate::source::{FileId, SourceFile, SourceMap, Span};
+use json::{Json, from_hex, hex, map, number, text};
+use std::collections::{BTreeMap, HashMap};
+use std::env::Env;
+use std::fs::{Files, read_text};
+use std::os::IoError;
+use std::path;
+use std::process::Programs;
+use std::random::Random;
+
+/// A longer message is refused.
+const MAX_MESSAGE: usize = 1 << 28;
+
+/// What the server is part of.
+const VERSION: &str = "0.1.0";
+
+/// Gives more bytes, or none at the end.
+pub type Input = &mut dyn FnMut() -> Vec<u8>;
+/// Sends a text, and tells whether that worked.
+pub type Output = &mut dyn FnMut(&str) -> bool;
+
+/// Answers an editor until it says goodbye. Gives the exit status.
+pub fn serve(
+    std: Library,
+    input: Input,
+    output: Output,
+) -> u8 needs { Files, Env, Programs, Random, Stdio } {
+    let mut input = Reader { input, held: Vec::new(), at: 0 };
+    let mut server = Server { std, output, texts: HashMap::new(), shown: Vec::new(), last: None };
+    let mut asked_to_stop = false;
+    while let Some(text) = input.message() {
+        let Some(m) = Json::parse(&text) else { continue };
+        match m.get("method").str() {
+            Some("exit") => return if asked_to_stop { 0 } else { 1 },
+            Some(method) => {
+                if method == "shutdown" {
+                    asked_to_stop = true;
+                }
+                if !server.message(method, &m) {
+                    return 1;
+                }
+            }
+            None => {}
+        }
+    }
+    1
+}
+
+/// Splits what comes in into lines and messages.
+struct Reader {
+    input: Input,
+    held: Vec<u8>,
+    at: usize,
+}
+
+impl Reader {
+    /// Gets more bytes. Tells whether there were any.
+    fn more(&mut self) -> bool {
+        let input = &mut self.input;
+        let new = input();
+        self.held = self.held[self.at..].to_vec();
+        self.at = 0;
+        self.held.extend_from_slice(&new);
+        !new.is_empty()
+    }
+
+    fn take(&mut self, size: usize) -> Option<String> {
+        let bytes = &self.held[self.at..self.at + size];
+        self.at += size;
+        String::from_utf8(bytes)
+    }
+
+    /// The next line with its end, or `None` if there is no more.
+    fn line(&mut self) -> Option<String> {
+        let mut seen = 0;
+        loop {
+            let rest = &self.held[self.at + seen..];
+            if let Some(i) = rest.iter().position(|b| *b as char == '\n') {
+                return self.take(seen + i + 1);
+            }
+            seen += rest.len();
+            if !self.more() {
+                return if seen == 0 { None } else { self.take(seen) };
+            }
+        }
+    }
+
+    fn message(&mut self) -> Option<String> {
+        let mut size = None;
+        loop {
+            let line = self.line()?;
+            let line = line.trim_end();
+            if line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(":")
+                && name.to_ascii_lowercase() == "content-length" {
+                size = value.trim().parse().filter(|n: &usize| *n <= MAX_MESSAGE);
+            }
+        }
+        let size = size?;
+        while self.held.len() - self.at < size {
+            if !self.more() {
+                return None;
+            }
+        }
+        self.take(size)
+    }
+}
+
+/// A program as it was when it was last checked.
+struct Program {
+    map: SourceMap,
+    diags: Vec<Diagnostic>,
+    notes: Notes,
+}
+
+struct Server {
+    std: Library,
+    output: Output,
+    /// What the editor holds, which is newer than the disk.
+    texts: HashMap<String, String>,
+    /// Files for which the editor shows messages.
+    shown: Vec<String>,
+    last: Option<Program>,
+}
+
+/// How far a program is looked at.
+#[derive(Clone, Copy, Eq)]
+enum Depth {
+    /// Even if it does not parse.
+    Broken,
+    Whole,
+}
+
+impl Server {
+    /// Tells whether that worked, like everything that sends.
+    fn send(&mut self, mut m: Vec<(&str, Json)>) -> bool {
+        m.insert(0, ("jsonrpc", text("2.0")));
+        let m = Json::Map(m.into_iter().map(|(k, v)| (k.to_string(), v)).collect()).to_string();
+        let output = &mut self.output;
+        output(&"Content-Length: {m.len()}\r\n\r\n{m}")
+    }
+
+    fn message(
+        &mut self,
+        method: &str,
+        m: &Json,
+    ) -> bool needs { Files, Env, Programs, Random, Stdio } {
+        let params = m.get("params");
+        let path = params.get("textDocument.uri").str().and_then(|u| to_path(u));
+        let id = m.get("id").clone();
+        if (match id {
+                Json::Null => true,
+                _ => false,
+            }) {
+            let Some(path) = path else { return true };
+            match method {
+                "textDocument/didOpen" => {
+                    let text = params.get("textDocument.text").str().unwrap_or("");
+                    self.texts.insert(path.clone(), text.to_string());
+                }
+                "textDocument/didChange" => {
+                    // Each change holds the whole text.
+                    let Some(change) = params.get("contentChanges").list().last() else {
+                        return true;
+                    };
+                    let text = change.get("text").str().unwrap_or("");
+                    self.texts.insert(path.clone(), text.to_string());
+                }
+                "textDocument/didSave" => {}
+                "textDocument/didClose" => {
+                    self.texts.remove(&path);
+                    return true;
+                }
+                _ => return true,
+            }
+            return self.check(&path);
+        }
+        let result = match method {
+            "initialize" => capabilities(),
+            "shutdown" => Json::Null,
+            "textDocument/formatting" => path.map_or(Json::Null, |p| self.format(&p)),
+            "textDocument/documentSymbol" => path.map_or(Json::Null, |p| self.outline(&p)),
+            "textDocument/hover" => self.at(path, params, &|s, p, file, at| s.hover(p, file, at)),
+            "textDocument/definition" => self.at(
+                path,
+                params,
+                &|s, p, file, at| s.definition(p, file, at),
+            ),
+            "textDocument/references" => self.at(
+                path,
+                params,
+                &|s, p, file, at| s.references(p, file, at),
+            ),
+            "textDocument/documentHighlight" => self.at(
+                path,
+                params,
+                &|s, p, file, at| s.highlights(p, file, at),
+            ),
+            "textDocument/prepareRename" => self.at(
+                path,
+                params,
+                &|_, p, file, at| {
+                    edit::name_at(p, file, at).map(|s| range(p.map.file(file), s))
+                },
+            ),
+            "textDocument/completion" => self.near(path, params, &|s, p, at| s.completion(p, at)),
+            "textDocument/signatureHelp" => self.near(path, params, &|s, p, at| s.signature(p, at)),
+            "textDocument/codeAction" => {
+                path.and_then(|p| self.fixes(&p, params)).unwrap_or(Json::List(Vec::new()))
+            }
+            "textDocument/inlayHint" => {
+                path.and_then(|p| self.hints(&p)).unwrap_or(Json::List(Vec::new()))
+            }
+            "textDocument/semanticTokens/full" => {
+                path.and_then(|p| self.colours(&p)).unwrap_or(Json::Null)
+            }
+            "textDocument/rename" => {
+                let place = path.as_ref().and_then(
+                    |p| self.place(p, params).map(|at| (p.as_str(), at)),
+                );
+                let new = params.get("newName").str().unwrap_or("");
+                let done = match place {
+                    Some((path, at)) => self.rename(path, at as u32, new),
+                    None => Err("there is no such place".to_string()),
+                };
+                match done {
+                    Ok(edits) => edits,
+                    Err(message) => {
+                        let error = map([
+                            ("code", Json::Num(-32803.0)),
+                            ("message", Json::Str(message)),
+                        ]);
+                        return self.send(Vec::from([("id", id), ("error", error)]));
+                    }
+                }
+            }
+            _ => {
+                let error = map([
+                    ("code", Json::Num(-32601.0)),
+                    ("message", Json::Str("`{method}` is not supported")),
+                ]);
+                return self.send(Vec::from([("id", id), ("error", error)]));
+            }
+        };
+        self.send(Vec::from([("id", id), ("result", result)]))
+    }
+
+    fn text(&self, path: &str) -> Result<String, IoError> needs { Files } {
+        match self.texts.get(&path.to_string()) {
+            Some(t) => Ok(t.clone()),
+            None => try { read_text(path)? },
+        }
+    }
+
+    /// The program that a file belongs to. It is its own if no other one names it.
+    /// `new` has texts that are not in the editor yet.
+    fn load(
+        &self,
+        path: &str,
+        new: &HashMap<String, String>,
+    ) -> Option<loader::Loaded> needs { Files, Env, Programs, Random, Stdio } {
+        let read = |p: &str| match new.get(&p.to_string()) {
+            Some(t) => Ok(t.clone()),
+            None => self.text(p),
+        };
+        let mut inner = path;
+        while let Some(dir) = path::parent(inner) {
+            inner = dir;
+            for root in ["src/main.ah", "main.ah", "src/lib.ah"] {
+                let root = path::join(dir, root);
+                if package::is_file(&root) && let Ok(l) = loader::load_with(&root, &read) {
+                    if file_of(&l.map, path).is_some() {
+                        return Some(l);
+                    }
+                }
+            }
+        }
+        loader::load_with(path, &read).ok()
+    }
+
+    /// Checks a program.
+    fn program(
+        &self,
+        path: &str,
+        new: &HashMap<String, String>,
+        depth: Depth,
+    ) -> Option<Program> needs { Files, Env, Programs, Random, Stdio } {
+        let mut l = self.load(path, new)?;
+        if depth != Depth::Broken && l.diags.iter().any(|d| d.is_error()) {
+            return Some(Program { map: l.map, diags: l.diags, notes: Notes::default() });
+        }
+        let mut how = check::Options::new();
+        how.notes = true;
+        let checked = check::check(&self.std, &mut l.map, &l.root, how);
+        Some(Program { map: l.map, diags: checked.diags, notes: checked.notes })
+    }
+
+    fn place(&self, path: &str, params: &Json) -> Option<usize> needs { Files } {
+        let line = params.get("position.line").num()?;
+        let column = params.get("position.character").num()?;
+        offset(&self.text(path).ok()?, line, column).map(|o| o as usize)
+    }
+
+    /// Answers a question about a place in a text that is still being written.
+    fn near(
+        &self,
+        path: Option<String>,
+        params: &Json,
+        f: &dyn Fn(&Server, &str, usize) -> Option<Json>,
+    ) -> Json needs { Files } {
+        let find = || -> Option<Json> {
+            let path = path?;
+            f(self, &path, self.place(&path, params)?)
+        };
+        find().unwrap_or(Json::Null)
+    }
+
+    fn check(&mut self, path: &str) -> bool needs { Files, Env, Programs, Random, Stdio } {
+        let program = self.program(path, &HashMap::new(), Depth::Whole);
+        let Some(program) = program else { return true };
+        let mut all: BTreeMap<Vec<String>, (String, Vec<Json>)> = BTreeMap::new();
+        for (_, f) in program.map.files().filter(|(_, f)| is_real(f)) {
+            all.insert(parts(&f.name), (f.name.clone(), Vec::new()));
+        }
+        for d in &program.diags {
+            let f = program.map.file(d.span.file);
+            if let Some(list) = all.get_mut(&parts(&f.name)) {
+                list.1.push(diagnostic(d, &program.map));
+            }
+        }
+        for p in self.shown.iter().filter(|p| same(p, path)) {
+            if !all.contains_key(&parts(p)) {
+                all.insert(parts(p), (p.clone(), Vec::new()));
+            }
+        }
+        for (_, (path, diags)) in all.into_entries() {
+            let shown = self.shown.iter().any(|p| same(p, &path));
+            let open = self.texts.keys().any(|p| same(p, &path));
+            if diags.is_empty() && !shown && !open {
+                continue;
+            }
+            let params = map([
+                ("uri", Json::Str(to_uri(&path))),
+                ("diagnostics", Json::List(diags.clone())),
+            ]);
+            self.shown.retain(|p| !same(p, &path));
+            if !diags.is_empty() {
+                self.shown.push(path);
+            }
+            let method = text("textDocument/publishDiagnostics");
+            if !self.send(Vec::from([("method", method), ("params", params)])) {
+                return false;
+            }
+        }
+        // Without notes, those of the last program that parsed are of more use.
+        if !program.notes.types.is_empty() || self.last.is_none() {
+            self.last = Some(program);
+        }
+        true
+    }
+
+    fn format(&self, path: &str) -> Json needs { Files } {
+        let Ok(text) = self.text(path) else { return Json::Null };
+        let Ok(new) = format::format(FileId(0), &text) else { return Json::Null };
+        if new == text {
+            return Json::List(Vec::new());
+        }
+        let file = one_file(&text);
+        let edit = map([
+            ("range", range(&file, Span::new(FileId(0), 0, text.len()))),
+            ("newText", Json::Str(new)),
+        ]);
+        Json::List(Vec::from([edit]))
+    }
+
+    fn outline(&self, path: &str) -> Json needs { Files } {
+        let Ok(text) = self.text(path) else { return Json::Null };
+        let parsed = parser::parse(FileId(0), &text);
+        let File { items, .. } = &parsed.file;
+        symbols(items, &one_file(&text))
+    }
+
+    /// Answers a question about a place in a file.
+    fn at(
+        &self,
+        path: Option<String>,
+        params: &Json,
+        f: &dyn Fn(&Server, &Program, FileId, u32) -> Option<Json>,
+    ) -> Json {
+        let find = || -> Option<Json> {
+            let (path, p) = (path?, self.last.as_ref()?);
+            let id = file_of(&p.map, &path)?;
+            let file = p.map.file(id);
+            let line = params.get("position.line").num()?;
+            let column = params.get("position.character").num()?;
+            f(self, p, id, offset(&file.text, line, column)?)
+        };
+        find().unwrap_or(Json::Null)
+    }
+
+    fn hover(&self, p: &Program, file: FileId, at: u32) -> Option<Json> {
+        let mut parts = Vec::new();
+        let mut span = None;
+        if let Some((from, to)) = link(&p.notes, file, at) {
+            span = Some(from);
+            let (header, docs) = declaration(p.map.file(to.file), to);
+            let local = p.notes.types.iter().find(|t| t.0 == from || t.0 == to);
+            match local {
+                Some((s, ty)) if !is_item(&header) => {
+                    let name = &p.map.file(s.file).text[s.lo as usize..s.hi as usize];
+                    parts.push(code(&"{name}: {ty}"));
+                }
+                _ => parts.push(code(&header)),
+            }
+            parts.extend((!docs.is_empty()).then_some(docs));
+        } else {
+            let (s, ty) = narrowest(p.notes.types.iter().map(|t| (t.0, &t.1)), file, at)?;
+            span.replace(s);
+            parts.push(code(ty));
+        }
+        let contents = map([("kind", text("markdown")), ("value", Json::Str(parts.join("\n\n")))]);
+        Some(map([("contents", contents), ("range", range(p.map.file(file), span?))]))
+    }
+
+    fn definition(&self, p: &Program, file: FileId, at: u32) -> Option<Json> {
+        location(p, link(&p.notes, file, at)?.1)
+    }
+
+    /// Everything that leads to the same declaration, and the declaration itself.
+    fn references(&self, p: &Program, file: FileId, at: u32) -> Option<Json> {
+        let to = edit::target(p, file, at)?;
+        let mut all: Vec<Span> = p.notes.links.iter().filter(|l| l.1 == to).map(|l| l.0).collect();
+        all.push(to);
+        all.sort_by_key(|s| (s.file.0, s.lo));
+        all.dedup();
+        Some(Json::List(all.into_iter().filter_map(|s| location(p, s)).collect()))
+    }
+}
+
+fn capabilities() -> Json {
+    let yes = || Json::Bool(true);
+    let texts = |all: &[&str]| Json::List(all.iter().map(|t| text(t)).collect());
+    let legend = map([
+        ("tokenTypes", texts(&edit::COLOURS)),
+        ("tokenModifiers", Json::List(Vec::new())),
+    ]);
+    let colours = map([("legend", legend), ("full", yes())]);
+    let capabilities = map([
+        ("textDocumentSync", map([("openClose", yes()), ("change", number(1)), ("save", yes())])),
+        ("documentFormattingProvider", yes()),
+        ("documentSymbolProvider", yes()),
+        ("hoverProvider", yes()),
+        ("definitionProvider", yes()),
+        ("referencesProvider", yes()),
+        ("documentHighlightProvider", yes()),
+        ("renameProvider", map([("prepareProvider", yes())])),
+        ("completionProvider", map([("triggerCharacters", texts(&[".", ":"]))])),
+        ("signatureHelpProvider", map([("triggerCharacters", texts(&["(", ","]))])),
+        ("semanticTokensProvider", colours),
+        ("codeActionProvider", yes()),
+        ("inlayHintProvider", yes()),
+    ]);
+    let version = text(VERSION);
+    map([
+        ("capabilities", capabilities),
+        ("serverInfo", map([("name", text("ahom")), ("version", version)])),
+    ])
+}
+
+/// The prelude and `std` are part of the compiler, so no editor can open it.
+fn is_real(f: &SourceFile) -> bool {
+    !f.name.starts_with("<")
+}
+
+/// The number of a file.
+fn file_of(map: &SourceMap, path: &str) -> Option<FileId> {
+    map.files().find(|(_, f)| same(&f.name, path)).map(|f| f.0)
+}
+
+fn one_file(text: &str) -> SourceFile {
+    SourceFile::new(String::new(), text.to_string())
+}
+
+fn code(text: &str) -> String {
+    "```ahom\n{text}\n```"
+}
+
+fn covers(s: Span, file: FileId, at: u32) -> bool {
+    s.file == file && s.lo <= at && at <= s.hi
+}
+
+fn narrowest<
+    T,
+>(all: impl Iterator<Item = (Span, &T)>, file: FileId, at: u32) -> Option<(Span, &T)> {
+    // The first of the narrowest: coercions add others with the same span later.
+    all.filter(|(s, _)| covers(*s, file, at)).min_by_key(|(s, _)| s.hi - s.lo)
+}
+
+fn link(notes: &Notes, file: FileId, at: u32) -> Option<(Span, Span)> {
+    narrowest(notes.links.iter().map(|l| (l.0, &l.1)), file, at).map(|(s, to)| (s, *to))
+}
+
+fn location(p: &Program, s: Span) -> Option<Json> {
+    let f = p.map.file(s.file);
+    let uri = to_uri(&f.name);
+    is_real(f).then(|| map([("uri", Json::Str(uri)), ("range", range(f, s))]))
+}
+
+fn is_item(header: &str) -> bool {
+    let words = ["fn", "struct", "enum", "trait", "type", "const", "static", "service", "mod"];
+    spaced(header).into_iter().take(4).any(|w| words.contains(&w))
+}
+
+/// What stands before the body of an item, and the comments above it.
+fn declaration(f: &SourceFile, name: Span) -> (String, String) {
+    let text = &f.text;
+    let start = text[..name.lo as usize].rfind("\n").map_or(0, |i| i + 1);
+    let mut depth = 0;
+    let end = text[name.hi as usize..].char_indices().find(|(_, c)| {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            _ => {}
+        }
+        depth < 0
+            || depth == 0
+                && (match c {
+                    '{' | ';' | ',' | '\n' => true,
+                    _ => false,
+                })
+                && *c != '\n'
+            || *c == '\n' && depth == 0 && !text[start..].trim_start().contains("fn ")
+    });
+    let end = end.map_or(text.len(), |(i, _)| name.hi as usize + i);
+    let header = text[start..end].trim();
+    // Lines after the first one keep their layout, but not the one of what is around them.
+    let indent = text[start..].len() - text[start..].trim_start().len();
+    let lines = header.lines().map(|l| {
+        let own = l.len() - l.trim_start().len();
+        &l[own.min(indent)..]
+    });
+    let lines: Vec<&str> = lines.collect();
+    (lines.join("\n"), f.docs(name.lo as usize))
+}
+
+fn diagnostic(d: &Diagnostic, m: &SourceMap) -> Json {
+    let mut message = d.message.clone();
+    if !d.label.is_empty() {
+        message.push_str(&"\n{d.label}");
+    }
+    let mut related = Vec::new();
+    for (span, text) in &d.notes {
+        match span {
+            Some(s) if is_real(m.file(s.file)) => {
+                let f = m.file(s.file);
+                let uri = to_uri(&f.name);
+                let at = map([("uri", Json::Str(uri)), ("range", range(f, *s))]);
+                related.push(map([("location", at), ("message", crate::lsp::json::text(text))]));
+            }
+            _ => message.push_str(&"\nhelp: {text}"),
+        }
+    }
+    map([
+        ("range", range(m.file(d.span.file), d.span)),
+        ("severity", number(if d.is_error() { 1 } else { 2 })),
+        ("code", text(&d.code)),
+        ("source", text("ahom")),
+        ("message", Json::Str(message)),
+        ("relatedInformation", Json::List(related)),
+    ])
+}
+
+fn symbols(items: &[Item], f: &SourceFile) -> Json {
+    let mut out = Vec::new();
+    for item in items {
+        // The numbers are those of the protocol.
+        let (name, kind, inner) = match &item.kind {
+            ItemKind::Fn(x) => (&x.name, 12, None),
+            ItemKind::Struct(x) => (&x.name, 23, None),
+            ItemKind::Enum(x) => (&x.name, 10, None),
+            ItemKind::Trait(x) => (&x.name, 11, Some(&x.members)),
+            ItemKind::TypeAlias(x) => (&x.name, 5, None),
+            ItemKind::Const(x) | ItemKind::Static(x) => (&x.name, 14, None),
+            ItemKind::Mod(x) => (&x.name, 2, x.items.as_ref()),
+            ItemKind::Impl(x) => {
+                let text = |s: Span| f.text[s.lo as usize..s.hi as usize].to_string();
+                let name = match &x.of_trait {
+                    Some(t) => "impl {text(t.span)} for {text(x.ty.span)}",
+                    None => "impl {text(x.ty.span)}",
+                };
+                let at = match &x.ty.kind {
+                    TypeKind::Path(p) => p.span,
+                    _ => x.ty.span,
+                };
+                out.push(symbol(&name, 5, item.span, at, Some(&x.members), f));
+                continue;
+            }
+            _ => continue,
+        };
+        out.push(symbol(&name.name, kind, item.span, name.span, inner, f));
+    }
+    Json::List(out)
+}
+
+fn symbol(
+    name: &str,
+    kind: usize,
+    all: Span,
+    at: Span,
+    inner: Option<&Vec<Item>>,
+    f: &SourceFile,
+) -> Json {
+    map([
+        ("name", text(name)),
+        ("kind", number(kind)),
+        ("range", range(f, all)),
+        ("selectionRange", range(f, at)),
+        ("children", inner.map_or(Json::List(Vec::new()), |i| symbols(i, f))),
+    ])
+}
+
+/// Lines count from 0, and columns in units of UTF-16.
+fn range(f: &SourceFile, s: Span) -> Json {
+    map([("start", position(f, s.lo as usize)), ("end", position(f, s.hi as usize))])
+}
+
+fn position(f: &SourceFile, offset: usize) -> Json {
+    let mut offset = offset.min(f.text.len());
+    while !f.text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    let (line, start) = f.line(offset);
+    let column = f.text[start..offset].chars().map(|c| units(c)).sum();
+    map([("line", number(line)), ("character", number(column))])
+}
+
+fn offset(text: &str, line: usize, column: usize) -> Option<u32> {
+    let mut start = 0;
+    for _ in 0..line {
+        start += text[start..].find("\n")? + 1;
+    }
+    let mut left = column;
+    for (i, c) in text[start..].char_indices() {
+        if left == 0 || c == '\n' {
+            return Some((start + i) as u32);
+        }
+        left = left.saturating_sub(units(c));
+    }
+    Some(text.len() as u32)
+}
+
+/// The columns that a character takes, which editors count in units of UTF-16.
+fn units(c: char) -> usize {
+    if c as u32 > 0xFFFF { 2 } else { 1 }
+}
+
+/// The words of a text.
+fn spaced(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    for (i, c) in text.char_indices() {
+        if c.is_whitespace() {
+            if i > from {
+                out.push(&text[from..i]);
+            }
+            from = i + c.len_utf8();
+        }
+    }
+    if from < text.len() {
+        out.push(&text[from..]);
+    }
+    out
+}
+
+/// The names in a path, by which paths are compared and sorted.
+fn parts(path: &str) -> Vec<String> {
+    let root = if path.starts_with("/") { "/" } else { "" };
+    let names = path.split("/").filter(|p| !p.is_empty() && *p != ".");
+    [root].into_iter().chain(names).map(|p| p.to_string()).collect()
+}
+
+/// Whether two paths are written in the same way, apart from extra marks.
+fn same(a: &str, b: &str) -> bool {
+    a == b || parts(a) == parts(b)
+}
+
+pub fn to_path(uri: &str) -> Option<String> {
+    let left: Vec<u8> = uri.strip_prefix("file://")?.bytes().collect();
+    let mut bytes = Vec::new();
+    let mut i = 0;
+    while i < left.len() {
+        if left[i] as char == '%' {
+            if i + 3 > left.len() {
+                return None;
+            }
+            let digits = String::from_utf8(&left[i + 1..i + 3])?;
+            bytes.push(from_hex(&digits)? as u8);
+            i += 3;
+        } else {
+            bytes.push(left[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(&bytes)
+}
+
+pub fn to_uri(path: &str) -> String {
+    let text = path;
+    let mut out = (if text.starts_with("/") { "file://" } else { "file:///" }).to_string();
+    for b in text.bytes() {
+        match b as char {
+            'a'..='z'
+            | 'A'..='Z'
+            | '0'..='9'
+            | '/'
+            | '-'
+            | '_'
+            | '.'
+            | '~' => { out.push(b as char) }
+            _ => out.push_str(&"%{hex(b).to_ascii_uppercase()}"),
+        }
+    }
+    out
+}

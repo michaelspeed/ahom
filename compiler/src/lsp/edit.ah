@@ -1,0 +1,463 @@
+//! Help with writing: what could stand at a place, the parameters of a call, new names for old
+//! ones, and colours.
+
+use super::json::{self, Json, map, number, piece};
+use super::{
+    Depth,
+    Program,
+    Server,
+    declaration,
+    file_of,
+    is_real,
+    link,
+    narrowest,
+    parts,
+    range,
+    same,
+    to_uri,
+    units,
+};
+use crate::check::choices::{Choice, Kind, MARK, is_builtin_type};
+use crate::lexer::{RESERVED, StrTok, Tok, Token, is, lex};
+use crate::parser;
+use crate::source::{FileId, SourceFile, Span};
+use std::collections::{BTreeMap, HashMap};
+use std::env::Env;
+use std::fs::Files;
+use std::process::Programs;
+use std::random::Random;
+
+/// The kinds of names, in the order that the editor is told.
+pub const COLOURS: [&str; 13] = [
+    "keyword",
+    "string",
+    "number",
+    "comment",
+    "function",
+    "type",
+    "interface",
+    "variable",
+    "property",
+    "enumMember",
+    "namespace",
+    "method",
+    "operator",
+];
+
+impl Server {
+    /// Checks the program as if something stood at a place. What makes the text whole again is
+    /// different each time, so this tries a few ends.
+    fn with_mark(
+        &self,
+        path: &str,
+        at: usize,
+    ) -> Option<(Program, FileId)> needs { Files, Env, Programs, Random, Stdio } {
+        let text = self.text(path).ok()?;
+        let mut first = None;
+        for end in ["", ";", ")", ");", ": 0", " {{}}", " => 0,", ")) {{}}"] {
+            let text = "{piece(&text, 0, at)?}{MARK}{end}{&text[at..]}";
+            let parsed = parser::parse(FileId(0), &text);
+            if !parsed.diags.iter().any(|d| d.is_error()) {
+                first = Some(text);
+                break;
+            }
+            first = first.or(Some(text));
+        }
+        let new = HashMap::from([(path.to_string(), first?)]);
+        let program = self.program(path, &new, Depth::Broken)?;
+        let id = file_of(&program.map, path)?;
+        Some((program, id))
+    }
+
+    pub fn completion(
+        &self,
+        path: &str,
+        at: usize,
+    ) -> Option<Json> needs { Files, Env, Programs, Random, Stdio } {
+        let text = self.text(path).ok()?;
+        let mut before: &str = piece(&text, 0, at)?;
+        while let Some(c) = before.chars().last() && (c.is_alphanumeric() || c == '_') {
+            before = &before[..before.len() - c.len_utf8()];
+        }
+        let (p, _) = self.with_mark(path, at)?;
+        let mut all: Vec<Json> = p.notes.choices.iter().map(|c| item(&p, c)).collect();
+        if ![".", ":", "\"", "'"].iter().any(|e| before.ends_with(e)) && !in_comment(&text, at) {
+            let word = |w: &str| map([("label", json::text(w)), ("kind", number(14))]);
+            all.extend(RESERVED.iter().chain(WORDS).map(|w| word(w)));
+        }
+        Some(Json::List(all))
+    }
+
+    /// The function whose arguments surround the place.
+    pub fn signature(
+        &self,
+        path: &str,
+        at: usize,
+    ) -> Option<Json> needs { Files, Env, Programs, Random, Stdio } {
+        let text = self.text(path).ok()?;
+        let tokens = lex(FileId(0), piece(&text, 0, at)?).tokens;
+        // Going back, the first bracket that is still open belongs to the call.
+        let (mut depth, mut commas, mut open) = (0, 0usize, None);
+        for i in (0..tokens.len()).rev() {
+            let t = &tokens[i];
+            let Tok::P(mark) = &t.tok else { continue };
+            match mark.text() {
+                ")" | "]" | "}}" => depth += 1,
+                "(" if depth == 0 => {
+                    open = Some(i);
+                    break;
+                }
+                "[" | "{{" if depth == 0 => return None,
+                "(" | "[" | "{{" => depth -= 1,
+                "," if depth == 0 => commas += 1,
+                ";" if depth == 0 => return None,
+                _ => {}
+            }
+        }
+        let name = tokens.get(open?.checked_sub(1)?)?;
+        let Tok::Ident { .. } = name.tok else { return None };
+        let (p, id) = self.with_mark(path, at)?;
+        let to = link(&p.notes, id, name.span.lo)?.1;
+        let (header, docs) = declaration(p.map.file(to.file), to);
+        let (label, params) = parameters(&header)?;
+        let params: Vec<
+            Json,
+        > = params.into_iter().map(|p| map([("label", Json::Str(p))])).collect();
+        let mut one = Vec::from([("label", Json::Str(label)), ("parameters", Json::List(params))]);
+        if !docs.is_empty() {
+            one.push(("documentation", Json::Str(docs)));
+        }
+        let one = Json::Map(one.into_iter().map(|(k, v)| (k.to_string(), v)).collect());
+        let list = Json::List(Vec::from([one]));
+        Some(
+            map([
+                ("signatures", list),
+                ("activeSignature", number(0)),
+                ("activeParameter", number(commas)),
+            ]),
+        )
+    }
+
+    /// The edits that give a declaration and all its uses another name. They are tried out first.
+    pub fn rename(
+        &self,
+        path: &str,
+        at: u32,
+        new: &str,
+    ) -> Result<Json, String> needs { Files, Env, Programs, Random, Stdio } {
+        let fresh = lex(FileId(0), new);
+        let good = match &fresh.tokens[..] {
+            [
+                Token { tok: Tok::Ident { name, .. }, .. },
+                Token { tok: Tok::Eof, .. },
+            ] => { !RESERVED.contains(&name.as_str()) }
+            _ => false,
+        };
+        if !good || !fresh.diags.is_empty() || !fresh.comments.is_empty() {
+            return Err("`{new}` is not a name");
+        }
+        let Some(p) = self.program(path, &HashMap::new(), Depth::Whole) else {
+            return Err("the program cannot be read".to_string());
+        };
+        if p.diags.iter().any(|d| d.is_error()) {
+            return Err("fix the errors first; a name could be missed otherwise".to_string());
+        }
+        let nothing = "there is no name here".to_string();
+        let file = file_of(&p.map, path).ok_or(nothing.clone())?;
+        let to = target(&p, file, at).ok_or(nothing)?;
+        if !is_real(p.map.file(to.file)) {
+            return Err("this name belongs to the language".to_string());
+        }
+        let text = |s: Span| &p.map.file(s.file).text[s.lo as usize..s.hi as usize];
+        let old = text(to).to_string();
+        let mut spans: Vec<
+            Span,
+        > = p.notes.links.iter().filter(|l| l.1 == to).map(|l| l.0).collect();
+        spans.push(to);
+        spans.sort_by_key(|s| (s.file.0, s.lo));
+        spans.dedup();
+        // `Self` and names given with `as` stay.
+        spans.retain(|s| text(*s) == old);
+        // In `Point { x }`, one name stands for a field and for a variable.
+        let double = |s: Span| {
+            p.notes.links.iter().any(|l| l.0 == s && l.1 != to)
+                || s != to && p.notes.declared.contains(&s)
+        };
+        for both in ["{old}: {new}", "{new}: {old}"] {
+            let mut texts = HashMap::new();
+            let mut changes: BTreeMap<Vec<String>, (String, Vec<Json>)> = BTreeMap::new();
+            for (id, f) in p.map.files().filter(|(_, f)| is_real(f)) {
+                let mut out = f.text.clone();
+                for s in spans.iter().rev().filter(|s| s.file == id) {
+                    let with = if double(*s) { both.as_str() } else { new };
+                    out = "{&out[..s.lo as usize]}{with}{&out[s.hi as usize..]}";
+                    let edit = map([("range", range(f, *s)), ("newText", json::text(with))]);
+                    let file = changes.entry(parts(&f.name));
+                    file.or_insert_with(|| (f.name.clone(), Vec::new())).1.push(edit);
+                }
+                texts.insert(f.name.clone(), out);
+            }
+            let tried = self.program(path, &texts, Depth::Whole);
+            // The same names have to lead to the same places as before.
+            if tried.is_some_and(|t| {
+                    !t.diags.iter().any(|d| d.is_error())
+                        && t.notes.links.len() == p.notes.links.len()
+                }) {
+                let changes = changes.into_entries().into_iter();
+                let changes = changes.map(|(_, (p, e))| (to_uri(&p), Json::List(e)));
+                return Ok(map([("changes", Json::Map(changes.collect()))]));
+            }
+        }
+        Err("calling this `{new}` would change what the program means")
+    }
+
+    pub fn highlights(&self, p: &Program, file: FileId, at: u32) -> Option<Json> {
+        let to = target(p, file, at)?;
+        let f = p.map.file(file);
+        let mut all: Vec<Span> = p.notes.links.iter().filter(|l| l.1 == to).map(|l| l.0).collect();
+        all.push(to);
+        all.retain(|s| s.file == file);
+        all.sort_by_key(|s| s.lo);
+        all.dedup();
+        Some(Json::List(all.into_iter().map(|s| map([("range", range(f, s))])).collect()))
+    }
+
+    /// Colours for a whole file.
+    pub fn colours(&self, path: &str) -> Option<Json> needs { Files } {
+        let text = self.text(path).ok()?;
+        let mut kinds = HashMap::new();
+        if let Some(p) = &self.last
+            && let Some((id, f)) = p.map.files().find(|(_, f)| same(&f.name, path)) {
+            // Notes about an older text only help up to the first change.
+            let same = f.text.bytes().zip(text.bytes()).take_while(|(a, b)| a == b).count();
+            let mine = p.notes.kinds.iter().filter(|(s, _)| s.file == id && s.hi as usize <= same);
+            kinds.extend(mine.map(|(s, k)| ((s.lo, s.hi), *k)));
+        }
+        let lexed = lex(FileId(0), &text);
+        let mut all: Vec<
+            (u32, u32, usize),
+        > = lexed.comments.iter().map(|c| (c.span.lo, c.span.hi, 3)).collect();
+        paint(&lexed.tokens, &kinds, &mut all);
+        all.sort();
+        let file = SourceFile::new(String::new(), text);
+        let mut out = Vec::new();
+        let mut last = (0, 0);
+        for (lo, hi, kind) in all {
+            let mut lo = lo as usize;
+            // A token has to stay on one line.
+            for part in file.text[lo..hi as usize].split("\n") {
+                let mut shown = part;
+                while let Some(rest) = shown.strip_suffix("\r") {
+                    shown = rest;
+                }
+                let (line, start) = file.line(lo);
+                let column = file.text[start..lo].chars().map(|c| units(c)).sum();
+                let length = shown.chars().map(|c| units(c)).sum();
+                lo += part.len() + 1;
+                if length == 0 {
+                    continue;
+                }
+                let step = if line == last.0 { column - last.1 } else { column };
+                out.extend([line - last.0, step, length, kind, 0].into_iter().map(|n| number(n)));
+                last = (line, column);
+            }
+        }
+        Some(map([("data", Json::List(out))]))
+    }
+}
+
+/// Words that only mean something in certain places.
+const WORDS: &[&str] = &[
+    "requires",
+    "ensures",
+    "modifies",
+    "invariant",
+    "decreases",
+    "example",
+    "needs",
+    "fails",
+    "service",
+    "layer",
+    "test",
+    "linear",
+    "derive",
+];
+
+fn in_comment(text: &str, at: usize) -> bool {
+    let c = lex(FileId(0), text).comments;
+    c.iter().any(|c| (c.span.lo as usize) < at && at <= c.span.hi as usize)
+}
+
+fn item(p: &Program, c: &Choice) -> Json {
+    // The numbers are those of the protocol.
+    let kind = match c.kind {
+        Kind::Variable => 6,
+        Kind::Field => 5,
+        Kind::Method => 2,
+        Kind::Function => 3,
+        Kind::Type => 22,
+        Kind::Trait | Kind::Service => 8,
+        Kind::Variant => 20,
+        Kind::Constant => 21,
+        Kind::Module => 9,
+    };
+    // Variables first, and what the language brings along last.
+    let own = c.at.is_some_and(|a| is_real(p.map.file(FileId(a.0))));
+    let rank = match c.kind {
+        Kind::Variable | Kind::Field => 'a',
+        _ if own => 'b',
+        Kind::Method => 'c',
+        _ => 'd',
+    };
+    let mut out = Vec::from([
+        ("label", json::text(&c.name)),
+        ("kind", number(kind)),
+        ("sortText", Json::Str("{rank}{c.name}")),
+    ]);
+    if !c.detail.is_empty() {
+        out.push(("detail", json::text(&c.detail)));
+    }
+    if let Some((file, lo, hi)) = c.at {
+        let span = Span::new(FileId(file), lo as usize, hi as usize);
+        let docs = declaration(p.map.file(span.file), span).1;
+        if !docs.is_empty() {
+            let docs = map([("kind", json::text("markdown")), ("value", Json::Str(docs))]);
+            out.push(("documentation", docs));
+        }
+    }
+    Json::Map(out.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+}
+
+/// The header of a function on one line, and its parameters without `self`.
+fn parameters(header: &str) -> Option<(String, Vec<String>)> {
+    let line = header
+        .lines()
+        .map(|l| l.trim())
+        .take_while(|l| {
+            ![
+                "requires",
+                "ensures",
+                "modifies",
+                "decreases",
+                "example",
+            ].iter().any(|w: &&str| l.starts_with(w))
+        });
+    let line: Vec<&str> = line.collect();
+    let line = line.join(" ");
+    let name = line.find("fn ").map_or(0, |i| i + 3);
+    let bytes: Vec<u8> = line.bytes().collect();
+    // The list of parameters comes after the type parameters, which can hold brackets as well.
+    let mut angle = 0;
+    let open = (name..line.len()).find(|&i| {
+        match bytes[i] as char {
+            '<' => angle += 1,
+            '>' if bytes[i - 1] as char != '-' => angle -= 1,
+            _ => {}
+        }
+        bytes[i] as char == '(' && angle == 0
+    })?;
+    let (mut depth, mut from) = (0, open + 1);
+    let mut out = Vec::new();
+    for i in open..line.len() {
+        match bytes[i] as char {
+            '(' | '[' | '{' | '<' => depth += 1,
+            '>' if bytes[i - 1] as char == '-' => {}
+            ')' | ']' | '}' | '>' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 || depth == 1 && bytes[i] as char == ',' {
+            out.push(line[from..i].trim().to_string());
+            from = i + 1;
+        }
+        if depth == 0 {
+            break;
+        }
+    }
+    out.retain(|p| !p.is_empty() && !["self", "mut self", "&self", "&mut self"].contains(&&p[..]));
+    Some((line, out))
+}
+
+/// Whether a name with this start looks like a type. Beyond Latin, Greek and Cyrillic letters, all of
+/// them count as small ones.
+fn is_capital(c: char) -> bool {
+    match c as u32 {
+        0x41..=0x5A | 0xC0..=0xD6 | 0xD8..=0xDE => true,
+        0x391..=0x3A1 | 0x3A3..=0x3AB | 0x400..=0x42F => true,
+        // The capital letters of these come before their small ones.
+        n @ (0x100..=0x137 | 0x14A..=0x177) => n % 2 == 0,
+        n @ (0x139..=0x148 | 0x179..=0x17E) => n % 2 == 1,
+        0x178 => true,
+        _ => false,
+    }
+}
+
+fn paint(tokens: &[Token], kinds: &HashMap<(u32, u32), Kind>, out: &mut Vec<(u32, u32, usize)>) {
+    for (i, t) in tokens.iter().enumerate() {
+        let s = t.span;
+        let colour = match &t.tok {
+            Tok::Str(parts) => {
+                // What stands in braces has colours of its own.
+                let mut from = s.lo;
+                for p in parts {
+                    let StrTok::Expr { tokens, .. } = p else { continue };
+                    let mut inner = Vec::new();
+                    paint(tokens, kinds, &mut inner);
+                    for part in inner {
+                        if part.0 > from {
+                            out.push((from, part.0, 1));
+                        }
+                        from = part.1.max(from);
+                        out.push(part);
+                    }
+                }
+                if s.hi > from {
+                    out.push((from, s.hi, 1));
+                }
+                continue;
+            }
+            Tok::RawStr(_) | Tok::Char(_) => 1,
+            Tok::Int { .. } | Tok::Float { .. } => 2,
+            Tok::Ident { name, raw } => {
+                let next = tokens.get(i + 1).map(|t| &t.tok);
+                let after = i.checked_sub(1).map(|i| &tokens[i].tok);
+                let calls = next.is_some_and(|t| is(t, "("));
+                let part = after.is_some_and(|t| is(t, ".") || is(t, "::"));
+                let marks = ["(", ":", ".", ",", ")", "="];
+                let plain = next.is_some_and(|t| marks.iter().any(|m| is(t, m)));
+                match kinds.get(&(s.lo, s.hi)) {
+                    _ if !raw && RESERVED.contains(&name.as_str()) => 0,
+                    Some(Kind::Variable) => 7,
+                    Some(Kind::Field) => 8,
+                    Some(Kind::Method) => 11,
+                    Some(Kind::Function) => 4,
+                    Some(Kind::Type) => 5,
+                    Some(Kind::Trait | Kind::Service) => 6,
+                    Some(Kind::Variant | Kind::Constant) => 9,
+                    Some(Kind::Module) => 10,
+                    None if WORDS.contains(&name.as_str()) && !part && !plain => { 0 }
+                    None if part && calls => 11,
+                    None if calls => 4,
+                    None if name.chars().next().is_some_and(|c| is_capital(c)) => 5,
+                    None if is_builtin_type(name) => 5,
+                    None if part => 8,
+                    None => 7,
+                }
+            }
+            _ => continue,
+        };
+        out.push((s.lo, s.hi, colour));
+    }
+}
+
+/// Where the name at a place is declared. The place can be the declaration itself.
+pub fn target(p: &Program, file: FileId, at: u32) -> Option<Span> {
+    match link(&p.notes, file, at) {
+        Some(l) => Some(l.1),
+        None => narrowest(p.notes.declared.iter().map(|d| (*d, d)), file, at).map(|d| d.0),
+    }
+}
+
+/// The name at a place.
+pub fn name_at(p: &Program, file: FileId, at: u32) -> Option<Span> {
+    link(&p.notes, file, at).map(|l| l.0).or_else(|| target(p, file, at))
+}
