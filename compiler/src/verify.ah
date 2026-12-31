@@ -1,0 +1,185 @@
+//! Proves that functions keep their contracts and do not panic, whatever their arguments are.
+//!
+//! What is trusted: the solver Z3, the encoding in this module, and that functions of `std` which
+//! the encoding cannot look into return without a panic. A contract that is not proved is still
+//! checked while the program runs.
+
+mod calls;
+mod exec;
+mod graph;
+mod loops;
+mod ops;
+mod smt;
+mod sorts;
+mod value;
+
+pub use exec::Problem;
+pub use smt::{Cache, find};
+use crate::check::least;
+use crate::check::tir::{Program, Proof};
+use crate::diag::Diagnostic;
+use exec::{Exec, Stop};
+use std::env::Env;
+use std::fs::Files;
+use std::process::Programs;
+use std::sync::Lock;
+
+pub enum Outcome {
+    Proved,
+    Failed(Vec<Problem>),
+    /// It uses something that proofs do not cover.
+    Skipped(Problem),
+}
+
+/// What came out for all functions together.
+#[derive(Default)]
+pub struct Report {
+    pub diags: Vec<Diagnostic>,
+    pub proved: usize,
+    pub failed: usize,
+    pub skipped: usize,
+}
+
+/// Proves everything in `program.proofs` with the solver of this system, and remembers it.
+pub fn prove_marked(program: &Program) -> Report needs { Env, Files, Programs } {
+    if program.proofs.is_empty() {
+        return Default::default();
+    }
+    prove_with(program, find().as_deref(), &Cache::open(Cache::usual()))
+}
+
+pub fn prove_with(
+    program: &Program,
+    z3: Option<&str>,
+    cache: &Cache,
+) -> Report needs { Files, Programs } {
+    report(program, prove(program, z3, cache), z3.is_none())
+}
+
+/// Says what came out. `missing` is whether there is no solver.
+pub fn report(program: &Program, outcomes: Result<Vec<Outcome>, String>, missing: bool) -> Report {
+    let mut r: Report = Default::default();
+    let outcomes = match outcomes {
+        Ok(o) => o,
+        Err(message) => {
+            let span = program.proofs[0].span;
+            let mut d = Diagnostic::error("E0703", span, "nothing is proved: {message}");
+            if missing {
+                let from = "https://github.com/Z3Prover/z3/releases";
+                d = d.help(
+                    "install it with your package manager or from {from}, or name it in `AHOM_Z3`",
+                );
+            }
+            r.failed = program.proofs.len();
+            r.diags.push(d);
+            return r;
+        }
+    };
+    for (p, o) in program.proofs.iter().zip(outcomes) {
+        let (code, problems) = match o {
+            Outcome::Proved => {
+                r.proved += 1;
+                continue;
+            }
+            Outcome::Failed(problems) => {
+                r.failed += 1;
+                ("E0701", problems)
+            }
+            Outcome::Skipped(problem) => {
+                r.skipped += 1;
+                ("E0702", Vec::from([problem]))
+            }
+        };
+        let args = if p.args.is_empty() { String::new() } else { "<{p.args}>" };
+        for x in problems {
+            // Another instance of a generic function can have the same problem.
+            if r.diags.iter().any(|d| d.span == x.span && d.message == x.message) {
+                continue;
+            }
+            let mut d = Diagnostic::error(code, x.span, x.message);
+            d.notes = x.notes;
+            if x.unsure {
+                d = d.help("this was too hard for the solver; an `assert` on the way may help it");
+            } else if !x.values.is_empty() {
+                let values: Vec<String> = x.values.iter().map(|(name, v)| "{name} = {v}").collect();
+                d = d.help("it may fail with {values.join(", ")}");
+            }
+            r.diags.push(d.help("so `{p.name}{args}` is not proved"));
+        }
+    }
+    r
+}
+
+/// How many functions are proved at the same time.
+const TASKS: usize = 4;
+
+/// Proves the functions that `program.proofs` lists. An error means that nothing can be proved.
+pub fn prove(
+    program: &Program,
+    z3: Option<&str>,
+    cache: &Cache,
+) -> Result<Vec<Outcome>, String> needs { Files, Programs } {
+    let graph = graph::Graph::new(program);
+    let next = Lock::new(0);
+    let mut found: Vec<(usize, Result<Outcome, String>)> = Vec::new();
+    let work = || {
+        let mut out = Vec::new();
+        loop {
+            let i = next.with(|n| {
+                *n += 1;
+                *n - 1
+            });
+            let Some(p) = program.proofs.get(i) else { return out };
+            out.push((i, one(program, &graph, p, z3, cache)));
+        }
+    };
+    scope {
+        let mut running = Vec::new();
+        for _ in 0..least(TASKS, program.proofs.len()) {
+            running.push(spawn(&work));
+        }
+        for t in running {
+            found.extend(t.join());
+        }
+    }
+    cache.save();
+    found.sort_by_key(|f| f.0);
+    let mut out = Vec::new();
+    for (_, o) in found {
+        out.push(o?);
+    }
+    Ok(out)
+}
+
+fn one(
+    program: &Program,
+    graph: &graph::Graph,
+    proof: &Proof,
+    z3: Option<&str>,
+    cache: &Cache,
+) -> Result<Outcome, String> needs { Programs } {
+    let Some(id) = proof.id else {
+        let message = "`{proof.name}` was not used with any types that it could be proved for";
+        return Ok(Outcome::Skipped(Problem::new(proof.span, message)));
+    };
+    let solver = smt::Solver::new(|| smt::launch(z3), cache);
+    let mut x = Exec::new(program, graph, solver, id);
+    let r = x.prove(proof);
+    if let Some(message) = x.solver.broken.take() {
+        return Err(message);
+    }
+    let mut problems = take(&mut x.problems);
+    if proof.marks.total {
+        let endless = graph::endless(program, graph, id);
+        problems.extend(endless.into_iter().map(|(span, what)| Problem::new(span, what)));
+    }
+    if !problems.is_empty() {
+        return Ok(Outcome::Failed(problems));
+    }
+    Ok(match r {
+        Ok(_) => Outcome::Proved,
+        Err(
+            Stop { span, what },
+        ) => { Outcome::Skipped(Problem::new(span, "proofs do not cover {what} yet")) }
+    })
+}

@@ -46,13 +46,18 @@ pub fn prove_marked(program: &Program) -> Report {
 }
 
 pub fn prove_with(program: &Program, z3: Option<&Path>, cache: &Cache) -> Report {
+    report(program, prove(program, z3, cache), z3.is_none())
+}
+
+/// Says what came out. `missing` is whether there is no solver.
+pub fn report(program: &Program, outcomes: Result<Vec<Outcome>, String>, missing: bool) -> Report {
     let mut r = Report::default();
-    let outcomes = match prove(program, z3, cache) {
+    let outcomes = match outcomes {
         Ok(o) => o,
         Err(message) => {
             let span = program.proofs[0].span;
             let mut d = Diagnostic::error("E0703", span, format!("nothing is proved: {message}"));
-            if z3.is_none() {
+            if missing {
                 d = d.help(
                     "install it with your package manager or from \
                      https://github.com/Z3Prover/z3/releases, or name it in `AHOM_Z3`",

@@ -1,5 +1,6 @@
 //! Other programs.
 
+use super::net::{Stream, to_program};
 use super::os::{IoError, call, taken};
 
 /// What to run, and how.
@@ -35,6 +36,24 @@ impl Command {
         self.vars.push((name.to_string(), value.to_string()));
         self
     }
+
+    /// All but the input, as one text for the runtime.
+    fn words(&self) -> String fails { IoError } {
+        let mut words = Vec::from([
+            self.folder.clone().unwrap_or(String::new()),
+            self.vars.len().to_string(),
+        ]);
+        for (name, value) in &self.vars {
+            words.push(name.clone());
+            words.push(value.clone());
+        }
+        words.push(self.program.clone());
+        words.extend(self.args.clone());
+        if words.iter().any(|w| w.contains("\0")) {
+            fail IoError::Other("a zero character cannot be given to a program".to_string());
+        }
+        words.join("\0")
+    }
 }
 
 /// What came of it.
@@ -55,29 +74,25 @@ impl Finished {
 pub service Programs {
     /// Runs a program, and waits for its end.
     fn run(command: &Command) -> Finished fails { IoError };
+
+    /// Starts a program, and goes on while it runs. What is written to the stream is what the
+    /// program reads, after `input`, and the other way around. Nobody sees its errors. It is ended
+    /// together with the stream.
+    fn start(command: &Command) -> Box<dyn Stream> fails { IoError };
 }
 
 pub layer Programs::host {
     fn run(command: &Command) -> Finished fails { IoError } {
-        let mut words = Vec::from([
-            command.folder.clone().unwrap_or(String::new()),
-            command.vars.len().to_string(),
-        ]);
-        for (name, value) in &command.vars {
-            words.push(name.clone());
-            words.push(value.clone());
-        }
-        words.push(command.program.clone());
-        words.extend(command.args.clone());
-        if words.iter().any(|w| w.contains("\0")) {
-            fail IoError::Other("a zero character cannot be given to a program".to_string());
-        }
-        let status = call(18, &words.join("\0"), &command.input, 0)?;
+        let status = call(18, &command.words()?, &command.input, 0)?;
         let all = taken();
         let mut n = 0;
         for i in 0..8 {
             n += (all[i] as usize) << (i * 8);
         }
         Finished { status, out: all[8..8 + n].to_vec(), errors: all[8 + n..].to_vec() }
+    }
+
+    fn start(command: &Command) -> Box<dyn Stream> fails { IoError } {
+        to_program(call(27, &command.words()?, &command.input, 0)?)
     }
 }

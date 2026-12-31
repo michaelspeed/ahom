@@ -10,6 +10,7 @@ mod native;
 mod package;
 mod parser;
 mod source;
+mod verify;
 mod walk;
 
 use diag::Diagnostic;
@@ -25,12 +26,15 @@ fn main() {
     let args = Env::args();
     if args.len() < 2 {
         eprintln(
-            "usage: ahomc tokens|tree|format|load|check|found FILE.., ahomc build FILE OUT, or ahomc objects FOLDER FILE..",
+            "usage: ahomc tokens|tree|format|load|check|found|prove FILE.., ahomc build FILE OUT, or ahomc objects FOLDER FILE..",
         );
         return;
     }
     if args[0] == "check" || args[0] == "found" {
         return check_files(&args[1..], args[0] == "found");
+    }
+    if args[0] == "prove" {
+        return prove_files(&args[1..]);
     }
     if args[0] == "build" && args.len() == 3 {
         return build_file(&args[1], &args[2]);
@@ -232,6 +236,74 @@ fn check_files(paths: &[String], all: bool) needs { Env, Files, Programs, Random
         }
         for d in &diags {
             print(&d.render(&loaded.map));
+        }
+    }
+}
+
+/// Proves every function in some programs, and prints all that came out.
+fn prove_files(paths: &[String]) needs { Env, Files, Programs, Random, Stdio } {
+    let std = library() catch {
+        e: IoError => return eprintln("cannot read the standard library: {e:?}"),
+    };
+    let z3 = verify::find();
+    for path in paths {
+        let mut loaded = match loader::load(path) {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                eprintln("cannot read {path}: {e:?}");
+                continue;
+            }
+        };
+        println("== {path}");
+        let mut diags = take(&mut loaded.diags);
+        if diags.is_empty() {
+            let mut how = check::Options::new();
+            how.prove = check::Prove::All;
+            let found = check::check(&std, &mut loaded.map, &loaded.root, how);
+            diags = found.diags;
+            if let Some(p) = &found.program && !p.proofs.is_empty() {
+                let cache = verify::Cache::open(verify::Cache::usual());
+                let outcomes = verify::prove(p, z3.as_deref(), &cache);
+                if let Ok(all) = &outcomes {
+                    print_outcomes(p, all);
+                }
+                let r = verify::report(p, outcomes, z3.is_none());
+                println("{r.proved} proved, {r.failed} failed, {r.skipped} skipped");
+                diags.extend(r.diags);
+            }
+        }
+        for d in &diags {
+            print(&d.render(&loaded.map));
+        }
+    }
+}
+
+/// Prints what came out for each function, with everything that is known about its problems.
+fn print_outcomes(p: &check::tir::Program, all: &[verify::Outcome]) needs { Stdio } {
+    for (proof, o) in p.proofs.iter().zip(all) {
+        let name = "{proof.name}<{proof.args}> {place(proof.span)}";
+        let problems: &[verify::Problem] = match o {
+            verify::Outcome::Proved => {
+                println("proved {name}");
+                continue;
+            }
+            verify::Outcome::Failed(problems) => {
+                println("failed {name}");
+                problems
+            }
+            verify::Outcome::Skipped(problem) => {
+                println("skipped {name}: {place(problem.span)} {problem.message}");
+                continue;
+            }
+        };
+        for x in problems {
+            println("  {place(x.span)} {x.message}{if x.unsure { " (unsure)" } else { "" }}");
+            for (at, text) in &x.notes {
+                println("    {at.map_or("-".to_string(), place)} {text}");
+            }
+            for (name, v) in &x.values {
+                println("    {name} = {v}");
+            }
         }
     }
 }
