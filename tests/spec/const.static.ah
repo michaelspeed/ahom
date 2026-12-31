@@ -74,3 +74,37 @@ static A: i32 = 1;
 const B: i32 = A;
 
 fn main() {}
+
+//# constants_can_refer: run
+struct Rule {
+    name: &str,
+    needs: &[&str],
+}
+
+const WORDS: &[&str] = &["one", "two", "three"];
+const RULES: &[Rule] = &[
+    Rule { name: "a", needs: &[] },
+    Rule { name: "b", needs: &["a", "c"] },
+];
+const NUMBER: &i32 = &(20 + 2);
+
+fn longest() -> &str {
+    let mut out = "";
+    for w in WORDS {
+        if w.len() > out.len() {
+            out = w;
+        }
+    }
+    out
+}
+
+fn main() {
+    println("{longest()} {WORDS.len()} {WORDS.contains(&"two")} {*NUMBER}");
+    for r in RULES {
+        println("{r.name} {r.needs:?}");
+    }
+}
+
+//= three 3 true 22
+//= a []
+//= b ["a", "c"]

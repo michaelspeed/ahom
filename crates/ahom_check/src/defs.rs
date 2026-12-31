@@ -460,8 +460,10 @@ impl<'a> Checker<'a> {
                 self.examples.push(test);
                 next.3 += 1;
             } else {
-                let out = body::check_const(&mut self, next.1);
-                self.consts[next.1].out = Some(out);
+                if self.consts[next.1].out.is_none() {
+                    let out = body::check_const(&mut self, next.1);
+                    self.consts[next.1].out = Some(out);
+                }
                 next.1 += 1;
             }
         }
@@ -1131,7 +1133,11 @@ impl<'a> Checker<'a> {
         };
         let mut d = Diagnostic::error(code, name.span, format!("`{}` {what}{place}", name.name));
         if let PathError::Private(_) = error {
-            d = d.help("mark it `pub` to use it from here");
+            let from = crate::choices::in_std(&name.name).next();
+            d = d.help(match from.filter(|_| path[0].name == "std") {
+                Some(m) => format!("it comes from `std::{m}`"),
+                None => "mark it `pub` to use it from here".to_string(),
+            });
         }
         // Whoever knows more names adds what they suggest.
         if let PathError::Missing(0) = error

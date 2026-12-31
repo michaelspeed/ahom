@@ -84,3 +84,8 @@ mod a {
 fn main() {
     a::b::g();
 }
+
+//# only_imported_there: error E0103 it comes from `std::os`
+use std::io::IoError;
+
+fn main() {}

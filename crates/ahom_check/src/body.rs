@@ -295,7 +295,44 @@ pub fn check_const(ck: &mut Checker, id: usize) -> tir::Body {
     b.finish(&mut [], &mut body);
     let uses = std::mem::take(&mut b.uses);
     ck.consts[id].uses = uses;
+    if ck.consts[id].generics.is_empty() {
+        settle(ck, id, &mut body.expr);
+    }
     body
+}
+
+/// What a constant refers to has to stay, so each `&value` in it becomes a `static` without a name.
+fn settle(ck: &mut Checker, id: usize, e: &mut Expr) {
+    fn alone(e: &mut Expr) -> bool {
+        use ExprKind::*;
+        !matches!(e.kind, Local(_) | Closure { .. } | Return(_) | Break(..) | Continue(_) | Error)
+            && e.children().into_iter().all(alone)
+    }
+    for c in e.children() {
+        settle(ck, id, c);
+    }
+    let ExprKind::Ref(false, to) = &mut e.kind else { return };
+    if to.kind.is_place() || !alone(to) {
+        return;
+    }
+    let hidden = ck.consts.len();
+    let (ast, module) = (ck.consts[id].ast, ck.consts[id].module);
+    let expr = std::mem::replace(&mut **to, mk(ExprKind::Error, Ty::Error, e.span));
+    ck.consts.push(crate::defs::ConstDef {
+        ast,
+        module,
+        generics: Vec::new(),
+        preds: Vec::new(),
+        assoc: HashMap::new(),
+        in_trait: None,
+        self_ty: None,
+        ty: expr.ty.clone(),
+        visible: Some(module),
+        is_static: true,
+        uses: Vec::new(),
+        out: Some(tir::Body { locals: 0, ty: expr.ty.clone(), expr }),
+    });
+    e.kind = ExprKind::Static(hidden);
 }
 
 pub fn mk(kind: ExprKind, ty: Ty, span: Span) -> Expr {

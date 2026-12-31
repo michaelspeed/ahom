@@ -90,7 +90,7 @@ fn distance(a: &str, b: &str) -> usize {
 }
 
 /// The modules of `std` that have something public with this name.
-fn in_std(name: &str) -> impl Iterator<Item = &'static str> {
+pub fn in_std(name: &str) -> impl Iterator<Item = &'static str> {
     let has = move |text: &str| {
         text.lines().filter_map(|l| l.strip_prefix("pub ")).any(|l| {
             let mut words = l.split(|c: char| !c.is_alphanumeric() && c != '_');
