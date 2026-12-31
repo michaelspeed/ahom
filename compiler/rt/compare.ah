@@ -265,5 +265,5 @@ fn hash(before: u64, ptr: *const u8, len: usize) -> u64 {
 
 #[export_name = "ahom_seed"]
 fn seed() -> u64 {
-    if COUNT { 1 } else { world().seed }
+    world().first.seed
 }

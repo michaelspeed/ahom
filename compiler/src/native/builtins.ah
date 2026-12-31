@@ -73,7 +73,11 @@ impl Gen {
                 let (p, n) = self.words(v);
                 self.rt("hash", &[args[0], p, n])
             }
-            B::HostSeed => self.rt("seed", &[]),
+            B::HostSeed => {
+                // The runtime keeps it among what it knows about the first task.
+                let first = self.data(self.cx.globals.first);
+                self.b.steady(first, 5 * 8)
+            }
             B::Panic => {
                 let v = self.operand(&es[0])?;
                 let (p, n) = self.words(v);

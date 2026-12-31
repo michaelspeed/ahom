@@ -29,7 +29,7 @@ pub struct Long {
 }
 
 pub struct Local {
-    // Generated code reads the first five.
+    // Generated code reads the first six.
     /// Above zero while a contract is checked.
     pub quiet: usize,
     /// The struct with invariants whose function is running, counted from one.
@@ -40,6 +40,8 @@ pub struct Local {
     pub floor: usize,
     /// Where each thread keeps the address of its record. Only the first task knows it.
     pub key: usize,
+    /// What hashes start with. Only the first task knows it.
+    pub seed: u64,
 
     pub witnesses: Vec<String>,
     pub shown: Vec<String>,
@@ -62,7 +64,6 @@ pub struct World {
     pub arguments: usize,
     pub argument_count: usize,
     pub variables: usize,
-    pub seed: u64,
     pub since: u64,
 
     /// What was printed and not written yet.

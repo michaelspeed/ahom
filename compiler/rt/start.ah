@@ -34,9 +34,9 @@ fn first(count: i32, arguments: usize, variables: usize) -> i32 {
     w.since = now();
     // The compiler's tests compare what programs show.
     if COUNT {
-        w.seed = 1;
+        w.first.seed = 1;
     } else {
-        random(&mut w.seed as *mut u64 as P, 8);
+        random(&mut w.first.seed as *mut u64 as P, 8);
     }
     if is_set("AHOM_ORDERS\0") {
         order::explore();
