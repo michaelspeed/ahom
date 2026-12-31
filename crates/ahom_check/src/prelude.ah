@@ -783,11 +783,19 @@ impl Number for f64 {
     }
 }
 
+/// A type that holds no references. Types have it by themselves. With `trait Shape: Owned`, a
+/// `Box<dyn Shape>` can go anywhere, because nothing in it is borrowed.
+pub trait Owned {}
+
 // The compiler knows some types by their position, so this comes last.
 pub mod std {
     pub mod app;
 
     pub mod collections;
+
+    pub mod crypto;
+
+    pub mod db;
 
     pub mod env;
 
@@ -814,6 +822,8 @@ pub mod std {
     pub mod text;
 
     pub mod time;
+
+    pub mod url;
 }
 
 pub use std::collections::{Hash, HashMap, HashSet, Hasher};

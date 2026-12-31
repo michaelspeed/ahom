@@ -32,6 +32,7 @@ fn main() {
         println(w);
     }
 }
+
 //= ab
 //= cd
 //= e
@@ -92,6 +93,7 @@ fn main() {
     c.up();
     println("{n}");
 }
+
 //= 3
 
 //# mutable_is_not_copied: error E0405
@@ -151,6 +153,7 @@ fn main() {
     let all = Evens { of: &v, at: 0 }.collect();
     println("{all:?}");
 }
+
 //= [2, 4]
 
 //# own_iterator_of_itself: error E0409
@@ -212,3 +215,88 @@ fn main() {
         None => {}
     }
 }
+
+//# mutable_reference_to_something_that_borrows: run
+struct Lines {
+    all: Vec<&str>,
+}
+
+struct Reader {
+    out: &mut Lines,
+    text: &str,
+}
+
+impl Reader {
+    fn read(&mut self) {
+        for l in self.text.lines() {
+            self.out.all.push(l);
+        }
+    }
+
+    fn done(self) -> usize {
+        self.out.all.len()
+    }
+}
+
+fn main() {
+    let text = "a\nb".to_string();
+    let mut lines = Lines { all: Vec::new() };
+    let mut r = Reader { out: &mut lines, text: &text };
+    r.read();
+    println("{r.done()}");
+    lines.all.push("c");
+    Reader { out: &mut lines, text: "d" }.read();
+    println("{lines.all:?}");
+}
+
+//= 2
+//= ["a", "b", "c", "d"]
+
+//# what_goes_in_lives_long_enough: error E0408 `text` does not live long enough
+struct Lines {
+    all: Vec<&str>,
+}
+
+struct Reader {
+    out: &mut Lines,
+    text: &str,
+}
+
+impl Reader {
+    fn read(&mut self) {
+        self.out.all.push(self.text);
+    }
+}
+
+fn main() {
+    let mut lines = Lines { all: Vec::new() };
+    {
+        let text = "a".to_string();
+        Reader { out: &mut lines, text: &text }.read();
+    }
+    println("{lines.all:?}");
+}
+
+//# in_use_while_it_is_held: error E0407
+struct Holder {
+    n: &mut Vec<&i32>,
+}
+
+fn main() {
+    let x = 1;
+    let mut n = Vec::new();
+    let h = Holder { n: &mut n };
+    n.push(&x);
+    h.n.push(&x);
+}
+
+//# result_can_hold_what_is_not_kept: run
+fn at<T, R, F: FnOnce(&T) -> R>(x: T, f: F) -> R {
+    f(&x)
+}
+
+fn main() {
+    println("{at(5, |x| *x + 1)}");
+}
+
+//= 6

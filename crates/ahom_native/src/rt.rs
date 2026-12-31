@@ -2538,6 +2538,22 @@ mod os {
                 }
                 Ok(0)
             }
+            40..=42 => {
+                let at = (n.max(0) as usize).min(b.len());
+                let (key, text) = b.split_at(at);
+                let mut out = vec![0; 32];
+                let fine = match what {
+                    40 => crypto::sha256(b, &mut out),
+                    41 => crypto::hmac(key, text, &mut out),
+                    _ => crypto::pbkdf2(key, text, a.parse().unwrap_or(1), &mut out),
+                };
+                if !fine {
+                    LEFT.set(b"no such library".to_vec());
+                    return Err(-7);
+                }
+                LEFT.set(out);
+                Ok(0)
+            }
             _ => unreachable!("`std::os` knows the numbers"),
         }
     }
@@ -2565,5 +2581,100 @@ mod os {
         // Every byte is taken as it is; nothing looks at this as text.
         let bytes = unsafe { String::from_utf8_unchecked(LEFT.take()) };
         unsafe { to.write(owned(bytes)) };
+    }
+}
+
+/// What the library of the system can do. `out` has room for 32 bytes, and `false` says that it
+/// did not work.
+#[cfg(target_os = "macos")]
+mod crypto {
+    unsafe extern "C" {
+        fn CC_SHA256(data: *const u8, len: u32, out: *mut u8) -> *mut u8;
+        fn CCHmac(kind: u32, key: *const u8, key_len: usize, data: *const u8, len: usize, out: *mut u8);
+        fn CCKeyDerivationPBKDF(
+            kind: u32,
+            password: *const u8,
+            password_len: usize,
+            salt: *const u8,
+            salt_len: usize,
+            digest: u32,
+            rounds: u32,
+            out: *mut u8,
+            out_len: usize,
+        ) -> i32;
+    }
+
+    pub fn sha256(data: &[u8], out: &mut [u8]) -> bool {
+        let Ok(len) = u32::try_from(data.len()) else { return false };
+        unsafe { CC_SHA256(data.as_ptr(), len, out.as_mut_ptr()) };
+        true
+    }
+
+    pub fn hmac(key: &[u8], data: &[u8], out: &mut [u8]) -> bool {
+        let (k, d) = (key.as_ptr(), data.as_ptr());
+        unsafe { CCHmac(2, k, key.len(), d, data.len(), out.as_mut_ptr()) };
+        true
+    }
+
+    pub fn pbkdf2(password: &[u8], salt: &[u8], rounds: u32, out: &mut [u8]) -> bool {
+        let (p, s) = (password.as_ptr(), salt.as_ptr());
+        let (o, n) = (out.as_mut_ptr(), out.len());
+        unsafe { CCKeyDerivationPBKDF(2, p, password.len(), s, salt.len(), 3, rounds, o, n) == 0 }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod crypto {
+    use std::ffi::{CStr, c_char, c_int, c_void};
+    use std::mem::transmute;
+    use std::ptr::null_mut;
+
+    unsafe extern "C" {
+        fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+
+    fn find(name: &CStr) -> Option<*mut c_void> {
+        [c"libcrypto.so.3", c"libcrypto.so.1.1", c"libcrypto.so"].iter().find_map(|l| {
+            // 2 is `RTLD_NOW`. Opening it again gives the same library.
+            let library = unsafe { dlopen(l.as_ptr(), 2) };
+            let f = if library.is_null() { library } else { unsafe { dlsym(library, name.as_ptr()) } };
+            (!f.is_null()).then_some(f)
+        })
+    }
+
+    pub fn sha256(data: &[u8], out: &mut [u8]) -> bool {
+        let Some(f) = find(c"SHA256") else { return false };
+        type F = unsafe extern "C" fn(*const u8, usize, *mut u8) -> *mut u8;
+        !unsafe { transmute::<*mut c_void, F>(f)(data.as_ptr(), data.len(), out.as_mut_ptr()) }.is_null()
+    }
+
+    fn digest() -> Option<*const c_void> {
+        type F = unsafe extern "C" fn() -> *const c_void;
+        Some(unsafe { transmute::<*mut c_void, F>(find(c"EVP_sha256")?)() })
+    }
+
+    pub fn hmac(key: &[u8], data: &[u8], out: &mut [u8]) -> bool {
+        let (Some(f), Some(d)) = (find(c"HMAC"), digest()) else { return false };
+        let Ok(n) = c_int::try_from(key.len()) else { return false };
+        type F = unsafe extern "C" fn(
+            *const c_void, *const u8, c_int, *const u8, usize, *mut u8, *mut u32,
+        ) -> *mut u8;
+        let f: F = unsafe { transmute(f) };
+        !unsafe { f(d, key.as_ptr(), n, data.as_ptr(), data.len(), out.as_mut_ptr(), null_mut()) }.is_null()
+    }
+
+    pub fn pbkdf2(password: &[u8], salt: &[u8], rounds: u32, out: &mut [u8]) -> bool {
+        let (Some(f), Some(d)) = (find(c"PKCS5_PBKDF2_HMAC"), digest()) else { return false };
+        let (Ok(p), Ok(s), Ok(r)) =
+            (password.len().try_into(), salt.len().try_into(), rounds.try_into())
+        else {
+            return false;
+        };
+        type F = unsafe extern "C" fn(
+            *const u8, c_int, *const u8, c_int, c_int, *const c_void, c_int, *mut u8,
+        ) -> c_int;
+        let f: F = unsafe { transmute(f) };
+        unsafe { f(password.as_ptr(), p, salt.as_ptr(), s, r, d, out.len() as c_int, out.as_mut_ptr()) == 1 }
     }
 }

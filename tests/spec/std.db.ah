@@ -1,0 +1,108 @@
+//# rows: run
+use std::db::{Db, DbError, FromRow, Pool, Row, ToSql, Value};
+
+#[derive(FromRow, Debug)]
+struct Item {
+    id: u8,
+    tags: Option<String>,
+    data: Vec<u8>,
+}
+
+service Items {
+    fn get(id: u8) -> Option<Item> fails { DbError };
+}
+
+layer Db::fake(asked: &mut Vec<String>) {
+    fn query(sql: &str, args: &[Value]) -> Vec<Row> fails { DbError } {
+        asked.push("{sql} {args:?}");
+        Vec::from([Row::new(&[
+            ("data", Vec::from([1_u8, 255]).to_sql()),
+            ("tags", None::<String>.to_sql()),
+            ("id", 7.to_sql()),
+        ])])
+    }
+
+    fn execute(sql: &str, args: &[Value]) -> u64 fails { DbError } {
+        0
+    }
+
+    fn script(sql: &str) fails { DbError } {}
+
+    fn begin() -> std::db::Transaction fails { DbError } {
+        fail DbError::RolledBack
+    }
+}
+
+fn main() fails { DbError } {
+    let mut asked = Vec::new();
+    provide { Db::fake(&mut asked) } {
+        println("{std::db::first::<Item>("select * from items where id = $1", &[7.to_sql()])?:?}");
+    }
+    println("{asked:?}");
+    let row = Row::new(&[("a", 300.to_sql()), ("b", Value::Null)]);
+    println("{try { row.get::<u8>("a")? }:?} {try { row.get::<i32>("a")? }:?}");
+    println("{try { row.get::<i32>("b")? }:?} {try { row.get::<i32>("c")? }:?}");
+    for a in ["mysql://a@b", "postgres://b/c", "postgres://a@b/c?sslmode=require"] {
+        match try { Pool::new(a, 1)? } {
+            Ok(_) => println("fine"),
+            Err(e) => println(&"{e}"),
+        }
+    }
+}
+
+//= Some(Item { id: 7, tags: None, data: [1, 255] })
+//= ["select * from items where id = $1 [Int(7)]"]
+//= Err(Mismatch("column `a` has 300, which does not fit")) Ok(300)
+//= Err(Mismatch("column `b` has null, which does not fit")) Err(Mismatch("there is no column `c`"))
+//= wrong address: it has to start with `postgres://`
+//= wrong address: it has to name a user
+//= wrong address: connections are not encrypted yet, so `sslmode=require` cannot work
+
+//# server: run
+use std::db::{self, Db, DbError, FromRow, Pool, Row, ToSql, Value};
+use std::net::{Net, Stream};
+use std::os::IoError;
+
+#[derive(FromRow, Debug)]
+struct Item {
+    id: u8,
+    name: Option<String>,
+}
+
+/// Speaks for a server, with what each message is answered by.
+fn answer(s: &mut dyn Stream, answers: &[&str]) fails { IoError } {
+    for a in answers {
+        s.read(1000)?;
+        s.write(&a.bytes().collect())?;
+    }
+}
+
+fn main() fails { IoError, DbError } {
+    let l = Net::listen("127.0.0.1:0")?;
+    let ready = "Z\0\0\0\x05I";
+    let columns = "T\0\0\0\x32\0\x02id\0{"\0".repeat(18)}name\0{"\0".repeat(18)}";
+    let rows = "D\0\0\0\x0f\0\x02\0\0\0\x017\0\0\0\0D\0\0\0\x0f\0\x02\0\0\0\x018\0\0\0\0";
+    let refused = "E\0\0\0\x13C23505\0Mtwice\0\0";
+    let hello = "R\0\0\0\x08\0\0\0\0{ready}";
+    let found = "1\0\0\0\x042\0\0\0\x04{columns}{rows}C\0\0\0\x0dSELECT 2\0{ready}";
+    let address = &"postgres://a:b@127.0.0.1:{l.port()}/c";
+    scope {
+        spawn(|| {
+            let _ = try {
+                let mut s = l.accept()?;
+                let refused = "{refused}{ready}";
+                let answers: [&str; 4] = [hello.as_str(), found.as_str(), refused.as_str(), "Z\0\0\0\x03"];
+                answer(&mut *s, &answers)?;
+            };
+        });
+        provide { Db::postgres(Pool::new(&address, 1)?) } {
+            println("{db::all::<Item>("select $1", &[5.to_sql()])?:?}");
+            println("{try { Db::script("x")? }:?}");
+            println("{try { Db::script("x")? }:?}");
+        }
+    }
+}
+
+//= [Item { id: 7, name: Some("") }, Item { id: 8, name: Some("") }]
+//= Err(Refused { code: "23505", message: "twice", detail: "" })
+//= Err(Protocol("something else than PostgreSQL would"))

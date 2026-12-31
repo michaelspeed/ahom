@@ -53,6 +53,8 @@ pub fn inspect(map: &mut SourceMap, root: &File) -> Checked {
 const STD: &[(&str, &str)] = &[
     ("app", include_str!("std/app.ah")),
     ("collections", include_str!("std/collections.ah")),
+    ("crypto", include_str!("std/crypto.ah")),
+    ("db", include_str!("std/db.ah")),
     ("env", include_str!("std/env.ah")),
     ("fs", include_str!("std/fs.ah")),
     ("http", include_str!("std/http.ah")),
@@ -66,6 +68,7 @@ const STD: &[(&str, &str)] = &[
     ("sync", include_str!("std/sync.ah")),
     ("text", include_str!("std/text.ah")),
     ("time", include_str!("std/time.ah")),
+    ("url", include_str!("std/url.ah")),
 ];
 
 /// The modules that every program needs.

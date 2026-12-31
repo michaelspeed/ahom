@@ -76,12 +76,14 @@ impl<T> Drop for Shared<T> {
 pub struct Lock<T> {
     /// The task that holds it, and how often it was given back.
     words: [usize; 2],
+    /// Says that a `T` can be put in, so that references in it have to live long enough.
+    puts: [*mut T; 0],
     value: T,
 }
 
 impl<T> Lock<T> {
     pub fn new(value: T) -> Lock<T> {
-        Lock { words: [0, 0], value }
+        Lock { words: [0, 0], puts: [], value }
     }
 
     /// Waits until no other task uses the value, and gives it to `f`.

@@ -35,18 +35,34 @@ pub struct Shared {
     pub wanted: HashMap<FnId, FnId>,
 }
 
-/// Whether a type of the program has references of its own, and whether something can be put in
-/// through it, so that its regions have to match exactly.
+/// What a type of the program has besides its type arguments.
 #[derive(Clone, Copy, Default)]
 struct Shape {
+    /// References of its own. They share a region.
     refs: bool,
+    /// Whether that region has to match exactly, because something can be put in.
+    firm: bool,
+    /// A `&mut` of its own that is not behind another one. These share another region, because
+    /// they may well end before what is behind them does.
+    holder: bool,
+    /// Whether something can be put in through it, so that the regions in its type arguments have
+    /// to match exactly.
     exact: bool,
+}
+
+impl Shape {
+    /// How many slots its own references have.
+    fn own(self) -> usize {
+        usize::from(self.refs) + usize::from(self.holder)
+    }
 }
 
 /// How a type's own reference stands in it.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Own {
     Plain,
+    /// A `&mut` that is not behind another one.
+    Holder,
     /// Behind a `&mut`.
     Exact,
     /// The hidden type of an `impl Trait`.
@@ -64,6 +80,81 @@ pub struct Inst {
 pub enum Source {
     Params(Vec<usize>),
     Unclear,
+}
+
+/// Whether something can be put into a type through what it holds, and whether that is so even
+/// without a `&mut` in it.
+fn puts_in(ck: &Checker, id: AdtId) -> (bool, bool) {
+    let mut firm = false;
+    let mut out = false;
+    let mut seen = vec![id];
+    let mut i = 0;
+    while i < seen.len() {
+        // Calls change the state of a layer, even through a shared reference.
+        firm |= ck.layers.iter().any(|l| l.adt == seen[i]);
+        for f in ck.adts[seen[i]].variants.iter().flat_map(|v| &v.fields) {
+            f.ty.map(&mut |t| {
+                out |=
+                    matches!(t, Ty::Ref(true, _) | Ty::Ptr(true, _) | Ty::Assoc(..) | Ty::Fn(..));
+                out |= matches!(t, Ty::Ref(true, _));
+                firm |= matches!(t, Ty::Ptr(true, _) | Ty::Assoc(..) | Ty::Fn(..))
+                    || matches!(t, Ty::Dyn(tr, _) if !ck.owned_trait(tr.id));
+                if let Ty::Adt(inner, _) = t
+                    && !seen.contains(inner)
+                {
+                    seen.push(*inner);
+                }
+                None
+            });
+        }
+        i += 1;
+    }
+    (out || firm, firm)
+}
+
+/// Notes the references in the type of a field.
+fn find_refs(ck: &Checker, ty: &Ty, deep: bool, s: &mut Shape, seen: &mut Vec<(AdtId, bool)>) {
+    let mut mark = || {
+        s.refs = true;
+        s.firm |= deep;
+    };
+    match ty {
+        Ty::Ref(true, t) if !deep => {
+            s.holder = true;
+            find_refs(ck, t, true, s, seen);
+        }
+        Ty::Ref(_, t) => {
+            mark();
+            find_refs(ck, t, deep, s, seen);
+        }
+        Ty::Iter(t) => {
+            mark();
+            find_refs(ck, t, deep, s, seen);
+        }
+        Ty::Tuple(ts) => ts.iter().for_each(|t| find_refs(ck, t, deep, s, seen)),
+        Ty::Array(t, _) | Ty::Slice(t) | Ty::Vec(t) | Ty::Box(t) | Ty::Range(t) => {
+            find_refs(ck, t, deep, s, seen)
+        }
+        Ty::Ptr(_, t) => find_refs(ck, t, true, s, seen),
+        Ty::Adt(id, args) => {
+            if !seen.contains(&(*id, deep)) {
+                seen.push((*id, deep));
+            }
+            if !args.is_empty() {
+                let deep = deep || puts_in(ck, *id).0;
+                args.iter().for_each(|t| find_refs(ck, t, deep, s, seen));
+            }
+        }
+        Ty::Dyn(tr, _) if ck.owned_trait(tr.id) => {}
+        Ty::Dyn(tr, assoc) => {
+            mark();
+            if !(FN..=FN_ONCE).contains(&tr.id) {
+                let parts = tr.args.iter().chain(assoc.iter().map(|a| &a.1));
+                parts.for_each(|t| find_refs(ck, t, true, s, seen));
+            }
+        }
+        _ => {}
+    }
 }
 
 impl Shared {
@@ -84,25 +175,15 @@ impl Shared {
         if let Some(s) = self.shapes.borrow().get(&id) {
             return *s;
         }
-        let mut s = Shape::default();
-        // Types can hold each other, so this visits each one once.
-        let mut seen = vec![id];
+        let (exact, firm) = puts_in(ck, id);
+        let mut s = Shape { exact, firm, ..Shape::default() };
+        // Types can hold each other, so this visits each one at most twice.
+        let mut seen = vec![(id, false)];
         let mut i = 0;
         while i < seen.len() {
-            // Calls change the state of a layer, even through a shared reference.
-            s.exact |= ck.layers.iter().any(|l| l.adt == seen[i]);
-            for f in ck.adts[seen[i]].variants.iter().flat_map(|v| &v.fields) {
-                f.ty.map(&mut |t| {
-                    s.refs |= matches!(t, Ty::Ref(..) | Ty::Iter(_) | Ty::Dyn(..));
-                    s.exact |=
-                        matches!(t, Ty::Ref(true, _) | Ty::Dyn(..) | Ty::Assoc(..) | Ty::Fn(..));
-                    if let Ty::Adt(inner, _) = t
-                        && !seen.contains(inner)
-                    {
-                        seen.push(*inner);
-                    }
-                    None
-                });
+            let (id, deep) = seen[i];
+            for f in ck.adts[id].variants.iter().flat_map(|v| &v.fields) {
+                find_refs(ck, &f.ty, deep, &mut s, &mut seen);
             }
             i += 1;
         }
@@ -133,10 +214,13 @@ impl Shared {
             }
             Ty::Adt(id, args) => {
                 let shape = self.shape(ck, *id);
-                let exact = exact || shape.exact;
                 if shape.refs {
+                    out.push(exact || shape.firm);
+                }
+                if shape.holder {
                     out.push(exact);
                 }
+                let exact = exact || shape.exact;
                 args.iter().for_each(|t| self.add_slots(ck, t, exact, out));
             }
             Ty::Closure(id, args) => {
@@ -151,6 +235,7 @@ impl Shared {
                     }
                 }
             }
+            Ty::Dyn(tr, _) if ck.owned_trait(tr.id) => {}
             Ty::Dyn(tr, assoc) => {
                 out.push(exact);
                 if !(FN..=FN_ONCE).contains(&tr.id) {
@@ -167,8 +252,9 @@ impl Shared {
     /// Whether a type from a header has references that it does not get from a type parameter.
     pub fn has_own(&self, ck: &Checker, ty: &Ty) -> bool {
         ty.any(|t| match t {
-            Ty::Ref(..) | Ty::Dyn(..) | Ty::Opaque(..) | Ty::Iter(_) => true,
-            Ty::Adt(id, _) => self.shape(ck, *id).refs,
+            Ty::Dyn(tr, _) => !ck.owned_trait(tr.id),
+            Ty::Ref(..) | Ty::Opaque(..) | Ty::Iter(_) => true,
+            Ty::Adt(id, _) => self.shape(ck, *id).own() > 0,
             _ => false,
         })
     }
@@ -302,9 +388,10 @@ impl<'c, 'a> Flow<'c, 'a> {
         out: &mut Regs,
     ) {
         let kind = if exact { Own::Exact } else { Own::Plain };
+        let holder = if exact { Own::Exact } else { Own::Holder };
         match ty {
             Ty::Ref(m, t) => {
-                out.push(own(self, kind));
+                out.push(own(self, if *m { holder } else { kind }));
                 self.walk_in(t, inst, exact || *m, own, out);
             }
             Ty::Iter(t) => {
@@ -316,11 +403,17 @@ impl<'c, 'a> Flow<'c, 'a> {
                 self.walk_in(t, inst, exact, own, out)
             }
             Ty::Adt(id, args) => {
-                if self.shared.shape(self.ck, *id).refs {
+                let shape = self.shared.shape(self.ck, *id);
+                if shape.refs {
                     out.push(own(self, kind));
                 }
+                if shape.holder {
+                    out.push(own(self, holder));
+                }
+                let exact = exact || shape.exact;
                 args.iter().for_each(|t| self.walk_in(t, inst, exact, own, out));
             }
+            Ty::Dyn(tr, _) if self.ck.owned_trait(tr.id) => {}
             Ty::Dyn(tr, assoc) => {
                 out.push(own(self, kind));
                 if !(FN..=FN_ONCE).contains(&tr.id) {
@@ -407,7 +500,7 @@ impl<'c, 'a> Flow<'c, 'a> {
             let mut inner = self.inst(&args, parts);
             let mut taken = None;
             let out = self.walk(decl, &mut inner, &mut |s, kind| {
-                if !gives || kind != Own::Plain {
+                if !gives || !matches!(kind, Own::Plain | Own::Holder) {
                     return rest(s);
                 }
                 *taken.get_or_insert_with(|| {
@@ -423,6 +516,23 @@ impl<'c, 'a> Flow<'c, 'a> {
         let m = self.region();
         regs.iter().for_each(|r| self.same(m, *r));
         vec![m; n]
+    }
+
+    /// For each slot of a type, whether it belongs to a type parameter of this function.
+    pub fn from_params(&mut self, ty: &Ty) -> Vec<bool> {
+        let mut count = 0;
+        ty.map(&mut |t| {
+            if let Ty::Param(i, _) = t {
+                count = count.max(i + 1);
+            }
+            None
+        });
+        let mark = self.region();
+        let mut inst = self.inst(&[], vec![vec![mark]; count]);
+        if ty.any(|t| matches!(t, Ty::Assoc(..) | Ty::Closure(..))) {
+            return vec![false; self.slots(ty).len()];
+        }
+        self.walk(ty, &mut inst, &mut |s, _| s.region()).iter().map(|r| *r == mark).collect()
     }
 
     /// Finds the regions of the type parameters in `decl`, which stands for `ty`.
@@ -444,7 +554,7 @@ impl<'c, 'a> Flow<'c, 'a> {
             | (Ty::Box(d), Ty::Box(t)) => self.matching(d, t, regs, found),
             (Ty::Tuple(ds), Ty::Tuple(ts)) => list(ds, ts, regs, found),
             (Ty::Adt(id, ds), Ty::Adt(_, ts)) => {
-                let skip = usize::from(self.shared.shape(self.ck, *id).refs);
+                let skip = self.shared.shape(self.ck, *id).own();
                 list(ds, ts, &regs[skip..], found)
             }
             _ => {}
@@ -474,15 +584,17 @@ impl<'c, 'a> Flow<'c, 'a> {
         match of {
             Ty::Tuple(ts) => self.split(ts, regs).get(i).cloned().unwrap_or_default(),
             Ty::Adt(id, args) => {
-                let refs = self.shared.shape(self.ck, *id).refs;
-                let own = if refs { regs.first().copied() } else { None };
-                let parts = self.split(args, &regs[usize::from(own.is_some())..]);
+                let shape = self.shared.shape(self.ck, *id);
+                let skip = shape.own().min(regs.len());
+                let refs = if shape.refs { regs.first().copied() } else { None };
+                let holder = if shape.holder { regs.get(skip - 1).copied() } else { None };
+                let parts = self.split(args, &regs[skip..]);
                 let mut inst = self.inst(args, parts);
                 let fields = &self.ck.adts[*id].variants[variant].fields;
                 let Some(decl) = fields.get(i).map(|f| f.ty.clone()) else { return Vec::new() };
-                let out = self.walk(&decl, &mut inst, &mut |s, _| match own {
-                    Some(r) => r,
-                    None => s.region(),
+                let out = self.walk(&decl, &mut inst, &mut |s, kind| {
+                    let own = if kind == Own::Holder { holder.or(refs) } else { refs.or(holder) };
+                    own.unwrap_or_else(|| s.region())
                 });
                 self.fitted(out, ty, &mut inst)
             }
@@ -523,7 +635,7 @@ impl<'c, 'a> Flow<'c, 'a> {
         let out = self.walk(&f.ret, &mut inst, &mut |s, kind| {
             let r = s.region();
             match kind {
-                Own::Plain => all.iter().for_each(|a| s.link(*a, r)),
+                Own::Plain | Own::Holder => all.iter().for_each(|a| s.link(*a, r)),
                 Own::Exact => inner.iter().for_each(|a| s.same(*a, r)),
                 Own::Hidden => every.iter().for_each(|a| s.link(*a, r)),
             }
@@ -658,7 +770,7 @@ impl<'c, 'a> Flow<'c, 'a> {
             let r = s.universal();
             s.results.push(r);
             let from = match kind {
-                Own::Plain => &all,
+                Own::Plain | Own::Holder => &all,
                 Own::Exact => &inner,
                 Own::Hidden => &every,
             };
@@ -697,6 +809,16 @@ impl<'c, 'a> Flow<'c, 'a> {
             Ty::Array(t, _) | Ty::Slice(t) | Ty::Vec(t) | Ty::Box(t) => self.nested(t, regs),
             Ty::Tuple(ts) => {
                 for (t, regs) in ts.iter().zip(self.split(ts, regs)) {
+                    self.nested(t, &regs);
+                }
+            }
+            Ty::Adt(id, args) => {
+                let shape = self.shared.shape(self.ck, *id);
+                if shape.own() == 2 && shape.firm && regs.len() > 1 {
+                    self.allowed.push((regs[0], regs[1]));
+                }
+                let parts = self.split(args, regs.get(shape.own()..).unwrap_or(&[]));
+                for (t, regs) in args.iter().zip(parts) {
                     self.nested(t, &regs);
                 }
             }

@@ -156,3 +156,16 @@ test "doubles" {
 }
 
 fn main() {}
+
+//# lock_keeps_what_lives_long_enough: error E0408 `b` does not live long enough
+use std::sync::Lock;
+
+fn main() {
+    let a = 1;
+    let l = Lock::new(&a);
+    {
+        let b = 5;
+        l.with(|x| *x = &b);
+    }
+    println("{l.with(|x| **x)}");
+}

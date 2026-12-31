@@ -1,0 +1,37 @@
+//# digests_and_passwords: run
+use std::crypto::*;
+use std::random::Random;
+fn b(s: &str) -> Vec<u8> { s.bytes().collect() }
+fn main() {
+    println(&hex(&sha256(&b("abc"))));
+    println(&hex(&sha256(&[])));
+    println(&hex(&hmac_sha256(&b("Jefe"), &b("what do ya want for nothing?"))));
+    println(&hex(&pbkdf2_sha256(&b("password"), &b("salt"), 4096)));
+    println(&hex(&pbkdf2_sha256(&b(""), &b("salt"), 1)));
+    for t in ["", "f", "fo", "foo", "foob", "fooba", "foobar"] {
+        let e = base64(&b(t));
+        println("{e} {from_base64(&e) == Some(b(t))}");
+    }
+    println("{from_base64("Zg=a"):?} {from_base64("Zg="):?} {from_base64("Z?=="):?} {from_hex("00fF"):?} {from_hex("0"):?} {from_hex("xx"):?}");
+    let h = hash_password("secret é");
+    println("{check_password("secret é", &h)} {check_password("secret e", &h)} {check_password("", "x$y")} {h.starts_with("pbkdf2-sha256$600000$")}");
+    println("{random_token().len()} {random_token() == random_token()}");
+    provide { Random::seeded(1) } { println(&random_token()); }
+}
+
+//= ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+//= e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+//= 5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843
+//= c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a
+//= f135c27993baf98773c5cdb40a5706ce6a345cde61b000a67858650cd6a324d7
+//=  true
+//= Zg== true
+//= Zm8= true
+//= Zm9v true
+//= Zm9vYg== true
+//= Zm9vYmE= true
+//= Zm9vYmFy true
+//= None None None Some([0, 255]) None None
+//= true false false true
+//= 64 false
+//= c15c0289ec2d0a9167ec8e65a18debbe5e5532fbeea293f80bc942ee9086c171

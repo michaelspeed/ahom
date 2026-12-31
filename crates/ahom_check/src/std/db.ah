@@ -1,0 +1,1005 @@
+//! Databases. So far PostgreSQL.
+
+use super::crypto::{base64, from_base64, from_hex, hex, hmac_sha256, pbkdf2_sha256, random_bytes};
+use super::crypto::{same_bytes, sha256};
+use super::net::{Net, Stream};
+use super::os::{IoError, call};
+use super::random::Random;
+use super::sync::{Lock, Shared};
+use super::url;
+
+#[derive(Clone, Eq, Debug)]
+pub enum DbError {
+    Io(IoError),
+    /// The server refused. `code` is the one of the SQL standard, such as `23505` for a value that
+    /// has to be unique.
+    Refused { code: String, message: String, detail: String },
+    /// A column is not there, or does not fit the type that should come out of it.
+    Mismatch(String),
+    /// The server says something that this client does not understand.
+    Protocol(String),
+    /// The address of the server is wrong, or asks for something that does not work.
+    Address(String),
+    /// The transaction had an error before, so that nothing of it was kept.
+    RolledBack,
+}
+
+impl DbError {
+    /// Whether a value that has to be unique was there already.
+    pub fn is_duplicate(&self) -> bool {
+        match self {
+            DbError::Refused { code, .. } => code == "23505",
+            _ => false,
+        }
+    }
+}
+
+impl Display for DbError {
+    fn to_string(&self) -> String {
+        match self {
+            DbError::Io(e) => "the database cannot be reached: {e}",
+            DbError::Refused { code, message, detail } => {
+                let more = if detail.is_empty() { "" } else { ": " };
+                "{message}{more}{detail} ({code})"
+            }
+            DbError::Mismatch(what) => what.clone(),
+            DbError::Protocol(what) => "the database sent {what}",
+            DbError::Address(what) => "wrong address: {what}",
+            DbError::RolledBack => "the transaction failed before".to_string(),
+        }
+    }
+}
+
+/// What goes into a statement in the place of `$1`, `$2` and so on.
+#[derive(Clone, Eq, Debug)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
+impl Value {
+    fn text(&self) -> Option<String> {
+        match self {
+            Value::Null => None,
+            Value::Bool(b) => Some("{b}"),
+            Value::Int(n) => Some("{n}"),
+            Value::Float(x) => Some("{x}"),
+            Value::Text(s) => Some(s.clone()),
+            Value::Bytes(b) => Some("\\x{hex(b)}"),
+        }
+    }
+}
+
+pub trait ToSql {
+    fn to_sql(&self) -> Value;
+}
+
+/// Reads a value out of the text that the database has for it, or `None` for `null`.
+pub trait FromSql {
+    fn from_sql(text: Option<&str>) -> Option<Self>;
+}
+
+/// A type that can be made out of a row. The derive takes each field from the column with its name.
+pub trait FromRow {
+    fn from_row(row: &Row) -> Self fails { DbError };
+
+    derive {
+        fn from_row(row: &Row) -> Self fails { DbError } {
+            match build(type_name(), |f| row.get(f.name)?) {
+                Some(x) => x,
+                None => panic("only a struct can come out of a row"),
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Row {
+    names: Shared<Vec<String>>,
+    cells: Vec<Option<String>>,
+}
+
+impl Row {
+    /// A row for a test. The cells are what `Value` has.
+    pub fn new(cells: &[(&str, Value)]) -> Row {
+        let names = cells.iter().map(|c| c.0.to_string()).collect();
+        Row { names: Shared::new(names), cells: cells.iter().map(|c| c.1.text()).collect() }
+    }
+
+    pub fn names(&self) -> &[String] {
+        self.names.get()
+    }
+
+    /// The value in the column with a name.
+    pub fn get<T: FromSql>(&self, name: &str) -> T fails { DbError } {
+        for (i, n) in self.names.get().iter().enumerate() {
+            if n == name {
+                return self.at(i)?;
+            }
+        }
+        fail DbError::Mismatch("there is no column `{name}`")
+    }
+
+    /// The value in a column, counted from 0.
+    pub fn at<T: FromSql>(&self, i: usize) -> T fails { DbError } {
+        if i >= self.cells.len() {
+            fail DbError::Mismatch("there are only {self.cells.len()} columns");
+        }
+        let text = self.cells[i].as_ref().map(|s| s.as_str());
+        match T::from_sql(text) {
+            Some(x) => x,
+            None => {
+                let name = &self.names.get()[i];
+                fail DbError::Mismatch(
+                    "column `{name}` has {text.unwrap_or("null")}, which does not fit",
+                )
+            }
+        }
+    }
+}
+
+pub service Db {
+    /// Runs one statement and gives its rows. Values belong into `args`, never into `sql`.
+    fn query(sql: &str, args: &[Value]) -> Vec<Row> fails { DbError };
+
+    /// Runs one statement, and says how many rows it changed.
+    fn execute(sql: &str, args: &[Value]) -> u64 fails { DbError };
+
+    /// Runs any number of statements without values.
+    fn script(sql: &str) fails { DbError };
+
+    /// Starts a transaction. `Db::within(&mut t)` runs statements in it, and `t.commit()` keeps
+    /// what they did. Without that, nothing of it is kept.
+    fn begin() -> Transaction fails { DbError };
+}
+
+/// All rows, each as a `T`.
+pub fn all<T: FromRow>(sql: &str, args: &[Value]) -> Vec<T> needs { Db } fails { DbError } {
+    let mut out = Vec::new();
+    for row in &Db::query(sql, args)? {
+        out.push(T::from_row(row)?);
+    }
+    out
+}
+
+/// The first row, if there is one.
+pub fn first<T: FromRow>(sql: &str, args: &[Value]) -> Option<T> needs { Db } fails { DbError } {
+    match Db::query(sql, args)?.first() {
+        Some(row) => Some(T::from_row(row)?),
+        None => None,
+    }
+}
+
+/// Brings the tables of a program up to date. Each step has a name and statements, and runs once in
+/// the life of a database. Steps are never changed, only added at the end.
+pub fn migrate(steps: &[(&str, &str)]) needs { Db } fails { DbError } {
+    let mut t = Db::begin()?;
+    provide { Db::within(&mut t) } {
+        // Two servers may start at the same time.
+        Db::query("select pg_advisory_xact_lock(4702111234474983745)", &[])?;
+        Db::script(
+            "create table if not exists ahom_steps (name text primary key, at timestamptz not null default now())",
+        )?;
+        for (name, sql) in steps {
+            let new = "insert into ahom_steps (name) values ($1) on conflict do nothing";
+            if Db::execute(new, &[name.to_sql()])? == 1 {
+                Db::script(sql)?;
+            }
+        }
+    }
+    t.commit()?;
+}
+
+pub layer Db::postgres(pool: Pool) needs { Net } {
+    fn query(sql: &str, args: &[Value]) -> Vec<Row> fails { DbError } {
+        pool.lease()?.conn().query(sql, args)?.0
+    }
+
+    fn execute(sql: &str, args: &[Value]) -> u64 fails { DbError } {
+        pool.lease()?.conn().query(sql, args)?.1
+    }
+
+    fn script(sql: &str) fails { DbError } {
+        pool.lease()?.conn().script(sql)?;
+    }
+
+    fn begin() -> Transaction fails { DbError } {
+        let mut lease = pool.lease()?;
+        lease.conn().script("begin")?;
+        Transaction { lease, open: true }
+    }
+}
+
+pub layer Db::within(t: &mut Transaction) {
+    fn query(sql: &str, args: &[Value]) -> Vec<Row> fails { DbError } {
+        t.lease.conn().query(sql, args)?.0
+    }
+
+    fn execute(sql: &str, args: &[Value]) -> u64 fails { DbError } {
+        t.lease.conn().query(sql, args)?.1
+    }
+
+    fn script(sql: &str) fails { DbError } {
+        t.lease.conn().script(sql)?;
+    }
+
+    fn begin() -> Transaction fails { DbError } {
+        fail DbError::Refused {
+            code: "25001".to_string(),
+            message: "a transaction cannot start inside another one".to_string(),
+            detail: String::new(),
+        }
+    }
+}
+
+pub struct Transaction {
+    lease: Lease,
+    open: bool,
+}
+
+impl Transaction {
+    /// Keeps what the statements did.
+    pub fn commit(self) fails { DbError } {
+        let mut t = self;
+        t.open = false;
+        // After an error, the server answers `commit` with `rollback`.
+        if t.lease.conn().script("commit")? != "COMMIT" {
+            fail DbError::RolledBack;
+        }
+    }
+}
+
+impl Drop for Transaction {
+    fn drop(&mut self) {
+        if self.open {
+            // If this does not work, the connection closes, and the server gives up by itself.
+            let _ = try { self.lease.conn().script("rollback")? };
+        }
+    }
+}
+
+// Connections
+
+/// Connections that are kept open for the next one who needs them.
+pub struct Pool {
+    inner: Shared<Inner>,
+}
+
+struct Inner {
+    address: Address,
+    most: usize,
+    state: Lock<PoolState>,
+}
+
+struct PoolState {
+    idle: Vec<Conn>,
+    /// Those that someone uses count too.
+    open: usize,
+}
+
+/// A connection that goes back to the pool at the end.
+struct Lease {
+    conn: Option<Conn>,
+    inner: Shared<Inner>,
+}
+
+impl Lease {
+    fn conn(&mut self) -> &mut Conn {
+        self.conn.as_mut().unwrap()
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let Some(conn) = self.conn.take() else { return };
+        self.inner.get().state.with(|s| {
+            if conn.usable {
+                s.idle.push(conn);
+            } else {
+                s.open -= 1;
+            }
+        });
+    }
+}
+
+impl Pool {
+    /// A pool with up to `most` connections to a server, whose address is like
+    /// `postgres://user:password@localhost:5432/database`. The first one opens when it is needed.
+    pub fn new(address: &str, most: usize) -> Pool fails { DbError }
+        requires most > 0
+    {
+        let state = Lock::new(PoolState { idle: Vec::new(), open: 0 });
+        Pool { inner: Shared::new(Inner { address: Address::parse(address)?, most, state }) }
+    }
+
+    fn lease(&self) -> Lease needs { Net } fails { DbError } {
+        let inner = self.inner.get();
+        loop {
+            let found = inner.state.when(|s| !s.idle.is_empty() || s.open < inner.most, |s| {
+                let old = s.idle.pop();
+                if old.is_none() {
+                    s.open += 1;
+                }
+                old
+            });
+            // The place that this holds is free again if something fails.
+            let mut lease = Lease { conn: None, inner: self.inner.clone() };
+            match found {
+                None => fail DbError::Io(IoError::Stopped),
+                Some(Some(conn)) => {
+                    lease.conn = Some(conn);
+                    if lease.conn().still_there() {
+                        return lease;
+                    }
+                }
+                Some(None) => {
+                    let conn = Conn::open(&inner.address) catch {
+                        e => {
+                            inner.state.with(|s| s.open -= 1);
+                            fail e
+                        }
+                    };
+                    lease.conn = Some(conn);
+                    return lease;
+                }
+            }
+        }
+    }
+}
+
+struct Address {
+    user: String,
+    password: String,
+    host: String,
+    database: String,
+}
+
+impl Address {
+    fn parse(text: &str) -> Address fails { DbError } {
+        let rest = text.strip_prefix("postgres://").or_else(|| text.strip_prefix("postgresql://"));
+        let Some(
+            rest,
+        ) = rest else { fail DbError::Address("it has to start with `postgres://`".to_string()) };
+        let (rest, options) = rest.split_once("?").unwrap_or((rest, ""));
+        for o in options.split("&") {
+            let fine = [
+                "sslmode=disable",
+                "sslmode=allow",
+                "sslmode=prefer",
+            ].iter().any(|f| *f == o);
+            if o.starts_with("sslmode=") && !fine {
+                fail DbError::Address("connections are not encrypted yet, so `{o}` cannot work");
+            }
+        }
+        let (server, database) = rest.split_once("/").unwrap_or((rest, ""));
+        let at = server.rfind("@");
+        let (who, host) = match at {
+            Some(i) => (&server[..i], &server[i + 1..]),
+            None => fail DbError::Address("it has to name a user".to_string()),
+        };
+        let (user, password) = who.split_once(":").unwrap_or((who, ""));
+        let user = url::decode(user);
+        let database = if database.is_empty() { user.clone() } else { url::decode(database) };
+        if user.contains("\0") || database.contains("\0") {
+            fail DbError::Address("a name cannot hold a zero byte".to_string());
+        }
+        let host = if host.is_empty() { "localhost" } else { host };
+        let port = if host.ends_with("]") || !host.contains(":") { ":5432" } else { "" };
+        Address { user, password: url::decode(password), host: "{host}{port}", database }
+    }
+}
+
+/// A message to the server.
+struct Writer {
+    bytes: Vec<u8>,
+}
+
+impl Writer {
+    fn new() -> Writer {
+        Writer { bytes: Vec::new() }
+    }
+
+    fn int(&mut self, n: usize) {
+        for shift in [24, 16, 8, 0] {
+            self.bytes.push(((n >> shift) % 256) as u8);
+        }
+    }
+
+    fn short(&mut self, n: usize) {
+        self.bytes.push((n >> 8) as u8);
+        self.bytes.push((n % 256) as u8);
+    }
+
+    /// A text with a zero byte at its end.
+    fn text(&mut self, s: &str) {
+        self.bytes.extend(s.bytes());
+        self.bytes.push(0);
+    }
+
+    /// Adds a message with a letter in front, whose content `f` writes.
+    fn message<F: FnOnce(&mut Writer)>(&mut self, letter: char, f: F) {
+        let mut inner = Writer::new();
+        f(&mut inner);
+        self.bytes.push(letter as u8);
+        self.int(inner.bytes.len() + 4);
+        self.bytes.append(&mut inner.bytes);
+    }
+}
+
+/// A message from the server.
+struct Message {
+    kind: char,
+    bytes: Vec<u8>,
+    at: usize,
+}
+
+fn short_message() -> DbError {
+    DbError::Protocol("a message that ends too early".to_string())
+}
+
+impl Message {
+    fn take(&mut self, n: usize) -> &[u8] fails { DbError } {
+        if n > self.bytes.len() - self.at {
+            fail short_message();
+        }
+        self.at += n;
+        &self.bytes[self.at - n..self.at]
+    }
+
+    fn short(&mut self) -> usize fails { DbError } {
+        let b = self.take(2)?;
+        b[0] as usize * 256 + b[1] as usize
+    }
+
+    fn int(&mut self) -> usize fails { DbError } {
+        self.short()? * 65536 + self.short()?
+    }
+
+    /// A text of `n` bytes.
+    fn sized(&mut self, n: usize) -> String fails { DbError } {
+        match String::from_utf8(self.take(n)?) {
+            Some(s) => s,
+            None => fail DbError::Protocol("a text that is not UTF-8".to_string()),
+        }
+    }
+
+    /// A text that ends with a zero byte.
+    fn text(&mut self) -> String fails { DbError } {
+        let mut n = 0;
+        while self.at + n < self.bytes.len() && self.bytes[self.at + n] != 0 {
+            n += 1;
+        }
+        let out = self.sized(n)?;
+        self.take(1)?;
+        out
+    }
+
+    fn error(&mut self) -> DbError fails { DbError } {
+        let (mut code, mut message, mut detail) = (String::new(), String::new(), String::new());
+        loop {
+            let field = self.take(1)?[0];
+            if field == 0 {
+                return DbError::Refused { code, message, detail };
+            }
+            let text = self.text()?;
+            match field {
+                67 => code = text,
+                77 => message = text,
+                68 => detail = text,
+                _ => {}
+            }
+        }
+    }
+}
+
+struct Conn {
+    stream: Box<dyn Stream>,
+    bytes: Vec<u8>,
+    at: usize,
+    /// Whether the next one can use it.
+    usable: bool,
+    /// When it was used last.
+    last: i64,
+}
+
+fn now() -> i64 {
+    call(12, "", &[], 0) catch {
+        _ => 0,
+    }
+}
+
+impl Conn {
+    fn open(a: &Address) -> Conn needs { Net } fails { DbError } {
+        let mut stream = Net::connect(&a.host) catch {
+            e => fail DbError::Io(e),
+        };
+        stream.set_patience(60000);
+        let mut c = Conn { stream, bytes: Vec::new(), at: 0, usable: false, last: 0 };
+        let mut inner = Writer::new();
+        inner.int(196608);
+        for (
+            name,
+            value,
+        ) in [
+            ("user", a.user.as_str()),
+            ("database", a.database.as_str()),
+            ("client_encoding", "UTF8"),
+        ] {
+            inner.text(name);
+            inner.text(value);
+        }
+        inner.bytes.push(0);
+        let mut w = Writer::new();
+        w.int(inner.bytes.len() + 4);
+        w.bytes.append(&mut inner.bytes);
+        c.send(&w)?;
+        c.sign_in(a)?;
+        c.finish()?;
+        c
+    }
+
+    fn sign_in(&mut self, a: &Address) fails { DbError } {
+        loop {
+            let mut m = self.receive()?;
+            match m.kind {
+                'E' => fail m.error()?,
+                'R' => match m.int()? {
+                    0 => return,
+                    10 => {
+                        let mut found = false;
+                        while !found {
+                            let name = m.text()?;
+                            if name.is_empty() {
+                                fail DbError::Protocol(
+                                    "no way to sign in that is known here".to_string(),
+                                );
+                            }
+                            found = name == "SCRAM-SHA-256";
+                        }
+                        self.scram(&a.password)?;
+                    }
+                    3 | 5 => {
+                        let message = "a wish for a password that others could read; the server should use `scram-sha-256`";
+                        fail DbError::Protocol(message.to_string());
+                    }
+                    n => fail DbError::Protocol(
+                        "a wish for the way {n} to sign in, which is not known here",
+                    ),
+                },
+                _ => {}
+            }
+        }
+    }
+
+    /// Shows that both sides know the password, without sending it. See RFC 5802.
+    fn scram(&mut self, password: &str) fails { DbError } {
+        let nonce = provide { Random::host } {
+            base64(&random_bytes(18))
+        };
+        let first = "n=,r={nonce}";
+        let mut w = Writer::new();
+        w.message('p', |w| {
+            w.text("SCRAM-SHA-256");
+            w.int(first.len() + 3);
+            w.bytes.extend("n,,{first}".bytes());
+        });
+        self.send(&w)?;
+        let server = self.scram_answer(11)?;
+        let (mut full, mut salt, mut rounds) = (String::new(), None, None);
+        for part in server.split(",") {
+            match part.split_once("=") {
+                Some(("r", v)) => full = v.to_string(),
+                Some(("s", v)) => salt = from_base64(v),
+                Some(("i", v)) => rounds = v.parse::<u32>(),
+                _ => {}
+            }
+        }
+        let (salt, rounds) = match (salt, rounds) {
+            (Some(s), Some(r)) if r > 0 && r <= 10000000 && full.starts_with(&nonce) => (s, r),
+            _ => fail DbError::Protocol("a wrong answer while signing in".to_string()),
+        };
+        let bytes = |s: &str| {
+            let all: Vec<u8> = s.bytes().collect();
+            all
+        };
+        let salted = pbkdf2_sha256(&bytes(password), &salt, rounds);
+        let key = hmac_sha256(&salted, &bytes("Client Key"));
+        let last = "c=biws,r={full}";
+        let all = bytes(&"{first},{server},{last}");
+        let mut proof = hmac_sha256(&sha256(&key), &all);
+        for i in 0..proof.len() {
+            proof[i] ^= key[i];
+        }
+        let mut w = Writer::new();
+        w.message('p', |w| w.bytes.extend("{last},p={base64(&proof)}".bytes()));
+        self.send(&w)?;
+        let theirs = self.scram_answer(12)?;
+        let expected = hmac_sha256(&hmac_sha256(&salted, &bytes("Server Key")), &all);
+        let shown = theirs.strip_prefix("v=").and_then(|v| from_base64(v)).unwrap_or(Vec::new());
+        if !same_bytes(&shown, &expected) {
+            fail DbError::Protocol("no proof that it knows the password".to_string());
+        }
+    }
+
+    fn scram_answer(&mut self, wanted: usize) -> String fails { DbError } {
+        let mut m = self.receive()?;
+        if m.kind == 'E' {
+            fail m.error()?;
+        }
+        if m.kind != 'R' || m.int()? != wanted {
+            fail DbError::Protocol("a wrong answer while signing in".to_string());
+        }
+        let n = m.bytes.len() - m.at;
+        m.sized(n)?
+    }
+
+    /// Whether the server still answers, if nobody asked for a while.
+    fn still_there(&mut self) -> bool {
+        if now() - self.last < 1000 {
+            return true;
+        }
+        let mut w = Writer::new();
+        w.message('S', |_| {});
+        let asked = try {
+            self.send(&w)?;
+            self.finish()?;
+        };
+        asked.is_ok()
+    }
+
+    fn send(&mut self, w: &Writer) fails { DbError } {
+        // Until the server is ready again, nobody else can use this.
+        self.usable = false;
+        self.stream.write(&w.bytes) catch {
+            e => fail DbError::Io(e),
+        };
+    }
+
+    fn fill(&mut self, n: usize) fails { DbError } {
+        while self.bytes.len() - self.at < n {
+            let part = self.stream.read(65536) catch {
+                e => fail DbError::Io(e),
+            };
+            if part.is_empty() {
+                fail DbError::Io(IoError::Closed);
+            }
+            if self.at > 0 {
+                self.bytes = self.bytes[self.at..].to_vec();
+                self.at = 0;
+            }
+            self.bytes.extend_from_slice(&part);
+        }
+    }
+
+    fn receive(&mut self) -> Message fails { DbError } {
+        self.fill(5)?;
+        let head = &self.bytes[self.at..self.at + 5];
+        let mut n = 0;
+        for b in &head[1..] {
+            n = n * 256 + *b as usize;
+        }
+        if head[0] >= 128 || n < 4 || n > 1 << 30 {
+            fail DbError::Protocol("something else than PostgreSQL would".to_string());
+        }
+        let kind = head[0] as char;
+        self.fill(n + 1)?;
+        let bytes = self.bytes[self.at + 5..self.at + n + 1].to_vec();
+        self.at += n + 1;
+        Message { kind, bytes, at: 0 }
+    }
+
+    /// Reads up to where the server is ready for more. Fails with the first error on the way.
+    fn finish(&mut self) -> Answer fails { DbError } {
+        let mut out = Answer {
+            names: Shared::new(Vec::new()),
+            rows: Vec::new(),
+            tag: String::new(),
+        };
+        let mut error = None;
+        loop {
+            let mut m = self.receive()?;
+            match m.kind {
+                'Z' => {
+                    self.usable = m.take(1)?[0] == 73;
+                    self.last = now();
+                    match error {
+                        Some(e) => fail e,
+                        None => return out,
+                    }
+                }
+                'E' => {
+                    let e = m.error()?;
+                    if error.is_none() {
+                        error = Some(e);
+                    }
+                }
+                'T' => {
+                    let mut names = Vec::new();
+                    for _ in 0..m.short()? {
+                        names.push(m.text()?);
+                        m.take(18)?;
+                    }
+                    out.names = Shared::new(names);
+                }
+                'D' => {
+                    let mut cells = Vec::new();
+                    for _ in 0..m.short()? {
+                        let n = m.int()?;
+                        cells.push(if n == 4294967295 { None } else { Some(m.sized(n)?) });
+                    }
+                    if cells.len() != out.names.get().len() {
+                        fail DbError::Protocol("a row that does not fit its columns".to_string());
+                    }
+                    out.rows.push(Row { names: out.names.clone(), cells });
+                }
+                'C' => out.tag = m.text()?,
+                'G'
+                | 'W'
+                | 'H' => fail DbError::Protocol(
+                    "data for `copy`, which does not work here".to_string(),
+                ),
+                _ => {}
+            }
+        }
+    }
+
+    fn query(&mut self, sql: &str, args: &[Value]) -> (Vec<Row>, u64) fails { DbError } {
+        if sql.contains("\0") || args.len() > 65535 {
+            fail DbError::Mismatch("this statement cannot be sent".to_string());
+        }
+        let mut w = Writer::new();
+        w.message('P', |w| {
+            w.text("");
+            w.text(sql);
+            w.short(0);
+        });
+        w.message('B', |w| {
+            w.text("");
+            w.text("");
+            w.short(0);
+            w.short(args.len());
+            for a in args {
+                match a.text() {
+                    Some(text) => {
+                        w.int(text.len());
+                        w.bytes.extend(text.bytes());
+                    }
+                    None => w.int(4294967295),
+                }
+            }
+            w.short(0);
+        });
+        w.message('D', |w| w.text("P"));
+        w.message('E', |w| {
+            w.text("");
+            w.int(0);
+        });
+        w.message('S', |_| {});
+        self.send(&w)?;
+        let out = self.finish()?;
+        // The number comes last, as in `INSERT 0 1`.
+        let n = out.tag.split(" ").last().and_then(|n| n.parse::<u64>()).unwrap_or(0);
+        (out.rows, n)
+    }
+
+    /// Gives what the last statement says about itself, such as `COMMIT`.
+    fn script(&mut self, sql: &str) -> String fails { DbError } {
+        if sql.contains("\0") {
+            fail DbError::Mismatch("this statement cannot be sent".to_string());
+        }
+        let mut w = Writer::new();
+        w.message('Q', |w| w.text(sql));
+        self.send(&w)?;
+        self.finish()?.tag
+    }
+}
+
+struct Answer {
+    names: Shared<Vec<String>>,
+    rows: Vec<Row>,
+    tag: String,
+}
+
+// Types
+
+impl ToSql for Value {
+    fn to_sql(&self) -> Value {
+        self.clone()
+    }
+}
+
+impl<T: ToSql> ToSql for &T {
+    fn to_sql(&self) -> Value {
+        (**self).to_sql()
+    }
+}
+
+impl<T: ToSql> ToSql for Option<T> {
+    fn to_sql(&self) -> Value {
+        match self {
+            Some(x) => x.to_sql(),
+            None => Value::Null,
+        }
+    }
+}
+
+impl<T: FromSql> FromSql for Option<T> {
+    fn from_sql(text: Option<&str>) -> Option<Option<T>> {
+        match text {
+            None => Some(None),
+            some => Some(Some(T::from_sql(some)?)),
+        }
+    }
+}
+
+impl ToSql for str {
+    fn to_sql(&self) -> Value {
+        Value::Text(self.to_string())
+    }
+}
+
+impl ToSql for String {
+    fn to_sql(&self) -> Value {
+        Value::Text(self.clone())
+    }
+}
+
+impl FromSql for String {
+    fn from_sql(text: Option<&str>) -> Option<String> {
+        Some(text?.to_string())
+    }
+}
+
+impl ToSql for bool {
+    fn to_sql(&self) -> Value {
+        Value::Bool(*self)
+    }
+}
+
+impl FromSql for bool {
+    fn from_sql(text: Option<&str>) -> Option<bool> {
+        match text? {
+            "t" | "true" => Some(true),
+            "f" | "false" => Some(false),
+            _ => None,
+        }
+    }
+}
+
+impl ToSql for f64 {
+    fn to_sql(&self) -> Value {
+        Value::Float(*self)
+    }
+}
+
+impl FromSql for f64 {
+    fn from_sql(text: Option<&str>) -> Option<f64> {
+        text?.parse()
+    }
+}
+
+impl ToSql for Vec<u8> {
+    fn to_sql(&self) -> Value {
+        Value::Bytes(self.clone())
+    }
+}
+
+impl FromSql for Vec<u8> {
+    fn from_sql(text: Option<&str>) -> Option<Vec<u8>> {
+        from_hex(text?.strip_prefix("\\x")?)
+    }
+}
+
+impl ToSql for i8 {
+    fn to_sql(&self) -> Value {
+        Value::Int(*self as i64)
+    }
+}
+
+impl FromSql for i8 {
+    fn from_sql(text: Option<&str>) -> Option<i8> {
+        text?.parse()
+    }
+}
+
+impl ToSql for i16 {
+    fn to_sql(&self) -> Value {
+        Value::Int(*self as i64)
+    }
+}
+
+impl FromSql for i16 {
+    fn from_sql(text: Option<&str>) -> Option<i16> {
+        text?.parse()
+    }
+}
+
+impl ToSql for i32 {
+    fn to_sql(&self) -> Value {
+        Value::Int(*self as i64)
+    }
+}
+
+impl FromSql for i32 {
+    fn from_sql(text: Option<&str>) -> Option<i32> {
+        text?.parse()
+    }
+}
+
+impl ToSql for i64 {
+    fn to_sql(&self) -> Value {
+        Value::Int(*self as i64)
+    }
+}
+
+impl FromSql for i64 {
+    fn from_sql(text: Option<&str>) -> Option<i64> {
+        text?.parse()
+    }
+}
+
+impl ToSql for u8 {
+    fn to_sql(&self) -> Value {
+        Value::Int(*self as i64)
+    }
+}
+
+impl FromSql for u8 {
+    fn from_sql(text: Option<&str>) -> Option<u8> {
+        text?.parse()
+    }
+}
+
+impl ToSql for u16 {
+    fn to_sql(&self) -> Value {
+        Value::Int(*self as i64)
+    }
+}
+
+impl FromSql for u16 {
+    fn from_sql(text: Option<&str>) -> Option<u16> {
+        text?.parse()
+    }
+}
+
+impl ToSql for u32 {
+    fn to_sql(&self) -> Value {
+        Value::Int(*self as i64)
+    }
+}
+
+impl FromSql for u32 {
+    fn from_sql(text: Option<&str>) -> Option<u32> {
+        text?.parse()
+    }
+}
+
+impl ToSql for u64 {
+    fn to_sql(&self) -> Value {
+        // The database has no type for the largest ones, but its `numeric` takes their text.
+        if *self <= 9223372036854775807 { Value::Int(*self as i64) } else { Value::Text("{self}") }
+    }
+}
+
+impl FromSql for u64 {
+    fn from_sql(text: Option<&str>) -> Option<u64> {
+        text?.parse()
+    }
+}
+
+impl ToSql for usize {
+    fn to_sql(&self) -> Value {
+        // The database has no type for the largest ones, but its `numeric` takes their text.
+        if *self <= 9223372036854775807 { Value::Int(*self as i64) } else { Value::Text("{self}") }
+    }
+}
+
+impl FromSql for usize {
+    fn from_sql(text: Option<&str>) -> Option<usize> {
+        text?.parse()
+    }
+}

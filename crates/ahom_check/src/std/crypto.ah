@@ -1,0 +1,181 @@
+//! Digests, keys and passwords. The library of the system does the work: CommonCrypto on macOS, and
+//! OpenSSL on Linux.
+
+use super::os::{call, taken};
+use super::random::Random;
+
+fn made(what: u32, a: &str, bytes: &[u8], n: usize) -> Vec<u8> {
+    let _ = call(what, a, bytes, n as i64) catch {
+        e => panic("the library for cryptography does not work: {e}"),
+    };
+    taken()
+}
+
+/// The SHA-256 digest: 32 bytes.
+pub fn sha256(bytes: &[u8]) -> Vec<u8> {
+    made(40, "", bytes, 0)
+}
+
+/// 32 bytes that only someone with the key can make.
+pub fn hmac_sha256(key: &[u8], bytes: &[u8]) -> Vec<u8> {
+    let mut both = key.to_vec();
+    both.extend_from_slice(bytes);
+    made(41, "", &both, key.len())
+}
+
+/// Makes 32 bytes out of a password, slowly, so that guessing takes long.
+pub fn pbkdf2_sha256(password: &[u8], salt: &[u8], rounds: u32) -> Vec<u8>
+    requires rounds > 0
+{
+    let mut both = password.to_vec();
+    both.extend_from_slice(salt);
+    made(42, "{rounds}", &both, password.len())
+}
+
+/// Compares in the same time wherever the first difference is, so that nobody can measure it.
+pub fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    let mut differ = 0;
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        differ |= a[i] ^ b[i];
+    }
+    differ == 0
+}
+
+pub fn random_bytes(n: usize) -> Vec<u8> needs { Random } {
+    let mut out = Vec::new();
+    while out.len() < n {
+        let mut x = Random::next();
+        for _ in 0..8 {
+            if out.len() < n {
+                out.push((x % 256) as u8);
+                x = x >> 8;
+            }
+        }
+    }
+    out
+}
+
+/// A text for a session or a link that nobody can guess.
+pub fn random_token() -> String needs { Random } {
+    hex(&random_bytes(32))
+}
+
+const ROUNDS: u32 = 600000;
+
+/// What a program may store to check a password later.
+pub fn hash_password(password: &str) -> String needs { Random } {
+    let salt = random_bytes(16);
+    let key = pbkdf2_sha256(&password.bytes().collect(), &salt, ROUNDS);
+    "pbkdf2-sha256${ROUNDS}${base64(&salt)}${base64(&key)}"
+}
+
+/// Whether a password is the one that `hash_password` made `stored` from.
+pub fn check_password(password: &str, stored: &str) -> bool {
+    let parts: Vec<&str> = stored.split("$").collect();
+    let ["pbkdf2-sha256", rounds, salt, key] = &parts[..] else { return false };
+    match (rounds.parse::<u32>(), from_base64(salt), from_base64(key)) {
+        (
+            Some(rounds),
+            Some(salt),
+            Some(key),
+        ) if rounds
+            > 0 => { same_bytes(&pbkdf2_sha256(&password.bytes().collect(), &salt, rounds), &key) }
+        _ => false,
+    }
+}
+
+/// Two digits for each byte.
+pub fn hex(bytes: &[u8]) -> String {
+    let digits = "0123456789abcdef";
+    let mut out = String::new();
+    for b in bytes {
+        let (high, low) = ((*b / 16) as usize, (*b % 16) as usize);
+        out.push_str(&digits[high..high + 1]);
+        out.push_str(&digits[low..low + 1]);
+    }
+    out
+}
+
+pub fn from_hex(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut high = None;
+    for c in text.chars() {
+        let digit = c.to_digit(16)? as u8;
+        match high {
+            None => high = Some(digit),
+            Some(h) => {
+                out.push(h * 16 + digit);
+                high = None;
+            }
+        }
+    }
+    if high.is_some() { None } else { Some(out) }
+}
+
+pub fn base64(bytes: &[u8]) -> String {
+    let signs = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let at = |k: usize| if i + k < bytes.len() { bytes[i + k] as usize } else { 0 };
+        let n = at(0) * 65536 + at(1) * 256 + at(2);
+        for k in 0..4 {
+            if i + k > bytes.len() {
+                out.push('=');
+            } else {
+                let sign = (n >> (18 - 6 * k as u32)) % 64;
+                out.push_str(&signs[sign..sign + 1]);
+            }
+        }
+        i += 3;
+    }
+    out
+}
+
+pub fn from_base64(text: &str) -> Option<Vec<u8>> {
+    let from: Vec<u8> = text.bytes().collect();
+    if from.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < from.len() {
+        let mut n: u32 = 0;
+        let mut pads = 0;
+        for k in 0..4 {
+            let b = from[i + k];
+            let last = i + 4 == from.len() && k >= 2;
+            let sign = if b == 61 && last {
+                pads += 1;
+                0
+            } else if pads > 0 {
+                return None;
+            } else if b >= 65 && b <= 90 {
+                b - 65
+            } else if b >= 97 && b <= 122 {
+                b - 71
+            } else if b >= 48 && b <= 57 {
+                b + 4
+            } else if b == 43 {
+                62
+            } else if b == 47 {
+                63
+            } else {
+                return None;
+            };
+            n = n * 64 + sign as u32;
+        }
+        out.push((n >> 16) as u8);
+        if pads < 2 {
+            out.push(((n >> 8) % 256) as u8);
+        }
+        if pads < 1 {
+            out.push((n % 256) as u8);
+        }
+        i += 4;
+    }
+    Some(out)
+}

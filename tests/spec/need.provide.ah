@@ -285,7 +285,7 @@ service Each {
     fn each(f: &dyn Fn(i32));
 }
 
-layer Each::list(items: Vec<i32>) {
+layer Each::list(mut items: Vec<i32>) {
     fn each(f: &dyn Fn(i32)) {
         for i in &items {
             f(*i);
@@ -390,7 +390,7 @@ service Text {
     fn text() -> String;
 }
 
-layer Text::is(s: String) {
+layer Text::is(mut s: String) {
     fn text() -> String {
         s
     }
@@ -503,3 +503,64 @@ layer Names::list(mut all: Vec<&str>) {
 }
 
 fn main() {}
+
+//# unchanging_state_can_be_used_inside: run
+service Each {
+    fn twice(n: i32, f: &dyn Fn(i32) -> i32) -> i32;
+}
+
+layer Each::times(by: i32, name: String) {
+    fn twice(n: i32, f: &dyn Fn(i32) -> i32) -> i32 {
+        f(f(n * by)) + name.len() as i32
+    }
+}
+
+fn main() {
+    provide { Each::times(3, "ab".to_string()) } {
+        println("{Each::twice(1, &|n| Each::twice(n, &|m| m + 1))}");
+    }
+}
+
+//= 45
+
+//# unchanging_state_stays: error E0402
+service Name {
+    fn take() -> String;
+}
+
+layer Name::fixed(name: String) {
+    fn take() -> String {
+        name
+    }
+}
+
+fn main() {}
+
+//# borrowed_state_is_free_again: run
+struct Tx<T> {
+    log: Vec<T>,
+}
+
+service Db {
+    fn run(x: i32) -> usize;
+}
+
+layer Db::within(t: &mut Tx<&i32>, all: &[i32]) {
+    fn run(x: i32) -> usize {
+        t.log.push(&all[x as usize]);
+        t.log.len()
+    }
+}
+
+fn main() {
+    let all = [5, 6, 7];
+    let mut t = Tx { log: Vec::new() };
+    provide { Db::within(&mut t, &all) } {
+        println("{Db::run(1)} {Db::run(2)}");
+    }
+    t.log.push(&all[0]);
+    println("{t.log:?}");
+}
+
+//= 1 2
+//= [6, 7, 5]

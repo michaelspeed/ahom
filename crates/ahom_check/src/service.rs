@@ -388,6 +388,38 @@ impl<'a> Body<'_, 'a> {
         out
     }
 
+    /// Whether the functions of a layer cannot change its state.
+    fn is_still(&self, params: &[&ast::Pat], tys: &[Ty]) -> bool {
+        let simple = params.iter().all(|p| match &p.kind {
+            ast::PatKind::Bind { mutable, sub, .. } => !mutable && sub.is_none(),
+            ast::PatKind::Wild => true,
+            _ => false,
+        });
+        // What is behind a `&mut` can change, wherever that is.
+        let mut found = false;
+        let mut adts = Vec::new();
+        let mut look = |ty: &Ty, adts: &mut Vec<AdtId>| {
+            ty.map(&mut |t| {
+                found |= matches!(t, Ty::Ref(true, _));
+                if let Ty::Adt(id, _) = t
+                    && !adts.contains(id)
+                {
+                    adts.push(*id);
+                }
+                None
+            });
+        };
+        tys.iter().for_each(|t| look(t, &mut adts));
+        let mut at = 0;
+        while at < adts.len() {
+            for f in self.ck.adts[adts[at]].variants.iter().flat_map(|v| &v.fields) {
+                look(&f.ty, &mut adts);
+            }
+            at += 1;
+        }
+        simple && !found
+    }
+
     /// Takes the state of a layer out for the time of a call. A name for each part of it is added
     /// to `names`.
     pub fn enter_layer(
@@ -417,7 +449,32 @@ impl<'a> Body<'_, 'a> {
             ParamKind::Typed(pat, _) => Some(pat),
             _ => None,
         });
-        let pats: Vec<Pat> = params.zip(tys).map(|(p, t)| self.pattern(p, t, names)).collect();
+        let params: Vec<&ast::Pat> = params.collect();
+        let message =
+            format!("`{}` was called while another call of it runs", path_text(&ast.path));
+        let text = mk(ExprKind::Str(message), Ty::str_ref(), span);
+        let stop = mk(ExprKind::Builtin(tir::Builtin::Panic, vec![text]), Ty::Never, span);
+        if self.is_still(&params, tys) {
+            // Nothing changes it, so any number of calls can look at it at once.
+            let mut pats = Vec::new();
+            for (p, t) in params.iter().zip(tys) {
+                let PatKind::Bind(id, _, _) = self.pattern(p, t, names).kind else {
+                    pats.push(Pat { kind: PatKind::Wild, ty: t.clone(), span });
+                    continue;
+                };
+                self.locals[id].ty = t.clone().shared();
+                self.locals[id].behind = true;
+                let kind = PatKind::Bind(id, Bind::Ref(false), None);
+                pats.push(Pat { kind, ty: t.clone(), span: p.span });
+            }
+            let state = Pat { kind: PatKind::Tuple(pats), ty: args[0].clone(), span };
+            let kind = PatKind::Variant(OPTION, 1, vec![state]);
+            let pat = Pat { kind, ty: fields[0].clone(), span };
+            stmts.push(Stmt::Let { pat, init: field(0), els: Some(stop) });
+            return;
+        }
+        let pats: Vec<Pat> =
+            params.into_iter().zip(tys).map(|(p, t)| self.pattern(p, t, names)).collect();
         let locals = pats.iter().filter_map(|p| match p.kind {
             PatKind::Bind(id, _, _) => Some(mk(ExprKind::Local(id), p.ty.clone(), p.span)),
             _ => None,
@@ -441,10 +498,6 @@ impl<'a> Body<'_, 'a> {
         let taken = ExprKind::Builtin(tir::Builtin::Replace, vec![place, option(0, Vec::new())]);
         let pat = |kind, ty: &Ty| Pat { kind, ty: ty.clone(), span };
         let state = pat(PatKind::Tuple(pats), &args[0]);
-        let message =
-            format!("`{}` was called while another call of it runs", path_text(&ast.path));
-        let text = mk(ExprKind::Str(message), Ty::str_ref(), span);
-        let stop = mk(ExprKind::Builtin(tir::Builtin::Panic, vec![text]), Ty::Never, span);
         stmts.push(Stmt::Let {
             pat: pat(PatKind::Variant(OPTION, 1, vec![state]), &fields[0]),
             init: mk(taken, fields[0].clone(), span),

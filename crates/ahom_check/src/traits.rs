@@ -266,7 +266,70 @@ impl<'a> Checker<'a> {
         (best, args)
     }
 
+    /// Whether only types without references have this trait.
+    pub fn owned_trait(&self, id: TraitId) -> bool {
+        let mut seen = vec![id];
+        let mut i = 0;
+        while i < seen.len() {
+            if self.traits[seen[i]].name == "Owned" && self.is_std(self.traits[seen[i]].module) {
+                return true;
+            }
+            for p in &self.traits[seen[i]].supers {
+                if matches!(&p.ty, Ty::Param(0, _)) && !seen.contains(&p.tr.id) {
+                    seen.push(p.tr.id);
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Whether a type holds no references. `seen` has the types that are being looked at.
+    fn is_owned(&self, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
+        match ty {
+            Ty::Ref(..) | Ty::Iter(_) | Ty::Opaque(..) => false,
+            Ty::Param(..) | Ty::Assoc(..) => {
+                let own = self.own_bounds(ty);
+                self.env.iter().chain(&own).any(|p| p.ty == *ty && self.owned_trait(p.tr.id))
+            }
+            Ty::Dyn(tr, _) => self.owned_trait(tr.id),
+            Ty::Tuple(ts) => ts.iter().all(|t| self.is_owned(t, seen)),
+            Ty::Array(t, _)
+            | Ty::Slice(t)
+            | Ty::Vec(t)
+            | Ty::Box(t)
+            | Ty::Range(t)
+            | Ty::Ptr(_, t) => self.is_owned(t, seen),
+            Ty::Closure(id, args) => self.closures[*id].captures.iter().all(|(how, t)| {
+                !matches!(how, Bind::Ref(_)) && self.is_owned(&t.subst(args), seen)
+            }),
+            Ty::Adt(id, args) => {
+                if seen.contains(ty) {
+                    return true;
+                }
+                // A type that holds ever larger ones of itself would never end.
+                if seen.len() > 64 {
+                    return false;
+                }
+                seen.push(ty.clone());
+                let mut fields = self.adts[*id].variants.iter().flat_map(|v| &v.fields);
+                fields.all(|f| self.is_owned(&self.normalize(&f.ty.subst(args)), seen))
+            }
+            _ => true,
+        }
+    }
+
     fn built_in(&self, ty: &Ty, tr: &TraitRef) -> Fit {
+        if self.traits[tr.id].fns.is_empty() && self.owned_trait(tr.id) && {
+            let t = &self.traits[tr.id];
+            t.name == "Owned" && self.is_std(t.module)
+        } {
+            return match (self.is_owned(ty, &mut Vec::new()), ty.is_open()) {
+                (true, false) => Fit::Yes,
+                (true, true) => Fit::Maybe,
+                (false, _) => Fit::No,
+            };
+        }
         if let Some(cap) = Cap::of(tr.id) {
             return match (self.has(ty, cap, false), ty.is_open()) {
                 (true, false) => Fit::Yes,

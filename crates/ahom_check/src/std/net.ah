@@ -3,7 +3,7 @@
 use super::os::{IoError, call, taken, text};
 
 /// Bytes that go both ways.
-pub trait Stream {
+pub trait Stream: Owned {
     /// Waits for bytes and gives up to `most` of them. None at all mean that the other side has
     /// said everything.
     fn read(&mut self, most: usize) -> Vec<u8> fails { IoError };
@@ -16,7 +16,7 @@ pub trait Stream {
 }
 
 /// Waits for others to connect.
-pub trait Listener {
+pub trait Listener: Owned {
     fn accept(&self) -> Box<dyn Stream> fails { IoError };
 
     /// The port on which it listens.

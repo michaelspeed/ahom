@@ -1,0 +1,15 @@
+2
+User { id: 1, name: "Ada's é", email: Some("a@b"), score: 1.5, ok: true, data: [0, 255] }
+User { id: 2, name: "Bob", email: None, score: 1.5, ok: true, data: [0, 255] }
+true
+duplicate key value violates unique constraint "users_name_key": Key (name)=(Bob) already exists. (23505) true
+Err(Refused { code: "42601", message: "syntax error at or near \"selec\"", detail: "" })
+Err(Mismatch("column `name` has 1, which does not fit"))
+2
+true
+Err(RolledBack)
+1
+[0, 1, 2, 3, 4, 5, 6, 7]
+200001
+Err(Refused { code: "28P01", message: "password authentication failed for user \"ahom\"", detail: "" })
+true

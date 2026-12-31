@@ -5,6 +5,7 @@ use super::net::{Listener, Net, Stream};
 use super::os::{IoError, text};
 use super::sync::Lock;
 use super::time::sleep;
+pub use super::url::{decode, encode};
 
 /// What is wrong with an exchange.
 #[derive(Clone, Eq, Debug)]
@@ -182,50 +183,6 @@ fn read_json<T: FromJson>(body: &[u8]) -> T fails { JsonError } {
             fail JsonError { path: String::new(), message: "the body is not text".to_string() }
         }
     }
-}
-
-/// Replaces `%41` by `A`. What makes no sense stays as it is.
-pub fn decode(text: &str) -> String {
-    if !text.contains("%") {
-        return text.to_string();
-    }
-    let from: Vec<u8> = text.bytes().collect();
-    let mut out: Vec<u8> = Vec::new();
-    let mut i = 0;
-    while i < from.len() {
-        if from[i] == 37 && i + 2 < from.len() {
-            if let (Some(a), Some(b)) = (hex(from[i + 1]), hex(from[i + 2])) {
-                out.push((a * 16 + b) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(from[i]);
-        i += 1;
-    }
-    String::from_utf8(&out).unwrap_or(text.to_string())
-}
-
-fn hex(b: u8) -> Option<u32> {
-    if b < 128 { (b as char).to_digit(16) } else { None }
-}
-
-/// Replaces what cannot stand in a part of an address, as `%20` for a space.
-pub fn encode(text: &str) -> String {
-    let digits = "0123456789ABCDEF";
-    let mut out = String::new();
-    for b in text.bytes() {
-        let c = if b < 128 { b as char } else { ' ' };
-        if c.is_ascii_digit() || b < 128 && c.is_alphabetic() || "-._~".contains("{c}") {
-            out.push(c);
-        } else {
-            let (high, low) = ((b / 16) as usize, (b % 16) as usize);
-            out.push('%');
-            out.push_str(&digits[high..high + 1]);
-            out.push_str(&digits[low..low + 1]);
-        }
-    }
-    out
 }
 
 #[derive(Clone, Eq, Debug)]

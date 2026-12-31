@@ -1,0 +1,105 @@
+//! Tries the client for PostgreSQL. It drops and makes tables, so use an empty database:
+//!
+//!     DB=postgres://user:pw@localhost/empty ahom run tests/server/postgres.ah
+//!
+//! The password has to be `pw`. `AHOM_TEST_DB` makes the tests of the compiler run it.
+
+use std::db::{self, Db, DbError, FromRow, Pool, Row, ToSql, Value};
+use std::env::Env;
+
+#[derive(FromRow, Debug)]
+struct User {
+    id: i64,
+    name: String,
+    email: Option<String>,
+    score: f64,
+    ok: bool,
+    data: Vec<u8>,
+}
+
+fn main() fails { DbError } {
+    let pool = Pool::new(&Env::var("DB").unwrap_or("".to_string()), 3)?;
+    provide { Db::postgres(pool) } {
+        Db::script("drop table if exists users, ahom_steps")?;
+        let steps = [
+            (
+                "users",
+                "create table users (id bigserial primary key, name text not null unique, email text, score float8 not null default 1.5, ok bool not null default true, data bytea not null default '\\x00ff')",
+            ),
+        ];
+        db::migrate(&steps)?;
+        db::migrate(&steps)?;
+        println(
+            "{Db::execute("insert into users (name, email) values ($1, $2), ($3, $4)", &["Ada's é".to_sql(), "a@b".to_sql(), "Bob".to_sql(), Value::Null])?}",
+        );
+        for u in db::all::<User>("select * from users order by id", &[])? {
+            println("{u:?}");
+        }
+        println(
+            "{db::first::<User>("select * from users where id = $1 and score > $2", &[2.to_sql(), 0.5.to_sql()])?.is_some()}",
+        );
+        let again = try { Db::execute("insert into users (name) values ($1)", &["Bob".to_sql()])? };
+        match again {
+            Err(e) => println("{e} {e.is_duplicate()}"),
+            Ok(n) => println("{n}"),
+        }
+        println("{try { Db::query("selec", &[])? }:?}");
+        println(
+            "{try { Db::query("select id as name from users", &[])?[0].get::<bool>("name")? }:?}",
+        );
+        {
+            let mut t = Db::begin()?;
+            provide { Db::within(&mut t) } {
+                Db::execute("delete from users", &[])?;
+            }
+        }
+        println("{Db::query("select count(*) from users", &[])?[0].at::<i64>(0)?}");
+        let mut t = Db::begin()?;
+        provide { Db::within(&mut t) } {
+            Db::execute("delete from users where id = 1", &[])?;
+            println("{try { Db::script("x")? }.is_err()}");
+        }
+        println("{try { t.commit()? }:?}");
+        let mut t = Db::begin()?;
+        provide { Db::within(&mut t) } {
+            Db::execute("delete from users where id = 1", &[])?;
+        }
+        t.commit()?;
+        println("{Db::query("select count(*) from users", &[])?[0].at::<i64>(0)?}");
+        // More tasks than connections
+        let ids: Vec<i64> = scope {
+            let mut tasks = Vec::new();
+            for i in 0..8_i64 {
+                tasks.push(
+                    spawn(move || try {
+                        for _ in 0..50 {
+                            Db::query("select $1::int8", &[i.to_sql()])?;
+                        }
+                        Db::query(
+                            "select pg_sleep(0.02), $1::int8 as x",
+                            &[i.to_sql()],
+                        )?[0].get::<i64>("x")?
+                    }),
+                );
+            }
+            tasks.into_iter().map(|t| t.join().unwrap_or(-1)).collect()
+        };
+        println("{ids:?}");
+        // The server ends the connections, and new ones take their place.
+        let _ = try {
+            Db::query(
+                "select pg_terminate_backend(pid) from pg_stat_activity where usename = current_user",
+                &[],
+            )?
+        };
+        std::time::sleep(1100);
+        println(
+            "{Db::query("select 'x' || repeat('y', 200000) as t", &[])?[0].get::<String>("t")?.len()}",
+        );
+    }
+    let pool = Pool::new(&Env::var("DB").unwrap_or("".to_string()).replace(":pw@", ":no@"), 3)?;
+    provide { Db::postgres(pool) } {
+        println("{try { Db::script("select 1")? }:?}");
+        println("{try { Db::script("select 1")? }.is_err()}");
+    }
+}

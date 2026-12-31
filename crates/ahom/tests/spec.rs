@@ -542,3 +542,19 @@ fn the_library_is_correct() {
         ahom_check::check_std(&mut map).iter().map(|d| d.render(&map)).collect();
     assert!(found.is_empty(), "{}", found.concat());
 }
+
+/// Needs a server, whose address is in `AHOM_TEST_DB`. Without one, this does nothing.
+#[test]
+fn the_database_client_works() {
+    let Ok(address) = std::env::var("AHOM_TEST_DB") else { return };
+    let folder = root().join("tests/server");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ahom"))
+        .arg("run")
+        .arg(folder.join("postgres.ah"))
+        .env("DB", address)
+        .output()
+        .unwrap();
+    let wanted = std::fs::read_to_string(folder.join("postgres.out")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), wanted);
+    assert!(out.status.success());
+}

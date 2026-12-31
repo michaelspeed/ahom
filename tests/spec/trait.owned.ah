@@ -1,0 +1,106 @@
+//# goes_anywhere: run
+trait Shape: Owned {
+    fn area(&self) -> i32;
+}
+
+struct Square {
+    side: i32,
+}
+
+impl Shape for Square {
+    fn area(&self) -> i32 {
+        self.side * self.side
+    }
+}
+
+struct Page {
+    shapes: Vec<Box<dyn Shape>>,
+}
+
+impl Page {
+    fn copy_of_first(&self) -> Box<dyn Shape> {
+        Box::new(Square { side: self.shapes[0].area() })
+    }
+}
+
+fn keep<T: Owned>(x: T) -> T {
+    x
+}
+
+fn main() {
+    let copy = {
+        let mut page = Page { shapes: Vec::new() };
+        page.shapes.push(Box::new(Square { side: 2 }));
+        page.copy_of_first()
+    };
+    println("{copy.area()} {keep(5)} {keep("a".to_string())}");
+}
+
+//= 16 5 a
+
+//# without_it: error E0408 `page` does not live long enough
+trait Shape {
+    fn area(&self) -> i32;
+}
+
+struct Page {
+    side: i32,
+}
+
+impl Shape for i32 {
+    fn area(&self) -> i32 {
+        *self
+    }
+}
+
+impl Page {
+    fn shape(&self) -> Box<dyn Shape> {
+        Box::new(self.side)
+    }
+}
+
+fn main() {
+    let copy = {
+        let page = Page { side: 1 };
+        page.shape()
+    };
+    println("{copy.area()}");
+}
+
+//# holds_a_reference: error E0205 `Shape` needs `Name: Owned`
+trait Shape: Owned {}
+
+struct Name {
+    text: &str,
+}
+
+impl Shape for Name {}
+
+fn main() {}
+
+//# parameter_may_hold_one: error E0205
+trait Shape: Owned {}
+
+struct Pair<T> {
+    x: T,
+}
+
+impl<T> Shape for Pair<T> {}
+
+fn main() {}
+
+//# parameter_holds_none: run
+trait Shape: Owned {}
+
+struct Pair<T> {
+    x: T,
+}
+
+impl<T: Owned> Shape for Pair<T> {}
+
+fn main() {
+    let _: Box<dyn Shape> = Box::new(Pair { x: 1 });
+    println("fine");
+}
+
+//= fine

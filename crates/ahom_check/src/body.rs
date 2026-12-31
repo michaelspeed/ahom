@@ -41,6 +41,8 @@ pub struct Local {
     pub refined: Vec<usize>,
     /// Holds a service, and has no name in the program.
     pub service: bool,
+    /// Its name stands for what this refers to.
+    pub behind: bool,
 }
 
 pub struct LoopCx {
@@ -373,6 +375,7 @@ impl<'c, 'a> Body<'c, 'a> {
             late: false,
             refined: Vec::new(),
             service: false,
+            behind: false,
         });
         self.locals.len() - 1
     }
@@ -1079,6 +1082,16 @@ impl<'c, 'a> Body<'c, 'a> {
             infer: Some(&mut infer),
         };
         self.ck.def_ty(def, args, span, &mut scope)
+    }
+
+    /// What the name of a variable stands for.
+    fn variable(&self, id: LocalId, span: Span) -> Expr {
+        let l = &self.locals[id];
+        let e = mk(ExprKind::Local(id), l.ty.clone(), span);
+        match &l.ty {
+            Ty::Ref(_, t) if l.behind => mk(ExprKind::Deref(Box::new(e)), (**t).clone(), span),
+            _ => e,
+        }
     }
 
     pub fn find_local(&self, name: &str) -> Option<LocalId> {
@@ -2322,7 +2335,7 @@ impl<'c, 'a> Body<'c, 'a> {
 
     fn path(&mut self, p: &ast::Path, span: Span) -> Expr {
         match self.lookup(p) {
-            Value::Local(id) => mk(ExprKind::Local(id), self.locals[id].ty.clone(), span),
+            Value::Local(id) => self.variable(id, span),
             Value::Variant(adt, variant, args) => {
                 let v = &self.ck.adts[adt].variants[variant];
                 if v.shape == Shape::Unit {
@@ -2440,7 +2453,7 @@ impl<'c, 'a> Body<'c, 'a> {
                     Some(id) => {
                         let at = self.locals[id].span;
                         self.ck.note_link(name.span, at, Kind::Variable);
-                        let e = mk(ExprKind::Local(id), self.locals[id].ty.clone(), name.span);
+                        let e = self.variable(id, name.span);
                         self.coerce(e, &fty)
                     }
                     None => {
@@ -2780,7 +2793,7 @@ impl<'c, 'a> Body<'c, 'a> {
                 self.err(span)
             }
             Value::Local(id) => {
-                let f = mk(ExprKind::Local(id), self.locals[id].ty.clone(), f.span);
+                let f = self.variable(id, f.span);
                 self.call_value(f, args, span)
             }
             Value::Const(..) | Value::Param(..) => {

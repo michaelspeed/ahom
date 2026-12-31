@@ -578,7 +578,17 @@ impl<'c, 'a> Flow<'c, 'a> {
                 let (on, args) = vs.split_last().unwrap();
                 let out = self.fresh(&ty);
                 let exact = self.slots(&ty);
+                // A type parameter in the result cannot hold a reference that only lasts for this
+                // call, because it was chosen before.
+                let long = self.from_params(&ty);
                 for (from, to) in self.through(&f.ty, on, &args.concat(), &out) {
+                    if let Some(general) = self.general
+                        && out.iter().zip(&long).any(|(r, long)| *r == to && *long)
+                        && !matches!(f.ty, Ty::Closure(..))
+                    {
+                        self.link(general, to);
+                        continue;
+                    }
                     self.link(from, to);
                     if out.iter().zip(&exact).any(|(r, exact)| *r == to && *exact) {
                         self.link(to, from);
