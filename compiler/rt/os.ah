@@ -35,6 +35,8 @@ extern "C" {
     fn on_signal(number: i32, f: fn(i32)) -> usize;
     fn pipe(out: *mut i32) -> i32;
     fn kill(id: i32, signal: i32) -> i32;
+    fn sysconf(name: i32) -> i64;
+    fn _NSGetExecutablePath(out: *mut u8, size: *mut u32) -> i32;
     fn waitpid(id: i32, status: *mut i32, options: i32) -> i32;
     fn _NSGetEnviron() -> *const *const *const u8;
     fn posix_spawnp(
@@ -550,6 +552,22 @@ fn act(what: u32, a: &str, b: &[u8], n: i64) -> Result<i64, i64> {
         25 => socket::write(n, a, b),
         26 => Ok(socket::close(n)),
         27 => talk_to(a, b),
+        28 => {
+            let status = end_of(start(a, 0, 1, 2)?);
+            let signal = status & 127;
+            Ok(if signal != 0 { 256 + signal as i64 } else { (status >> 8 & 255) as i64 })
+        }
+        31 => unsafe {
+            let mut path = [0 as u8; 4096];
+            let mut size: u32 = 4096;
+            if _NSGetExecutablePath(path.as_mut_ptr(), &mut size) != 0 {
+                return Err(-1);
+            }
+            me().left = c_text(path.as_ptr()).to_vec();
+            Ok(0)
+        },
+        // `_SC_NPROCESSORS_ONLN`
+        32 => Ok(unsafe { sysconf(58) }),
         30 => {
             unsafe {
                 // SIGINT and SIGTERM

@@ -30,7 +30,7 @@ fn one_line(text: &str) -> String {
     let lines = text.lines().map(|l| l.split("//").next().unwrap_or(""));
     let words: Vec<&str> = lines.flat_map(|l| l.split_whitespace()).collect();
     let mut out = words.join(" ");
-    for (from, to) in [("( ", "("), (", )", ")"), ("[ ", "["), (", ]", "]"), (">", ">")] {
+    for (from, to) in [("( ", "("), (", )", ")"), ("[ ", "["), (", ]", "]"), (", >", ">")] {
         out = out.replace(from, to);
     }
     trim_end_matches(&out, |c| c == ' ' || c == ';' || c == ',').to_string()

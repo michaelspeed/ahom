@@ -1,0 +1,121 @@
+//! Runs the examples and tests of a program, each in a process of its own.
+
+use crate::check::least;
+use crate::check::tir::{BinOp, Body, Builtin, Expr, ExprKind, Fn, Program, Stmt};
+use crate::check::ty::Ty;
+use crate::native::data;
+use crate::native::link;
+use crate::native::object;
+use crate::native::scan;
+use crate::source::SourceMap;
+use std::env::{Env, processors};
+use std::fs::Files;
+use std::io::Stdio;
+use std::process::{Command, Finished, Programs};
+use std::random::Random;
+use std::sync::Lock;
+
+/// Runs all examples and tests without parameters. With `bench`, they run one after the other and
+/// many times, and say last how many nanoseconds they took: the usual time, the shortest and the
+/// longest. The program is made at `exe`, and removed again.
+pub fn run(
+    program: &mut Program,
+    map: &SourceMap,
+    bench: bool,
+    exe: &str,
+) -> Result<Vec<Finished>, String> needs { Env, Files, Programs, Random, Stdio } {
+    let mut tests: Vec<usize> = Vec::new();
+    let mut orders: Vec<bool> = Vec::new();
+    for x in program.examples.iter().filter(|x| x.params.is_empty()) {
+        let expr = match (&x.clause, &x.body) {
+            (Some(c), _) => {
+                let span = c.expr.span;
+                let text = "this example of `{x.name}` is false: `{c.text}`";
+                let mk = |kind, ty| Expr { kind, ty, span, moves: false };
+                let text = mk(ExprKind::Str(text), Ty::Ref(false, Box::new(Ty::Str)));
+                let stop = mk(ExprKind::Builtin(Builtin::Panic, Vec::from([text])), Ty::Never);
+                let either = mk(
+                    ExprKind::Binary(BinOp::Or, Box::new(c.expr.clone()), Box::new(stop)),
+                    Ty::Bool,
+                );
+                mk(ExprKind::Block(Vec::from([Stmt::Expr(either)]), None), Ty::unit())
+            }
+            (_, Some(e)) => e.clone(),
+            _ => continue,
+        };
+        orders.push(x.orders);
+        tests.push(program.fns.len());
+        program.fns.push(Fn {
+            name: x.name.clone(),
+            params: Vec::new(),
+            body: Body { locals: x.locals, ty: Ty::unit(), expr },
+            olds: Vec::new(),
+            contracts: Vec::new(),
+            own: None,
+            keeps: Vec::new(),
+            foreign: None,
+            export: None,
+            std: false,
+            prelude: false,
+            marks: Default::default(),
+        });
+    }
+    if tests.is_empty() {
+        return Ok(Vec::new());
+    }
+    let scan = scan::scan(program);
+    let mut cx = data::Cx::new(program, map, object::Module::new(), scan);
+    cx.program("ahom_start", &tests)?;
+    let bytes = cx.finish();
+    link(&bytes, program, exe)?;
+    let ran = run_all(exe, &orders, bench);
+    Files::remove(exe) catch {
+        _ => {}
+    };
+    ran
+}
+
+fn run_all(
+    exe: &str,
+    orders: &[bool],
+    bench: bool,
+) -> Result<Vec<Finished>, String> needs { Programs } {
+    let next = Lock::new(0);
+    let work = || {
+        let mut out: Vec<(usize, Result<Finished, String>)> = Vec::new();
+        loop {
+            let i = next.with(|n| {
+                *n += 1;
+                *n - 1
+            });
+            if i >= orders.len() {
+                return out;
+            }
+            let mut c = Command::new(exe, &[]).var("AHOM_TEST", &i.to_string());
+            if orders[i] {
+                c = c.var("AHOM_ORDERS", "1");
+            }
+            if bench {
+                c = c.var("AHOM_BENCH", "1");
+            }
+            let ran = try { Programs::run(&c)? };
+            out.push((i, ran.map_err(|e| "cannot start the tests: {e}")));
+        }
+    };
+    let mut all: Vec<(usize, Result<Finished, String>)> = Vec::new();
+    scope {
+        let mut running = Vec::new();
+        for _ in 0..if bench { 1 } else { least(processors(), orders.len()) } {
+            running.push(spawn(&work));
+        }
+        for t in running {
+            all.extend(t.join());
+        }
+    }
+    all.sort_by_key(|x| x.0);
+    let mut out: Vec<Finished> = Vec::new();
+    for (_, ran) in all {
+        out.push(ran?);
+    }
+    Ok(out)
+}

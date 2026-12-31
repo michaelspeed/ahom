@@ -3,6 +3,7 @@
 //! Everything goes to Z3 as text. The process only starts when an answer is not known yet, so a
 //! program that did not change needs no solver at all.
 
+use crate::tools::own;
 use crate::check::without_sign;
 use crate::package::{caches, is_file};
 use std::collections::HashSet;
@@ -88,13 +89,16 @@ impl Cache {
     }
 }
 
-/// Looks for the solver: what `AHOM_Z3` names, or one on the path.
+/// Looks for the solver: what `AHOM_Z3` names, one next to the program, or one on the path.
 pub fn find() -> Option<String> needs { Env, Files } {
     if let Some(p) = Env::var("AHOM_Z3") {
         return Some(p);
     }
     let windows = system() == "windows";
     let name = if windows { "z3.exe" } else { "z3" };
+    if let Some(p) = own(name) {
+        return Some(p);
+    }
     let paths = Env::var("PATH").unwrap_or(String::new());
     for dir in paths.split(if windows { ";" } else { ":" }) {
         let p = path::join(dir, name);

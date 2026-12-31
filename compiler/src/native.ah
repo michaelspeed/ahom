@@ -18,13 +18,17 @@ pub mod object;
 pub mod pattern;
 pub mod raw;
 pub mod scan;
+pub mod trial;
 
-use crate::check::tir::{Library, Program};
+use crate::check::tir::Program;
 use crate::check::ty::Ty;
 use crate::source::SourceMap;
+use crate::tools;
 use std::env::Env;
 use std::fs::Files;
+use std::io::Stdio;
 use std::process::{Command, Programs};
+use std::random::Random;
 
 /// Gives the bytes of an object file, whose function `start` runs the program. The program is only
 /// marked, not changed.
@@ -45,33 +49,74 @@ pub fn runtime(program: &mut Program, map: &SourceMap) -> Result<Vec<u8>, String
     Ok(cx.finish())
 }
 
-/// Puts an object file together with the runtime. This writes a program that can run on its own
-/// to `out`.
+/// Writes a program that can run on its own to `out`.
+pub fn build(
+    program: &mut Program,
+    map: &SourceMap,
+    out: &str,
+) -> Result<(), String> needs { Env, Files, Programs, Random, Stdio } {
+    let object = object(program, map, "ahom_start")?;
+    link(&object, program, out)
+}
+
+/// Puts an object file together with the runtime.
 pub fn link(
     object: &[u8],
-    libraries: &[Library],
+    program: &Program,
     out: &str,
-) -> Result<(), String> needs { Env, Files, Programs } {
-    let file = "{out}.o";
+) -> Result<(), String> needs { Env, Files, Programs, Random, Stdio } {
+    let (file, spare) = ("{out}.o", "{out}.rt.o");
     Files::write(&file, object) catch {
-        e => return Err("cannot write {file}: {e:?}"),
+        e => return Err("cannot write {file}: {e}"),
     };
-    let done = link_file(&file, libraries, out);
-    Files::remove(&file) catch {
-        _ => {}
-    };
+    let done = link_file(&file, &spare, program, out);
+    for f in [&file, &spare] {
+        Files::remove(f) catch {
+            _ => {}
+        };
+    }
     done
 }
 
+/// What the library for windows uses of the system.
+const WINDOW_FRAMEWORKS: [&str; 10] = [
+    "AppKit",
+    "ApplicationServices",
+    "Carbon",
+    "CoreFoundation",
+    "CoreGraphics",
+    "CoreText",
+    "CoreVideo",
+    "Foundation",
+    "Metal",
+    "QuartzCore",
+];
+
 fn link_file(
     file: &str,
-    libraries: &[Library],
+    spare: &str,
+    program: &Program,
     out: &str,
-) -> Result<(), String> needs { Env, Programs } {
-    let runtime = Env::var("AHOM_RT").unwrap_or("libahom_rt.a".to_string());
+) -> Result<(), String> needs { Env, Files, Programs, Random, Stdio } {
+    let windows = program.fns.iter().any(|f| {
+        f.foreign.as_ref().is_some_and(|n| n.starts_with("ahom_ui_"))
+    });
+    // The library for windows has a runtime of its own.
+    let runtime = if windows {
+        match tools::own("libahom_ui.a") {
+            Some(path) => path,
+            None => {
+                return Err(
+                    "programs with windows need `libahom_ui.a`, which is not next to `ahom`".to_string(),
+                );
+            }
+        }
+    } else {
+        tools::runtime(spare)?
+    };
     let mut args: Vec<&str> = Vec::from([file, &runtime, "-o", out]);
     let mut names: Vec<String> = Vec::new();
-    for l in libraries {
+    for l in &program.libraries {
         if l.framework {
             names.push("-framework".to_string());
             names.push(l.name.clone());
@@ -80,10 +125,16 @@ fn link_file(
         }
     }
     args.extend(names.iter().map(|n| n.as_str()));
+    if windows {
+        for name in WINDOW_FRAMEWORKS {
+            args.extend(["-framework", name]);
+        }
+        args.extend(["-lobjc", "-liconv"]);
+    }
     // The first thread gets 512 MB of stack, which is the most that macOS allows.
     args.extend(["-Wl,-dead_strip", "-Wl,-stack_size,0x20000000", "-arch", "arm64"]);
     let done = Programs::run(&Command::new("cc", &args)) catch {
-        e => return Err("cannot run the linker `cc`: {e:?}"),
+        e => return Err("cannot run the linker `cc`: {e}"),
     };
     if done.is_ok() {
         Ok(())
