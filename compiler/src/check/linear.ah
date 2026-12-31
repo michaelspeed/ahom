@@ -83,7 +83,7 @@ fn hidden(span: Span) -> Diagnostic {
 
 impl Flow {
     fn no_linear(&self) -> bool {
-        !self.ck.adts.iter().any(|a| a.linear)
+        !self.shared.has_linear
     }
 
     pub fn linear_type(&mut self, ty: &Ty, span: Span) {
