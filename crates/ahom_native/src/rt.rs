@@ -232,6 +232,7 @@ mod count {
     pub fn watch(f: impl FnOnce() -> i64) -> i64 {
         // The standard output keeps memory of its own once it is used.
         super::flush();
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), b"");
         super::task::warm();
         super::os::warm();
         let before = LIVE.load(Relaxed);

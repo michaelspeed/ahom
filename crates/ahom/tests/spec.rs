@@ -139,17 +139,19 @@ type Outcome = (String, i32, String);
 
 fn interpret(program: &ahom_check::tir::Program, map: &SourceMap, fuel: Option<u64>) -> Outcome {
     let mut out = Vec::new();
-    let result = ahom_interp::run_for(program, &mut out, STACK, fuel);
+    let mut errors = Vec::new();
+    let result = ahom_interp::run_for(program, &mut out, &mut errors, STACK, fuel);
     let out = String::from_utf8(out).unwrap();
+    let errors = String::from_utf8(errors).unwrap();
     let p = match result {
-        Ok(status) => return (out, status as i32, String::new()),
+        Ok(status) => return (out, status as i32, errors),
         Err(p) => p,
     };
     let at = |span: ahom_syntax::Span| {
         let at = map.position(span.file, span.lo);
         format!("{}:{}:{}", at.file, at.line, at.column)
     };
-    let mut message = format!("panic at {}: {}\n", at(p.span), p.message);
+    let mut message = format!("{errors}panic at {}: {}\n", at(p.span), p.message);
     if let Some((note, span)) = p.note.filter(|n| n.1 != Default::default()) {
         message += &format!("  {note}: {}\n", at(span));
     }
@@ -508,8 +510,13 @@ fn broken_programs_are_survived() {
                         diags = checked.diags;
                         if let Some(program) = checked.program {
                             let mut out = Vec::new();
-                            let end =
-                                ahom_interp::run_for(&program, &mut out, STACK / 2, Some(5000));
+                            let end = ahom_interp::run_for(
+                                &program,
+                                &mut out,
+                                &mut std::io::sink(),
+                                STACK / 2,
+                                Some(5000),
+                            );
                             if let Err(e) = end {
                                 for bad in NEVER {
                                     assert!(!e.message.contains(bad), "{}", e.message);

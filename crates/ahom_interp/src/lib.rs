@@ -60,18 +60,20 @@ pub fn run_example(
 
 /// Returns the exit status.
 pub fn run(program: &Program, out: &mut dyn Write, stack: usize) -> Result<u8, Panic> {
-    run_for(program, out, stack, None)
+    run_for(program, out, &mut std::io::stderr(), stack, None)
 }
 
 /// Like `run`, but gives up after a number of calls and turns of loops.
-pub fn run_for(
+pub fn run_for<'o>(
     program: &Program,
-    out: &mut dyn Write,
+    out: &'o mut dyn Write,
+    errors: &'o mut dyn Write,
     stack: usize,
     fuel: Option<u64>,
 ) -> Result<u8, Panic> {
     let mut vm = Vm::new(program, out, stack);
     vm.fuel = fuel;
+    vm.errors = Some(errors);
     let result = vm.call(program.main, Vec::new(), Span::default());
     let _ = vm.out.flush();
     match result {
@@ -94,6 +96,8 @@ type Res<T = Value> = Result<T, Flow>;
 struct Vm<'p, 'o> {
     program: &'p Program,
     out: &'o mut dyn Write,
+    /// The standard error, if it is not that of this program.
+    errors: Option<&'o mut dyn Write>,
     /// The lowest address that the stack may reach.
     floor: usize,
     /// What contracts need to know between calls.
@@ -115,7 +119,15 @@ impl<'p, 'o> Vm<'p, 'o> {
         let marker = 0u8;
         // Some room is kept for what runs between two checks.
         let floor = (&raw const marker as usize).saturating_sub(stack - (1 << 20));
-        Vm { program, out, floor, watch: Default::default(), fuel: None, statics: HashMap::new() }
+        Vm {
+            program,
+            out,
+            errors: None,
+            floor,
+            watch: Default::default(),
+            fuel: None,
+            statics: HashMap::new(),
+        }
     }
 
     fn call(&mut self, f: FnId, args: Vec<Value>, span: Span) -> Res {
@@ -906,7 +918,11 @@ impl<'p, 'o> Vm<'p, 'o> {
             Builtin::Eprint => {
                 // Nobody is left to hear about it if this fails.
                 let _ = self.out.flush();
-                let _ = write!(std::io::stderr(), "{}", args[0].str());
+                let text = args[0].str();
+                let _ = match &mut self.errors {
+                    Some(e) => write!(e, "{text}"),
+                    None => write!(std::io::stderr(), "{text}"),
+                };
                 Ok(Value::unit())
             }
             Builtin::Print => {
