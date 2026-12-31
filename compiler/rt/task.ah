@@ -126,6 +126,9 @@ pub struct Call {
     own: usize,
     site: usize,
     counts: [usize; 3],
+    flow: *mut Flow,
+    /// The generators that ran when a panic ended this call, the innermost first.
+    flows: *mut Flow,
     /// The innermost call when a panic ended this one, or null.
     broke: *mut Call,
 }
@@ -136,11 +139,6 @@ fn call(code: fn(P), data: P, group: P) {
     let this = me();
     if order::on() {
         return code(data);
-    }
-    if this.worker.is_null() {
-        // The first task has a stack that is not like the others.
-        spawn(code, data, group);
-        return finish(group);
     }
     let lender = borrow();
     let mut c = Call {
@@ -157,8 +155,11 @@ fn call(code: fn(P), data: P, group: P) {
         own: this.own,
         site: this.site,
         counts: [this.witnesses.len(), this.shown.len(), this.measures.len()],
+        flow: this.flow,
+        flows: 0 as *mut Flow,
         broke: 0 as *mut Call,
     };
+    this.begins = CALLS;
     this.group = c.group;
     this.call = &mut c;
     unsafe {
@@ -182,6 +183,13 @@ fn call(code: fn(P), data: P, group: P) {
             inner = i.outer;
             lend_back(i.lender, true);
         }
+        let mut f = c.flows;
+        while f as usize != c.flow as usize {
+            let i = unsafe { &mut *f };
+            f = i.outer;
+            lend_back(i.lender, true);
+        }
+        this.flow = c.flow;
     }
     lend_back(lender, !c.broke.is_null());
 }
@@ -197,6 +205,10 @@ pub fn inside(this: &mut Local) {
 
 /// Lets everyone look again at what they wait for.
 fn wake_all() {
+    if world().places.is_null() {
+        // There is only one task.
+        return;
+    }
     for i in 0..PLACES {
         let p = unsafe { &mut *world().places.add(i) };
         if load(&p.count) == 0 {
@@ -214,7 +226,7 @@ fn wake_all() {
 
 /// Whether somebody catches a panic of this task.
 pub fn is_caught() -> bool {
-    !order::on() && !me().worker.is_null() && !guard().is_null()
+    !order::on() && !guard().is_null()
 }
 
 /// Ends this task after a panic that somebody catches, together with the others that belong to what
@@ -273,11 +285,138 @@ fn give_up() -> ! {
     if !c.is_null() {
         let c = unsafe { &mut *c };
         c.broke = this.call;
+        c.flows = this.flow;
         let mut nowhere: usize = 0;
         switch(&mut nowhere, c.back);
     }
     end(this);
     give_up_stack()
+}
+
+// Generators
+
+/// What a stack is for that a task goes to for the first time.
+pub const CALLS: usize = 1;
+pub const FLOWS: usize = 2;
+
+/// The code of a generator, which runs until it gives an item, and then waits on its own stack.
+pub struct Flow {
+    code: fn(P),
+    data: P,
+    /// The task that the scope belongs to in which the code waits, and the group of that scope, or
+    /// null. Outside of scopes, any task can go on with it.
+    owner: *mut Local,
+    group: *mut Group,
+    lender: *mut Local,
+    /// Where the stack of the caller ends, and what the task had there.
+    back: usize,
+    floor: usize,
+    outer: *mut Flow,
+    own: usize,
+    over: bool,
+    stops: bool,
+}
+
+#[export_name = "ahom_flow_new"]
+fn new_flow(code: fn(P), data: P) -> P {
+    let f = obtain(size_of::<Flow>(), 8);
+    let none = 0 as *mut Local;
+    unsafe {
+        *(f as *mut Flow) = Flow {
+            code,
+            data,
+            owner: none,
+            group: 0 as *mut Group,
+            lender: none,
+            back: 0,
+            floor: 0,
+            outer: 0 as *mut Flow,
+            own: 0,
+            over: false,
+            stops: false,
+        };
+    }
+    f
+}
+
+/// Goes on with a generator. Gives `false` if its code is over.
+#[export_name = "ahom_flow_next"]
+fn next_item(f: P) -> bool {
+    let f = unsafe { &mut *(f as *mut Flow) };
+    let this = me();
+    if f.lender.is_null() {
+        f.lender = borrow();
+        this.begins = FLOWS;
+    } else if !is_free(f) {
+        stop("this generator waits inside a `scope` of another task", nowhere());
+    }
+    let around = this.group;
+    if !f.group.is_null() {
+        this.group = f.group;
+    }
+    let lender = unsafe { &mut *f.lender };
+    let (own, site) = (this.own, this.site);
+    f.outer = this.flow;
+    this.flow = &mut *f;
+    this.own = f.own;
+    (f.back, f.floor) = (this.sp, this.floor);
+    (this.sp, this.floor) = (lender.sp, lender.floor);
+    switch(&mut f.back, lender.sp);
+    (this.sp, this.floor) = (f.back, f.floor);
+    f.own = this.own;
+    let inside = this.group as usize != around as usize;
+    f.group = if inside { this.group } else { 0 as *mut Group };
+    f.owner = if inside { &mut *this } else { 0 as *mut Local };
+    this.group = around;
+    (this.own, this.site) = (own, site);
+    this.flow = f.outer;
+    if f.over {
+        lend_back(&mut *lender, false);
+        f.lender = 0 as *mut Local;
+    }
+    !f.over
+}
+
+/// Whether this task can go on with a generator.
+fn is_free(f: &Flow) -> bool {
+    f.owner.is_null() || f.owner as usize == name()
+}
+
+/// Runs the code of a generator on the stack that it borrowed.
+pub fn flow(this: &mut Local) {
+    let f = unsafe { &mut *this.flow };
+    let lender = unsafe { &mut *f.lender };
+    lender.floor = this.floor;
+    (f.code)(f.data);
+    f.over = true;
+    switch(&mut lender.sp, f.back);
+}
+
+/// Lets the caller of a generator go on. Gives `false` if nobody wants another item.
+#[export_name = "ahom_flow_give"]
+fn give(f: P) -> bool {
+    let this = me();
+    if this.flow as usize != f as usize {
+        stop("an item can only be given by the generator itself", nowhere());
+    }
+    let f = unsafe { &mut *(f as *mut Flow) };
+    let lender = unsafe { &mut *f.lender };
+    switch(&mut lender.sp, f.back);
+    !f.stops
+}
+
+/// Ends a generator. Its code can clean up, but if it gives another item, it is left there.
+#[export_name = "ahom_flow_end"]
+fn end_flow(f: P) {
+    let at = f;
+    let f = unsafe { &mut *(f as *mut Flow) };
+    if !f.lender.is_null() {
+        f.stops = true;
+        if !is_free(f) || next_item(at) {
+            lend_back(f.lender, true);
+        }
+    }
+    give_back(at, size_of::<Flow>());
 }
 
 /// Notes that this task holds a lock. Only a task with many of them needs memory for that.

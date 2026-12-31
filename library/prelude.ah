@@ -1118,6 +1118,14 @@ impl<I: Iterator> Iterator for &mut I {
     }
 }
 
+impl<I: Iterator> Iterator for Box<I> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<I::Item> {
+        (**self).next()
+    }
+}
+
 /// Gives one item, or none: what `once(x)` and an `Option` make.
 pub struct Once<T> {
     item: Option<T>,

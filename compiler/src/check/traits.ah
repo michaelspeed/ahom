@@ -1046,41 +1046,44 @@ impl Checker {
     }
 }
 
-/// Why a trait cannot be used as `dyn`, if that is so.
+/// Why a trait cannot be used as `dyn`, if that is so. Functions that have code do not count: those
+/// that cannot be in the table work for types with a size.
 fn not_dyn(ck: &Checker, id: TraitId) -> Option<String> {
     let mut names: Vec<(&String, &FnId)> = ck.traits[id].fns.iter().collect();
     names.sort_by_key(|f| f.1);
-    for (name, f) in names {
-        // The header may not be read yet, so this goes by what is written.
-        let ast = ck.fns[*f].ast;
-        let by_ref = (match ast.params.first() {
-            Some(p) if (match p.kind {
-                ParamKind::SelfRef { .. } => true,
-                _ => false,
-            }) => true,
+    let mut needed = names.into_iter().filter(|f| ck.fns[*f.1].ast.body.is_none());
+    needed.find_map(|(name, f)| not_in_table(ck, name, *f))
+}
+
+/// Why a function cannot be called through a table, if that is so.
+fn not_in_table(ck: &Checker, name: &str, f: FnId) -> Option<String> {
+    // The header may not be read yet, so this goes by what is written.
+    let ast = ck.fns[f].ast;
+    let by_ref = (match ast.params.first() {
+        Some(p) if (match p.kind {
+            ParamKind::SelfRef { .. } => true,
             _ => false,
-        });
-        if !by_ref {
-            return Some("`{name}` does not take `&self` or `&mut self`");
-        }
-        if !ast.generics.params.is_empty() {
-            return Some("`{name}` has type parameters");
-        }
-        let this = |t: &Type| (match &t.kind {
-            TypeKind::Path(
-                p,
-            ) if p.segments.len() == 1 && p.segments[0].ident.name == "Self" => true,
-            _ => false,
-        });
-        let typed = ast.params.iter().filter_map(|p| match &p.kind {
-            ParamKind::Typed(_, t) => Some(t),
-            _ => None,
-        });
-        for t in typed.chain(&ast.ret) {
-            let inner = if let TypeKind::Ref(_, t) = &t.kind { &**t } else { t };
-            if this(inner) {
-                return Some("`{name}` mentions `Self`");
-            }
+        }) => true,
+        _ => false,
+    });
+    if !by_ref {
+        return Some("`{name}` does not take `&self` or `&mut self`");
+    }
+    if !ast.generics.params.is_empty() {
+        return Some("`{name}` has type parameters");
+    }
+    let this = |t: &Type| (match &t.kind {
+        TypeKind::Path(p) if p.segments.len() == 1 && p.segments[0].ident.name == "Self" => true,
+        _ => false,
+    });
+    let typed = ast.params.iter().filter_map(|p| match &p.kind {
+        ParamKind::Typed(_, t) => Some(t),
+        _ => None,
+    });
+    for t in typed.chain(&ast.ret) {
+        let inner = if let TypeKind::Ref(_, t) = &t.kind { &**t } else { t };
+        if this(inner) {
+            return Some("`{name}` mentions `Self`");
         }
     }
     None
@@ -1132,7 +1135,9 @@ impl Checker {
         let this = Ty::Dyn(tr.clone(), Vec::new());
         let mut out = Vec::new();
         for p in self.own_bounds(&this) {
-            let mut fns: Vec<FnId> = self.traits[p.tr.id].fns.values().copied().collect();
+            let all = self.traits[p.tr.id].fns.iter();
+            let in_table = all.filter(|f| not_in_table(self, f.0, *f.1).is_none());
+            let mut fns: Vec<FnId> = in_table.map(|f| *f.1).collect();
             fns.sort();
             out.extend(fns.into_iter().map(|f| (p.tr.clone(), f)));
         }

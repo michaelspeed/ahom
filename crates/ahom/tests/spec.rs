@@ -1137,7 +1137,9 @@ fn judge_own(case: &Case, f: &Folder, runtime: &Path) -> Result<(), String> {
         (out.status.code().unwrap_or(-1), String::from_utf8(text).unwrap())
     };
     let (status, out) = ran(&["fmt", "--check", &file]);
-    expect(status == 0, format!("this is not in the standard layout: {out}"))?;
+    // Text with a mistake in its syntax has no layout.
+    let has_layout = !case.kind.starts_with("error E0002");
+    expect(status == 0 || !has_layout, format!("this is not in the standard layout: {out}"))?;
     let exe = f.0.join(format!("{file}.exe"));
     let build = ["build", &file, "-o", exe.to_str().unwrap()];
     let (status, out) = match kind {
@@ -1471,6 +1473,7 @@ fn known_to_both(tree: &str) -> String {
     tree.replace(", within: None", "")
         .replace(", attrs: []", "")
         .replace(", form: None", "")
+        .replace(", is_gen: false", "")
         .replace("lo: Some(PatLit", "lo: PatLit")
         .replace("hi: Some(PatLit", "hi: PatLit")
         .replace(" }), hi: PatLit", " }, hi: PatLit")

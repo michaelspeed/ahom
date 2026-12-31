@@ -40,7 +40,7 @@
         },
         {
           "name": "keyword.other.ahom",
-          "match": "\\b(requires|ensures|modifies|invariant|decreases|example|edge|needs|fails|service|layer|test|linear|derive)\\b(?!\\s*[(:.,=)])|\\b(module|attribute)\\b(?=\\s+[A-Za-z_])|\\b(imports|exports|controllers)\\b(?=\\s*\\{)"
+          "match": "\\b(requires|ensures|modifies|invariant|decreases|example|edge|needs|fails|service|layer|test|linear|derive)\\b(?!\\s*[(:.,=)])|\\b(module|attribute|yield|is)\\b(?=\\s+[A-Za-z_])|\\bgen\\b(?=\\s+(fn|move)\\b|\\s*\\{)|\\byield\\b(?=\\s+[^\\s=.,:)])|\\b(imports|exports|controllers)\\b(?=\\s*\\{)"
         },
         {
           "name": "support.type.ahom",

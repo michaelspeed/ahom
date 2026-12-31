@@ -655,25 +655,50 @@ pub fn give_up_stack() -> ! {
 
 /// A task that does not run, for its stack.
 pub fn borrow() -> *mut Local {
-    fresh(unsafe { &mut *me().worker })
+    let this = me();
+    if !this.worker.is_null() {
+        return fresh(unsafe { &mut *this.worker });
+    }
+    stack::begin_first(this);
+    let w = world();
+    let t = w.lent;
+    if !t.is_null() {
+        w.lent = unsafe { (*t).after };
+        return t;
+    }
+    let t = forever(size_of::<Local>()) as *mut Local;
+    if !stack::make(unsafe { &mut *t }) {
+        stop("there is no room for another stack", nowhere());
+    }
+    t
 }
 
 pub fn lend_back(t: *mut Local, broke: bool) {
+    let w = me().worker;
     if broke {
         stack::empty(unsafe { &mut *t });
     }
-    put_away(unsafe { &mut *me().worker }, t);
+    if !w.is_null() {
+        return put_away(unsafe { &mut *w }, t);
+    }
+    if broke {
+        stack::make(unsafe { &mut *t });
+    }
+    unsafe { (*t).after = world().lent };
+    world().lent = t;
 }
 
 /// Where each task runs, on a stack of its own. It takes one after the other.
 pub fn live() {
     loop {
         let this = me();
-        if this.call.is_null() {
-            crate::task::run(this);
-            leave(OVER);
-        } else {
-            crate::task::inside(this);
+        match replace(&mut this.begins, 0) {
+            crate::task::CALLS => crate::task::inside(this),
+            crate::task::FLOWS => crate::task::flow(this),
+            _ => {
+                crate::task::run(this);
+                leave(OVER);
+            }
         }
     }
 }

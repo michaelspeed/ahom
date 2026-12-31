@@ -25,6 +25,9 @@ pub fn begin_worker(_: &mut Worker) {}
 
 pub fn end_worker() {}
 
+/// Prepares the first task for going to other stacks.
+pub fn begin_first(_: &mut Local) {}
+
 /// Stores where this stack ends, and goes on where another one ends.
 pub fn switch(from: *mut usize, to: usize) {
     unsafe { ahom_raw_switch(from, to) };

@@ -3,7 +3,7 @@
 use crate::order::{Board, Order};
 use crate::socket::{Socket, Waits};
 use crate::system::{Cond, Mutex};
-use crate::task::{Call, Group, Place};
+use crate::task::{Call, Flow, Group, Place};
 use crate::timers::Timers;
 use crate::types::*;
 use crate::workers::{Link, Note, Pool, Worker};
@@ -62,6 +62,10 @@ pub struct Local {
     pub more_locks: Vec<usize>,
     /// The call that catches panics in which it is now, or null.
     pub call: *mut Call,
+    /// The generator whose code it runs now, or null.
+    pub flow: *mut Flow,
+    /// What a stack that it goes to for the first time is for. See `workers::live`.
+    pub begins: usize,
     /// Its number in a test that runs in every order.
     pub number: usize,
     pub mine: usize,
@@ -100,6 +104,8 @@ pub struct World {
     /// The first task. Programs without others use it directly.
     pub first: Local,
     pub arguments: usize,
+    /// Stacks that the first task borrowed and does not need anymore.
+    pub lent: *mut Local,
     /// How many groups there are in which a panic was caught, and which did not end yet.
     pub breaks: usize,
     pub argument_count: usize,

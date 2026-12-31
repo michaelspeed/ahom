@@ -32,6 +32,7 @@ pub fn expr(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> bool) {
         | ExprKind::Field(e, _)
         | ExprKind::Question(e)
         | ExprKind::Fail(e)
+        | ExprKind::Yield(e)
         | ExprKind::Closure { body: e, .. } => expr(e, f),
         ExprKind::Repeat(a, b)
         | ExprKind::Binary(_, a, b)
@@ -59,6 +60,7 @@ pub fn expr(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> bool) {
         | ExprKind::Unsafe(b)
         | ExprKind::Try(b)
         | ExprKind::Scope(b)
+        | ExprKind::Gen(_, b)
         | ExprKind::Loop { body: b, .. } => block(b, f),
         ExprKind::If { cond, then, els } => {
             conditions(cond, f);

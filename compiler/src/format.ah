@@ -8,7 +8,7 @@ mod doc;
 use crate::ast::*;
 use crate::diag::Diagnostic;
 use crate::lexer::Comment;
-use crate::parser::{Parsed, parse};
+use crate::parser::{Parsed, parse_as_written};
 use crate::source::{FileId, Span};
 use doc::{Doc, text};
 
@@ -20,7 +20,7 @@ pub enum Error {
 }
 
 pub fn format(file: FileId, source: &str) -> Result<String, Error> {
-    let before = parse(file, source);
+    let before = parse_as_written(file, source);
     if before.diags.iter().any(Diagnostic::is_error) {
         return Err(Error::Syntax(before.diags));
     }
@@ -33,7 +33,7 @@ pub fn format(file: FileId, source: &str) -> Result<String, Error> {
     if !out.is_empty() {
         out.push('\n');
     }
-    if same(&before, &parse(file, &out)) { Ok(out) } else { Err(Error::Internal) }
+    if same(&before, &parse_as_written(file, &out)) { Ok(out) } else { Err(Error::Internal) }
 }
 
 fn same(a: &Parsed, b: &Parsed) -> bool {
@@ -522,6 +522,9 @@ impl Formatter {
         }
         if f.is_unsafe {
             d.push(text("unsafe "));
+        }
+        if f.is_gen {
+            d.push(text("gen "));
         }
         d.push(text("fn "));
         d.push(self.name(&f.name));
@@ -1271,6 +1274,11 @@ impl Formatter {
                 self.operand(&mut d, e);
                 cat(d)
             }
+            ExprKind::Gen(
+                is_move,
+                b,
+            ) => { self.word_block(if *is_move { "gen move " } else { "gen " }, b) }
+            ExprKind::Yield(e) => cat(Vec::from([text("yield "), self.expr(e)])),
             ExprKind::Fail(e) => cat(Vec::from([text("fail "), self.expr(e)])),
             ExprKind::Closure { is_move, params, ret, body } => {
                 let params = params

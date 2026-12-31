@@ -1,0 +1,287 @@
+//# items_from_code: run
+gen fn evens(limit: i32) -> i32 {
+    let mut n = 0;
+    while n < limit {
+        yield n;
+        n += 2;
+    }
+}
+
+struct Tree {
+    left: Option<Box<Tree>>,
+    value: i32,
+    right: Option<Box<Tree>>,
+}
+
+impl Tree {
+    gen fn items(&self) -> i32 {
+        if let Some(l) = &self.left {
+            for i in l.items() {
+                yield i;
+            }
+        }
+        yield self.value;
+        if let Some(r) = &self.right {
+            for i in r.items() {
+                yield i;
+            }
+        }
+    }
+}
+
+struct Loud(i32, *mut Vec<i32>);
+
+impl Drop for Loud {
+    fn drop(&mut self) {
+        unsafe { (*self.1).push(self.0) };
+    }
+}
+
+gen fn words(text: &str) -> &str {
+    for w in text.split(" ") {
+        yield w;
+    }
+}
+
+fn main() {
+    println("{evens(10).map(|n| n * n).collect::<Vec<i32>>():?}");
+    let leaf = |value| Some(Box::new(Tree { left: None, value, right: None }));
+    let t = Tree { left: leaf(1), value: 2, right: leaf(3) };
+    for i in t.items() {
+        println("{i}");
+    }
+    let mut gone = Vec::new();
+    let dropped = &mut gone as *mut Vec<i32>;
+    let mut count = 0;
+    let some = gen {
+        let _a = Loud(1, dropped);
+        count += 1;
+        yield 5;
+        let _b = Loud(2, dropped);
+        yield 6;
+        println("not here");
+    };
+    for i in some {
+        println("got {i}");
+        if i == 6 {
+            break;
+        }
+    }
+    println("count {count} {gone:?}");
+    let unused = gen move {
+        yield t.value;
+    };
+    drop(unused);
+    println("{words("a bc d").collect::<Vec<&str>>():?}");
+    let mut fib = gen {
+        let (mut a, mut b) = (0u64, 1u64);
+        loop {
+            yield a;
+            (a, b) = (b, a + b);
+        }
+    };
+    println("{fib.nth(50):?}");
+    let mut sum = 0u64;
+    for i in (gen {
+        for i in 0..1000u64 {
+            yield i;
+        }
+    }) {
+        sum += i;
+    }
+    println("{sum}");
+    println("{evens(6).zip(evens(20)).collect::<Vec<(i32, i32)>>():?}");
+}
+
+//= [0, 4, 16, 36, 64]
+//= 1
+//= 2
+//= 3
+//= got 5
+//= got 6
+//= count 1 [2, 1]
+//= ["a", "bc", "d"]
+//= Some(12586269025)
+//= 499500
+//= [(0, 0), (2, 2), (4, 4)]
+
+//# names_and_services: run
+struct Bag {
+    items: Vec<i32>,
+}
+
+impl Bag {
+    pub gen fn all(&self, from: i32) -> i32 needs { Stdio } {
+        for i in &self.items {
+            println("x");
+            yield *i + from;
+        }
+    }
+}
+
+fn main() {
+    let gen = 5;
+    let r#yield = 3;
+    let b = Bag { items: Vec::from([1, 2]) };
+    if gen == 5 {
+        for i in b.all(1) {
+            println("{i}");
+        }
+    }
+    let c = gen move {
+        yield gen;
+        if gen > 2 { yield r#yield } else { yield 2 }
+    };
+    println("{c.map(|x| x + 1).collect::<Vec<i32>>():?}");
+}
+
+//= x
+//= 2
+//= x
+//= 3
+//= [6, 4]
+
+//# scopes_panics_and_tasks: run
+use std::time::sleep;
+use std::sync::{catch_panic, Task};
+
+gen fn bad(n: i32) -> i32 {
+    for i in 0..n {
+        if i == 3 {
+            panic("three");
+        }
+        yield i;
+    }
+}
+
+gen fn deep(n: i32) -> i32 {
+    if n > 0 {
+        yield n;
+        for i in deep(n - 1) {
+            yield i;
+        }
+    }
+}
+
+fn main() {
+    more();
+    for _ in 0..3 {
+        println("{catch_panic(|| bad(5).sum::<i32>()):?}");
+        println("{catch_panic(|| { for i in bad(3) { if i == 1 { panic("out"); } } }):?}");
+    }
+    println("{deep(200).sum::<i32>()}");
+    scope {
+        let mut all = Vec::new();
+        for k in 0..50 {
+            all.push(
+                spawn(move || {
+                    let mut s = 0;
+                    for i in (gen {
+                        for i in 0..20 {
+                            sleep(1);
+                            yield i;
+                        }
+                    }) {
+                        s += i * k;
+                    }
+                    s
+                }),
+            );
+        }
+        println("{all.into_iter().map(|t| t.join()).sum::<i32>()}");
+    }
+    let mut g = gen {
+        yield 1;
+        yield 2;
+    };
+    g.next();
+    let t = scope {
+        let h = spawn(move || g.next());
+        h.join()
+    };
+    println("{t:?}");
+}
+
+fn more() needs { Stdio } {
+    let mut a = gen {
+        scope {
+            let t = spawn(|| 1);
+            yield 0;
+            yield t.join();
+        }
+    };
+    let mut b = gen {
+        scope {
+            let t = spawn(|| 2);
+            yield 0;
+            yield t.join();
+        }
+    };
+    println("{a.next():?} {b.next():?} {a.next():?} {b.next():?} {a.next():?} {b.next():?}");
+    let mut c = gen {
+        scope {
+            let t = spawn(|| 1);
+            yield 0;
+            yield t.join();
+        }
+    };
+    c.next();
+}
+
+//= Some(0) Some(0) Some(1) Some(2) None None
+//= Err(Panicked { message: "three" })
+//= Err(Panicked { message: "out" })
+//= Err(Panicked { message: "three" })
+//= Err(Panicked { message: "out" })
+//= Err(Panicked { message: "three" })
+//= Err(Panicked { message: "out" })
+//= 20100
+//= 232750
+//= Some(2)
+
+//# yield_belongs_in_a_generator: error E0002 `yield` only works in a `gen fn` or in `gen { .. }`
+fn main() {
+    let g = gen {
+        let h = |x: i32| {
+            yield x;
+        };
+        h(3);
+    };
+}
+
+//# items_have_a_type: error E0002 a `gen fn` needs the type of its items, such as `-> i32`
+gen fn none() {
+    yield 1;
+}
+
+fn main() {}
+
+//# of_which_each_one_is: error E0201 expected `i32`, found `&str`
+gen fn wrong() -> i32 {
+    yield "a";
+}
+
+fn main() {}
+
+//# items_do_not_refer_to_variables: error E0408 `s` does not live long enough
+gen fn dangling() -> &str {
+    let s = "a".to_string();
+    yield &s;
+}
+
+fn main() {}
+
+//# what_it_uses_lives_longer: error E0408 `s` does not live long enough
+gen fn inside(text: &str) -> &str {
+    yield &text[1..];
+}
+
+fn main() {
+    let it = {
+        let s = "abc".to_string();
+        inside(&s)
+    };
+    for i in it {
+        println(i);
+    }
+}

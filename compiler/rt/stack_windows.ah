@@ -31,6 +31,13 @@ pub fn end_worker() {
     unsafe { ConvertFiberToThread() };
 }
 
+/// Prepares the first task for going to other stacks.
+pub fn begin_first(t: &mut Local) {
+    if t.sp == 0 {
+        t.sp = unsafe { ConvertThreadToFiberEx(0, FLOATS) };
+    }
+}
+
 /// Goes to another stack. The system stores where this one ends.
 pub fn switch(_: *mut usize, to: usize) {
     unsafe { SwitchToFiber(to) };

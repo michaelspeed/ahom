@@ -2007,6 +2007,8 @@ impl Body {
             A::Provide(layers, b) => self.provide_expr(layers, b, wanted, span),
             A::Scope(b) => self.within(b, wanted, span),
             A::Race(ways) => self.race_expr(ways, wanted, span),
+            // The parser puts calls in their place.
+            A::Gen(..) | A::Yield(_) => mk(ExprKind::Error, Ty::Error, span),
         }
     }
 

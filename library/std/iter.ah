@@ -232,3 +232,79 @@ pub fn empty<T>() -> Once<T> {
 pub fn once<T>(item: T) -> Once<T> {
     Some(item).into_iter()
 }
+
+// Generators
+
+extern "C" {
+    fn ahom_flow_new(code: fn(*mut u8), data: *mut u8) -> *mut u8;
+    fn ahom_flow_next(flow: *mut u8) -> bool;
+    fn ahom_flow_give(flow: *mut u8) -> bool;
+    fn ahom_flow_end(flow: *mut u8);
+}
+
+/// The items that code gives one after the other. `gen fn` and `gen { .. }` make this.
+///
+/// The code runs only while someone asks for an item. In between it waits where it is, with all
+/// its variables, on a stack of its own.
+pub struct Generated<T, F> {
+    /// `None` if the code is over.
+    all: Option<Box<Started<T, F>>>,
+}
+
+struct Started<T, F> {
+    code: Option<F>,
+    item: Option<T>,
+    /// Null if the code has not begun.
+    flow: *mut u8,
+}
+
+/// What the code of a generator gives its items to.
+pub struct Giver<T> {
+    item: *mut Option<T>,
+    flow: *mut u8,
+}
+
+impl<T> Giver<T> {
+    /// Gives an item, and waits until someone wants another one. The result is `true` if nobody
+    /// does anymore, and then the code should end.
+    pub fn give(&mut self, item: T) -> bool {
+        unsafe { *self.item = Some(item) };
+        !unsafe { ahom_flow_give(self.flow) }
+    }
+}
+
+/// An iterator whose items come from code. `gen { .. }` is a shorter way to write this.
+pub fn generate<T, F: FnOnce(Giver<T>)>(code: F) -> Generated<T, F> {
+    Generated { all: Some(Box::new(Started { code: Some(code), item: None, flow: 0 as *mut u8 })) }
+}
+
+fn begun<T, F: FnOnce(Giver<T>)>(data: *mut u8) {
+    let all = unsafe { &mut *(data as *mut Started<T, F>) };
+    let code = all.code.take().unwrap();
+    code(Giver { item: &mut all.item, flow: all.flow });
+}
+
+impl<T, F: FnOnce(Giver<T>)> Iterator for Generated<T, F> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        let all: &mut Started<T, F> = self.all.as_mut()?;
+        if all.flow.is_null() {
+            let at = &mut *all as *mut Started<T, F>;
+            all.flow = unsafe { ahom_flow_new(begun::<T, F>, at as *mut u8) };
+        }
+        if unsafe { ahom_flow_next(all.flow) } {
+            return all.item.take();
+        }
+        self.all = None;
+        None
+    }
+}
+
+impl<T, F> Drop for Started<T, F> {
+    fn drop(&mut self) {
+        if !self.flow.is_null() {
+            unsafe { ahom_flow_end(self.flow) };
+        }
+    }
+}

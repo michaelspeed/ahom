@@ -129,6 +129,8 @@ pub struct GenericParam {
 pub struct FnItem {
     pub is_const: bool,
     pub is_unsafe: bool,
+    /// `gen fn`. Only the formatter sees this; for others it is a function with a `generate`.
+    pub is_gen: bool,
     pub name: Ident,
     pub generics: Generics,
     pub params: Vec<Param>,
@@ -581,6 +583,9 @@ pub enum ExprKind {
     Provide(Vec<Expr>, Block),
     Scope(Block),
     Race(Vec<Expr>),
+    /// `gen { .. }`, or `gen move { .. }`. Only the formatter sees this and `Yield`.
+    Gen(bool, Block),
+    Yield(Box<Expr>),
 }
 
 impl ExprKind {
@@ -600,6 +605,7 @@ impl ExprKind {
             | Provide(..)
             | Scope(_)
             | Race(_)
+            | Gen(..)
             | Catch(..) => true,
             _ => false,
         }

@@ -1,0 +1,71 @@
+//# functions_with_code_do_not_count: run
+use std::sync::Shared;
+
+gen fn lines(text: String) -> String {
+    yield text;
+}
+
+fn boxed(n: i32) -> Box<dyn Iterator<Item = i32>> {
+    if n > 3 {
+        Box::new(0..n)
+    } else {
+        Box::new(
+            gen move {
+                yield n;
+            },
+        )
+    }
+}
+
+fn main() {
+    shapes();
+    for i in boxed(2) {
+        println("{i}");
+    }
+    let all: Vec<i32> = boxed(5).filter(|n| n % 2 == 0).collect();
+    println("{all:?}");
+}
+
+trait Shape {
+    fn area(&self) -> f64;
+
+    fn twice(self) -> f64 {
+        self.area() * 2.0
+    }
+
+    fn with<T, F: Fn(f64) -> T>(&self, f: F) -> T {
+        f(self.area())
+    }
+}
+
+struct Square(f64);
+
+impl Shape for Square {
+    fn area(&self) -> f64 {
+        self.0 * self.0
+    }
+}
+
+fn shapes() {
+    let all: Vec<Box<dyn Shape>> = Vec::from([Box::new(Square(2.0)) as Box<dyn Shape>]);
+    assert_eq(all[0].area(), 4.0);
+    assert_eq(all[0].with(|a| a as i32), 4);
+    assert_eq(Square(1.0).twice(), 2.0);
+    let mut r = 0..10;
+    let d: &mut dyn Iterator<Item = i32> = &mut r;
+    assert_eq(d.next(), Some(0));
+    assert(d.any(|n| n == 4));
+    assert_eq(d.map(|n| n * 2).sum::<i32>(), 70);
+}
+
+//= 2
+//= [0, 2, 4]
+
+//# functions_without_code_do: error E0205 `Copies` cannot be used as `dyn Copies`, because `copy` mentions `Self`
+trait Copies {
+    fn copy(&self) -> Self;
+}
+
+fn all(_: &dyn Copies) {}
+
+fn main() {}

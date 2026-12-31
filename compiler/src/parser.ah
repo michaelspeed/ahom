@@ -11,8 +11,18 @@ pub struct Parsed {
 }
 
 pub fn parse(file: FileId, text: &str) -> Parsed {
+    parse_with(file, text, false)
+}
+
+/// A tree that still has `gen` and `yield`, and not what they stand for.
+pub fn parse_as_written(file: FileId, text: &str) -> Parsed {
+    parse_with(file, text, true)
+}
+
+fn parse_with(file: FileId, text: &str, as_written: bool) -> Parsed {
     let lexed = lexer::lex(file, text);
     let mut p = Parser::new(lexed.tokens);
+    p.as_written = as_written;
     p.diags = lexed.diags;
     let span = Span::new(file, 0, text.len());
     let items = p.items(true);
@@ -39,6 +49,9 @@ struct Parser {
     no_struct: bool,
     /// Set where `Name {` ends a pattern.
     no_fields: bool,
+    /// Set in the code of a generator.
+    in_gen: bool,
+    as_written: bool,
     depth: usize,
 }
 
@@ -122,7 +135,16 @@ fn describe(tok: &Tok) -> String {
 
 impl Parser {
     fn new(toks: Vec<Token>) -> Parser {
-        Parser { toks, pos: 0, diags: Vec::new(), no_struct: false, no_fields: false, depth: 0 }
+        Parser {
+            toks,
+            pos: 0,
+            diags: Vec::new(),
+            no_struct: false,
+            no_fields: false,
+            in_gen: false,
+            as_written: false,
+            depth: 0,
+        }
     }
 
     // Tokens
@@ -451,6 +473,7 @@ impl Parser {
         };
         match name.as_str() {
             "fn" => Ok(ItemKind::Fn(self.fn_item()?)),
+            "gen" if self.word_at(1, "fn") => Ok(ItemKind::Fn(self.fn_item()?)),
             "const" if self.word_at(1, "fn")
                 || self.word_at(1, "unsafe") => { Ok(ItemKind::Fn(self.fn_item()?)) }
             "unsafe" if self.word_at(1, "impl") => Ok(ItemKind::Impl(self.impl_item()?)),
@@ -586,12 +609,19 @@ impl Parser {
     fn fn_item(&mut self) -> Res<FnItem> {
         let is_const = self.eat_word("const");
         let is_unsafe = self.eat_word("unsafe");
+        let lo = self.span();
+        let is_gen = self.word_at(1, "fn") && self.eat_word("gen");
         self.expect_word("fn")?;
         let name = self.ident()?;
         let mut generics = self.generics()?;
         self.expect("(")?;
         let params = self.list(")", Self::param)?;
-        let ret = if self.eat("->") { Some(self.ty()?) } else { None };
+        let mut ret = if self.eat("->") { Some(self.ty()?) } else { None };
+        if is_gen && ret.is_none() {
+            let _: Res<
+                (),
+            > = self.error(lo, "a `gen fn` needs the type of its items, such as `-> i32`");
+        }
         let mut origin = Vec::new();
         if self.eat_word("from") {
             if self.eat("{{") {
@@ -602,8 +632,38 @@ impl Parser {
         }
         let clauses = self.clauses()?;
         self.wheres(&mut generics)?;
-        let body = if self.eat(";") { None } else { Some(self.block()?) };
-        Ok(FnItem { is_const, is_unsafe, name, generics, params, ret, origin, clauses, body })
+        let mut body = if self.eat(";") { None } else { Some(self.code(is_gen, Self::block)?) };
+        let lowered = is_gen && !self.as_written;
+        if lowered {
+            let item = ret.clone();
+            ret = ret.map(items_of);
+            body = body.map(|b| {
+                let span = b.span;
+                let tail = Some(Box::new(Expr { kind: generator(true, b, item, lo), span }));
+                Block { stmts: Vec::new(), tail, span }
+            });
+        }
+        let is_gen = is_gen && !lowered;
+        Ok(FnItem {
+            is_const,
+            is_unsafe,
+            is_gen,
+            name,
+            generics,
+            params,
+            ret,
+            origin,
+            clauses,
+            body,
+        })
+    }
+
+    /// Reads code in which `yield` works or not.
+    fn code<T>(&mut self, in_gen: bool, f: fn(&mut Parser) -> Res<T>) -> Res<T> {
+        let before = replace(&mut self.in_gen, in_gen);
+        let out = f(self);
+        self.in_gen = before;
+        out
     }
 
     fn origin(&mut self) -> Res<Ident> {
@@ -1575,6 +1635,8 @@ impl Parser {
                 StrTok::Text(s) => StrPart::Text(s),
                 StrTok::Expr { tokens, debug, form } => {
                     let mut inner = Parser::new(tokens);
+                    inner.as_written = self.as_written;
+                    inner.in_gen = self.in_gen;
                     inner.depth = self.depth;
                     let expr = inner.expr();
                     if expr.is_ok()
@@ -1722,7 +1784,7 @@ impl Parser {
                     self.expect("{{")?;
                     // Each way runs in a task of its own.
                     let ways = self
-                        .list("}}", Self::expr)?
+                        .code(false, |p| p.list("}}", Self::expr))?
                         .into_iter()
                         .map(|e| {
                             let span = e.span;
@@ -1736,6 +1798,39 @@ impl Parser {
                             Expr { kind, span }
                         });
                     return Ok(ExprKind::Race(ways.collect()));
+                }
+                "gen" if (self.nth_at(1, "{{") && !self.no_struct)
+                    || (self.word_at(1, "move") && self.nth_at(2, "{{")) => {
+                    let span = self.bump();
+                    let is_move = self.eat_word("move");
+                    let body = self.code(true, Self::block)?;
+                    return Ok(
+                        if self.as_written {
+                            ExprKind::Gen(is_move, body)
+                        } else {
+                            generator(is_move, body, None, span)
+                        },
+                    );
+                }
+                "yield" if self.in_gen => {
+                    let span = self.bump();
+                    let item = self.expr()?;
+                    return Ok(
+                        if self.as_written {
+                            ExprKind::Yield(Box::new(item))
+                        } else {
+                            given(item, span)
+                        },
+                    );
+                }
+                "yield" if (match self.nth(1) {
+                    Tok::Ident { .. } | Tok::Int { .. } | Tok::Str(_) => true,
+                    _ => false,
+                }) => {
+                    return self.error(
+                        self.span(),
+                        "`yield` only works in a `gen fn` or in `gen {{ .. }}`",
+                    );
                 }
                 "return" => {
                     self.bump();
@@ -1822,13 +1917,71 @@ impl Parser {
         let ret = if self.eat("->") { Some(self.ty()?) } else { None };
         let body = if ret.is_some() {
             let lo = self.span();
-            let block = self.block()?;
+            let block = self.code(false, Self::block)?;
             Expr { kind: ExprKind::Block(block), span: self.from(lo) }
         } else {
-            self.expr()?
+            self.code(false, Self::expr)?
         };
         Ok(ExprKind::Closure { is_move, params, ret, body: Box::new(body) })
     }
+}
+
+/// No source can have this name.
+const GIVER: &str = "the giver";
+
+/// A name that is not written there, so that editors do not show anything about it.
+fn name_at(name: &str, span: Span) -> Ident {
+    Ident { name: name.to_string(), span: Span { hi: span.lo, ..span } }
+}
+
+/// `impl Iterator<Item = T>`.
+fn items_of(item: Type) -> Type {
+    let span = item.span;
+    let args = Vec::from([GenericArg::Assoc(name_at("Item", span), item)]);
+    let segments = Vec::from([Segment { ident: name_at("Iterator", span), args }]);
+    let path = Path { global: false, segments, span, within: Some(PRELUDE) };
+    let bound = Type { kind: TypeKind::Path(path), span };
+    Type { kind: TypeKind::Impl(Vec::from([bound])), span }
+}
+
+/// `std::iter::generate(|giver| { .. })`.
+fn generator(is_move: bool, body: Block, item: Option<Type>, span: Span) -> ExprKind {
+    let path = |names: &[&str], args: Vec<GenericArg>| {
+        let mut segments: Vec<
+            Segment,
+        > = names.iter().map(|n| Segment { ident: name_at(n, span), args: Vec::new() }).collect();
+        segments.last_mut().unwrap().args = args;
+        Path { global: false, segments, span, within: Some(PRELUDE) }
+    };
+    let giver = item.map(|t| {
+        let args = Vec::from([GenericArg::Type(t)]);
+        Type { kind: TypeKind::Path(path(&["std", "iter", "Giver"], args)), span }
+    });
+    let at = body.span;
+    let kind = PatKind::Bind { mutable: true, name: name_at(GIVER, span), sub: None };
+    let code = ExprKind::Closure {
+        is_move,
+        params: Vec::from([(Pat { kind, span }, giver)]),
+        ret: None,
+        body: Box::new(Expr { kind: ExprKind::Block(body), span: at }),
+    };
+    let path = path(&["std", "iter", "generate"], Vec::new());
+    let callee = Expr { kind: ExprKind::Path(path), span };
+    ExprKind::Call(Box::new(callee), Vec::from([Expr { kind: code, span: at }]))
+}
+
+/// `if giver.give(item) {{ return }}`, where the answer says that nobody wants another item.
+fn given(item: Expr, span: Span) -> ExprKind {
+    let segments = Vec::from([Segment { ident: name_at(GIVER, span), args: Vec::new() }]);
+    let path = Path { global: false, segments, span, within: None };
+    let recv = Box::new(Expr { kind: ExprKind::Path(path), span });
+    let name = name_at("give", span);
+    let args = Vec::from([item]);
+    let call = ExprKind::MethodCall { recv, name, targs: Vec::new(), args };
+    let leave = Expr { kind: ExprKind::Return(None), span };
+    let then = Block { stmts: Vec::new(), tail: Some(Box::new(leave)), span };
+    let cond = Vec::from([Cond::Expr(Expr { kind: call, span })]);
+    ExprKind::If { cond, then, els: None }
 }
 
 /// The call that gives a value the form that is written after its `:`.

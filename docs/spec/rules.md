@@ -39,7 +39,7 @@
 - `trait.from` (now): with `impl From<A> for B`, `B::from(a)` and `a.into()` both make a `B`. `Box::new(x) as Box<dyn Shape>` forgets the type of `x`.
 - `trait.collect` (now): `collect()` makes a `Vec`, or what the context or `collect::<C>()` asks for, if `C` has `FromIterator`. All collections and `String` have it. `Option<C>` and `Result<C, E>` have it too, and stop at the first `None` or `Err`.
 - `trait.core` (now): `==`, `<`, `.clone()`, `"{x}"` and `"{x:?}"` use `Eq`, `Ord`, `Clone`, `Display` and `Debug`. Derive them, or write an `impl`, which also applies when the value is inside another one.
-- `trait.dyn` (now): `&dyn Trait` and `Box<dyn Trait>` hold a value of any type with the trait, and pick its functions while running. Each function of the trait must take `&self` or `&mut self`, have no type parameters, and not mention `Self`.
+- `trait.dyn` (now): `&dyn Trait` and `Box<dyn Trait>` hold a value of any type with the trait, and pick its functions while running. Each function of the trait that has no code of its own must take `&self` or `&mut self`, have no type parameters, and not mention `Self`.
 - `trait.owned` (now): types without references have the trait `Owned` by themselves. If a trait asks for it, as in `trait Shape: Owned`, a `dyn Shape` never holds anything borrowed, and a value with one inside can go anywhere.
 - `trait.hidden` (now): `impl Trait` as a parameter accepts any type with the trait. As a result it hides the type, and callers only know the trait.
 - `const.fn` (now): a constant can only call a `const fn`, whose body in turn uses no other functions of the program, no `static`, and no `unsafe`. Constants with a plain number, text, `char` or `bool` can stand in patterns.
@@ -59,6 +59,8 @@
 - `expr.block` (now): a block's value is its last expression without `;`, or `()`.
 - `expr.if` (now): both branches have the same type. Without `else` the type is `()`. A condition is `bool`; numbers do not convert.
 - `expr.loop` (now): `loop` gives the value passed to `break`. `while` and `for` give `()`. Labels pick an outer loop.
+- `trait.dyn_iterator` (now): functions of a trait that have code can be anything; those that do not fit a table work on the value itself, as in `Box<dyn Iterator<Item = i32>>`. A box of an iterator is an iterator.
+- `expr.gen` (now): `gen { .. }` is an iterator over the items that its code gives with `yield`. The code runs while someone asks for an item, and then waits where it is. `gen fn f(..) -> T { .. }` returns such an iterator over `T`, and owns its parameters. Without `move`, `gen { .. }` borrows like a closure. A generator that is dropped before its end returns from the `yield` where it waits. `yield` only works directly in the generator, not in a closure within. One that waits inside a `scope` belongs to the task that started it.
 - `expr.label` (now): `'name: { .. }` is a block that `break 'name value` leaves early. `continue` needs a loop.
 - `expr.is` (now): `x is Some(1..=5)` is `true` if the pattern matches. It gives no names, which is what `if let` is for.
 - `expr.bytes` (now): `b'a'` is a `u8`, and `b"abc"` a `&[u8; 3]`. `\xff` stands for any byte.

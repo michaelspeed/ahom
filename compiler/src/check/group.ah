@@ -224,6 +224,7 @@ impl Checker {
         let whole = ExprKind::Provide(Vec::from([make]), block(Vec::new(), None, span));
         let made = FnItem {
             is_const: false,
+            is_gen: false,
             is_unsafe: false,
             name: Ident { name: "module {m.name.name}", span },
             generics: Generics::default(),
