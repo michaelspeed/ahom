@@ -33,14 +33,23 @@ Ahom is at an early stage, and nothing is stable yet. `ahom run` interprets a pr
 2. **Native and safe (done):** traits, closures, iterators, move and borrow checking, destructors, linear structs, `const fn`, constant type parameters, derives, native code, `unsafe`, C calls and a language server.
 3. **Effects and tests (done):** typed failures, `defer`, services with `provide`, contracts, `ahom test`, tasks, locks, channels, and the core of the standard library.
 4. **Backend (done):** the application layer, HTTP, JSON, PostgreSQL. Connections are not encrypted yet, so put a proxy in front of a service.
-5. **UI (done):** windows with one look everywhere, drawn on the GPU, for macOS, Linux and Windows.
+5. **UI (done):** windows with one look everywhere, for macOS, Linux and Windows.
 6. **Proofs (done):** proving contracts with the Z3 solver, so that they hold for every input, and running tests in every order of their tasks.
 7. **Toolchain 1.0 (done):** packages with permissions, API checks, documentation, debugging, benchmarks, and fixes in the editor.
-8. **Self-hosting:** the compiler rewritten in Ahom, in [`compiler`](compiler): lexer, parser, formatter, type checker, packages, interpreter, language server, and a backend that writes ARM64 machine code itself, with no other compiler in between. On a Mac with an ARM processor it builds itself, and what comes out builds the same bytes again. The tests compare all of it with the compiler in Rust, which is still the one to use: proofs, also those that the server shows, and code for other processors and systems are not in Ahom yet.
+8. **Self-hosting:** the compiler rewritten in Ahom, in [`compiler`](compiler). On a Mac with an ARM processor, all commands of `ahom` run without any Rust: the checks, the proofs, the interpreter, the language server, a backend that writes the machine code itself, the runtime, and the windows, which Core Graphics draws there. It builds itself, and what comes out builds the same bytes again. The tests compare all of it with the compiler in Rust. Still missing are what debuggers need (`ahom build --debug`), and code for other processors and systems.
 
 The parser already accepts the syntax of later steps. The checker refuses it with error `E0900`, which names the step that adds it.
 
 ## Try it
+
+On a Mac with an ARM processor, an `ahom` can make the next one, and that one needs only the linker `cc`:
+
+```sh
+cargo build --release                                  # once, for the first `ahom`
+sh compiler/make.sh target/release/ahom ~/ahom-own     # makes ~/ahom-own/bin/ahom
+```
+
+Everywhere else, use the one in Rust.
 
 You need [Rust](https://rustup.rs) 1.93 or newer, and a C toolchain that links native programs: `cc` on macOS and Linux, and the C++ build tools of Visual Studio on Windows. Cargo downloads [Cranelift](https://cranelift.dev), which writes the machine code.
 
