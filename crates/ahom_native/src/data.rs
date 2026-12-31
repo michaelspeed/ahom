@@ -60,6 +60,7 @@ const RUNTIME: &[(&str, &str, &str)] = &[
     ("vec_insert", "ppppp", ""),
     ("vec_remove", "ppppp", ""),
     ("vec_truncate", "ppp", ""),
+    ("vec_reserve", "ppp", ""),
     ("vec_from", "pppbp", ""),
     ("swap", "pppppp", ""),
     ("reverse", "ppp", ""),

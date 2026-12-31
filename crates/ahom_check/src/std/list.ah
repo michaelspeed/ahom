@@ -121,6 +121,13 @@ impl<T: Display> [T] {
 }
 
 impl<T> Vec<T> {
+    /// An empty list with room for `n` items, which does not have to move them while it grows.
+    pub fn with_capacity(n: usize) -> Vec<T> {
+        let mut out = Vec::new();
+        out.reserve(n);
+        out
+    }
+
     /// Adds all items of an iterator.
     pub fn extend<I: IntoIterator<Item = T>>(&mut self, items: I) {
         for x in items {
@@ -179,12 +186,14 @@ impl<T: Clone> Vec<T> {
         while self.len() > n {
             self.pop();
         }
+        self.reserve(n - self.len());
         while self.len() < n {
             self.push(x.clone());
         }
     }
 
     pub fn extend_from_slice(&mut self, items: &[T]) {
+        self.reserve(items.len());
         for x in items {
             self.push(x.clone());
         }

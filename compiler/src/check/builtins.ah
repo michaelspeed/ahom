@@ -272,6 +272,7 @@ impl Body {
                 (B::AsPtr, Ref, Vec::new(), to, None)
             }
             (Ty::Vec(_), "truncate") => (B::Truncate, Mut, Vec::from([usize]), Ty::unit(), None),
+            (Ty::Vec(_), "reserve") => (B::Reserve, Mut, Vec::from([usize]), Ty::unit(), None),
             (
                 Ty::Vec(t),
                 "into_iter",

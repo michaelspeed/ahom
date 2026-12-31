@@ -769,6 +769,10 @@ impl<'a> Exec<'a> {
                 self.write_list(st, &args[0], &items, &n, &list, span)?;
                 unit
             }
+            B::Reserve => {
+                self.list_in(st, &args[0], span)?;
+                unit
+            }
             B::Insert | B::Remove => {
                 let (x, list) = self.list_in(st, &args[0], span)?;
                 let (items, n) = (self.items_of(&x, &list, span)?, self.len_of(&x, &list, span)?);

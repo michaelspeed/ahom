@@ -485,6 +485,7 @@ pub enum Builtin {
     Insert,
     Remove,
     Truncate,
+    Reserve,
     Items,
     Has,
     First,

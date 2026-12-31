@@ -215,5 +215,9 @@ pub fn without_sign(n: i128) -> u128 {
 
 /// A list with `n` copies of `x`.
 pub fn repeat<T: Clone>(x: &T, n: usize) -> Vec<T> {
-    (0..n).map(|_| x.clone()).collect()
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        out.push(x.clone());
+    }
+    out
 }

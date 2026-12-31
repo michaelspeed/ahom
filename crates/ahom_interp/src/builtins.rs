@@ -229,6 +229,8 @@ pub fn call(b: B, mut args: Vec<Value>, ty: &Ty) -> Res {
             vec(&args[0], |vs| vs.truncate(n))?;
             Value::unit()
         }
+        // Only what comes later gets faster by it.
+        B::Reserve => Value::unit(),
         B::Items | B::ItemsMut => {
             let Value::Ref(p) = &args[0] else { unreachable!() };
             let (start, len) = p.items().ok_or(GONE)?;

@@ -86,6 +86,17 @@ fn grow_list(l: *mut List, size: usize, align: usize) {
     grow(l, 1, size, align);
 }
 
+/// Makes room for this many more items.
+#[export_name = "ahom_vec_reserve"]
+fn reserve(d: *const Desc, l: *mut List, more: usize) {
+    unsafe {
+        if more > MOST - (*l).len {
+            out_of_memory();
+        }
+        grow(l, more, (*d).size, (*d).align);
+    }
+}
+
 #[export_name = "ahom_alloc"]
 fn alloc(size: usize, align: usize) -> P {
     obtain(size, align)

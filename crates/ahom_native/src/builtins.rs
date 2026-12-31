@@ -458,6 +458,13 @@ impl Gen<'_, '_, '_> {
                 self.rt("vec_truncate", &[d, args[0], args[1]]);
                 return Ok(self.unit(want));
             }
+            B::Reserve => {
+                let args = self.consumed(es)?;
+                let t = self.listed(&es[0].ty);
+                let d = self.desc(&t);
+                self.rt("vec_reserve", &[d, args[0], args[1]]);
+                return Ok(self.unit(want));
+            }
             B::Items | B::ItemsMut => {
                 let list = self.operand(&es[0])?;
                 let (first, len, t) = self.list(list);

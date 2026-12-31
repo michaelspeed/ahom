@@ -413,6 +413,10 @@ fn linker() -> Option<PathBuf> {
 }
 
 fn has_rosetta() -> bool {
+    // It can hang, and then `AHOM_ROSETTA=no` runs all others.
+    if std::env::var("AHOM_ROSETTA").is_ok_and(|v| v == "no") {
+        return false;
+    }
     let ran = Command::new("arch").args(["-x86_64", "/usr/bin/true"]).output();
     ran.is_ok_and(|r| r.status.success())
 }

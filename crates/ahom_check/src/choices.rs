@@ -313,9 +313,16 @@ fn builtin_methods(ty: &Ty) -> Vec<&'static str> {
     };
     match ty {
         Ty::String => out.extend(["push", "push_str", "clear", "as_str"]),
-        Ty::Vec(_) => {
-            out.extend(["push", "pop", "insert", "remove", "truncate", "clear", "into_iter"])
-        }
+        Ty::Vec(_) => out.extend([
+            "push",
+            "pop",
+            "insert",
+            "remove",
+            "truncate",
+            "reserve",
+            "clear",
+            "into_iter",
+        ]),
         Ty::Str => out.push("to_string"),
         Ty::Ptr(true, _) => out.push("write"),
         _ => {}

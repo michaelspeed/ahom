@@ -238,6 +238,7 @@ impl<'a> Body<'_, 'a> {
                 (B::AsPtr, Ref, vec![], to, None)
             }
             (Ty::Vec(_), "truncate") => (B::Truncate, Mut, vec![usize], Ty::unit(), None),
+            (Ty::Vec(_), "reserve") => (B::Reserve, Mut, vec![usize], Ty::unit(), None),
             (Ty::Vec(t), "into_iter") => (B::IntoItems, Value, vec![], Ty::Iter(t.clone()), None),
             (Ty::Range(t), "rev") if args.is_empty() => {
                 let Some(Def::Adt(down)) = self.ck.std_def("list", "Down") else { unreachable!() };

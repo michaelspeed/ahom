@@ -475,10 +475,16 @@ fn bytes(count: usize, size: usize) -> usize {
 }
 
 unsafe fn grow(l: &mut List, d: &Desc) {
-    if l.len < l.cap || d.size == 0 {
+    unsafe { ahom_vec_reserve(d, l, 1) }
+}
+
+/// Makes room for this many more items.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_vec_reserve(d: &Desc, l: &mut List, more: usize) {
+    if l.cap - l.len >= more || d.size == 0 {
         return;
     }
-    let cap = (l.cap * 2).max(4);
+    let cap = (l.cap * 2).max(4).max(l.len.saturating_add(more));
     unsafe {
         l.ptr = if l.cap == 0 {
             obtain(bytes(cap, d.size), d.align)

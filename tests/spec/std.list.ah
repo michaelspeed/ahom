@@ -95,3 +95,26 @@ fn main() {
 }
 
 //= Some((1, [2, 3])) Some((3, [1, 2])) Some((1, [])) None
+
+//# room_for_more: run
+fn main() {
+    let mut a: Vec<String> = Vec::with_capacity(3);
+    println("{a:?} {a.len()}");
+    for x in ["one", "two", "three", "four"] { a.push(x.to_string()); }
+    a.reserve(100);
+    a.reserve(0);
+    a.push("five".to_string());
+    println("{a:?}");
+    let mut units: Vec<()> = Vec::with_capacity(9);
+    units.push(());
+    println("{units.len()}");
+    let mut n = [1, 2].to_vec();
+    n.resize(5, 7);
+    n.resize(4, 0);
+    n.extend_from_slice(&[8, 9]);
+    println("{n:?}");
+}
+//= [] 0
+//= ["one", "two", "three", "four", "five"]
+//= 1
+//= [1, 2, 7, 7, 8, 9]
