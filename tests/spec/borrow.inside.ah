@@ -486,3 +486,64 @@ fn main() {
     }
     println("{c.map}");
 }
+
+//# a_lock_without_references_changes_no_borrow: run
+use std::sync::Lock;
+
+struct Names {
+    all: &str,
+    count: Lock<Vec<usize>>,
+}
+
+struct Walk {
+    names: &Names,
+    at: usize,
+}
+
+fn walk(names: &Names) -> Walk {
+    Walk { names, at: 1 }
+}
+
+fn main() {
+    let text = "abc".to_string();
+    let n = Names { all: &text, count: Lock::new(Vec::new()) };
+    let w = walk(&n);
+    w.names.count.with(|c| c.push(w.at));
+    println("{&w.names.all[w.at..]} {n.count.with(|c| c.len())}");
+}
+
+//= bc 1
+
+//# a_lock_with_references_does: error E0409
+use std::sync::Lock;
+
+struct Names {
+    all: Lock<Vec<&str>>,
+}
+
+struct Walk {
+    names: &Names,
+}
+
+fn walk(names: &Names) -> Walk {
+    Walk { names }
+}
+
+fn main() {}
+
+//# what_goes_in_a_lock_lives_long_enough: error E0408 `text` does not live long enough
+use std::sync::Lock;
+
+struct Names {
+    first: &str,
+    all: Lock<Vec<&str>>,
+}
+
+fn main() {
+    let n = Names { first: "", all: Lock::new(Vec::new()) };
+    {
+        let text = "abc".to_string();
+        n.all.with(|a| a.push(&text));
+    }
+    println("{n.first}{n.all.with(|a| a.len())}");
+}

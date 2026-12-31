@@ -216,9 +216,7 @@ impl Reader {
         if out.version.is_empty() {
             out.version = "0.0.0".to_string();
         }
-        if let Some((e, span)) = edition
-            && e != EDITION
-        {
+        if let Some((e, span)) = edition && e != EDITION {
             let message = "this `ahom` only knows edition {EDITION}, and not {e}";
             return Err((span, message));
         }
@@ -259,7 +257,11 @@ fn dependency(
                 git = Some(t);
             }
             ("rev", Value::Text(t)) => {
-                let plain = |c: char| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' || c == '/';
+                let plain = |c: char| c.is_ascii_alphanumeric()
+                    || c == '.'
+                    || c == '_'
+                    || c == '-'
+                    || c == '/';
                 if t.is_empty() || t.starts_with("-") || !t.chars().all(plain) {
                     return Err((span, "this is not a tag, branch or commit".to_string()));
                 }
@@ -267,8 +269,7 @@ fn dependency(
             }
             ("allow", Value::List(all)) => {
                 if let Some(a) = all.iter().find(|a| !RIGHTS.contains(&a.as_str())) {
-                    let message =
-                        "`{a}` cannot be allowed; there are `unsafe` and `system`";
+                    let message = "`{a}` cannot be allowed; there are `unsafe` and `system`";
                     return Err((span, message));
                 }
                 allow = all;
@@ -409,9 +410,10 @@ impl Store {
         Store { root: root.to_string(), lock: Lock::open(root), used: Lock::default(), fetch }
     }
 
-    pub fn folder(&mut self, d: &Dependency) -> Result<String, String>
-        needs { Files, Env, Programs, Random, Stdio }
-    {
+    pub fn folder(
+        &mut self,
+        d: &Dependency,
+    ) -> Result<String, String> needs { Files, Env, Programs, Random, Stdio } {
         let (url, rev) = match &d.origin {
             Origin::Path(p) => return real(p).ok_or("there is no folder {p}"),
             Origin::Git(url, rev) => (url, rev),
@@ -443,7 +445,9 @@ impl Store {
 
     /// Writes the lock file, if it changed.
     pub fn finish(self) needs { Files } fails { IoError } {
-        if !self.fetch || self.used == self.lock || self.used.0.is_empty() && self.lock.0.is_empty() {
+        if !self.fetch
+                || self.used == self.lock
+                || self.used.0.is_empty() && self.lock.0.is_empty() {
             return;
         }
         let text = self.used.text();
@@ -460,9 +464,10 @@ fn git(dir: &str, args: &[&str]) -> Result<String, String> needs { Programs } {
     // Hooks and other settings of the user have no say in this, and nothing asks for passwords.
     let mut all = Vec::from(["-C", dir, "-c", "core.hooksPath=/dev/null"]);
     all.extend_from_slice(args);
-    let command = Command::new("git", &all)
-        .var("GIT_TERMINAL_PROMPT", "0")
-        .var("GIT_ALLOW_PROTOCOL", "https:ssh:file");
+    let command = Command::new(
+        "git",
+        &all,
+    ).var("GIT_TERMINAL_PROMPT", "0").var("GIT_ALLOW_PROTOCOL", "https:ssh:file");
     let done = Programs::run(&command) catch {
         e: IoError => return Err("cannot run `git`: {e}"),
     };
@@ -483,9 +488,12 @@ fn lossy(bytes: &[u8]) -> String {
 }
 
 /// Fetches a commit into a folder of its name, and says which it is.
-fn fetch(url: &str, rev: &str, known: Option<&str>, cache: &str) -> Result<String, String>
-    needs { Files, Programs, Random, Stdio }
-{
+fn fetch(
+    url: &str,
+    rev: &str,
+    known: Option<&str>,
+    cache: &str,
+) -> Result<String, String> needs { Files, Programs, Random, Stdio } {
     Files::make_folder(cache) catch {
         e: IoError => return Err("cannot make {cache}: {e}"),
     };
@@ -504,10 +512,13 @@ fn clear(dir: &str) needs { Files } {
     };
 }
 
-fn fetch_into(dir: &str, url: &str, rev: &str, known: Option<&str>, cache: &str)
-    -> Result<String, String>
-    needs { Files, Programs }
-{
+fn fetch_into(
+    dir: &str,
+    url: &str,
+    rev: &str,
+    known: Option<&str>,
+    cache: &str,
+) -> Result<String, String> needs { Files, Programs } {
     Files::make_folder(dir) catch {
         e: IoError => return Err("cannot make {dir}: {e}"),
     };

@@ -26,15 +26,18 @@ pub fn load(path: &str) -> Result<Loaded, IoError> needs { Files, Env, Programs,
     load_all(path, &|p: &str| try { read_text(p)? }, true)
 }
 
-pub fn load_with(path: &str, read: Reader) -> Result<Loaded, IoError>
-    needs { Files, Env, Programs, Random, Stdio }
-{
+pub fn load_with(
+    path: &str,
+    read: Reader,
+) -> Result<Loaded, IoError> needs { Files, Env, Programs, Random, Stdio } {
     load_all(path, read, false)
 }
 
-fn load_all(path: &str, read: Reader, fetch: bool) -> Result<Loaded, IoError>
-    needs { Files, Env, Programs, Random, Stdio }
-{
+fn load_all(
+    path: &str,
+    read: Reader,
+    fetch: bool,
+) -> Result<Loaded, IoError> needs { Files, Env, Programs, Random, Stdio } {
     let text = read(path)?;
     let mut map = SourceMap::new();
     let id = map.add(path.to_string(), text.clone());
@@ -61,7 +64,10 @@ pub fn is_library(path: &str) -> bool {
 
 impl Loaded {
     fn main(&mut self, items: &mut Vec<Item>) {
-        let has = |i: &Item| (match &i.kind { ItemKind::Fn(f) if f.name.name == "main" => true, _ => false });
+        let has = |i: &Item| (match &i.kind {
+            ItemKind::Fn(f) if f.name.name == "main" => true,
+            _ => false,
+        });
         if !items.iter().any(has) {
             let text = "fn main() {{}}";
             let id = self.map.add("<library>".to_string(), text.to_string());
@@ -70,13 +76,19 @@ impl Loaded {
     }
 
     /// Reads all packages that the one in the folder `home` uses, also through others.
-    fn packages(&mut self, home: &str, path: &str, read: Reader, fetch: bool)
-        needs { Files, Env, Programs, Random, Stdio }
-    {
+    fn packages(
+        &mut self,
+        home: &str,
+        path: &str,
+        read: Reader,
+        fetch: bool,
+    ) needs { Files, Env, Programs, Random, Stdio } {
         let Some(root) = self.manifest(home, None, read) else { return };
         let mut store = Store::new(home, fetch);
         // The folder of each package, and what it may do. The first one is the program itself.
-        let mut folders = Vec::from([package::real(&path::join(home, ".")).unwrap_or(home.to_string())]);
+        let mut folders = Vec::from([
+            package::real(&path::join(home, ".")).unwrap_or(home.to_string()),
+        ]);
         let mut manifests: Vec<Option<Manifest>> = Vec::from([Some(root)]);
         let mut rights = Vec::from([[true; 2]]);
         let mut uses: Vec<Vec<(String, usize)>> = Vec::from([Vec::new()]);
@@ -96,13 +108,16 @@ impl Loaded {
                         continue;
                     }
                 };
-                let to = folders.iter().position(|f| *f == folder).unwrap_or_else(|| {
-                    manifests.push(self.manifest(&folder, Some(d.span), read));
-                    folders.push(folder);
-                    rights.push([false; 2]);
-                    uses.push(Vec::new());
-                    folders.len() - 1
-                });
+                let to = folders
+                    .iter()
+                    .position(|f| *f == folder)
+                    .unwrap_or_else(|| {
+                        manifests.push(self.manifest(&folder, Some(d.span), read));
+                        folders.push(folder);
+                        rights.push([false; 2]);
+                        uses.push(Vec::new());
+                        folders.len() - 1
+                    });
                 uses[at].push((d.name.clone(), to));
             }
             at += 1;
@@ -118,8 +133,9 @@ impl Loaded {
                 for d in m.iter().flat_map(|m| &m.dependencies) {
                     let Some((_, to)) = uses[from].iter().find(|u| u.0 == d.name) else { continue };
                     for (i, right) in package::RIGHTS.iter().enumerate() {
-                        if rights[from][i] && d.allow.iter().any(|a| a == right) && !rights[*to][i]
-                        {
+                        if rights[from][i]
+                                && d.allow.iter().any(|a| a == right)
+                                && !rights[*to][i] {
                             rights[*to][i] = true;
                             changed = true;
                         }
@@ -169,8 +185,7 @@ impl Loaded {
 
     fn library(&mut self, path: &str, read: Reader) -> Vec<Item> needs { Files } {
         let Ok(text) = read(path) else {
-            let message =
-                "this package is not a library, because it has no {path}";
+            let message = "this package is not a library, because it has no {path}";
             self.diags.push(Diagnostic::error("E0012", self.root.span, message));
             return Vec::new();
         };
@@ -196,10 +211,18 @@ impl Loaded {
         }
     }
 
-    fn file(&mut self, dir: &str, name: &str, span: Span, read: Reader) -> Vec<Item> needs { Files } {
+    fn file(
+        &mut self,
+        dir: &str,
+        name: &str,
+        span: Span,
+        read: Reader,
+    ) -> Vec<Item> needs { Files } {
         let flat = path::join(dir, "{name}.ah");
         let nested = path::join(&path::join(dir, name), "mod.ah");
-        let found: Vec<&String> = [&flat, &nested].into_iter().filter(|p| package::is_file(p)).collect();
+        let found: Vec<
+            &String,
+        > = [&flat, &nested].into_iter().filter(|p| package::is_file(p)).collect();
         let path = match found[..] {
             [one] => one,
             [] => {

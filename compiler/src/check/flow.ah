@@ -197,7 +197,7 @@ pub fn check_body(ck: &Checker, shared: &Shared, e: &mut Expr, out: &mut Vec<Dia
 }
 
 impl Flow {
-    fn new(ck: &Checker, shared: &Shared) -> Self {
+    fn new(ck: &Checker, shared: &Shared) -> Self from { ck, shared } {
         Flow {
             gives: false,
             ck,
@@ -1121,7 +1121,7 @@ impl Flow {
     }
 
     /// The patterns directly inside one, with the places that they look at.
-    fn parts(&mut self, pat: &Pat, p: &Place) -> Vec<(&Pat, Place)> {
+    fn parts(&mut self, pat: &Pat, p: &Place) -> Vec<(&Pat, Place)> from pat {
         match &pat.kind {
             PatKind::Tuple(ps) => {
                 let each = ps.iter().enumerate();

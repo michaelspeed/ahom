@@ -84,6 +84,40 @@ pub enum Source {
     Unclear,
 }
 
+/// Whether a value of a type can hold references. Where it cannot, nothing with a region can be
+/// put in either.
+fn can_hold(ck: &Checker, ty: &Ty, seen: &mut Vec<AdtId>) -> bool {
+    match ty {
+        Ty::Tuple(ts) => ts.iter().any(|t| can_hold(ck, t, seen)),
+        Ty::Array(t, _) | Ty::Slice(t) | Ty::Vec(t) | Ty::Box(t) | Ty::Range(t) | Ty::Ptr(_, t) => {
+            can_hold(ck, t, seen)
+        }
+        Ty::Adt(id, args) => {
+            if args.iter().any(|t| can_hold(ck, t, seen)) {
+                return true;
+            }
+            if seen.contains(id) {
+                return false;
+            }
+            seen.push(*id);
+            // The type parameters in the fields stand for the arguments.
+            ck.adts[*id].variants.iter().flat_map(|v| &v.fields).any(|f| {
+                let ty = f.ty.map(&mut |t| matches!(t, Ty::Param(..)).then(Ty::unit));
+                can_hold(ck, &ty, seen)
+            })
+        }
+        Ty::Dyn(tr, _) => !ck.owned_trait(tr.id),
+        Ty::Ref(..)
+        | Ty::Iter(_)
+        | Ty::Param(..)
+        | Ty::Fn(..)
+        | Ty::Closure(..)
+        | Ty::Opaque(..)
+        | Ty::Assoc(..) => true,
+        _ => false,
+    }
+}
+
 /// Whether something can be put into a type through what it holds, and whether that is so even
 /// without a `&mut` in it.
 fn puts_in(ck: &Checker, id: AdtId) -> (bool, bool) {
@@ -96,6 +130,9 @@ fn puts_in(ck: &Checker, id: AdtId) -> (bool, bool) {
         firm |= ck.layers.iter().any(|l| l.adt == seen[i]);
         for f in ck.adts[seen[i]].variants.iter().flat_map(|v| &v.fields) {
             f.ty.map(&mut |t| {
+                if !can_hold(ck, t, &mut Vec::new()) {
+                    return Some(t.clone());
+                }
                 out |=
                     matches!(t, Ty::Ref(true, _) | Ty::Ptr(true, _) | Ty::Assoc(..) | Ty::Fn(..));
                 out |= matches!(t, Ty::Ref(true, _));
@@ -408,7 +445,10 @@ impl<'c, 'a> Flow<'c, 'a> {
             Ty::Adt(id, args) => {
                 let shape = self.shared.shape(self.ck, *id);
                 if shape.refs {
-                    out.push(own(self, if shape.firm && shape.holder && !exact { Own::Firm } else { kind }));
+                    out.push(own(
+                        self,
+                        if shape.firm && shape.holder && !exact { Own::Firm } else { kind },
+                    ));
                 }
                 if shape.holder {
                     out.push(own(self, holder));

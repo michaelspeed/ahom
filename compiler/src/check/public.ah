@@ -223,8 +223,9 @@ impl Walk {
         }
         match &item.kind {
             ItemKind::Struct(s) => {
+                let none = Vec::new();
                 let list = match &s.fields {
-                    Fields::Unit => &[][..],
+                    Fields::Unit => &none,
                     Fields::Tuple(f) | Fields::Named(f) => f,
                 };
                 for f in list.iter().filter(|f| f.vis == Vis::Public) {

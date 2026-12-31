@@ -68,6 +68,8 @@ pub enum Own {
     Holder,
     /// Behind a `&mut`.
     Exact,
+    /// Stands for the references of a struct that also has a `&mut`, and maybe some behind it.
+    Firm,
     /// The hidden type of an `impl Trait`.
     Hidden,
 }
@@ -85,6 +87,51 @@ pub enum Source {
     Unclear,
 }
 
+/// Whether a value of a type can hold references. Where it cannot, nothing with a region can be
+/// put in either.
+fn can_hold(ck: &Checker, ty: &Ty, seen: &mut Vec<AdtId>) -> bool {
+    match ty {
+        Ty::Tuple(ts) => ts.iter().any(|t| can_hold(ck, t, seen)),
+        Ty::Array(t, _)
+        | Ty::Slice(t)
+        | Ty::Vec(t)
+        | Ty::Box(t)
+        | Ty::Range(t)
+        | Ty::Ptr(_, t) => { can_hold(ck, t, seen) }
+        Ty::Adt(id, args) => {
+            if args.iter().any(|t| can_hold(ck, t, seen)) {
+                return true;
+            }
+            if seen.contains(id) {
+                return false;
+            }
+            seen.push(*id);
+            // The type parameters in the fields stand for the arguments.
+            ck.adts[*id].variants
+                .iter()
+                .flat_map(|v| &v.fields)
+                .any(|f| {
+                    let ty = f.ty.map(
+                        &mut |t| match t {
+                            Ty::Param(..) => Some(Ty::unit()),
+                            _ => None,
+                        },
+                    );
+                    can_hold(ck, &ty, seen)
+                })
+        }
+        Ty::Dyn(tr, _) => !ck.owned_trait(tr.id),
+        Ty::Ref(..)
+        | Ty::Iter(_)
+        | Ty::Param(..)
+        | Ty::Fn(..)
+        | Ty::Closure(..)
+        | Ty::Opaque(..)
+        | Ty::Assoc(..) => true,
+        _ => false,
+    }
+}
+
 /// Whether something can be put into a type through what it holds, and whether that is so even
 /// without a `&mut` in it.
 fn puts_in(ck: &Checker, id: AdtId) -> (bool, bool) {
@@ -98,6 +145,9 @@ fn puts_in(ck: &Checker, id: AdtId) -> (bool, bool) {
         for f in ck.adts[seen[i]].variants.iter().flat_map(|v| &v.fields) {
             f.ty.map(
                 &mut |t| {
+                    if !can_hold(ck, t, &mut Vec::new()) {
+                        return Some(t.clone());
+                    }
                     out |= (match t {
                         Ty::Ref(true, _) | Ty::Ptr(true, _) | Ty::Assoc(..) | Ty::Fn(..) => true,
                         _ => false,
@@ -435,7 +485,8 @@ impl Flow {
             Ty::Adt(id, args) => {
                 let shape = self.shared.shape(self.ck, *id);
                 if shape.refs {
-                    out.push(own(self, kind));
+                    let firm = shape.firm && shape.holder && !exact;
+                    out.push(own(self, if firm { Own::Firm } else { kind }));
                 }
                 if shape.holder {
                     out.push(own(self, holder));
@@ -679,6 +730,7 @@ impl Flow {
         };
         let mut all: Regs = Vec::new();
         let mut inner: Regs = Vec::new();
+        let mut firm: Regs = Vec::new();
         for &i in &sources {
             let Some(regs) = params.get(i) else { continue };
             all.extend(regs.iter().copied());
@@ -687,6 +739,12 @@ impl Flow {
                 _ => 0,
             });
             inner.extend(rest(regs, skip).iter().copied());
+            // A `&mut` goes into the `&mut` of the result.
+            let skip = (match f.params[i] {
+                Ty::Ref(true, _) => 1,
+                _ => 0,
+            });
+            firm.extend(rest(regs, skip).iter().copied());
         }
         let every: Regs = params.iter().chain(&inst.regs).flatten().copied().collect();
         self.gives = true;
@@ -698,6 +756,10 @@ impl Flow {
                 match kind {
                     Own::Plain | Own::Holder => all.iter().for_each(|a| s.link(*a, r)),
                     Own::Exact => inner.iter().for_each(|a| s.same(*a, r)),
+                    Own::Firm => {
+                        firm.iter().for_each(|a| s.link(*a, r));
+                        inner.iter().for_each(|a| s.same(*a, r));
+                    }
                     Own::Hidden => every.iter().for_each(|a| s.link(*a, r)),
                 }
                 r
@@ -716,8 +778,13 @@ impl Flow {
         let on = self.walk(&p.ty, inst, &mut |s, _| s.region());
         if !(FN..=FN_ONCE).contains(&p.tr.id) {
             self.tied(p, &on, inst);
-            for (_, ty) in &p.assoc {
+            for (name, ty) in &p.assoc {
                 let regs = self.walk(ty, inst, &mut |s, _| s.region());
+                let given = self.projected(&p.ty, &p.tr, name, inst, true);
+                if given.len() == regs.len() {
+                    given.iter().zip(&regs).for_each(|(g, r)| self.same(*g, *r));
+                    continue;
+                }
                 for r in &regs {
                     on.iter().for_each(|o| self.same(*o, *r));
                 }
@@ -887,6 +954,7 @@ impl Flow {
         let fixed = wanted.is_some_and(|w| !self.shared.has_own(ck, &ck.fns[w].ret));
         let mut all: Regs = Vec::new();
         let mut inner: Regs = Vec::new();
+        let mut firm: Regs = Vec::new();
         let sources = match self.shared.source(ck, decl) {
             _ if fixed => Vec::from([0]),
             Source::Params(ps) => ps,
@@ -909,6 +977,12 @@ impl Flow {
             let skip = (borrow as usize).min(regs.len());
             all.extend(regs[if fixed { skip } else { 0 }..].iter().copied());
             inner.extend(regs[skip..].iter().copied());
+            let outer = !fixed
+                && !(match params[i] {
+                    Ty::Ref(true, _) => true,
+                    _ => false,
+                });
+            firm.extend(regs[if outer { 0 } else { skip }..].iter().copied());
         }
         let every: Regs = out.iter().flatten().copied().chain([general]).collect();
         let result = self.walk(
@@ -919,12 +993,13 @@ impl Flow {
                 s.results.push(r);
                 let from = match kind {
                     Own::Plain | Own::Holder => &all,
+                    Own::Firm => &firm,
                     Own::Exact => &inner,
                     Own::Hidden => &every,
                 };
                 s.allowed.extend(from.iter().map(|a| (*a, r)));
-                if kind == Own::Exact {
-                    s.allowed.extend(from.iter().map(|a| (r, *a)));
+                if kind == Own::Exact || kind == Own::Firm {
+                    s.allowed.extend(inner.iter().map(|a| (r, *a)));
                 }
                 r
             },
