@@ -2449,7 +2449,7 @@ mod order {
         fn fork() -> i32;
         fn waitpid(id: i32, status: *mut i32, options: i32) -> i32;
         fn mmap(at: *mut u8, len: usize, may: i32, how: i32, file: i32, from: i64) -> *mut u8;
-        fn open(path: *const u8, how: i32) -> i32;
+        fn open(path: *const std::ffi::c_char, how: i32, ...) -> i32;
         fn dup2(from: i32, to: i32) -> i32;
         fn _exit(status: i32) -> !;
     }
@@ -2511,7 +2511,7 @@ mod order {
         if id == 0 {
             if !loud {
                 unsafe {
-                    let nowhere = open(c"/dev/null".as_ptr() as *const u8, 1);
+                    let nowhere = open(c"/dev/null".as_ptr(), 1);
                     dup2(nowhere, 1);
                     dup2(nowhere, 2);
                 }

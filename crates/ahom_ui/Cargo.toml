@@ -21,3 +21,7 @@ pollster = "1.0.3"
 swash = "0.2.11"
 wgpu = "31.0.1"
 winit = "0.30.13"
+
+# Programs find fontconfig when they run, so nothing needs it to build or link them.
+[target.'cfg(target_os = "linux")'.dependencies]
+fontique = { version = "0.13.0", default-features = false, features = ["fontconfig-dlopen"] }

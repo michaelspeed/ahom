@@ -221,6 +221,7 @@ dependencies = [
  "accesskit_winit",
  "arboard",
  "bytemuck",
+ "fontique",
  "parley",
  "pollster",
  "swash",
