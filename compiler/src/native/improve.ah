@@ -24,6 +24,10 @@ pub fn improve(code: &mut Code) {
         rounds += 1;
     }
     merge(code);
+    if straight(code) {
+        sweep(code);
+        merge(code);
+    }
     settle(code);
     simplify(code);
     fields(code);
@@ -73,6 +77,101 @@ fn merge(code: &mut Code) {
             code.blocks[i].pop();
             code.blocks[i].extend(more);
         }
+    }
+}
+
+/// Jumps past questions whose answer is known on the way to them, like which variant a value has that
+/// was just made. What the block with the question does before is done on the way. Says whether there
+/// was one.
+///
+/// The question of a loop stays, because it tells what holds inside.
+fn straight(code: &mut Code) -> bool {
+    let order = forwards(code);
+    let mut places = repeat(&NOBODY, code.blocks.len());
+    for (i, b) in order.iter().enumerate() {
+        places[*b] = i;
+    }
+    let mut heads = repeat(&false, code.blocks.len());
+    for (i, b) in order.iter().enumerate() {
+        for n in after(&code.blocks[*b]) {
+            if let Some(n) = n && places[n.0 as usize] <= i {
+                heads[n.0 as usize] = true;
+            }
+        }
+    }
+    let mut found = false;
+    for b in order {
+        for _ in 0..4 {
+            let Some(Op::Jump(to)) = code.blocks[b].last().map(|s| &s.op) else { break };
+            let to = to.0 as usize;
+            let steps = &code.blocks[to];
+            let Some(Op::Branch(v, yes, no)) = steps.last().map(|s| &s.op) else { break };
+            let n = steps.len() - 1;
+            if heads[to] || n > 8 || !steps[..n].iter().all(|s| s.is_plain()) {
+                break;
+            }
+            let own = &code.blocks[b];
+            let own = &own[..own.len() - 1];
+            let way = Way { code, first: own, then: &steps[..n] };
+            let Some(answer) = way.known(*v, own.len() + n, 6) else { break };
+            let next = if answer != 0 { *yes } else { *no };
+            let more = steps[..n].to_vec();
+            for s in &more {
+                if let Some(v) = s.out {
+                    code.changes[v.0 as usize] = true;
+                }
+            }
+            code.blocks[b].pop();
+            code.blocks[b].extend(more);
+            code.blocks[b].push(Step { op: Op::Jump(next), out: None });
+            found = true;
+        }
+    }
+    found
+}
+
+/// The steps of two blocks, one after the other.
+struct Way {
+    code: &Code,
+    first: &[Step],
+    then: &[Step],
+}
+
+impl Way {
+    /// What a value is before step `at`, if the steps tell it. `depth` limits how far it looks.
+    fn known(&self, v: Value, at: usize, depth: usize) -> Option<u64> {
+        if let Some(n) = self.code.known(v) {
+            return Some(n);
+        }
+        if depth == 0 {
+            return None;
+        }
+        let mut at = at;
+        while at > 0 {
+            at -= 1;
+            let n = self.first.len();
+            let s = if at < n { &self.first[at] } else { &self.then[at - n] };
+            if s.out != Some(v) {
+                continue;
+            }
+            return match &s.op {
+                Op::One(One::Copy, from) => self.known(*from, at, depth - 1),
+                Op::Int(cc, a, b) => {
+                    let (x, y) = (self.known(*a, at, depth - 1)?, self.known(*b, at, depth - 1)?);
+                    Some(compare(*cc, x, y, self.code.type_of(*a).bytes() * 8) as u64)
+                }
+                Op::Two(op @ (Two::And | Two::Or | Two::Xor), a, b) => {
+                    let (x, y) = (self.known(*a, at, depth - 1)?, self.known(*b, at, depth - 1)?);
+                    Some(match op {
+                        Two::And => x & y,
+                        Two::Or => x | y,
+                        _ => x ^ y,
+                    })
+                }
+                _ => None,
+            };
+        }
+        None
     }
 }
 
