@@ -412,7 +412,7 @@ impl Gen {
     }
 
     /// Copies items into new memory.
-    fn copy_items(&mut self, of: &Ty, from: Value, count: Value) -> Value {
+    pub fn copy_items(&mut self, of: &Ty, from: Value, count: Value) -> Value {
         let l = self.cx.layouts.of(of);
         let bytes = self.b.imul_imm(count, l.get().size as i64);
         let align = self.int(l.get().align as i64);
@@ -435,6 +435,27 @@ impl Gen {
     }
 
     // Equality
+
+    /// Whether one of several values is equal to another one, as 0 or 1.
+    pub fn has_equal(&mut self, of: &Ty, first: Value, count: Value, x: Value) -> Value {
+        let found = self.b.declare_var(Type::I8);
+        let zero = self.b.iconst(Type::I8, 0);
+        self.b.def_var(found, zero);
+        let done = self.b.create_block();
+        let size = self.size(of) as i64;
+        self.times(count, |g, i| {
+            let far = g.b.imul_imm(i, size);
+            let p = g.b.iadd(first, far);
+            let alike = g.equal_at(of, p, x);
+            g.b.def_var(found, alike);
+            let next = g.b.create_block();
+            g.b.brif(alike, done, next);
+            g.b.switch_to_block(next);
+        });
+        self.b.jump(done, None);
+        self.b.switch_to_block(done);
+        self.b.use_var(found)
+    }
 
     /// Whether two values are equal, as 0 or 1.
     pub fn equal_at(&mut self, ty: &Ty, a: Value, b: Value) -> Value {
