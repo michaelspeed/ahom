@@ -1,0 +1,127 @@
+//! What the whole program shares, and what each task knows about itself.
+
+use crate::order::{Board, Order};
+use crate::socket::Socket;
+use crate::system::{Cond, Mutex};
+use crate::task::{Group, Waiter};
+use crate::types::*;
+
+extern "C" {
+    fn ahom_raw_data() -> usize;
+    fn ahom_raw_add(p: *mut usize, n: usize) -> usize;
+    fn ahom_raw_swap(p: *mut usize, n: usize) -> usize;
+    fn pthread_getspecific(key: usize) -> usize;
+}
+
+/// Whether memory that is never given back is counted, for the tests of the compiler.
+pub const COUNT: bool = false;
+
+/// One decreasing measure: numbers, where the first that differs decides.
+#[derive(Clone)]
+pub struct Measure {
+    pub all: Vec<Long>,
+}
+
+/// A number of 128 bits.
+#[derive(Copy, Clone, Eq)]
+pub struct Long {
+    pub lo: u64,
+    pub hi: u64,
+}
+
+pub struct Local {
+    // Generated code reads the first four.
+    /// Above zero while a contract is checked.
+    pub quiet: usize,
+    /// The struct with invariants whose function is running, counted from one.
+    pub own: usize,
+    /// Where the function that starts now was called.
+    pub site: usize,
+    /// The lowest address that the stack may reach.
+    pub floor: usize,
+
+    pub witnesses: Vec<String>,
+    pub shown: Vec<String>,
+    pub measures: Vec<(usize, Measure)>,
+    /// Bytes from the system that nobody took yet.
+    pub left: Vec<u8>,
+    pub group: *mut Group,
+    /// Its number in a test that runs in every order.
+    pub number: usize,
+    pub woken: usize,
+    pub wake: Cond,
+    pub mine: usize,
+    pub kept: usize,
+}
+
+/// This is all zeros at the start.
+pub struct World {
+    /// The first task. Programs without others use it directly.
+    pub first: Local,
+    /// Where each thread keeps the address of its `Local`.
+    pub key: usize,
+    pub arguments: usize,
+    pub argument_count: usize,
+    pub seed: u64,
+    pub since: u64,
+
+    /// What was printed and not written yet.
+    pub out: Vec<u8>,
+    pub out_lock: Mutex,
+    pub ending: Mutex,
+
+    pub waiting: Vec<Waiter>,
+    /// How many tasks are neither waiting nor over.
+    pub running: usize,
+    pub waiting_lock: Mutex,
+    /// The length of `waiting`, for those who only want to know whether anyone waits.
+    pub waiting_count: usize,
+
+    /// Who computes the value of a `static`, and how many of them inside of each other.
+    pub maker: usize,
+    pub making: usize,
+    pub maker_lock: Mutex,
+    pub made: Cond,
+
+    pub order: Option<Order>,
+    pub order_lock: Mutex,
+    pub turn: Cond,
+    pub ordered: usize,
+    pub loud: usize,
+    pub board: *mut Board,
+
+    pub sockets: Vec<Socket>,
+    pub sockets_lock: Mutex,
+    pub typed: Vec<u8>,
+    pub typed_at: usize,
+    pub typed_lock: Mutex,
+    pub asked: usize,
+
+    pub live: usize,
+    pub kept: usize,
+}
+
+pub fn world() -> &mut World {
+    unsafe { &mut *(ahom_raw_data() as *mut World) }
+}
+
+pub fn me() -> &mut Local {
+    let w = world();
+    let p = unsafe { pthread_getspecific(w.key) };
+    if p == 0 { &mut w.first } else { unsafe { &mut *(p as *mut Local) } }
+}
+
+#[export_name = "ahom_task"]
+fn task() -> *const u8 {
+    me() as *mut Local as *const u8
+}
+
+/// Changes a number that several tasks see. Gives what it was.
+pub fn add(p: &mut usize, n: usize) -> usize {
+    unsafe { ahom_raw_add(p, n) }
+}
+
+/// Sets a number that several tasks see. Gives what it was.
+pub fn swap(p: &mut usize, n: usize) -> usize {
+    unsafe { ahom_raw_swap(p, n) }
+}

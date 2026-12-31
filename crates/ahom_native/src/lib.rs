@@ -96,8 +96,12 @@ pub fn build(
 
 /// Puts many programs into one file, for the tests. The environment variable `AHOM_PROGRAM` picks
 /// one by its number, and `ahom_start_N` starts it. Systems look at every new file before it runs,
-/// which takes longer than all the rest.
-pub fn bundle(objects: &[(usize, Vec<u8>)], out: &Path) -> Result<(), String> {
+/// which takes longer than all the rest. Another runtime can take the place of the usual one.
+pub fn bundle(
+    objects: &[(usize, Vec<u8>)],
+    runtime: Option<&[u8]>,
+    out: &Path,
+) -> Result<(), String> {
     let names: Vec<String> = objects.iter().map(|(i, _)| format!("{i}.o")).collect();
     let mut c = String::from("#include <stdlib.h>\n");
     for (i, _) in objects {
@@ -110,12 +114,9 @@ pub fn bundle(objects: &[(usize, Vec<u8>)], out: &Path) -> Result<(), String> {
     c += "    }\n    return 70;\n}\n";
     let mut files: Vec<(&str, &[u8])> = vec![("choose.c", c.as_bytes())];
     files.extend(names.iter().zip(objects).map(|(n, o)| (n.as_str(), &o.1[..])));
+    // The linker does not look into the library for what it has already.
+    files.extend(runtime.map(|r| ("runtime.o", r)));
     link(&files, &[], false, out, false)
-}
-
-/// The library that every program needs, as an archive.
-pub fn runtime() -> &'static [u8] {
-    RUNTIME
 }
 
 /// Makes a native program, and runs it at once. Gives the status that it ends with.
@@ -166,6 +167,7 @@ pub fn test(program: &mut Program, map: &SourceMap, bench: bool) -> Result<Vec<E
             own: None,
             keeps: Vec::new(),
             foreign: None,
+            export: None,
             std: false,
             prelude: false,
             marks: Default::default(),

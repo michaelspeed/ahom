@@ -1,0 +1,327 @@
+//! What a type description says about a value: how it ends, and how it is copied.
+
+use crate::memory::{copy, give_back, obtain, room};
+use crate::types::*;
+
+pub fn has(f: usize) -> bool {
+    f != 0
+}
+
+/// Turns the address of a function back into one.
+pub fn as_end(f: usize) -> fn(P) {
+    unsafe { *(&f as *const usize as *const fn(P)) }
+}
+
+pub fn as_two(f: usize) -> fn(P, P) {
+    unsafe { *(&f as *const usize as *const fn(P, P)) }
+}
+
+/// The variant of a value and its fields. Tuples and closures have a single one.
+pub fn variant(d: *const Desc, p: P) -> usize {
+    unsafe { if (*d).kind == ADT && (*d).n == 1 { *(p as *const u32) as usize } else { 0 } }
+}
+
+pub fn parts(d: *const Desc, p: P) -> *const Variant {
+    unsafe { (*d).variants.add(variant(d, p)) }
+}
+
+/// A type, an address and a length.
+#[derive(Copy, Clone)]
+pub struct Target {
+    pub d: *const Desc,
+    pub p: P,
+    pub n: usize,
+}
+
+/// What a reference or a box leads to.
+pub fn target(d: *const Desc, p: P) -> Target {
+    unsafe {
+        let of = (*d).of;
+        let kind = (*of).kind;
+        if kind == STR || kind == SLICE {
+            let f = *(p as *const Fat);
+            return Target { d: of, p: f.ptr, n: f.meta };
+        }
+        if kind == DYN {
+            let f = *(p as *const Fat);
+            if f.ptr.is_null() {
+                return Target { d: of, p: none(), n: 0 };
+            }
+            let d = *(f.meta as *const *const Desc);
+            // A box may stand for what it holds.
+            return Target { d: if (*d).kind == DYN { of } else { d }, p: f.ptr, n: 0 };
+        }
+        Target { d: of, p: *(p as *const P), n: 0 }
+    }
+}
+
+pub fn is_list(d: *const Desc) -> bool {
+    let kind = unsafe { (*d).kind };
+    kind == ARRAY || kind == SLICE || kind == VEC
+}
+
+/// The items of a list: their type, the first one and how many there are.
+pub fn items(d: *const Desc, p: P, n: usize) -> Target {
+    unsafe {
+        let of = (*d).of;
+        match (*d).kind {
+            ARRAY => Target { d: of, p, n: (*d).n },
+            VEC => {
+                let l = *(p as *const List);
+                Target { d: of, p: l.ptr, n: l.len }
+            }
+            _ => Target { d: of, p, n },
+        }
+    }
+}
+
+/// The address of the item at `i`, which counts from `start`. For references, `spare` holds it.
+pub fn item(it: &Iter, size: usize, i: usize, spare: &mut P) -> P {
+    let at = if it.mode & 2 == 0 { it.start + i } else { it.end - 1 - i };
+    unsafe {
+        if it.mode & 1 == 0 {
+            return it.ptr.add(at * size);
+        }
+        *spare = it.ptr.add(at * it.stride);
+        spare as *mut P as P
+    }
+}
+
+fn end_all(d: *const Desc, p: P, n: usize, deep: bool) {
+    unsafe {
+        let size = (*d).size;
+        if (*d).drops == 0 && !deep {
+            return;
+        }
+        let mut at = p;
+        for _ in 0..n {
+            end(d, at, deep);
+            at = at.add(size);
+        }
+    }
+}
+
+/// Ends a value. With `deep`, what its references lead to ends as well, as in a snapshot.
+pub fn end(d: *const Desc, p: P, deep: bool) {
+    unsafe {
+        if (*d).drops == 0 && !deep {
+            return;
+        }
+        if has((*d).destructor) {
+            let alive = p.add((*d).alive);
+            let was = *alive;
+            *alive = 0;
+            if was == 0 {
+                return;
+            }
+            if was == 1 && !deep {
+                as_end((*d).destructor)(p);
+            }
+        }
+        match (*d).kind {
+            STRING => {
+                let l = *(p as *const List);
+                give_back(l.ptr, l.cap);
+            }
+            VEC => {
+                let l = *(p as *const List);
+                if l.ptr.is_null() {
+                    return;
+                }
+                end_all((*d).of, l.ptr, l.len, deep);
+                give_back(l.ptr, l.cap * (*(*d).of).size);
+            }
+            ARRAY => end_all((*d).of, p, (*d).n, deep),
+            BOX => {
+                let t = target(d, p);
+                if !t.p.is_null() {
+                    end(t.d, t.p, deep);
+                    give_back(t.p, (*t.d).size);
+                }
+            }
+            REF => {
+                if !deep {
+                    return;
+                }
+                let t = target(d, p);
+                if t.p.is_null() {
+                    return;
+                }
+                match (*t.d).kind {
+                    STR => give_back(t.p, t.n),
+                    SLICE => {
+                        let of = (*t.d).of;
+                        end_all(of, t.p, t.n, true);
+                        give_back(t.p, t.n * (*of).size);
+                    }
+                    _ => {
+                        end(t.d, t.p, true);
+                        give_back(t.p, (*t.d).size);
+                    }
+                }
+            }
+            ITER => {
+                let it = *(p as *const Iter);
+                if it.mode & 1 == 1 || it.ptr.is_null() {
+                    return;
+                }
+                let of = (*d).of;
+                let size = (*of).size;
+                end_all(of, it.ptr.add(it.start * size), it.end - it.start, deep);
+                give_back(it.ptr, it.cap * size);
+            }
+            ADT | TUPLE | CLOSURE => {
+                let v = parts(d, p);
+                let first = (*v).parts;
+                for i in 0..(*v).count {
+                    let f = first.add(i);
+                    end((*f).desc, p.add((*f).at), deep);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The program's own `clone` functions decide.
+pub const OWN_CLONE: u32 = 0;
+/// Everything that the value owns.
+pub const OWNED: u32 = 1;
+/// Also what its references lead to.
+pub const DEEP: u32 = 2;
+
+fn many(d: *const Desc, from: P, n: usize, how: u32) -> P {
+    unsafe {
+        let size = (*d).size;
+        let to = obtain(room(n, size), (*d).align);
+        duplicate_all(d, from, to, n, how);
+        to
+    }
+}
+
+fn duplicate_all(d: *const Desc, from: P, to: P, n: usize, how: u32) {
+    unsafe {
+        let size = (*d).size;
+        for i in 0..n {
+            duplicate(d, from.add(i * size), to.add(i * size), how);
+        }
+    }
+}
+
+pub fn duplicate(d: *const Desc, from: P, to: P, how: u32) {
+    unsafe {
+        let size = (*d).size;
+        let kind = (*d).kind;
+        if kind == ADT && how == OWN_CLONE && has((*d).glue[CLONE]) {
+            return as_two((*d).glue[CLONE])(to, from);
+        }
+        // Its own `clone` may stand deeper inside.
+        if (*d).drops == 0 && how == OWNED {
+            return copy(from, to, size);
+        }
+        match kind {
+            STRING => {
+                let l = *(from as *const List);
+                if l.ptr.is_null() {
+                    return copy(from, to, size);
+                }
+                let ptr = obtain(l.len, 1);
+                copy(l.ptr, ptr, l.len);
+                *(to as *mut List) = List { ptr, cap: l.len, len: l.len };
+            }
+            VEC => {
+                let l = *(from as *const List);
+                if l.ptr.is_null() {
+                    return copy(from, to, size);
+                }
+                let ptr = many((*d).of, l.ptr, l.len, how);
+                *(to as *mut List) = List { ptr, cap: l.len, len: l.len };
+            }
+            ARRAY => duplicate_all((*d).of, from, to, (*d).n, how),
+            BOX => {
+                let t = target(d, from);
+                copy(from, to, size);
+                if !t.p.is_null() {
+                    *(to as *mut P) = many(t.d, t.p, 1, how);
+                }
+            }
+            ITER => {
+                let mut it = *(from as *const Iter);
+                if it.mode & 1 == 0 && !it.ptr.is_null() {
+                    let of = (*d).of;
+                    let n = it.end - it.start;
+                    it.ptr = many(of, it.ptr.add(it.start * (*of).size), n, how);
+                    it.cap = n;
+                    it.start = 0;
+                    it.end = n;
+                }
+                *(to as *mut Iter) = it;
+            }
+            ADT | TUPLE | CLOSURE => {
+                // The tag, and nothing between the fields.
+                copy(from, to, size);
+                if has((*d).destructor) && how != OWN_CLONE && *to.add((*d).alive) != 0 {
+                    *to.add((*d).alive) = 2;
+                }
+                let v = parts(d, from);
+                let first = (*v).parts;
+                for i in 0..(*v).count {
+                    let f = first.add(i);
+                    duplicate((*f).desc, from.add((*f).at), to.add((*f).at), how);
+                }
+            }
+            REF => {
+                copy(from, to, size);
+                if how != DEEP {
+                    return;
+                }
+                let t = target(d, from);
+                if t.p.is_null() {
+                    return;
+                }
+                *(to as *mut P) = match (*t.d).kind {
+                    STR => {
+                        let new = obtain(t.n, 1);
+                        copy(t.p, new, t.n);
+                        new
+                    }
+                    SLICE => many((*t.d).of, t.p, t.n, how),
+                    _ => many(t.d, t.p, 1, how),
+                };
+            }
+            _ => copy(from, to, size),
+        }
+    }
+}
+
+#[export_name = "ahom_drop"]
+fn drop_value(d: *const Desc, p: P) {
+    end(d, p, false);
+}
+
+#[export_name = "ahom_release"]
+fn release(d: *const Desc, p: P) {
+    unsafe {
+        for i in 0..(*d).size {
+            // Otherwise it was never filled in.
+            if *p.add(i) != 0 {
+                return end(d, p, true);
+            }
+        }
+    }
+}
+
+#[export_name = "ahom_clone"]
+pub fn clone_value(d: *const Desc, from: P, to: P) {
+    duplicate(d, from, to, OWN_CLONE);
+}
+
+#[export_name = "ahom_dup"]
+fn dup(d: *const Desc, from: P, to: P) {
+    duplicate(d, from, to, OWNED);
+}
+
+#[export_name = "ahom_snapshot"]
+fn snapshot(d: *const Desc, from: P, to: P) {
+    duplicate(d, from, to, DEEP);
+}

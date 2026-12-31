@@ -1,0 +1,140 @@
+//! What generated code and the runtime both know. `native/data.ah` writes most of it.
+
+pub type P = *mut u8;
+
+#[derive(Copy, Clone)]
+pub struct Name {
+    pub ptr: *const u8,
+    pub len: usize,
+}
+
+#[derive(Copy, Clone)]
+pub struct Part {
+    pub name: Name,
+    pub desc: *const Desc,
+    pub at: usize,
+}
+
+#[derive(Copy, Clone)]
+pub struct Variant {
+    pub name: Name,
+    /// 0 for a unit, 1 for a tuple, 2 for named fields.
+    pub shape: usize,
+    pub parts: *const Part,
+    pub count: usize,
+}
+
+#[derive(Copy, Clone)]
+pub struct Desc {
+    pub kind: usize,
+    pub size: usize,
+    pub align: usize,
+    pub drops: usize,
+    /// The type inside, for lists, boxes and references.
+    pub of: *const Desc,
+    /// The length of an array, or the bits of a number.
+    pub n: usize,
+    pub variants: *const Variant,
+    pub count: usize,
+    /// In the order of `Cap`.
+    pub glue: [usize; 6],
+    pub invariant: usize,
+    pub destructor: usize,
+    /// Where a value with a destructor holds 1, or 2 if it is a copy that a contract looks at.
+    pub alive: usize,
+}
+
+#[derive(Copy, Clone)]
+pub struct Loc {
+    pub file: Name,
+    pub line: usize,
+    pub column: usize,
+}
+
+/// `String` and `Vec<T>`. An empty one has a pointer that is not zero.
+#[derive(Copy, Clone)]
+pub struct List {
+    pub ptr: P,
+    pub cap: usize,
+    pub len: usize,
+}
+
+#[derive(Copy, Clone)]
+pub struct Fat {
+    pub ptr: P,
+    pub meta: usize,
+}
+
+#[derive(Copy, Clone)]
+pub struct Iter {
+    /// The items, or the list that the items refer to.
+    pub ptr: P,
+    pub cap: usize,
+    pub start: usize,
+    pub end: usize,
+    pub stride: usize,
+    /// 1 if the items are references into a list, plus 2 if they come last to first. With 4 more,
+    /// the items are parts of the text at `ptr`, and `stride` says which ones: 0 for characters,
+    /// 1 for bytes, 2 for lines and 3 for words.
+    pub mode: usize,
+}
+
+pub const SIGNED: usize = 0;
+pub const UNSIGNED: usize = 1;
+pub const FLOAT: usize = 2;
+pub const BOOL: usize = 3;
+pub const CHAR: usize = 4;
+pub const STR: usize = 5;
+pub const STRING: usize = 6;
+pub const ADT: usize = 7;
+pub const TUPLE: usize = 8;
+pub const ARRAY: usize = 9;
+pub const SLICE: usize = 10;
+pub const VEC: usize = 11;
+pub const BOX: usize = 12;
+pub const RANGE: usize = 13;
+pub const ITER: usize = 14;
+pub const REF: usize = 15;
+pub const FN: usize = 16;
+pub const CLOSURE: usize = 17;
+pub const DYN: usize = 18;
+
+pub const CLONE: usize = 1;
+pub const EQ: usize = 2;
+pub const ORD: usize = 3;
+pub const DEBUG: usize = 4;
+pub const DISPLAY: usize = 5;
+
+pub fn none() -> P {
+    0 as P
+}
+
+pub fn nowhere() -> *const Loc {
+    0 as *const Loc
+}
+
+/// Bytes in memory as a text.
+pub fn text(ptr: *const u8, len: usize) -> &str {
+    let f = Name { ptr, len };
+    unsafe { (&f as *const Name as *const &str).read() }
+}
+
+pub fn bytes(ptr: *const u8, len: usize) -> &[u8] {
+    let f = Name { ptr, len };
+    unsafe { (&f as *const Name as *const &[u8]).read() }
+}
+
+pub fn bytes_of(s: &str) -> &[u8] {
+    bytes(s.as_ptr(), s.len())
+}
+
+impl Name {
+    pub fn get(&self) -> &str {
+        text(self.ptr, self.len)
+    }
+}
+
+/// The parts of a list that is in use.
+pub fn list_of<T>(v: &Vec<T>) -> List {
+    unsafe { *(v as *const Vec<T> as *const List) }
+}

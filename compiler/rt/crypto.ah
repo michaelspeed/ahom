@@ -1,0 +1,57 @@
+//! What the library of the system can do. `out` has room for 32 bytes.
+
+use crate::types::*;
+
+extern "C" {
+    fn CC_SHA256(data: *const u8, len: u32, out: P) -> P;
+    fn CCHmac(kind: u32, key: *const u8, key_len: usize, data: *const u8, len: usize, out: P);
+    // The ninth argument would lie on the stack.
+    fn CCHmacInit(state: P, kind: u32, key: *const u8, len: usize);
+    fn CCHmacUpdate(state: P, data: *const u8, len: usize);
+    fn CCHmacFinal(state: P, out: P);
+}
+
+pub fn sha256(data: &[u8], out: P) -> bool {
+    if data.len() > 0xffff_ffff {
+        return false;
+    }
+    unsafe { CC_SHA256(data.as_ptr(), data.len() as u32, out) };
+    true
+}
+
+pub fn hmac(key: &[u8], data: &[u8], out: P) -> bool {
+    unsafe { CCHmac(2, key.as_ptr(), key.len(), data.as_ptr(), data.len(), out) };
+    true
+}
+
+/// 32 bytes are one block of the method, so there is no loop over blocks.
+pub fn pbkdf2(password: &[u8], salt: &[u8], rounds: u32, out: P) -> bool {
+    if rounds == 0 {
+        return false;
+    }
+    unsafe {
+        // With the key taken in once, and copied for each round.
+        let mut start = [0 as u64; 64];
+        let mut state = [0 as u64; 64];
+        let (first, now) = (start.as_mut_ptr(), state.as_mut_ptr());
+        CCHmacInit(first as P, 2, password.as_ptr(), password.len());
+        let mut last = [0 as u64; 4];
+        let u = last.as_mut_ptr();
+        crate::memory::copy(first as P, now as P, 512);
+        CCHmacUpdate(now as P, salt.as_ptr(), salt.len());
+        let one = [0 as u8, 0, 0, 1];
+        CCHmacUpdate(now as P, one.as_ptr(), 4);
+        CCHmacFinal(now as P, u as P);
+        crate::memory::copy(u as P, out, 32);
+        let to = out as *mut u64;
+        for _ in 1..rounds {
+            crate::memory::copy(first as P, now as P, 512);
+            CCHmacUpdate(now as P, u as P, 32);
+            CCHmacFinal(now as P, u as P);
+            for i in 0..4 {
+                *to.add(i) = *to.add(i) ^ *u.add(i);
+            }
+        }
+    }
+    true
+}

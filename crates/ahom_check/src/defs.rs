@@ -288,6 +288,8 @@ pub struct Checker<'a> {
     pub offer: Option<bool>,
     /// The attributes of functions, by the places of their names.
     marks: HashMap<Span, tir::Marks>,
+    /// The names that C knows functions by, with the places of the functions.
+    exports: Vec<(Span, String)>,
     met: Vec<usize>,
     tests: Vec<(ModId, &'a TestItem)>,
     /// The program itself, and then the packages that it uses.
@@ -397,6 +399,7 @@ impl<'a> Checker<'a> {
             prove: Default::default(),
             offer: None,
             marks: HashMap::new(),
+            exports: Vec::new(),
             services: Vec::new(),
             layers: Vec::new(),
             tasks: Vec::new(),
@@ -784,6 +787,18 @@ impl<'a> Checker<'a> {
                     marks.verified = true;
                     marks.total |= name == "total";
                 }
+                ("export_name", AttrArgs::Value(Lit { kind: LitKind::Str(s), .. }))
+                    if !s.is_empty()
+                        && !s.contains('\0')
+                        && matches!(&item.kind, ItemKind::Fn(f) if f.body.is_some()) =>
+                {
+                    let ItemKind::Fn(f) = &item.kind else { unreachable!() };
+                    if self.exports.iter().any(|e| e.1 == *s) {
+                        let message = format!("another function has the name `{s}` in C already");
+                        self.error("E0102", a.span, message);
+                    }
+                    self.exports.push((f.name.span, s.clone()));
+                }
                 ("every_order" | "bench", AttrArgs::None) if matches!(&item.kind, ItemKind::Test(t) if t.params.is_none()) =>
                 {
                     let ItemKind::Test(t) = &item.kind else { unreachable!() };
@@ -833,6 +848,18 @@ impl<'a> Checker<'a> {
 
     fn check_foreign(&mut self, id: FnId) {
         let f = &self.fns[id];
+        if f.foreign.is_none()
+            && (!f.generics.is_empty()
+                || f.self_ty.is_some()
+                || !f.needs.is_empty()
+                || !f.fails.is_empty())
+        {
+            let span = f.span;
+            let message = "a function that C calls has no type parameters, services or failures, \
+                and does not belong to a type";
+            self.error("E0002", span, message);
+            return;
+        }
         let mut wrong = Vec::new();
         for (p, ty) in f.ast.params.iter().zip(&f.params) {
             if !Self::known_to_c(ty) {
@@ -1392,6 +1419,17 @@ impl<'a> Checker<'a> {
     }
 
     /// Whether a module comes with the compiler.
+    /// The name by which C can call a function.
+    pub fn export(&self, id: FnId) -> Option<&String> {
+        self.exports.iter().find(|e| e.0 == self.fns[id].span).map(|e| &e.1)
+    }
+
+    /// The functions that C can call.
+    pub fn exported(&self) -> Vec<FnId> {
+        let all = 0..if self.exports.is_empty() { 0 } else { self.fns.len() };
+        all.filter(|id| self.export(*id).is_some()).collect()
+    }
+
     pub fn marks(&self, id: FnId) -> tir::Marks {
         self.marks.get(&self.fns[id].span).copied().unwrap_or_default()
     }
@@ -2094,7 +2132,7 @@ impl<'a> Checker<'a> {
         (f.params, f.ret, f.needs, f.self_kind) = (params, ret, needs, kind);
         f.fails = fails;
         f.refined = refined;
-        if f.foreign.is_some() {
+        if f.foreign.is_some() || self.export(id).is_some() {
             self.check_foreign(id);
         }
     }

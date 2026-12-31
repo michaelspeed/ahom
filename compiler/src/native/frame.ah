@@ -246,6 +246,40 @@ impl Gen {
         Ok(())
     }
 
+    /// What C calls instead of the function itself.
+    pub fn export(&mut self, i: usize) -> Result<(), String> {
+        let f = &self.cx.p.fns[i];
+        let ty = f.body.ty.clone();
+        self.returns(&ty);
+        let all = take(&mut self.params);
+        let mut params = Vec::new();
+        for (v, t) in all.iter().zip(param_types(f)) {
+            let r = reg(&t).unwrap_or(Type::I64);
+            let small = !r.is_float() && r != Type::I64;
+            params.push(if small { self.b.ireduce(r, *v) } else { *v });
+        }
+        let want = match reg(&ty) {
+            Some(r) => Want::Reg(r),
+            None => self.ret,
+        };
+        let v = self.call(self.cx.fns[i], &params, &ty, want);
+        let v = v.map(|v| match &ty {
+            Ty::Int(t) if t.bits() < 64 && t.signed() => self.b.sextend(Type::I64, v),
+            _ if self.b.type_of(v).is_float() || self.b.type_of(v) == Type::I64 => v,
+            _ => self.b.uextend(Type::I64, v),
+        });
+        self.finish(v);
+        Ok(())
+    }
+
+    /// Gives the address of the memory that the runtime starts with.
+    pub fn first(&mut self) -> Result<(), String> {
+        self.returns(&Ty::Int(IntTy::I64));
+        let v = self.data(self.cx.globals.first);
+        self.finish(Some(v));
+        Ok(())
+    }
+
     fn foreign(
         &mut self,
         symbol: &str,
@@ -257,6 +291,9 @@ impl Gen {
             params: params.iter().map(|t| Cx::c_abi(t)).collect(),
             returns: reg(ret),
         };
+        if let Some(id) = self.cx.own_symbols.get(&symbol.to_string()).copied() {
+            return Ok(self.call(id, args, ret, self.ret));
+        }
         let id = self.cx.foreign(symbol);
         let code = self.data(id);
         Ok(self.call_address(code, sig, args, ret, self.ret))
@@ -780,7 +817,7 @@ impl Gen {
             let loc = self.loc(span);
             self.set_known(Known::Site, loc);
         }
-        if deep {
+        if deep && !self.cx.is_runtime {
             let sp = self.b.stack_pointer();
             let floor = self.known(Known::Floor);
             let full = self.b.icmp(IntCC::UnsignedLessThan, sp, floor);

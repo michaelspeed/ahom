@@ -305,6 +305,7 @@ pub fn check_fn(ck: &mut Checker, id: FnId) -> tir::Fn {
         own: None,
         keeps,
         foreign,
+        export: None,
         std: false,
         prelude: false,
         marks: Default::default(),

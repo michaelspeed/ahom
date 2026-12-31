@@ -1,0 +1,413 @@
+//! Iterators over lists, ranges and the parts of a text, and looking for things in a text.
+
+use crate::memory::copy;
+use crate::number::{exact, set_number};
+use crate::start::stop;
+use crate::text::{ends, is_space};
+use crate::types::*;
+use crate::values::item;
+use crate::world::Long;
+
+extern "C" {
+    fn memmem(p: *const u8, n: usize, q: *const u8, m: usize) -> usize;
+    fn memcmp(p: *const u8, q: *const u8, n: usize) -> i32;
+}
+
+/// The character at a place, and how many bytes it takes.
+pub fn decode(p: *const u8, at: usize) -> (u32, usize) {
+    unsafe {
+        let p = p.add(at);
+        let first = *p as u32;
+        if first < 0x80 {
+            return (first, 1);
+        }
+        let rest = |i: usize| *p.add(i) as u32 & 0x3f;
+        if first < 0xe0 {
+            ((first & 0x1f) << 6 | rest(1), 2)
+        } else if first < 0xf0 {
+            ((first & 0xf) << 12 | rest(1) << 6 | rest(2), 3)
+        } else {
+            ((first & 7) << 18 | rest(1) << 12 | rest(2) << 6 | rest(3), 4)
+        }
+    }
+}
+
+/// Where the character starts that ends before a place.
+fn before(p: *const u8, at: usize) -> usize {
+    let mut at = at - 1;
+    while at > 0 && unsafe { *p.add(at) & 0xc0 == 0x80 } {
+        at -= 1;
+    }
+    at
+}
+
+/// How many bytes of a character are right, and whether these are all of it.
+fn check(p: *const u8, n: usize) -> (usize, bool) {
+    let at = |i: usize| if i < n { unsafe { *p.add(i) } } else { 0 };
+    let first = at(0);
+    if first < 0x80 {
+        return (1, true);
+    }
+    if first < 0xc2 || first > 0xf4 {
+        return (1, false);
+    }
+    let long = if first < 0xe0 {
+        2
+    } else if first < 0xf0 {
+        3
+    } else {
+        4
+    };
+    // The second byte tells numbers apart that are too small, too large or no characters.
+    let least: u8 = if first == 0xe0 {
+        0xa0
+    } else if first == 0xf0 {
+        0x90
+    } else {
+        0x80
+    };
+    let most: u8 = if first == 0xed {
+        0x9f
+    } else if first == 0xf4 {
+        0x8f
+    } else {
+        0xbf
+    };
+    if at(1) < least || at(1) > most {
+        return (1, false);
+    }
+    for i in 2..long {
+        if at(i) & 0xc0 != 0x80 {
+            return (i, false);
+        }
+    }
+    (long, true)
+}
+
+/// Copies bytes into a `String` if they are text.
+#[export_name = "ahom_utf8"]
+fn utf8(ptr: *const u8, len: usize, out: *mut List) -> bool {
+    let mut at = 0;
+    while at < len {
+        let (n, right) = unsafe { check(ptr.add(at), len - at) };
+        if !right {
+            return false;
+        }
+        at += n;
+    }
+    let to = crate::memory::obtain(len, 1);
+    copy(ptr, to, len);
+    unsafe { *out = List { ptr: to, cap: len, len } };
+    true
+}
+
+/// The bytes as text, where a sign stands for what is none.
+pub fn lossy(all: &[u8], out: &mut Vec<u8>) {
+    let p = all.as_ptr();
+    let mut at = 0;
+    while at < all.len() {
+        let (n, right) = unsafe { check(p.add(at), all.len() - at) };
+        if right {
+            for i in at..at + n {
+                out.push(all[i]);
+            }
+        } else {
+            out.push(0xef);
+            out.push(0xbf);
+            out.push(0xbd);
+        }
+        at += n;
+    }
+}
+
+/// `chars`, `bytes`, `lines` and `split_whitespace`. Nothing is looked for until it is asked for.
+#[export_name = "ahom_pieces"]
+fn pieces(ptr: P, len: usize, what: u32, out: *mut Iter) {
+    unsafe {
+        *out = Iter { ptr, cap: 0, start: 0, end: len, stride: what as usize, mode: 5 };
+    }
+}
+
+/// The next line or word in a part of a text: where it starts, and where it ends.
+fn words(
+    p: *const u8,
+    start: usize,
+    end: usize,
+    lines: bool,
+    back: bool,
+) -> Option<(usize, usize)> {
+    unsafe {
+        if lines {
+            let (mut lo, mut hi) = (start, start);
+            if back {
+                hi = end;
+                if *p.add(hi - 1) == 10 {
+                    hi -= 1;
+                }
+                lo = hi;
+                while lo > start && *p.add(lo - 1) != 10 {
+                    lo -= 1;
+                }
+            } else {
+                while hi < end && *p.add(hi) != 10 {
+                    hi += 1;
+                }
+            }
+            if hi < end && hi > lo && *p.add(hi - 1) == 13 {
+                hi -= 1;
+            }
+            return Some((lo, hi));
+        }
+        let (mut lo, mut hi) = (start, end);
+        if back {
+            while hi > start {
+                let at = before(p, hi);
+                if !is_space(decode(p, at).0) {
+                    break;
+                }
+                hi = at;
+            }
+            lo = hi;
+            while lo > start {
+                let at = before(p, lo);
+                if is_space(decode(p, at).0) {
+                    break;
+                }
+                lo = at;
+            }
+        } else {
+            while lo < end {
+                let (c, n) = decode(p, lo);
+                if !is_space(c) {
+                    break;
+                }
+                lo += n;
+            }
+            hi = lo;
+            while hi < end {
+                let (c, n) = decode(p, hi);
+                if is_space(c) {
+                    break;
+                }
+                hi += n;
+            }
+        }
+        if lo == hi { None } else { Some((lo, hi)) }
+    }
+}
+
+/// Moves the next part of the text that an iterator walks to `out`.
+fn piece(it: *mut Iter, out: P) -> bool {
+    unsafe {
+        let (start, end) = ((*it).start, (*it).end);
+        if start >= end {
+            return false;
+        }
+        let p = (*it).ptr;
+        let back = (*it).mode & 2 != 0;
+        let what = (*it).stride;
+        if what == 1 {
+            if back {
+                (*it).end = end - 1;
+                *out = *p.add(end - 1);
+            } else {
+                (*it).start = start + 1;
+                *out = *p.add(start);
+            }
+            return true;
+        }
+        if what == 0 {
+            if back {
+                let at = before(p, end);
+                (*it).end = at;
+                *(out as *mut u32) = decode(p, at).0;
+            } else {
+                let (c, n) = decode(p, start);
+                (*it).start = start + n;
+                *(out as *mut u32) = c;
+            }
+            return true;
+        }
+        let Some((lo, hi)) = words(p, start, end, what == 2, back) else {
+            (*it).start = end;
+            return false;
+        };
+        if back {
+            (*it).end = lo;
+        } else {
+            let mut next = hi;
+            if what == 2 && next < end {
+                next += if *p.add(next) == 13 { 2 } else { 1 };
+            }
+            (*it).start = next;
+        }
+        *(out as *mut Fat) = Fat { ptr: p.add(lo), meta: hi - lo };
+        true
+    }
+}
+
+/// The same items in a list, for whoever looks at all of them at once.
+pub struct Whole {
+    pub it: Iter,
+    chars: Vec<u32>,
+    bytes: Vec<u8>,
+    texts: Vec<Fat>,
+}
+
+pub fn whole(from: *const Iter) -> Whole {
+    let mut it = unsafe { *from };
+    let mut chars: Vec<u32> = Vec::new();
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut texts: Vec<Fat> = Vec::new();
+    if it.mode & 4 != 0 {
+        let what = it.stride;
+        let mut spare = Fat { ptr: none(), meta: 0 };
+        let p = &mut spare as *mut Fat as P;
+        while piece(&mut it, p) {
+            unsafe {
+                match what {
+                    0 => chars.push(*(p as *const u32)),
+                    1 => bytes.push(*p),
+                    _ => texts.push(*(p as *const Fat)),
+                }
+            }
+        }
+        let l = match what {
+            0 => list_of(&chars),
+            1 => list_of(&bytes),
+            _ => list_of(&texts),
+        };
+        it = Iter { ptr: l.ptr, cap: 0, start: 0, end: l.len, stride: 0, mode: 0 };
+    }
+    Whole { it, chars, bytes, texts }
+}
+
+fn same(p: *const u8, q: *const u8, n: usize) -> bool {
+    n == 0 || unsafe { memcmp(p, q, n) == 0 }
+}
+
+#[export_name = "ahom_find"]
+fn find(p: *const u8, n: usize, q: *const u8, m: usize) -> isize {
+    if m == 0 {
+        return 0;
+    }
+    if m > n {
+        return -1;
+    }
+    let at = unsafe { memmem(p, n, q, m) };
+    if at == 0 { -1 } else { (at - p as usize) as isize }
+}
+
+/// `contains`, `starts_with` and `ends_with`.
+#[export_name = "ahom_match"]
+fn matches(p: *const u8, n: usize, q: *const u8, m: usize, what: u32) -> u8 {
+    let yes = m <= n
+        && match what {
+            0 => find(p, n, q, m) >= 0,
+            1 => same(p, q, m),
+            _ => same(unsafe { p.add(n - m) }, q, m),
+        };
+    if yes { 1 } else { 0 }
+}
+
+#[export_name = "ahom_trim"]
+fn trim(p: *const u8, n: usize, out: *mut Fat) {
+    let (mut lo, mut hi) = (0, n);
+    while lo < hi {
+        let (c, size) = decode(p, lo);
+        if !is_space(c) {
+            break;
+        }
+        lo += size;
+    }
+    while hi > lo {
+        let at = before(p, hi);
+        if !is_space(decode(p, at).0) {
+            break;
+        }
+        hi = at;
+    }
+    unsafe { *out = Fat { ptr: p.add(lo) as P, meta: hi - lo } };
+}
+
+/// Moves the next item to `out`. Gives 0 if there is none.
+#[export_name = "ahom_next"]
+fn next(d: *const Desc, it: *mut Iter, out: P) -> u8 {
+    unsafe {
+        let mode = (*it).mode;
+        if mode & 4 != 0 {
+            return if piece(it, out) { 1 } else { 0 };
+        }
+        if (*it).start >= (*it).end {
+            return 0;
+        }
+        let mut spare = none();
+        let size = (*d).size;
+        copy(item(&*it, size, 0, &mut spare), out, size);
+        if mode & 2 == 0 {
+            (*it).start += 1;
+        } else {
+            (*it).end -= 1;
+        }
+        1
+    }
+}
+
+#[export_name = "ahom_range_next"]
+fn range_next(d: *const Desc, p: P, out: P, loc: *const Loc) -> u8 {
+    unsafe {
+        let of = (*d).of;
+        let (n, size, signed) = ((*of).n, (*of).size, (*of).kind == SIGNED);
+        let e = ends(d, p);
+        let Some(at) = e.lo else { stop("a range without a start cannot be walked", loc) };
+        if let Some(hi) = e.hi {
+            let o = at.order(hi, signed);
+            if o > 0 || o == 0 && !e.inclusive {
+                return 0;
+            }
+        }
+        match exact(0, at, Long::of(1), n, signed) {
+            Some(next) => set_number(p, n, next),
+            None => {
+                if e.hi.is_none() {
+                    range_end(of, loc);
+                }
+                set_number(p.add(size), n, at);
+                *p.add(2 * size + 2) = 0;
+            }
+        }
+        set_number(out, n, at);
+        1
+    }
+}
+
+/// Takes the last number out of a range.
+#[export_name = "ahom_range_back"]
+fn range_back(d: *const Desc, p: P, out: P, loc: *const Loc) -> u8 {
+    unsafe {
+        let of = (*d).of;
+        let (n, size, signed) = ((*of).n, (*of).size, (*of).kind == SIGNED);
+        let e = ends(d, p);
+        let (
+            Some(lo),
+            Some(hi),
+        ) = (e.lo, e.hi) else { stop("a range without an end cannot be walked backwards", loc) };
+        let o = lo.order(hi, signed);
+        if o > 0 || o == 0 && !e.inclusive {
+            return 0;
+        }
+        let at = if e.inclusive { hi } else { hi.minus(Long::of(1)) };
+        set_number(p.add(size), n, at);
+        *p.add(2 * size + 2) = 0;
+        set_number(out, n, at);
+        1
+    }
+}
+
+/// A range without an end that got past the largest number.
+#[export_name = "ahom_range_end"]
+fn range_end(d: *const Desc, loc: *const Loc) {
+    // The type carries its own name.
+    let name = unsafe { (*(*d).variants).name };
+    stop(&"this range overflows `{name.get()}`", loc)
+}

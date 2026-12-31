@@ -270,6 +270,7 @@ pub fn check_fn<'a>(ck: &mut Checker<'a>, id: FnId) -> tir::Fn {
         own: None,
         keeps,
         foreign,
+        export: None,
         std: false,
         prelude: false,
         marks: Default::default(),

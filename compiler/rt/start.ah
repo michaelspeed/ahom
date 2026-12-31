@@ -1,0 +1,225 @@
+//! The start and the end of a program.
+
+use crate::order;
+use crate::os;
+use crate::system::*;
+use crate::task;
+use crate::types::*;
+use crate::world::{COUNT, Local, World, me, world};
+
+extern "C" {
+    fn ahom_start() -> i64;
+    fn exit(status: i32) -> !;
+    fn arc4random_buf(to: P, n: usize);
+    fn pthread_self() -> usize;
+    fn pthread_get_stackaddr_np(thread: usize) -> usize;
+    fn pthread_get_stacksize_np(thread: usize) -> usize;
+    fn pthread_key_create(key: *mut usize, end: usize) -> i32;
+}
+
+#[export_name = "main"]
+fn first(count: i32, arguments: *const u8) -> i32 {
+    let w = world();
+    w.argument_count = count as usize;
+    w.arguments = arguments as usize;
+    unsafe { pthread_key_create(&mut w.key, 0) };
+    w.out_lock.start();
+    w.ending.start();
+    w.waiting_lock.start();
+    w.maker_lock.start();
+    w.order_lock.start();
+    w.sockets_lock.start();
+    w.typed_lock.start();
+    w.made.start();
+    w.turn.start();
+    w.first.wake.start();
+    w.running = 1;
+    w.since = now();
+    // The compiler's tests compare what programs show.
+    if COUNT {
+        w.seed = 1;
+    } else {
+        unsafe { arc4random_buf(&mut w.seed as *mut u64 as P, 8) };
+    }
+    if is_set("AHOM_ORDERS\0") {
+        order::explore();
+    }
+    begin()
+}
+
+/// Starts the program itself. Only the first thread of a program may open windows on macOS. The
+/// linker made its stack large.
+pub fn begin() -> ! {
+    unsafe {
+        let this = pthread_self();
+        let end = pthread_get_stackaddr_np(this) - pthread_get_stacksize_np(this);
+        world().first.floor = end + (1 << 20);
+        if is_set("AHOM_BENCH\0") {
+            bench();
+        }
+        let status = if COUNT { watch() } else { ahom_start() };
+        flush();
+        exit((status & 255) as i32)
+    }
+}
+
+/// Runs the program and reports what is left of its memory.
+fn watch() -> i64 {
+    let w = world();
+    flush();
+    w.out = Vec::new();
+    order::anew();
+    let before = w.live;
+    let status = unsafe { ahom_start() };
+    let me = me();
+    me.witnesses = Vec::new();
+    me.shown = Vec::new();
+    me.measures = Vec::new();
+    me.left = Vec::new();
+    flush();
+    w.out = Vec::new();
+    w.waiting = Vec::new();
+    w.sockets = Vec::new();
+    w.typed = Vec::new();
+    let left = w.live.wrapping_sub(before).wrapping_sub(w.kept);
+    if left != 0 && is_set("AHOM_COUNT\0") {
+        let shown = unsafe { *(&left as *const usize as *const isize) };
+        complain(&"{shown} pieces of memory were never given back\n");
+    }
+    status
+}
+
+fn times(n: u64) -> u64 {
+    let start = now();
+    for _ in 0..n {
+        unsafe { ahom_start() };
+    }
+    now() - start
+}
+
+/// Runs the program many times, and says how long it takes.
+fn bench() -> ! {
+    // The first times are slower than the rest.
+    let mut n: u64 = 1;
+    let mut once = times(1);
+    while once < 5_000_000 {
+        n *= 2;
+        once = times(n);
+    }
+    let start = now();
+    let mut all: Vec<f64> = Vec::new();
+    while all.len() < 100 && (all.len() < 3 || now() - start < 1_000_000_000) {
+        all.push(times(n) as f64 / n as f64);
+    }
+    for i in 1..all.len() {
+        let mut at = i;
+        while at > 0 && all[at] < all[at - 1] {
+            all.swap(at, at - 1);
+            at -= 1;
+        }
+    }
+    flush();
+    complain(&"bench {all[all.len() / 2]} {all[0]} {all[all.len() - 1]}\n");
+    unsafe { exit(0) }
+}
+
+/// Which test to run.
+#[export_name = "ahom_picked"]
+fn picked() -> usize {
+    let Some(all) = variable("AHOM_TEST\0") else { return usize::MAX };
+    let mut n: usize = 0;
+    for b in all {
+        if *b < 48 || *b > 57 {
+            return usize::MAX;
+        }
+        n = n * 10 + (*b - 48) as usize;
+    }
+    if all.is_empty() { usize::MAX } else { n }
+}
+
+pub fn complain(text: &str) {
+    write_all(2, text.as_ptr(), text.len());
+}
+
+/// Writes what was printed. The lock of the output has to be held.
+fn put_out() -> bool {
+    let out = &mut world().out;
+    let ok = write_all(1, out.as_ptr(), out.len());
+    out.clear();
+    ok
+}
+
+pub fn flush() -> bool {
+    let w = world();
+    w.out_lock.lock();
+    let ok = put_out();
+    w.out_lock.unlock();
+    ok
+}
+
+#[export_name = "ahom_print"]
+fn print(ptr: *const u8, len: usize, errors: u8, loc: *const Loc) {
+    if errors != 0 {
+        // What was printed before should be seen before.
+        flush();
+        write_all(2, ptr, len);
+        return;
+    }
+    let w = world();
+    w.out_lock.lock();
+    crate::list::push_bytes(&mut w.out as *mut Vec<u8> as *mut List, ptr, len);
+    let ok = w.out.len() <= 8192 || put_out();
+    w.out_lock.unlock();
+    if !ok {
+        stop("cannot write to standard output", loc);
+    }
+}
+
+pub fn out_of_memory() -> ! {
+    flush();
+    complain("out of memory\n");
+    unsafe { exit(70) }
+}
+
+fn place(loc: *const Loc) -> String {
+    let l = unsafe { *loc };
+    "{l.file.get()}:{l.line}:{l.column}"
+}
+
+pub fn stop(message: &str, loc: *const Loc) -> ! {
+    stop_with(message, loc, "", nowhere())
+}
+
+pub fn stop_with(message: &str, loc: *const Loc, note: &str, at: *const Loc) -> ! {
+    flush();
+    // The first panic is the one that counts, if several tasks have one.
+    world().ending.lock();
+    let mut out = if loc.is_null() {
+        "panic: {message}\n"
+    } else {
+        "panic at {place(loc)}: {message}\n"
+    };
+    if !note.is_empty() && !at.is_null() {
+        out.push_str(&"  {note}: {place(at)}\n");
+    }
+    out.push_str(&order::told());
+    complain(&out);
+    unsafe { exit(101) }
+}
+
+#[export_name = "ahom_panic"]
+fn panic_at(ptr: *const u8, len: usize, loc: *const Loc) {
+    stop(text(ptr, len), loc)
+}
+
+/// Like `ahom_panic`, with another place that has to do with it.
+#[export_name = "ahom_fail"]
+fn stop_noted(message: *const List, loc: *const Loc, note: *const u8, len: usize, at: *const Loc) {
+    let m = unsafe { *message };
+    stop_with(text(m.ptr, m.len), loc, text(note, len), at)
+}
+
+#[export_name = "ahom_bounds"]
+pub fn bounds(i: usize, len: usize, loc: *const Loc) {
+    stop(&"index {i} is out of bounds; the length is {len}", loc)
+}

@@ -1,0 +1,111 @@
+//! Memory for lists, boxes and text.
+
+use crate::start::out_of_memory;
+use crate::types::*;
+use crate::world::{COUNT, add, me, world};
+
+extern "C" {
+    fn malloc(n: usize) -> P;
+    fn realloc(p: P, n: usize) -> P;
+    fn free(p: P);
+    fn memmove(to: P, from: *const u8, n: usize) -> P;
+}
+
+const MOST: usize = 0x7fff_ffff_ffff_0000;
+
+fn count(n: usize) {
+    add(&mut world().live, n);
+    let me = me();
+    me.mine = me.mine.wrapping_add(n);
+}
+
+pub fn obtain(size: usize, align: usize) -> P {
+    if size == 0 {
+        return (if align == 0 { 1 } else { align }) as P;
+    }
+    if COUNT {
+        count(1);
+    }
+    let p = if size > MOST { none() } else { unsafe { malloc(size) } };
+    if p.is_null() {
+        out_of_memory();
+    }
+    p
+}
+
+pub fn give_back(p: P, size: usize) {
+    if size > 0 && !p.is_null() {
+        if COUNT {
+            count(usize::MAX);
+        }
+        unsafe { free(p) };
+    }
+}
+
+pub fn copy(from: *const u8, to: P, size: usize) {
+    unsafe { memmove(to, from, size) };
+}
+
+/// How many bytes that many items take.
+pub fn room(count: usize, size: usize) -> usize {
+    match count.checked_mul(size) {
+        Some(n) => n,
+        None => usize::MAX,
+    }
+}
+
+/// Makes room for more items of `size` bytes.
+pub fn grow(l: *mut List, more: usize, size: usize, align: usize) {
+    unsafe {
+        let (len, cap) = ((*l).len, (*l).cap);
+        if cap.wrapping_sub(len) >= more || size == 0 {
+            return;
+        }
+        let mut new = if cap < 2 { 4 } else { cap * 2 };
+        if new < len + more {
+            new = len + more;
+        }
+        let bytes = room(new, size);
+        let p = if cap == 0 {
+            obtain(bytes, align)
+        } else {
+            if bytes > MOST { none() } else { realloc((*l).ptr, bytes) }
+        };
+        if p.is_null() {
+            out_of_memory();
+        }
+        (*l).ptr = p;
+        (*l).cap = new;
+    }
+}
+
+#[export_name = "ahom_alloc"]
+fn alloc(size: usize, align: usize) -> P {
+    obtain(size, align)
+}
+
+#[export_name = "ahom_free"]
+fn release(p: P, size: usize, align: usize) {
+    give_back(p, size);
+}
+
+/// Before and after the value of a `static` is computed.
+#[export_name = "ahom_static_start"]
+fn static_start() -> usize {
+    if !COUNT {
+        return 0;
+    }
+    let me = me();
+    me.mine.wrapping_sub(me.kept)
+}
+
+#[export_name = "ahom_static_end"]
+fn static_end(before: usize) {
+    if !COUNT {
+        return;
+    }
+    let me = me();
+    let kept = me.mine.wrapping_sub(before);
+    add(&mut world().kept, kept.wrapping_sub(me.kept));
+    me.kept = kept;
+}

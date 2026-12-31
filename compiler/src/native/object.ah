@@ -56,6 +56,8 @@ pub struct Func {
 pub struct Data {
     pub name: String,
     pub at: Where,
+    /// Whether other files can use it.
+    pub public: bool,
 }
 
 /// A piece of data that is put together from bytes and addresses.
@@ -155,7 +157,7 @@ impl Module {
     }
 
     fn data(&mut self, name: String, at: Where) -> DataId {
-        self.datas.push(Data { name, at });
+        self.datas.push(Data { name, at, public: false });
         DataId(self.datas.len() - 1)
     }
 
@@ -183,6 +185,14 @@ impl Module {
         let at = up(self.room, align);
         self.room = at + size;
         self.data(".room.{self.datas.len()}", Where::Room(at))
+    }
+
+    /// Puts something that was only declared here, as zeros that other files can use by its name.
+    pub fn own_room(&mut self, id: DataId, size: u64) {
+        let at = up(self.room, 16);
+        self.room = at + size;
+        self.datas[id.0].at = Where::Room(at);
+        self.datas[id.0].public = true;
     }
 
     pub fn is_here(&self, to: Target) -> bool {

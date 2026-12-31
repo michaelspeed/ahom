@@ -289,7 +289,7 @@ fn compare(programs: &[(String, String)], fuel: Option<u64>, debug: bool) -> usi
             Err(e) => differs(i, &wanted, e),
         }
     }
-    let got = run_all(&objects);
+    let got = run_all(&objects, None);
     for ((i, wanted), got) in ready.iter().zip(got) {
         if got != *wanted {
             differs(*i, wanted, format!("{got:?}"));
@@ -298,7 +298,7 @@ fn compare(programs: &[(String, String)], fuel: Option<u64>, debug: bool) -> usi
     if OWN_CODE && !debug {
         let of = |i: &usize| (*i, programs[*i].1.as_str());
         let made = own_objects(&ready.iter().map(|r| of(&r.0)).collect::<Vec<_>>());
-        let got = run_all(&made);
+        let got = run_all(&made, None);
         for ((i, wanted), got) in ready.iter().zip(got) {
             // There, the program has its number as a name.
             let got = (got.0, got.1, got.2.replace(&format!("{i}.ah:"), "case.ah:"));
@@ -315,9 +315,9 @@ fn compare(programs: &[(String, String)], fuel: Option<u64>, debug: bool) -> usi
 const OWN_CODE: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
 
 /// Puts programs into one file, and runs each.
-fn run_all(objects: &[(usize, Vec<u8>)]) -> Vec<Outcome> {
+fn run_all(objects: &[(usize, Vec<u8>)], runtime: Option<&[u8]>) -> Vec<Outcome> {
     let exe = temp_file();
-    ahom_native::bundle(objects, &exe).unwrap();
+    ahom_native::bundle(objects, runtime, &exe).unwrap();
     let got = each(objects.len(), |n| native(&exe, objects[n].0));
     let _ = std::fs::remove_file(&exe);
     got
@@ -332,6 +332,27 @@ fn ahomc() -> &'static Path {
         assert_eq!((status, err.as_str()), (0, ""));
         exe
     })
+}
+
+/// The runtime in Ahom, as the compiler in Ahom makes it. It can count memory that is lost.
+fn own_runtime(count: bool) -> Vec<u8> {
+    let f = Folder::new(if count { "runtime-count" } else { "runtime" });
+    for file in std::fs::read_dir(root().join("compiler/rt")).unwrap() {
+        let path = file.unwrap().path();
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        if count {
+            text = text.replace("const COUNT: bool = false", "const COUNT: bool = true");
+        }
+        f.write(path.file_name().unwrap().to_str().unwrap(), &text);
+    }
+    let ran = Command::new(ahomc())
+        .args(["runtime", "main.ah", "rt.o"])
+        .env("AHOM_STD", root().canonicalize().unwrap().join("crates/ahom_check/src"))
+        .current_dir(&f.0)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&ran.stderr), "");
+    std::fs::read(f.0.join("rt.o")).unwrap()
 }
 
 /// Lets the compiler in Ahom make object files of programs.
@@ -356,7 +377,8 @@ fn own_objects(programs: &[(usize, &str)]) -> Vec<(usize, Vec<u8>)> {
     programs.iter().map(|(i, _)| (*i, read(*i).unwrap())).collect()
 }
 
-/// Programs that need the system do the same with the code of both compilers.
+/// Programs that need the system do the same with the code of both compilers. That of the compiler
+/// in Ahom comes with a runtime in Ahom, too.
 #[test]
 fn both_compilers_make_the_same_programs() {
     if !OWN_CODE {
@@ -374,7 +396,8 @@ fn both_compilers_make_the_same_programs() {
         let mut program = ahom_check::check(&mut map, &parsed.file).program.unwrap();
         (i, ahom_native::object(&mut program, &map, &format!("ahom_start_{i}"), false).unwrap())
     });
-    let (wanted, got) = (run_all(&theirs), run_all(&own_objects(&sources)));
+    let (wanted, own) = (run_all(&theirs, None), own_objects(&sources));
+    let got = run_all(&own, Some(&own_runtime(true)));
     for (c, (wanted, got)) in all.iter().zip(wanted.iter().zip(&got)) {
         assert_eq!(got, wanted, "{}", c.name);
     }
@@ -388,14 +411,14 @@ fn the_compiler_makes_itself() {
         return;
     }
     let f = Folder::new("itself");
-    std::fs::write(f.0.join("rt.a"), ahom_native::runtime()).unwrap();
+    std::fs::write(f.0.join("rt.o"), own_runtime(false)).unwrap();
     let make = |with: &Path, to: &str| {
         std::fs::create_dir(f.0.join(to)).unwrap();
         // The name of the file is a part of what the linker writes.
         let out = f.0.join(to).join("ahomc");
         let ran = Command::new(with)
             .args(["build", "compiler/src/main.ah", out.to_str().unwrap()])
-            .env("AHOM_RT", f.0.join("rt.a"))
+            .env("AHOM_RT", f.0.join("rt.o"))
             .current_dir(root())
             .output()
             .unwrap();

@@ -9,6 +9,7 @@ use crate::native::improve::improve;
 use crate::native::code::{DataId, FuncId, Param, Signature, Type};
 use crate::native::macho;
 use crate::native::object::{Blob, Module};
+use crate::native::raw;
 use std::collections::{HashMap, HashSet};
 use crate::check::ty::{Cap, FN, FN_MUT, FN_ONCE, IntTy, Ty};
 use crate::source::{SourceMap, Span};
@@ -123,6 +124,10 @@ pub struct Cx {
     pub has_glue: bool,
     /// Whether anything runs at the same time as something else.
     pub has_tasks: bool,
+    /// Whether this is the runtime itself.
+    pub is_runtime: bool,
+    /// Functions that C code could call, by their names there.
+    pub own_symbols: HashMap<String, FuncId>,
     texts: HashMap<String, DataId>,
     names: HashMap<String, DataId>,
     foreign: HashMap<String, DataId>,
@@ -185,6 +190,8 @@ impl Cx {
                 |a| a.destructor.is_some() || a.glue.iter().any(Option::is_some),
             ),
             has_tasks: p.fns.iter().any(|f| f.foreign.as_deref() == Some("ahom_sync_spawn")),
+            is_runtime: false,
+            own_symbols: HashMap::new(),
             texts: HashMap::new(),
             names: HashMap::new(),
             foreign: HashMap::new(),
@@ -199,6 +206,17 @@ impl Cx {
             bares: HashMap::new(),
             new_bares: Vec::new(),
         }
+    }
+
+    /// Makes this the runtime, before anything else is made.
+    pub fn runtime(&mut self) {
+        self.is_runtime = true;
+        self.module.own_room(self.globals.first, 4096);
+        (self.has_invariants, self.has_watched, self.has_glue) = (false, false, false);
+        self.has_tasks = false;
+        self.own_symbols.extend(raw::define(&mut self.module));
+        let id = self.module.declare("ahom_raw_data", self.getter_sig(), true);
+        self.own_symbols.insert("ahom_raw_data".to_string(), id);
     }
 
     pub fn jumps(&self, e: &Expr) -> bool {
@@ -238,20 +256,39 @@ impl Cx {
             'b' => Type::I8,
             _ => Type::F64,
         };
+        if self.is_runtime {
+            for (i, f) in p.fns.iter().enumerate() {
+                if let Some(name) = &f.export {
+                    let sig = self.sig(false, &param_types(f), &f.body.ty);
+                    let id = self.module.declare(name, sig, true);
+                    self.own_symbols.insert(name.clone(), id);
+                }
+            }
+        }
         for (name, params, ret) in RUNTIME.iter().copied() {
             let s = Signature {
                 params: params.chars().map(|c| Param::new(ty(c))).collect(),
                 returns: ret.chars().next().map(|c| ty(c)),
             };
             let full = if name.starts_with("mem") { name.to_string() } else { "ahom_{name}" };
-            let id = self.module.declare(&full, s, true);
+            let id = match self.own_symbols.get(&full) {
+                Some(id) => *id,
+                None => self.module.declare(&full, s, true),
+            };
             self.rt.insert(name.to_string(), id);
         }
         for (i, f) in p.fns.iter().enumerate() {
             let sig = self.sig(false, &param_types(f), &f.body.ty);
-            let id = self.declare(&"{f.name}.{i}", &sig);
+            let own = match &f.export {
+                Some(name) => self.own_symbols.get(name).copied(),
+                None => None,
+            };
+            let id = match own {
+                Some(id) => id,
+                None => self.declare(&"{f.name}.{i}", &sig),
+            };
             self.plain.push(id);
-            let watched = !f.contracts.is_empty() || f.own.is_some();
+            let watched = !self.is_runtime && (!f.contracts.is_empty() || f.own.is_some());
             let outer = if watched { self.declare(&"{f.name}.{i}.checked", &sig) } else { id };
             self.fns.push(outer);
         }
@@ -286,6 +323,26 @@ impl Cx {
             if self.fns[i] != self.plain[i] {
                 self.define(self.fns[i], sig, |g| g.watched(i))?;
             }
+        }
+        for (i, f) in p.fns.iter().enumerate() {
+            if self.is_runtime {
+                break;
+            }
+            let Some(name) = &f.export else { continue };
+            // Every register is taken as a whole, and then made fit.
+            let mut sig = Signature::new();
+            for t in param_types(f) {
+                let p = Cx::c_abi(&t);
+                sig.params.push(if p.ty.is_float() { p } else { Param::new(Type::I64) });
+            }
+            let ty = &f.body.ty;
+            sig.returns = reg(ty).map(|r| if r.is_float() { r } else { Type::I64 });
+            let id = self.module.declare(name, sig.clone(), true);
+            self.define(id, sig, |g| g.export(i))?;
+        }
+        if self.is_runtime {
+            let id = *self.own_symbols.get(&"ahom_raw_data".to_string()).unwrap();
+            self.define(id, self.getter_sig(), |g| g.first())?;
         }
         for (i, c) in p.consts.iter().enumerate() {
             let sig = self.sig(false, &[], &c.ty);

@@ -65,7 +65,10 @@ pub fn write(m: &Module) -> Vec<u8> {
             }
         }
         for (i, d) in m.datas.iter().enumerate() {
-            let own = if d.at == Where::Elsewhere { 2 } else { 0 };
+            let own = match d.at {
+                Where::Elsewhere => 2,
+                _ => if d.public { 1 } else { 0 },
+            };
             if own == group {
                 data_index[i] = order.len() as u32;
                 order.push((Target::Data(crate::native::code::DataId(i)), place(d.at)));
@@ -147,7 +150,7 @@ pub fn write(m: &Module) -> Vec<u8> {
     for (to, at) in &order {
         let (name, public) = match to {
             Target::Func(f) => (m.funcs[f.0].name.as_str(), m.funcs[f.0].public),
-            Target::Data(d) => (m.datas[d.0].name.as_str(), false),
+            Target::Data(d) => (m.datas[d.0].name.as_str(), m.datas[d.0].public),
         };
         push_u32(&mut symbols, strings.len() as u32);
         strings.push('_' as u8);

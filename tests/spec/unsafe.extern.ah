@@ -93,3 +93,59 @@ fn main() {}
 extern "C" {}
 
 fn main() {}
+
+//# exported: run
+#[export_name = "ahom_spec_half"]
+fn half(n: i32, up: bool) -> i32 {
+    if up { (n + 1) / 2 } else { n / 2 }
+}
+
+#[export_name = "ahom_spec_small"]
+fn small(n: i8, x: f64) -> i8 {
+    if x > 0.5 { n } else { -n }
+}
+
+extern "C" {
+    #[link_name = "ahom_spec_half"]
+    fn c_half(n: i32, up: bool) -> i32;
+    #[link_name = "ahom_spec_small"]
+    fn c_small(n: i8, x: f64) -> i8;
+}
+
+fn main() {
+    println("{unsafe { c_half(-7, false) }} {unsafe { c_half(7, true) }} {half(9, false)}");
+    println("{unsafe { c_small(5, 0.25) }} {unsafe { c_small(-128, 1.0) }}");
+}
+//= -3 4 4
+//= -5 -128
+
+//# exported_twice: error E0102 another function has the name `f` in C already
+#[export_name = "f"]
+fn f() {}
+
+#[export_name = "f"]
+fn g() {}
+
+fn main() {}
+
+//# exported_text: error E0201 a function of C cannot use `String`
+#[export_name = "f"]
+fn f(s: String) {}
+
+fn main() {}
+
+//# exported_generic: error E0002 a function that C calls has no type parameters
+#[export_name = "f"]
+fn f<T>(s: *const T) {}
+
+fn main() {}
+
+//# exported_method: error E0002 does not belong to a type
+struct A {}
+
+impl A {
+    #[export_name = "f"]
+    fn f() {}
+}
+
+fn main() {}

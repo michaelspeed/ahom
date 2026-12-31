@@ -1,0 +1,428 @@
+//! Numbers of any size. Those of 128 bits are two of 64 bits here, since computing with larger ones
+//! is what this module is for.
+
+use crate::start::stop;
+use crate::text::write;
+use crate::types::*;
+use crate::world::Long;
+
+extern "C" {
+    fn ahom_raw_high(a: u64, b: u64) -> u64;
+    fn ahom_raw_zeros(a: u64) -> usize;
+    fn fmod(a: f64, b: f64) -> f64;
+    #[link_name = "round"]
+    fn c_round(a: f64) -> f64;
+    fn fmin(a: f64, b: f64) -> f64;
+    fn fmax(a: f64, b: f64) -> f64;
+}
+
+/// The upper half of a product.
+pub fn high(a: u64, b: u64) -> u64 {
+    unsafe { ahom_raw_high(a, b) }
+}
+
+pub fn leading_zeros(a: u64) -> usize {
+    unsafe { ahom_raw_zeros(a) }
+}
+
+const TOP: u64 = 0x8000_0000_0000_0000;
+
+fn with_sign(v: i64) -> Long {
+    let lo = unsafe { *(&v as *const i64 as *const u64) };
+    Long { lo, hi: if v < 0 { u64::MAX } else { 0 } }
+}
+
+impl Long {
+    pub fn of(lo: u64) -> Long {
+        Long { lo, hi: 0 }
+    }
+
+    pub fn is_negative(self) -> bool {
+        self.hi >= TOP
+    }
+
+    pub fn is_zero(self) -> bool {
+        self.lo | self.hi == 0
+    }
+
+    pub fn plus(self, o: Long) -> Long {
+        let lo = self.lo.wrapping_add(o.lo);
+        let carry = if lo < self.lo { 1 } else { 0 };
+        Long { lo, hi: self.hi.wrapping_add(o.hi).wrapping_add(carry) }
+    }
+
+    pub fn minus(self, o: Long) -> Long {
+        let borrow = if self.lo < o.lo { 1 } else { 0 };
+        Long { lo: self.lo.wrapping_sub(o.lo), hi: self.hi.wrapping_sub(o.hi).wrapping_sub(borrow) }
+    }
+
+    pub fn negated(self) -> Long {
+        Long::of(0).minus(self)
+    }
+
+    /// Without its sign.
+    pub fn size(self) -> Long {
+        if self.is_negative() { self.negated() } else { self }
+    }
+
+    /// Whether it is smaller, for numbers without a sign.
+    pub fn below(self, o: Long) -> bool {
+        self.hi < o.hi || self.hi == o.hi && self.lo < o.lo
+    }
+
+    /// -1, 0 or 1.
+    pub fn order(self, o: Long, signed: bool) -> i32 {
+        if self == o {
+            return 0;
+        }
+        let less = if signed && self.is_negative() != o.is_negative() {
+            self.is_negative()
+        } else {
+            self.below(o)
+        };
+        if less { -1 } else { 1 }
+    }
+
+    fn left(self, n: usize) -> Long {
+        if n == 0 {
+            self
+        } else if n >= 64 {
+            Long { lo: 0, hi: shifted(self.lo, n - 64) }
+        } else {
+            Long { lo: shifted(self.lo, n), hi: shifted(self.hi, n) | self.lo >> (64 - n) }
+        }
+    }
+
+    fn right(self, n: usize, signed: bool) -> Long {
+        let fill = if signed && self.is_negative() { u64::MAX } else { 0 };
+        if n == 0 {
+            self
+        } else if n == 64 {
+            Long { lo: self.hi, hi: fill }
+        } else if n > 64 {
+            Long { lo: self.hi >> (n - 64) | shifted(fill, 128 - n), hi: fill }
+        } else {
+            Long {
+                lo: self.lo >> n | shifted(self.hi, 64 - n),
+                hi: self.hi >> n | shifted(fill, 64 - n),
+            }
+        }
+    }
+
+    /// The product of two numbers without a sign, if it fits.
+    fn times(self, o: Long) -> Option<Long> {
+        if self.hi != 0 && o.hi != 0 {
+            return None;
+        }
+        let (a, b) = if self.hi != 0 { (self.hi, o.lo) } else { (o.hi, self.lo) };
+        if high(a, b) != 0 {
+            return None;
+        }
+        let up = high(self.lo, o.lo);
+        let hi = up.wrapping_add(a.wrapping_mul(b));
+        if hi < up {
+            return None;
+        }
+        Some(Long { lo: self.lo.wrapping_mul(o.lo), hi })
+    }
+
+    /// The quotient and the rest of two numbers without a sign. The second is not zero.
+    pub fn divided(self, o: Long) -> (Long, Long) {
+        if self.hi == 0 && o.hi == 0 {
+            return (Long::of(self.lo / o.lo), Long::of(self.lo % o.lo));
+        }
+        if o.hi == 0 {
+            let first = self.hi / o.lo;
+            let (q, r) = divided_by_word(self.hi % o.lo, self.lo, o.lo);
+            return (Long { lo: q, hi: first }, Long::of(r));
+        }
+        if self.below(o) {
+            return (Long::of(0), self);
+        }
+        // The quotient has as many bits as the two differ in length, and one more.
+        let n = leading_zeros(o.hi) - leading_zeros(self.hi);
+        let mut by = o.left(n);
+        let mut rest = self;
+        let mut out: u64 = 0;
+        for _ in 0..=n {
+            out = out << 1;
+            if !rest.below(by) {
+                rest = rest.minus(by);
+                out |= 1;
+            }
+            by = by.right(1, false);
+        }
+        (Long::of(out), rest)
+    }
+}
+
+/// Divides a number of two words by one that is larger than the upper word. This is how it is done
+/// on paper, with digits of 32 bits.
+fn divided_by_word(hi: u64, lo: u64, by: u64) -> (u64, u64) {
+    const HALF: u64 = 0xffff_ffff;
+    let n = leading_zeros(by);
+    let by = shifted(by, n);
+    let (first, second) = (by >> 32, by & HALF);
+    let mut rest = if n == 0 { hi } else { shifted(hi, n) | lo >> (64 - n) };
+    let lo = shifted(lo, n);
+    let mut out: u64 = 0;
+    for next in [lo >> 32, lo & HALF] {
+        let mut q = rest / first;
+        let mut r = rest % first;
+        // The guess is at most two too large.
+        while q > HALF || q * second > (r << 32 | next) {
+            q -= 1;
+            r += first;
+            if r > HALF {
+                break;
+            }
+        }
+        rest = (shifted(rest, 32) | next).wrapping_sub(q.wrapping_mul(by));
+        out = shifted(out, 32) | q;
+    }
+    (out, rest >> n)
+}
+
+/// `a << n` without the bits that fall out.
+pub fn shifted(a: u64, n: usize) -> u64 {
+    if n == 0 { a } else { (a & u64::MAX >> n) << n }
+}
+
+/// Reads a number of any size, with its sign in all 128 bits.
+pub fn number(d: *const Desc, p: P) -> Long {
+    unsafe {
+        let signed = (*d).kind == SIGNED;
+        match (*d).n {
+            8 => if signed { with_sign(*(p as *const i8) as i64) } else { Long::of(*p as u64) },
+            16 => if signed {
+                with_sign(*(p as *const i16) as i64)
+            } else {
+                Long::of(*(p as *const u16) as u64)
+            },
+            32 => if signed {
+                with_sign(*(p as *const i32) as i64)
+            } else {
+                Long::of(*(p as *const u32) as u64)
+            },
+            64 => if signed { with_sign(*(p as *const i64)) } else { Long::of(*(p as *const u64)) },
+            _ => *(p as *const Long),
+        }
+    }
+}
+
+pub fn set_number(p: P, bits: usize, v: Long) {
+    // The lowest bytes come first.
+    unsafe {
+        match bits {
+            8 => *p = (v.lo & 0xff) as u8,
+            16 => *(p as *mut u16) = (v.lo & 0xffff) as u16,
+            32 => *(p as *mut u32) = (v.lo & 0xffff_ffff) as u32,
+            64 => *(p as *mut u64) = v.lo,
+            _ => *(p as *mut Long) = v,
+        }
+    }
+}
+
+fn fits(v: Long, bits: usize, signed: bool) -> bool {
+    if bits == 128 {
+        return true;
+    }
+    if signed {
+        v.left(128 - bits).right(128 - bits, true) == v
+    } else {
+        v.right(bits, false).is_zero()
+    }
+}
+
+/// The exact result of `+ - * / % << >>`, if it fits.
+pub fn exact(op: u32, a: Long, b: Long, bits: usize, signed: bool) -> Option<Long> {
+    let whole = bits == 128;
+    let v = match op {
+        0 => {
+            let v = a.plus(b);
+            let over = if signed || !whole {
+                (a.hi ^ v.hi) & (b.hi ^ v.hi) >= TOP
+            } else {
+                v.below(a)
+            };
+            if over {
+                return None;
+            }
+            v
+        }
+        1 => {
+            let v = a.minus(b);
+            let over = if signed || !whole {
+                (a.hi ^ b.hi) & (a.hi ^ v.hi) >= TOP
+            } else {
+                a.below(b)
+            };
+            if over {
+                return None;
+            }
+            v
+        }
+        2 => {
+            if !signed {
+                a.times(b)?
+            } else {
+                let v = a.size().times(b.size())?;
+                turned(v, a.is_negative() != b.is_negative())?
+            }
+        }
+        3 | 4 => {
+            if b.is_zero() {
+                return None;
+            }
+            if !signed {
+                let (q, r) = a.divided(b);
+                if op == 3 { q } else { r }
+            } else {
+                let (q, r) = a.size().divided(b.size());
+                let q = turned(q, a.is_negative() != b.is_negative())?;
+                if !fits(q, bits, true) {
+                    return None;
+                }
+                if op == 3 {
+                    q
+                } else if a.is_negative() {
+                    r.negated()
+                } else {
+                    r
+                }
+            }
+        }
+        _ => {
+            if b.hi != 0 || b.lo >= bits as u64 {
+                return None;
+            }
+            let n = b.lo as usize;
+            if op == 5 {
+                let v = a.left(n);
+                if v.right(n, signed || !whole) != a {
+                    return None;
+                }
+                v
+            } else {
+                a.right(n, signed)
+            }
+        }
+    };
+    if fits(v, bits, signed) { Some(v) } else { None }
+}
+
+/// Gives a sign to a number without one, if there is room for it.
+fn turned(v: Long, negative: bool) -> Option<Long> {
+    if v.is_negative() {
+        // Only the smallest number of all is that large.
+        return if negative && v.lo == 0 && v.hi == TOP { Some(v) } else { None };
+    }
+    Some(if negative { v.negated() } else { v })
+}
+
+/// Computes with numbers of any size. Gives 0 if the result does not fit.
+#[export_name = "ahom_int"]
+fn int(op: u32, d: *const Desc, a: P, e: *const Desc, b: P, out: P) -> u8 {
+    let (bits, signed) = unsafe { ((*d).n, (*d).kind == SIGNED) };
+    match exact(op, number(d, a), number(e, b), bits, signed) {
+        Some(v) => {
+            set_number(out, bits, v);
+            1
+        }
+        None => 0,
+    }
+}
+
+#[export_name = "ahom_pow"]
+fn pow(d: *const Desc, a: P, n: u32, out: P) -> u8 {
+    let (bits, signed) = unsafe { ((*d).n, (*d).kind == SIGNED) };
+    let mut base = Some(number(d, a));
+    let mut n = n;
+    let mut v = Long::of(1);
+    while n > 0 {
+        let Some(b) = base else { return 0 };
+        if n % 2 == 1 {
+            let Some(x) = exact(2, v, b, bits, signed) else { return 0 };
+            v = x;
+        }
+        n /= 2;
+        base = exact(2, b, b, bits, signed);
+    }
+    set_number(out, bits, v);
+    1
+}
+
+/// The nearest float of `bits` bits.
+fn nearest(v: Long, bits: u32) -> f64 {
+    let mut top = v.lo;
+    let mut scale = 1.0;
+    if v.hi != 0 {
+        // The highest 64 bits, where the last one also tells whether anything is below.
+        let n = leading_zeros(v.hi);
+        let all = v.left(n);
+        top = all.hi | (if all.lo != 0 { 1 } else { 0 });
+        for _ in 0..64 - n {
+            scale *= 2.0;
+        }
+    }
+    if bits == 32 { (top as f32) as f64 * scale } else { top as f64 * scale }
+}
+
+#[export_name = "ahom_to_float"]
+fn to_float(d: *const Desc, p: P, bits: u32) -> f64 {
+    let v = number(d, p);
+    let signed = unsafe { (*d).kind == SIGNED };
+    if signed && v.is_negative() { -nearest(v.negated(), bits) } else { nearest(v, bits) }
+}
+
+#[export_name = "ahom_from_float"]
+fn from_float(v: f64, d: *const Desc, out: P) -> u8 {
+    let (n, signed) = unsafe { ((*d).n, (*d).kind == SIGNED) };
+    let bits = crate::float::bits(v);
+    let power = (bits >> 52 & 0x7ff) as usize;
+    let mut all = Long::of(0);
+    // Below 1023 it is less than one.
+    if power >= 1023 {
+        let up = power - 1023;
+        if up >= 128 {
+            return 0;
+        }
+        let digits = Long::of(bits & 0xf_ffff_ffff_ffff | 1 << 52);
+        all = if up >= 52 { digits.left(up - 52) } else { digits.right(52 - up, false) };
+    }
+    let negative = bits >= TOP && !all.is_zero();
+    if negative && !signed {
+        return 0;
+    }
+    if signed {
+        let Some(v) = turned(all, negative) else { return 0 };
+        all = v;
+    }
+    if !fits(all, n, signed) {
+        return 0;
+    }
+    set_number(out, n, all);
+    1
+}
+
+#[export_name = "ahom_rem"]
+fn rem(a: f64, b: f64) -> f64 {
+    unsafe { fmod(a, b) }
+}
+
+#[export_name = "ahom_round"]
+fn round(a: f64) -> f64 {
+    unsafe { c_round(a) }
+}
+
+#[export_name = "ahom_least"]
+fn least(a: f64, b: f64, max: u8) -> f64 {
+    unsafe { if max == 0 { fmin(a, b) } else { fmax(a, b) } }
+}
+
+#[export_name = "ahom_misfit"]
+fn misfit(d: *const Desc, p: P, name: *const u8, len: usize, loc: *const Loc) {
+    let mut s = String::new();
+    write(d, p, 0, false, &mut s);
+    stop(&"`{s}` does not fit in `{text(name, len)}`", loc)
+}

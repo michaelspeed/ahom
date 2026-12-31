@@ -1,0 +1,509 @@
+//! Tasks, and how they wait for each other.
+
+use crate::memory::{give_back, obtain};
+use crate::order;
+use crate::order::Op;
+use crate::start::stop;
+use crate::system::{Cond, Mutex, now};
+use crate::types::*;
+use crate::world::{Local, add, me, world};
+
+extern "C" {
+    fn ahom_raw_load(p: *const usize) -> usize;
+    fn ahom_raw_store(p: *mut usize, v: usize) -> usize;
+    fn ahom_raw_change(p: *mut usize, from: usize, to: usize) -> usize;
+    fn ahom_raw_stack() -> usize;
+    fn pthread_attr_init(a: P) -> i32;
+    fn pthread_attr_setstacksize(a: P, n: usize) -> i32;
+    fn pthread_attr_destroy(a: P) -> i32;
+    fn pthread_create(id: *mut usize, how: P, code: fn(P) -> P, data: P) -> i32;
+    fn pthread_join(id: usize, out: usize) -> i32;
+    fn pthread_setspecific(key: usize, value: P) -> i32;
+    fn memset(p: P, byte: i32, n: usize) -> P;
+}
+
+/// Only the pages that a task touches take memory.
+const STACK: usize = 16 << 20;
+
+const STUCK: &str = "every task waits for another one";
+
+/// Something that waits for a change at an address.
+#[derive(Copy, Clone)]
+pub struct Waiter {
+    at: usize,
+    who: *mut Local,
+}
+
+struct Thread {
+    id: usize,
+    /// Whether it does nothing anymore.
+    over: usize,
+}
+
+/// A group of tasks that can be told to stop. One that is inside another stops with it.
+pub struct Group {
+    stopped: usize,
+    /// How many of its tasks still run.
+    left: usize,
+    owners: usize,
+    parent: *mut Group,
+    threads: Vec<*mut Thread>,
+    lock: Mutex,
+}
+
+fn load(p: *const usize) -> usize {
+    unsafe { ahom_raw_load(p) }
+}
+
+fn store(p: *mut usize, v: usize) {
+    unsafe { ahom_raw_store(p, v) };
+}
+
+fn name() -> usize {
+    me() as *mut Local as usize
+}
+
+pub fn has_stopped(g: *mut Group) -> bool {
+    let mut g = g;
+    while !g.is_null() {
+        unsafe {
+            if load(&(*g).stopped) != 0 {
+                return true;
+            }
+            g = (*g).parent;
+        }
+    }
+    false
+}
+
+pub fn stopped() -> bool {
+    has_stopped(me().group)
+}
+
+fn forget(this: *mut Local) {
+    let all = &mut world().waiting;
+    let mut i = 0;
+    while i < all.len() {
+        if all[i].who == this {
+            all.swap_remove(i);
+            add(&mut world().waiting_count, usize::MAX);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Waits until `wake` is called for the address, unless `ready` holds already. A limit in
+/// nanoseconds may end it sooner.
+fn wait(at: usize, ready: &dyn Fn() -> bool, limit: Option<u64>) {
+    let w = world();
+    let this = me();
+    w.waiting_lock.lock();
+    this.woken = 0;
+    w.waiting.push(Waiter { at, who: &mut *this });
+    add(&mut w.waiting_count, 1);
+    if ready() {
+        forget(this);
+        w.waiting_lock.unlock();
+        return;
+    }
+    if let Some(limit) = limit {
+        // This one goes on by itself, so it still counts as running.
+        let end = now().saturating_add(limit);
+        while this.woken == 0 {
+            let at = now();
+            if at >= end {
+                break;
+            }
+            this.wake.wait_for(&mut w.waiting_lock, end - at);
+        }
+        if this.woken == 0 {
+            forget(this);
+        } else {
+            w.running -= 1;
+        }
+        w.waiting_lock.unlock();
+        return;
+    }
+    w.running -= 1;
+    if w.running == 0 {
+        w.waiting_lock.unlock();
+        stop(STUCK, nowhere());
+    }
+    while this.woken == 0 {
+        this.wake.wait(&mut w.waiting_lock);
+    }
+    w.waiting_lock.unlock();
+}
+
+/// Wakes those that wait for an address, or all at odd ones for 0. The lock has to be held.
+fn wake_all(at: usize) {
+    let w = world();
+    let mut i = 0;
+    while i < w.waiting.len() {
+        let x = w.waiting[i];
+        if x.at == at || at == 0 && x.at % 2 == 1 {
+            w.waiting.swap_remove(i);
+            add(&mut w.waiting_count, usize::MAX);
+            // It counts as running from here on, not only once it notices.
+            w.running += 1;
+            unsafe {
+                (*x.who).woken = 1;
+                (*x.who).wake.wake_one();
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn wake(at: usize) {
+    let w = world();
+    if load(&w.waiting_count) > 0 {
+        w.waiting_lock.lock();
+        wake_all(at);
+        w.waiting_lock.unlock();
+    }
+}
+
+/// A lock is two words: the task that holds it, and how often it was given back.
+///
+/// Gives `false` if this task holds the lock already.
+#[export_name = "ahom_sync_enter"]
+fn enter(p: *mut usize) -> bool {
+    let mine = name();
+    if order::on() {
+        order::step(
+            Op::write(p as usize, order::TAKES),
+            None,
+            &|| {
+                let o = load(p);
+                o == 0 || o == mine
+            },
+        );
+    }
+    loop {
+        let was = unsafe { ahom_raw_change(p, 0, mine) };
+        if was == 0 {
+            return true;
+        }
+        if was == mine {
+            return false;
+        }
+        wait(p as usize, &|| load(p) == 0, None);
+    }
+}
+
+#[export_name = "ahom_sync_leave"]
+fn leave(p: *mut usize) {
+    unsafe {
+        add(&mut *p.add(1), 1);
+        // This order counts as one with that of `waiting_count`, which is looked at next.
+        crate::world::swap(&mut *p, 0);
+    }
+    wake(p as usize);
+    wake(p as usize | 1);
+}
+
+/// A layer that is called while this task runs another call of it stops the program itself.
+#[export_name = "ahom_layer_enter"]
+fn layer_enter(p: *mut usize) {
+    enter(p);
+}
+
+#[export_name = "ahom_layer_leave"]
+fn layer_leave(p: *mut usize) {
+    leave(p);
+}
+
+/// Gives the lock back until another task had it. Gives `false` if this task should stop.
+#[export_name = "ahom_sync_changed"]
+fn changed(p: *mut usize) -> bool {
+    let count = unsafe { p.add(1) };
+    let before = load(count);
+    let group = me().group;
+    unsafe { crate::world::swap(&mut *p, 0) };
+    if order::on() {
+        let op = Op::write(p as usize, order::LOOKS).or_stop();
+        order::step(
+            op,
+            None,
+            &|| { load(p) == 0 && (load(count) != before || has_stopped(group)) },
+        );
+        store(p, name());
+        return !stopped();
+    }
+    wake(p as usize);
+    // Odd addresses are for waits that a stop ends.
+    wait(p as usize | 1, &|| load(count) != before || has_stopped(group), None);
+    enter(p);
+    !stopped()
+}
+
+#[export_name = "ahom_sync_add"]
+fn sync_add(p: *mut usize, n: usize) -> usize {
+    unsafe { add(&mut *p, n).wrapping_add(n) }
+}
+
+#[export_name = "ahom_sync_load"]
+fn sync_load(p: *const usize) -> usize {
+    if order::on() {
+        order::step(Op::read(p as usize, "looks whether a task is done"), None, &|| true);
+    }
+    load(p)
+}
+
+#[export_name = "ahom_sync_group"]
+fn new_group() -> P {
+    let parent = me().group;
+    if !parent.is_null() {
+        unsafe { add(&mut (*parent).owners, 1) };
+    }
+    let g = obtain(size_of::<Group>(), 8);
+    unsafe {
+        memset(g, 0, size_of::<Group>());
+        let to = &mut *(g as *mut Group);
+        to.owners = 1;
+        to.parent = parent;
+        to.lock.start();
+    }
+    g
+}
+
+/// Ends one share of a group, and the group after the last one.
+fn let_go(g: *mut Group) {
+    let mut g = g;
+    while !g.is_null() {
+        unsafe {
+            if add(&mut (*g).owners, usize::MAX) != 1 {
+                return;
+            }
+            let old = (g as *const Group).read();
+            give_back(g as P, size_of::<Group>());
+            join(&old.threads, true);
+            g = old.parent;
+        }
+    }
+}
+
+/// Waits for the end of threads. Gives those that still run, unless all of them have to end.
+fn join(threads: &Vec<*mut Thread>, all: bool) -> Vec<*mut Thread> {
+    let mut rest = Vec::new();
+    for t in threads {
+        unsafe {
+            if all || load(&(**t).over) != 0 {
+                pthread_join((**t).id, 0);
+                give_back(*t as P, size_of::<Thread>());
+            } else {
+                rest.push(*t);
+            }
+        }
+    }
+    rest
+}
+
+#[export_name = "ahom_sync_group_free"]
+fn group_free(g: P) {
+    let_go(g as *mut Group);
+}
+
+#[export_name = "ahom_sync_group_stop"]
+fn group_stop(g: P) {
+    if order::on() {
+        order::step(Op::write(0, "decides a race").or_stop(), None, &|| true);
+    }
+    let w = world();
+    w.waiting_lock.lock();
+    unsafe { store(&mut (*(g as *mut Group)).stopped, 1) };
+    // The others only look whether they should stop, and go on waiting. Those that wait for a
+    // lock or for the end of a task do not even look.
+    wake_all(0);
+    w.waiting_lock.unlock();
+}
+
+/// What a new thread starts with.
+#[derive(Copy, Clone)]
+struct Start {
+    code: fn(P),
+    data: P,
+    group: *mut Group,
+    thread: *mut Thread,
+    number: usize,
+}
+
+fn run(from: P) -> P {
+    let w = world();
+    let s = unsafe { *(from as *const Start) };
+    give_back(from, size_of::<Start>());
+    let room = obtain(size_of::<Local>(), 8);
+    unsafe {
+        memset(room, 0, size_of::<Local>());
+        pthread_setspecific(w.key, room);
+    }
+    let this = unsafe { &mut *(room as *mut Local) };
+    this.wake.start();
+    this.floor = unsafe { ahom_raw_stack() } - STACK + (1 << 20);
+    this.number = s.number;
+    order::begin_task();
+    this.group = s.group;
+    (s.code)(s.data);
+    this.group = 0 as *mut Group;
+    w.waiting_lock.lock();
+    w.running -= 1;
+    unsafe {
+        let left = &mut (*s.group).left;
+        if add(left, usize::MAX) == 1 {
+            wake_all(left as *mut usize as usize);
+        }
+    }
+    let stuck = w.running == 0;
+    w.waiting_lock.unlock();
+    if stuck {
+        stop(STUCK, nowhere());
+    }
+    order::end();
+    unsafe {
+        this.wake.end();
+        let _old = (room as *const Local).read();
+        pthread_setspecific(w.key, none());
+    }
+    give_back(room, size_of::<Local>());
+    unsafe { store(&mut (*s.thread).over, 1) };
+    none()
+}
+
+/// Runs `code(data)` in a new task of the group.
+#[export_name = "ahom_sync_spawn"]
+fn spawn(code: fn(P), data: P, group: P) {
+    let w = world();
+    let g = unsafe { &mut *(group as *mut Group) };
+    add(&mut g.left, 1);
+    w.waiting_lock.lock();
+    w.running += 1;
+    w.waiting_lock.unlock();
+    unsafe {
+        let thread = obtain(size_of::<Thread>(), 8) as *mut Thread;
+        *thread = Thread { id: 0, over: 0 };
+        let start = obtain(size_of::<Start>(), 8);
+        let number = order::add();
+        *(start as *mut Start) = Start { code, data, group: group as *mut Group, thread, number };
+        let mut how = [0 as u64; 16];
+        let a = how.as_mut_ptr() as P;
+        pthread_attr_init(a);
+        pthread_attr_setstacksize(a, STACK);
+        let status = pthread_create(&mut (*thread).id, a, run, start);
+        pthread_attr_destroy(a);
+        if status != 0 {
+            stop("the system cannot start another task", nowhere());
+        }
+        // Those that are over need no place anymore.
+        g.lock.lock();
+        g.threads = join(&g.threads, false);
+        g.threads.push(thread);
+        g.lock.unlock();
+    }
+}
+
+/// Waits until all tasks of the group are over.
+#[export_name = "ahom_sync_finish"]
+fn finish(g: P) {
+    let g = unsafe { &mut *(g as *mut Group) };
+    let left = &mut g.left as *mut usize;
+    if order::on() {
+        let op = Op::write(left as usize, "waits for the tasks of its scope");
+        order::step(op, None, &|| load(left) == 0);
+    }
+    while load(left) != 0 {
+        wait(left as usize, &|| load(left) == 0, None);
+    }
+    // The last of them may still hold the lock.
+    g.lock.lock();
+    let threads = take(&mut g.threads);
+    g.lock.unlock();
+    join(&threads, true);
+}
+
+/// Says that something is over, for `ahom_sync_await`.
+#[export_name = "ahom_sync_over"]
+fn over(done: *mut usize) {
+    if order::on() {
+        order::step(Op::write(done as usize, "is done"), None, &|| true);
+    }
+    unsafe { crate::world::swap(&mut *done, 1) };
+    wake(done as usize);
+}
+
+#[export_name = "ahom_sync_await"]
+fn wait_for(done: *mut usize) {
+    if order::on() {
+        order::step(Op::read(done as usize, "joins a task"), None, &|| load(done) != 0);
+    }
+    while load(done) == 0 {
+        wait(done as usize, &|| load(done) != 0, None);
+    }
+}
+
+#[export_name = "ahom_sync_stopped"]
+fn is_stopped() -> bool {
+    if order::on() {
+        order::step(Op::look("looks whether to stop"), None, &|| true);
+    }
+    stopped()
+}
+
+/// Gives `false` if this task should stop, which also ends the sleep early.
+#[export_name = "ahom_sync_sleep"]
+fn sleep(ms: u64) -> bool {
+    if order::on() {
+        let group = me().group;
+        order::step(Op::look("wakes up"), Some(ms), &|| has_stopped(group));
+        return !stopped();
+    }
+    let end = now().saturating_add(ms.saturating_mul(1_000_000));
+    loop {
+        if stopped() {
+            return false;
+        }
+        let at = now();
+        if at >= end {
+            return true;
+        }
+        wait(1, &|| stopped(), Some(end - at));
+    }
+}
+
+/// Lets only one task at a time compute the value of a `static`. One can need another.
+#[export_name = "ahom_static_enter"]
+fn static_enter() {
+    let w = world();
+    let mine = name();
+    w.maker_lock.lock();
+    while w.maker != 0 && w.maker != mine {
+        w.made.wait(&mut w.maker_lock);
+    }
+    w.maker = mine;
+    w.making += 1;
+    w.maker_lock.unlock();
+}
+
+#[export_name = "ahom_static_leave"]
+fn static_leave() {
+    let w = world();
+    w.maker_lock.lock();
+    w.making -= 1;
+    if w.making == 0 {
+        w.maker = 0;
+        w.made.wake_all();
+    }
+    w.maker_lock.unlock();
+}
+
+#[export_name = "ahom_sync_new"]
+fn sync_new(size: usize) -> P {
+    obtain(if size == 0 { 1 } else { size }, 16)
+}
+
+#[export_name = "ahom_sync_delete"]
+fn sync_delete(p: P, size: usize) {
+    give_back(p, if size == 0 { 1 } else { size });
+}

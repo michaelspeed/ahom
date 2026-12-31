@@ -1,0 +1,221 @@
+//! `Vec` and `String`. Code of the runtime itself comes here too, so this only uses bare memory.
+
+use crate::memory::{copy, grow, obtain, room};
+use crate::start::{bounds, stop};
+use crate::text::ends;
+use crate::types::*;
+use crate::values::{clone_value, end};
+
+pub fn push_bytes(l: *mut List, from: *const u8, n: usize) {
+    unsafe {
+        grow(l, n, 1, 1);
+        copy(from, (*l).ptr.add((*l).len), n);
+        (*l).len += n;
+    }
+}
+
+/// Adds a character as one to four bytes.
+pub fn push_char(l: *mut List, c: u32) {
+    unsafe {
+        grow(l, 4, 1, 1);
+        let to = (*l).ptr.add((*l).len);
+        let rest = |n: u32| (c >> n & 0x3f | 0x80) as u8;
+        (*l).len += if c < 0x80 {
+            *to = c as u8;
+            1
+        } else if c < 0x800 {
+            *to = (c >> 6 | 0xc0) as u8;
+            *to.add(1) = rest(0);
+            2
+        } else if c < 0x1_0000 {
+            *to = (c >> 12 | 0xe0) as u8;
+            *to.add(1) = rest(6);
+            *to.add(2) = rest(0);
+            3
+        } else {
+            *to = (c >> 18 | 0xf0) as u8;
+            *to.add(1) = rest(12);
+            *to.add(2) = rest(6);
+            *to.add(3) = rest(0);
+            4
+        };
+    }
+}
+
+#[export_name = "ahom_push_str"]
+fn push_str(l: *mut List, from: *const u8, n: usize) {
+    push_bytes(l, from, n);
+}
+
+#[export_name = "ahom_push"]
+fn push(l: *mut List, c: u32) {
+    push_char(l, c);
+}
+
+#[export_name = "ahom_vec_push"]
+fn vec_push(d: *const Desc, l: *mut List, x: P) {
+    unsafe {
+        let size = (*d).size;
+        grow(l, 1, size, (*d).align);
+        copy(x, (*l).ptr.add((*l).len * size), size);
+        (*l).len += 1;
+    }
+}
+
+#[export_name = "ahom_vec_pop"]
+fn vec_pop(d: *const Desc, l: *mut List, out: P) -> u8 {
+    unsafe {
+        if (*l).len == 0 {
+            return 0;
+        }
+        (*l).len -= 1;
+        let size = (*d).size;
+        copy((*l).ptr.add((*l).len * size), out, size);
+        1
+    }
+}
+
+#[export_name = "ahom_vec_insert"]
+fn vec_insert(d: *const Desc, l: *mut List, i: usize, x: P, loc: *const Loc) {
+    unsafe {
+        let len = (*l).len;
+        if i > len {
+            stop(&"position {i} is out of bounds; the length is {len}", loc);
+        }
+        let size = (*d).size;
+        grow(l, 1, size, (*d).align);
+        let at = (*l).ptr.add(i * size);
+        copy(at, at.add(size), (len - i) * size);
+        copy(x, at, size);
+        (*l).len = len + 1;
+    }
+}
+
+#[export_name = "ahom_vec_remove"]
+fn vec_remove(d: *const Desc, l: *mut List, i: usize, out: P, loc: *const Loc) {
+    unsafe {
+        let len = (*l).len;
+        if i >= len {
+            bounds(i, len, loc);
+        }
+        let size = (*d).size;
+        let at = (*l).ptr.add(i * size);
+        copy(at, out, size);
+        copy(at.add(size), at, (len - 1 - i) * size);
+        (*l).len = len - 1;
+    }
+}
+
+#[export_name = "ahom_vec_truncate"]
+fn vec_truncate(d: *const Desc, l: *mut List, n: usize) {
+    unsafe {
+        while (*l).len > n {
+            (*l).len -= 1;
+            end(d, (*l).ptr.add((*l).len * (*d).size), false);
+        }
+    }
+}
+
+/// Copies items into a new list. With `clone`, by the program's own functions.
+#[export_name = "ahom_vec_from"]
+fn vec_from(d: *const Desc, p: P, n: usize, clone: u8, out: *mut List) {
+    unsafe {
+        let size = (*d).size;
+        let ptr = obtain(room(n, size), (*d).align);
+        if clone == 0 {
+            copy(p, ptr, n * size);
+        } else {
+            for i in 0..n {
+                clone_value(d, p.add(i * size), ptr.add(i * size));
+            }
+        }
+        *out = List { ptr, cap: n, len: n };
+    }
+}
+
+fn exchange(a: P, b: P, size: usize) {
+    unsafe {
+        let mut at = 0;
+        while at + 8 <= size {
+            let (x, y) = (a.add(at) as *mut u64, b.add(at) as *mut u64);
+            let old = *x;
+            *x = *y;
+            *y = old;
+            at += 8;
+        }
+        while at < size {
+            let (x, y) = (a.add(at), b.add(at));
+            let old = *x;
+            *x = *y;
+            *y = old;
+            at += 1;
+        }
+    }
+}
+
+#[export_name = "ahom_swap"]
+fn swap(d: *const Desc, p: P, n: usize, i: usize, j: usize, loc: *const Loc) {
+    let last = if i > j { i } else { j };
+    if last >= n {
+        bounds(last, n, loc);
+    }
+    if i != j {
+        unsafe {
+            let size = (*d).size;
+            exchange(p.add(i * size), p.add(j * size), size);
+        }
+    }
+}
+
+#[export_name = "ahom_reverse"]
+fn reverse(d: *const Desc, p: P, n: usize) {
+    unsafe {
+        let size = (*d).size;
+        for i in 0..n / 2 {
+            exchange(p.add(i * size), p.add((n - 1 - i) * size), size);
+        }
+    }
+}
+
+/// Whether a character starts at a byte of a text, or the text ends there.
+fn is_edge(words: *const u8, len: usize, at: usize) -> bool {
+    at == 0 || at == len || unsafe { *words.add(at) & 0xc0 != 0x80 }
+}
+
+/// Works out the part of a list or text that a range names.
+#[export_name = "ahom_part"]
+fn part(
+    d: *const Desc,
+    range: P,
+    words: *const u8,
+    is_text: u8,
+    len: usize,
+    out: *mut usize,
+    loc: *const Loc,
+) {
+    let e = ends(d, range);
+    let lo = match e.lo {
+        Some(v) => v.lo as usize,
+        None => 0,
+    };
+    let hi = match e.hi {
+        Some(v) => {
+            let v = v.lo as usize;
+            if e.inclusive && v < usize::MAX { v + 1 } else { v }
+        }
+        None => len,
+    };
+    if lo > hi || hi > len {
+        stop(&"range {lo}..{hi} is out of bounds; the length is {len}", loc);
+    }
+    if is_text != 0 {
+        let first = is_edge(words, len, lo);
+        if !first || !is_edge(words, len, hi) {
+            stop(&"byte {if first { hi } else { lo }} is inside a character", loc);
+        }
+    }
+    unsafe {
+        *out = lo;
+        *out.add(1) = hi - lo;
+    }
+}

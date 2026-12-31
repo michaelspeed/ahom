@@ -1,0 +1,286 @@
+//! Which of two values comes first, sorting, and hashes.
+
+use crate::memory::{copy, give_back, obtain};
+use crate::number::number;
+use crate::text::{ends, words};
+use crate::types::*;
+use crate::values::{Target, has, is_list, items, parts, target, variant};
+use crate::world::{COUNT, world};
+
+extern "C" {
+    fn memcmp(p: *const u8, q: *const u8, n: usize) -> i32;
+}
+
+/// There is no order, as for numbers that are none.
+const NONE: i32 = 2;
+
+fn by<T: Ord>(a: T, b: T) -> i32 {
+    if a < b {
+        -1
+    } else if a > b {
+        1
+    } else {
+        0
+    }
+}
+
+fn of_floats(a: f64, b: f64) -> i32 {
+    if a < b {
+        -1
+    } else if a > b {
+        1
+    } else if a == b {
+        0
+    } else {
+        NONE
+    }
+}
+
+pub fn of_words(a: Name, b: Name) -> i32 {
+    let n = if a.len < b.len { a.len } else { b.len };
+    let o = if n == 0 { 0 } else { unsafe { memcmp(a.ptr, b.ptr, n) } };
+    if o < 0 {
+        -1
+    } else if o > 0 {
+        1
+    } else {
+        by(a.len, b.len)
+    }
+}
+
+/// -1, 0, 1 or `NONE`. `n` and `m` are the lengths, where the values have no own ones.
+fn order(d: *const Desc, a: P, b: P, n: usize, m: usize, eq: bool) -> i32 {
+    unsafe {
+        match (*d).kind {
+            SIGNED => match (*d).n {
+                32 => by(*(a as *const i32), *(b as *const i32)),
+                64 => by(*(a as *const i64), *(b as *const i64)),
+                _ => number(d, a).order(number(d, b), true),
+            },
+            UNSIGNED => match (*d).n {
+                8 => by(*a, *b),
+                64 => by(*(a as *const u64), *(b as *const u64)),
+                _ => number(d, a).order(number(d, b), false),
+            },
+            FLOAT => if (*d).n == 32 {
+                of_floats(*(a as *const f32) as f64, *(b as *const f32) as f64)
+            } else {
+                of_floats(*(a as *const f64), *(b as *const f64))
+            },
+            BOOL => by(*a, *b),
+            CHAR => by(*(a as *const u32), *(b as *const u32)),
+            STR | STRING => of_words(words(d, a, n), words(d, b, m)),
+            BOX | REF => {
+                let (x, y) = (target(d, a), target(d, b));
+                order(x.d, x.p, y.p, x.n, y.n, eq)
+            }
+            ADT | TUPLE => {
+                if eq && has((*d).glue[EQ]) {
+                    let f = *(&(*d).glue[EQ] as *const usize as *const fn(P, P) -> u8);
+                    return if f(a, b) != 0 { 0 } else { NONE };
+                }
+                if !eq && has((*d).glue[ORD]) {
+                    let f = *(&(*d).glue[ORD] as *const usize as *const fn(*mut u32, P, P));
+                    let mut out: u32 = 0;
+                    f(&mut out, a, b);
+                    return out as i32 - 1;
+                }
+                let (v, w) = (variant(d, a), variant(d, b));
+                if v != w {
+                    return by(v, w);
+                }
+                let v = parts(d, a);
+                for i in 0..(*v).count {
+                    let f = (*v).parts.add(i);
+                    let at = (*f).at;
+                    let o = order((*f).desc, a.add(at), b.add(at), 0, 0, eq);
+                    if o != 0 {
+                        return o;
+                    }
+                }
+                0
+            }
+            RANGE => if same_ends(d, a, b) { 0 } else { -1 },
+            ARRAY | SLICE | VEC => of_lists(items(d, a, n), items(d, b, m), eq),
+            _ => NONE,
+        }
+    }
+}
+
+pub fn same_ends(d: *const Desc, a: P, b: P) -> bool {
+    let (x, y) = (ends(d, a), ends(d, b));
+    x.lo == y.lo && x.hi == y.hi && x.inclusive == y.inclusive
+}
+
+fn of_lists(x: Target, y: Target, eq: bool) -> i32 {
+    if eq && x.n != y.n {
+        return NONE;
+    }
+    unsafe {
+        let size = (*x.d).size;
+        if (*x.d).kind == UNSIGNED && size == 1 {
+            return of_words(Name { ptr: x.p, len: x.n }, Name { ptr: y.p, len: y.n });
+        }
+        for i in 0..if x.n < y.n { x.n } else { y.n } {
+            let o = order(x.d, x.p.add(i * size), y.p.add(i * size), 0, 0, eq);
+            if o != 0 {
+                return o;
+            }
+        }
+    }
+    by(x.n, y.n)
+}
+
+fn peel(d: *const Desc, p: P) -> Target {
+    let mut t = Target { d, p, n: 0 };
+    while unsafe { (*t.d).kind } == REF {
+        t = target(t.d, t.p);
+    }
+    t
+}
+
+/// -1, 0 or 1, or 2 if there is no order. The two may differ in how many references and which
+/// kind of list or text they are.
+#[export_name = "ahom_order"]
+fn order_of(d: *const Desc, a: P, e: *const Desc, b: P, eq: u8) -> i32 {
+    let (x, y) = (peel(d, a), peel(e, b));
+    unsafe {
+        let kind = (*x.d).kind;
+        if kind != (*y.d).kind {
+            if kind == STR || kind == STRING {
+                return of_words(words(x.d, x.p, x.n), words(y.d, y.p, y.n));
+            }
+            if is_list(x.d) {
+                return of_lists(items(x.d, x.p, x.n), items(y.d, y.p, y.n), eq != 0);
+            }
+        }
+    }
+    order(x.d, x.p, y.p, x.n, y.n, eq != 0)
+}
+
+#[export_name = "ahom_has"]
+fn has_item(d: *const Desc, p: P, n: usize, e: *const Desc, x: P) -> u8 {
+    for i in 0..n {
+        if order_of(d, unsafe { p.add(i * (*d).size) }, e, x, 1) == 0 {
+            return 1;
+        }
+    }
+    0
+}
+
+/// Sorts like the interpreter: equal items, and those without an order, keep their places.
+#[export_name = "ahom_sort"]
+fn sort(d: *const Desc, p: P, n: usize) {
+    unsafe {
+        let size = (*d).size;
+        if n < 2 || size == 0 {
+            return;
+        }
+        let spare = obtain(n * size, 16);
+        sort_part(d, p, spare, n, size);
+        give_back(spare, n * size);
+    }
+}
+
+/// Sorts both halves, and then puts them together.
+fn sort_part(d: *const Desc, p: P, spare: P, n: usize, size: usize) {
+    if n < 2 {
+        return;
+    }
+    unsafe {
+        let half = n / 2;
+        let middle = p.add(half * size);
+        sort_part(d, p, spare, half, size);
+        sort_part(d, middle, spare, n - half, size);
+        copy(p, spare, half * size);
+        let (mut a, mut b, mut to) = (spare, middle, p);
+        let a_end = spare.add(half * size) as usize;
+        let b_end = p.add(n * size) as usize;
+        while (a as usize) < a_end && (b as usize) < b_end {
+            // The program's own functions look at whole values, which both of these are.
+            let from = if order(d, b, a, 0, 0, false) == -1 {
+                let x = b;
+                b = b.add(size);
+                x
+            } else {
+                let x = a;
+                a = a.add(size);
+                x
+            };
+            if size == 8 {
+                *(to as *mut u64) = *(from as *const u64);
+            } else {
+                copy(from, to, size);
+            }
+            to = to.add(size);
+        }
+        // The rest of the second half is where it belongs.
+        copy(a, to, a_end - a as usize);
+    }
+}
+
+/// `SipHash` with one round for each word and three at the end.
+struct Sip {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+}
+
+fn turn(x: u64, n: usize) -> u64 {
+    crate::number::shifted(x, n) | x >> (64 - n)
+}
+
+impl Sip {
+    fn round(&mut self) {
+        self.a = self.a.wrapping_add(self.b);
+        self.b = turn(self.b, 13) ^ self.a;
+        self.a = turn(self.a, 32);
+        self.c = self.c.wrapping_add(self.d);
+        self.d = turn(self.d, 16) ^ self.c;
+        self.a = self.a.wrapping_add(self.d);
+        self.d = turn(self.d, 21) ^ self.a;
+        self.c = self.c.wrapping_add(self.b);
+        self.b = turn(self.b, 17) ^ self.c;
+        self.c = turn(self.c, 32);
+    }
+
+    fn word(&mut self, w: u64) {
+        self.d ^= w;
+        self.round();
+        self.a ^= w;
+    }
+}
+
+#[export_name = "ahom_hash"]
+fn hash(before: u64, ptr: *const u8, len: usize) -> u64 {
+    let mut s = Sip {
+        a: 0x736f_6d65_7073_6575,
+        b: 0x646f_7261_6e64_6f6d,
+        c: 0x6c79_6765_6e65_7261,
+        d: 0x7465_6462_7974_6573,
+    };
+    s.word(before);
+    let mut at = 0;
+    unsafe {
+        while at + 8 <= len {
+            s.word(*(ptr.add(at) as *const u64));
+            at += 8;
+        }
+        let mut last = ((len + 8) as u64 & 0xff) << 56;
+        for i in at..len {
+            last |= (*ptr.add(i) as u64) << ((i - at) * 8);
+        }
+        s.word(last);
+    }
+    s.c ^= 0xff;
+    s.round();
+    s.round();
+    s.round();
+    s.a ^ s.b ^ s.c ^ s.d
+}
+
+#[export_name = "ahom_seed"]
+fn seed() -> u64 {
+    if COUNT { 1 } else { world().seed }
+}

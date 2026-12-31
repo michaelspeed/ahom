@@ -1,0 +1,313 @@
+//! Values as text.
+
+use crate::float::write_float;
+use crate::list::{push_bytes, push_char};
+use crate::memory::give_back;
+use crate::number::{high, number};
+use crate::pieces::{Whole, decode, whole};
+use crate::types::*;
+use crate::unicode::{HIDDEN, LETTERS, NUMBERS};
+use crate::values::{Target, as_two, has, item, items, parts, target};
+use crate::world::Long;
+
+/// The text of a `String`, `&str` or `str`.
+pub fn words(d: *const Desc, p: P, n: usize) -> Name {
+    unsafe {
+        if (*d).kind == STRING {
+            let l = *(p as *const List);
+            return Name { ptr: l.ptr, len: l.len };
+        }
+        Name { ptr: p, len: n }
+    }
+}
+
+fn raw(out: &mut String) -> *mut List {
+    out as *mut String as *mut List
+}
+
+/// Writes the lowest digits first, to the end of a buffer.
+pub fn write_u64(v: u64, out: &mut String) {
+    let mut all = [0 as u8; 20];
+    let mut at = 20;
+    let mut v = v;
+    let p = all.as_mut_ptr();
+    loop {
+        at -= 1;
+        let next = v / 10;
+        unsafe { *p.add(at) = (v - next * 10) as u8 + 48 };
+        v = next;
+        if v == 0 {
+            break;
+        }
+    }
+    push_bytes(raw(out), unsafe { p.add(at) }, 20 - at);
+}
+
+const MANY: u64 = 10_000_000_000_000_000_000;
+
+pub fn write_long(v: Long, out: &mut String) {
+    if v.hi == 0 {
+        return write_u64(v.lo, out);
+    }
+    let (upper, lower) = v.divided(Long::of(MANY));
+    write_long(upper, out);
+    // The zeros at its start count.
+    let mut rest = MANY / 10;
+    while rest > lower.lo && rest > 1 {
+        push_bytes(raw(out), "0".as_ptr(), 1);
+        rest /= 10;
+    }
+    write_u64(lower.lo, out);
+}
+
+/// Whether a character is in a table.
+fn is_in(table: &str, c: u32) -> bool {
+    let p = table.as_ptr();
+    let read = |i: usize| {
+        let mut n: u32 = 0;
+        for j in i * 6..i * 6 + 6 {
+            let c = unsafe { *p.add(j) };
+            n = n << 4 | (if c >= 97 { c - 87 } else { c - 48 }) as u32;
+        }
+        n
+    };
+    // How many places are not after it.
+    let (mut lo, mut hi) = (0, table.len() / 6);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if read(mid) <= c { lo = mid + 1 } else { hi = mid }
+    }
+    lo % 2 == 1
+}
+
+pub fn is_space(c: u32) -> bool {
+    c == 32
+        || c >= 9 && c <= 13
+        || c >= 0x80
+            && (c == 0x85
+                || c == 0xa0
+                || c == 0x1680
+                || c >= 0x2000 && c <= 0x200a
+                || c == 0x2028
+                || c == 0x2029
+                || c == 0x202f
+                || c == 0x205f
+                || c == 0x3000)
+}
+
+#[export_name = "ahom_is"]
+fn is(c: u32, what: u32) -> u8 {
+    let yes = if what == 2 {
+        is_space(c)
+    } else if c < 128 {
+        if what == 0 { c | 32 >= 97 && c | 32 <= 122 } else { c >= 48 && c <= 57 }
+    } else {
+        is_in(if what == 0 { LETTERS } else { NUMBERS }, c)
+    };
+    if yes { 1 } else { 0 }
+}
+
+/// A character as it stands in a program. `quote` is the one around it.
+fn write_char(c: u32, quote: u32, out: &mut String) {
+    let short = match c {
+        0 => "\\0",
+        9 => "\\t",
+        10 => "\\n",
+        13 => "\\r",
+        92 => "\\\\",
+        _ => "",
+    };
+    if short.len() > 0 {
+        return out.push_str(short);
+    }
+    if c == quote {
+        out.push('\\');
+        push_char(raw(out), c);
+        return;
+    }
+    if c >= 32 && c < 127 || c >= 127 && !is_in(HIDDEN, c) {
+        push_char(raw(out), c);
+        return;
+    }
+    out.push_str("\\u{{");
+    let mut some = false;
+    for i in (0..6).rev() {
+        let digit = c >> (i * 4) & 15;
+        some = some || digit != 0 || i == 0;
+        if some {
+            push_char(raw(out), if digit < 10 { digit + 48 } else { digit + 87 });
+        }
+    }
+    out.push('}');
+}
+
+fn write_quoted(s: Name, out: &mut String) {
+    push_char(raw(out), 34);
+    let mut at = 0;
+    while at < s.len {
+        let (c, n) = decode(s.ptr, at);
+        write_char(c, 34, out);
+        at += n;
+    }
+    push_char(raw(out), 34);
+}
+
+pub fn write(d: *const Desc, p: P, n: usize, debug: bool, out: &mut String) {
+    unsafe {
+        match (*d).kind {
+            SIGNED => {
+                let v = number(d, p);
+                if v.is_negative() {
+                    out.push('-');
+                }
+                write_long(v.size(), out);
+            }
+            UNSIGNED => write_long(number(d, p), out),
+            FLOAT => {
+                let v = if (*d).n == 32 { *(p as *const f32) as f64 } else { *(p as *const f64) };
+                write_float(v, out);
+            }
+            BOOL => out.push_str(if *p != 0 { "true" } else { "false" }),
+            CHAR => {
+                let c = *(p as *const u32);
+                if debug {
+                    out.push('\'');
+                    write_char(c, 39, out);
+                    out.push('\'');
+                } else {
+                    push_char(raw(out), c);
+                }
+            }
+            STR | STRING => {
+                let s = words(d, p, n);
+                if debug { write_quoted(s, out) } else { push_bytes(raw(out), s.ptr, s.len) }
+            }
+            TUPLE => {
+                let v = parts(d, p);
+                out.push('(');
+                fields(p, v, false, out);
+                out.push_str(if (*v).count == 1 { ",)" } else { ")" });
+            }
+            ARRAY | SLICE | VEC => {
+                let t = items(d, p, n);
+                out.push('[');
+                for i in 0..t.n {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    write(t.d, t.p.add(i * (*t.d).size), 0, true, out);
+                }
+                out.push(']');
+            }
+            ITER => {
+                let all = whole(p as *const Iter);
+                let it = &all.it;
+                let of = (*d).of;
+                out.push('[');
+                let mut spare = none();
+                for i in 0..it.end - it.start {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    write(of, item(it, (*of).size, i, &mut spare), 0, true, out);
+                }
+                out.push(']');
+            }
+            ADT => {
+                let own = (*d).glue[if debug { DEBUG } else { DISPLAY }];
+                if has(own) {
+                    let mut s = String::new();
+                    as_two(own)(raw(&mut s) as P, p);
+                    out.push_str(&s);
+                    return;
+                }
+                let v = parts(d, p);
+                out.push_str((*v).name.get());
+                if (*v).shape == 1 {
+                    out.push('(');
+                    fields(p, v, false, out);
+                    out.push(')');
+                } else if (*v).shape == 2 {
+                    if (*v).count == 0 {
+                        return out.push_str(" {{}}");
+                    }
+                    out.push_str(" {{ ");
+                    fields(p, v, true, out);
+                    out.push_str(" }}");
+                }
+            }
+            BOX | REF => {
+                let t = target(d, p);
+                write(t.d, t.p, t.n, debug, out);
+            }
+            RANGE => range_text(d, p, out),
+            _ => {}
+        }
+    }
+}
+
+fn fields(p: P, v: *const Variant, named: bool, out: &mut String) {
+    unsafe {
+        for i in 0..(*v).count {
+            let f = (*v).parts.add(i);
+            if i > 0 {
+                out.push_str(", ");
+            }
+            if named {
+                out.push_str((*f).name.get());
+                out.push_str(": ");
+            }
+            write((*f).desc, p.add((*f).at), 0, true, out);
+        }
+    }
+}
+
+/// The start and the end, if there are any, and whether the end is included.
+#[derive(Copy, Clone)]
+pub struct Ends {
+    pub lo: Option<Long>,
+    pub hi: Option<Long>,
+    pub inclusive: bool,
+}
+
+pub fn ends(d: *const Desc, p: P) -> Ends {
+    unsafe {
+        let of = (*d).of;
+        let size = (*of).size;
+        let flags = p.add(2 * size);
+        Ends {
+            lo: if *flags != 0 { Some(number(of, p)) } else { None },
+            hi: if *flags.add(1) != 0 { Some(number(of, p.add(size))) } else { None },
+            inclusive: *flags.add(2) != 0,
+        }
+    }
+}
+
+fn range_text(d: *const Desc, p: P, out: &mut String) {
+    let e = ends(d, p);
+    unsafe {
+        let of = (*d).of;
+        if e.lo.is_some() {
+            write(of, p, 0, false, out);
+        }
+        out.push_str(if e.inclusive { "..=" } else { ".." });
+        if e.hi.is_some() {
+            write(of, p.add((*of).size), 0, false, out);
+        }
+    }
+}
+
+/// Adds the text of a value to a `String`.
+#[export_name = "ahom_text"]
+fn text_of(d: *const Desc, p: P, debug: u8, out: *mut List) {
+    unsafe {
+        let kind = (*d).kind;
+        if kind <= STRING {
+            return write(d, p, 0, debug != 0, &mut *(out as *mut String));
+        }
+        // The program's own functions may run in between, and may look at the text.
+        let mut s = String::new();
+        write(d, p, 0, debug != 0, &mut s);
+        push_bytes(out, s.as_ptr(), s.len());
+    }
+}

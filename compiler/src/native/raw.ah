@@ -1,0 +1,67 @@
+//! Functions of the runtime that are only a few instructions, which no Ahom code can say.
+
+use crate::native::code::{FuncId, Param, Signature, Type};
+use crate::native::object::{Fill, Module, Reloc, Target, push_u32};
+
+/// The name, how many parameters of 64 bits there are, and the instructions, where `call` stands
+/// for a call of the function that is named last.
+// ldaddal x1, x0, [x0]
+// swpal x1, x0, [x0]
+// casal x1, x2, [x0]; mov x0, x1
+// ldar x0, [x0]
+// stlr x1, [x0]
+// mov x0, sp
+// umulh x0, x0, x1
+// clz x0, x0
+// mrs x0, tpidrro_el0; and x0, x0, #-8
+// These take a varying number of arguments, which lie on the stack.
+const RAW: &[(
+    &str,
+    u32,
+    &str,
+    &str,
+)] = &[
+    ("ahom_raw_add", 2, "f8e10000", ""),
+    ("ahom_raw_swap", 2, "f8e18000", ""),
+    ("ahom_raw_change", 3, "c8e1fc02 aa0103e0", ""),
+    ("ahom_raw_load", 1, "c8dffc00", ""),
+    ("ahom_raw_store", 2, "c89ffc01", ""),
+    ("ahom_raw_stack", 0, "910003e0", ""),
+    ("ahom_raw_high", 2, "9bc17c00", ""),
+    ("ahom_raw_zeros", 1, "dac01000", ""),
+    ("ahom_raw_thread", 0, "d53bd060 927df000", ""),
+    ("ahom_raw_open", 3, LAST_ON_STACK, "open"),
+    ("ahom_raw_fcntl", 3, LAST_ON_STACK, "fcntl"),
+];
+
+/// sub sp, sp, #32; stp x29, x30, [sp, #16]; add x29, sp, #16; str x2, [sp]; the call;
+/// ldp x29, x30, [sp, #16]; add sp, sp, #32
+const LAST_ON_STACK: &str = "d10083ff a9017bfd 910043fd f90003e2 call a9417bfd 910083ff";
+
+/// Defines all of them. Gives their names.
+pub fn define(m: &mut Module) -> Vec<(String, FuncId)> {
+    let sig = |n: u32| Signature {
+        params: (0..n).map(|_| Param::new(Type::I64)).collect(),
+        returns: Some(Type::I64),
+    };
+    let mut out = Vec::new();
+    for (name, params, words, calls) in RAW {
+        let id = m.declare(name, sig(*params), true);
+        let mut code = Vec::new();
+        let mut relocs = Vec::new();
+        for w in words.split(" ") {
+            let mut word = u32::from_digits(w, 16).unwrap_or(0);
+            if w == "call" {
+                let to = Target::Func(m.declare(calls, sig(*params), true));
+                relocs.push(Reloc { at: code.len() as u64, fill: Fill::Call, to });
+                word = 0x9400_0000;
+            }
+            push_u32(&mut code, word);
+        }
+        // ret
+        push_u32(&mut code, 0xd65f_03c0);
+        m.define(id, &code, &relocs);
+        out.push((name.to_string(), id));
+    }
+    out
+}

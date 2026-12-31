@@ -1,0 +1,195 @@
+//! Numbers with a point as text, with as few digits as tell them apart. This is the method
+//! "Schubfach" by Raffaello Giulietti.
+
+use crate::number::high;
+use crate::powers::POWERS;
+use crate::types::*;
+
+extern "C" {
+    fn strtod(from: *const u8, end: usize) -> f64;
+}
+
+pub fn bits(v: f64) -> u64 {
+    unsafe { *(&v as *const f64 as *const u64) }
+}
+
+fn digits(at: usize) -> u64 {
+    let p = POWERS.as_ptr();
+    let mut out: u64 = 0;
+    for i in at..at + 16 {
+        let c = unsafe { *p.add(i) };
+        out = out << 4 | (if c >= 97 { c - 87 } else { c - 48 }) as u64;
+    }
+    out
+}
+
+/// The upper 64 bits of a product with a power of ten, where the last bit also tells whether
+/// anything is below.
+fn round_to_odd(hi: u64, lo: u64, by: u64) -> u64 {
+    let below = hi.wrapping_mul(by);
+    let sum = below.wrapping_add(high(lo, by));
+    let up = high(hi, by) + (if sum < below { 1 } else { 0 });
+    up | (if sum > 1 { 1 } else { 0 })
+}
+
+/// The digits of a number above zero, and the power of ten to multiply them with.
+fn shortest(v: u64) -> (u64, i64) {
+    let low = v & 0xf_ffff_ffff_ffff;
+    let power = (v >> 52 & 0x7ff) as i64;
+    let c = if power != 0 { low | 1 << 52 } else { low };
+    let q = if power != 0 { power - 1075 } else { -1074 };
+    if power != 0 && q <= 0 && q > -53 && c & ((1 << -q) - 1) == 0 {
+        return (c >> -q, 0);
+    }
+    let even = c % 2 == 0;
+    let closer = low == 0 && power > 1;
+    let first = 4 * c - 2 + (if closer { 1 } else { 0 });
+    let k = (q * 1262611 - (if closer { 524031 } else { 0 })) >> 22;
+    let h = q + ((-k * 1741647) >> 19) + 1;
+    let at = ((-k + 292) * 32) as usize;
+    let (hi, lo) = (digits(at), digits(at + 16));
+    let below = round_to_odd(hi, lo, first << h);
+    let exact = round_to_odd(hi, lo, (4 * c) << h);
+    let above = round_to_odd(hi, lo, (4 * c + 2) << h);
+    let least = if even { below } else { below + 1 };
+    let most = if even { above } else { above - 1 };
+    let s = exact / 4;
+    if s >= 10 {
+        let t = s / 10;
+        let down = least <= 40 * t;
+        let up = 40 * t + 40 <= most;
+        if down != up {
+            return (if up { t + 1 } else { t }, k + 1);
+        }
+    }
+    let down = least <= 4 * s;
+    let up = 4 * s + 4 <= most;
+    if down != up {
+        return (if up { s + 1 } else { s }, k);
+    }
+    let middle = 4 * s + 2;
+    let round = exact > middle || exact == middle && s % 2 == 1;
+    (if round { s + 1 } else { s }, k)
+}
+
+fn zeros(out: &mut String, n: i64) {
+    for _ in 0..n {
+        out.push('0');
+    }
+}
+
+pub fn write_float(v: f64, out: &mut String) {
+    let all = bits(v);
+    if v != v {
+        return out.push_str("NaN");
+    }
+    if all >> 63 == 1 {
+        out.push('-');
+    }
+    let size = all & 0x7fff_ffff_ffff_ffff;
+    if size == 0 {
+        return out.push_str("0.0");
+    }
+    if size == 0x7ff0_0000_0000_0000 {
+        return out.push_str("inf");
+    }
+    let (mut n, mut k) = shortest(size);
+    while n % 10 == 0 {
+        n /= 10;
+        k += 1;
+    }
+    let mut text = String::new();
+    crate::text::write_u64(n, &mut text);
+    let len = text.len() as i64;
+    // Where the point is, counted from the first digit.
+    let point = len + k;
+    let v = if v < 0.0 { -v } else { v };
+    if v >= 0.0001 && v < 1e16 {
+        if point <= 0 {
+            out.push_str("0.");
+            zeros(out, -point);
+            out.push_str(&text);
+        } else if k >= 0 {
+            out.push_str(&text);
+            zeros(out, k);
+            out.push_str(".0");
+        } else {
+            out.push_str(&text[..point as usize]);
+            out.push('.');
+            out.push_str(&text[point as usize..]);
+        }
+        return;
+    }
+    out.push_str(&text[..1]);
+    if len > 1 {
+        out.push('.');
+        out.push_str(&text[1..]);
+    }
+    out.push('e');
+    let power = point - 1;
+    if power < 0 {
+        out.push('-');
+    }
+    crate::text::write_u64((if power < 0 { -power } else { power }) as u64, out);
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+/// Whether a text is a number: digits, maybe with a sign, a point and a power of ten, or a name.
+fn is_number(s: &[u8]) -> bool {
+    let mut at = 0;
+    if s.len() > 0 && (s[0] == 43 || s[0] == 45) {
+        at = 1;
+    }
+    let name = |n: &str| {
+        let n = n.as_ptr();
+        (at..s.len()).all(|i| unsafe { s[i] | 32 == *n.add(i - at) })
+    };
+    let left = s.len() - at;
+    if left == 3 && (name("nan") || name("inf")) || left == 8 && name("infinity") {
+        return true;
+    }
+    let mut count = 0;
+    while at < s.len() && is_digit(s[at]) {
+        at += 1;
+        count += 1;
+    }
+    if at < s.len() && s[at] == 46 {
+        at += 1;
+        while at < s.len() && is_digit(s[at]) {
+            at += 1;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return false;
+    }
+    if at < s.len() && s[at] | 32 == 101 {
+        at += 1;
+        if at < s.len() && (s[at] == 43 || s[at] == 45) {
+            at += 1;
+        }
+        let first = at;
+        while at < s.len() && is_digit(s[at]) {
+            at += 1;
+        }
+        if at == first {
+            return false;
+        }
+    }
+    at == s.len()
+}
+
+#[export_name = "ahom_float"]
+fn parse(ptr: *const u8, len: usize, out: *mut f64) -> u8 {
+    if !is_number(bytes(ptr, len)) {
+        return 0;
+    }
+    let mut all = String::new();
+    all.push_str(text(ptr, len));
+    all.push('\0');
+    unsafe { *out = strtod(all.as_ptr(), 0) };
+    1
+}

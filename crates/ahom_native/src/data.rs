@@ -146,6 +146,8 @@ pub struct Cx<'p> {
     texts: HashMap<Vec<u8>, DataId>,
     names: HashMap<String, DataId>,
     foreign: HashMap<String, DataId>,
+    /// Functions that C can call, by their names there.
+    pub exports: HashMap<String, FuncId>,
     locs: HashMap<Span, DataId>,
     descs: HashMap<Ty, DataId>,
     new_descs: Vec<(Ty, DataId)>,
@@ -218,6 +220,7 @@ impl<'p> Cx<'p> {
             texts: HashMap::new(),
             names: HashMap::new(),
             foreign: HashMap::new(),
+            exports: HashMap::new(),
             locs: HashMap::new(),
             descs: HashMap::new(),
             new_descs: Vec::new(),
@@ -256,6 +259,16 @@ impl<'p> Cx<'p> {
         self.module.declare_function(name, Linkage::Local, sig).map_err(fail)
     }
 
+    fn export_sig(&self, i: usize) -> Signature {
+        let f = &self.p.fns[i];
+        let mut sig = self.module.make_signature();
+        sig.params.extend(param_types(f).iter().map(Self::c_abi));
+        if !is_nothing(&f.body.ty) {
+            sig.returns.push(Self::c_abi(&f.body.ty));
+        }
+        sig
+    }
+
     /// Makes everything.
     pub fn program(&mut self, start: &str, tests: &[usize]) -> Result<(), String> {
         let p = self.p;
@@ -281,6 +294,14 @@ impl<'p> Cx<'p> {
             let outer =
                 if watched { self.declare(&format!("{}.{i}.checked", f.name), &sig)? } else { id };
             self.fns.push(outer);
+        }
+        for (i, f) in p.fns.iter().enumerate() {
+            let Some(name) = &f.export else { continue };
+            let id = self
+                .module
+                .declare_function(name, Linkage::Export, &self.export_sig(i))
+                .map_err(|_| format!("`{name}` is a name that only the compiler can use"))?;
+            self.exports.insert(name.clone(), id);
         }
         for (i, c) in p.consts.iter().enumerate() {
             let sig = self.sig(false, &[], &c.ty);
@@ -318,6 +339,13 @@ impl<'p> Cx<'p> {
             let params: Vec<Ty> = c.params.iter().map(|p| p.ty.clone()).collect();
             let sig = self.sig(true, &params, &c.ret);
             self.define(self.closures[i], sig, &mut |g| g.closure(i))?;
+        }
+        for (i, f) in p.fns.iter().enumerate() {
+            let Some(id) = f.export.as_ref().and_then(|n| self.exports.get(n)).copied() else {
+                continue;
+            };
+            let sig = self.export_sig(i);
+            self.define(id, sig, &mut |g| g.export(i))?;
         }
         for i in 0..p.adts.len() {
             if let Some(id) = self.invariants[i] {

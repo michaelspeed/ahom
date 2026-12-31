@@ -1,0 +1,32 @@
+//! The part of every native program that is not made from its own code. `ahomc runtime` makes an
+//! object file of it, and `ahomc build` links that to each program.
+//!
+//! Generated code describes each type with a `Desc`. Text, comparisons, copies and the end of
+//! values work from these. A value that was moved away is all zeros, and dropping it does nothing.
+//!
+//! This is compiled without checks of the stack. Code here may use lists and text, but whatever
+//! those are made of has to do its work with bare memory.
+
+mod compare;
+mod contract;
+mod crypto;
+mod float;
+mod list;
+mod memory;
+mod number;
+mod order;
+mod os;
+mod pieces;
+mod powers;
+mod socket;
+mod start;
+mod system;
+mod task;
+mod text;
+mod types;
+mod unicode;
+mod values;
+mod world;
+
+/// `start::main` is what the system calls.
+fn main() {}

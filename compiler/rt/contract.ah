@@ -1,0 +1,532 @@
+//! What contracts need while the program runs: messages, copies of what was before, and measures.
+
+use crate::compare::{of_words, same_ends};
+use crate::list::push_bytes;
+use crate::memory::{give_back, obtain};
+use crate::number::number;
+use crate::pieces::{decode, whole};
+use crate::start::{stop, stop_with};
+use crate::text::{words, write, write_long};
+use crate::types::*;
+use crate::values::*;
+use crate::world::{Long, Measure, me};
+
+/// How many characters of a value a message shows.
+const LONGEST: usize = 80;
+
+#[export_name = "ahom_witness_reset"]
+fn witness_reset() {
+    me().witnesses.clear();
+}
+
+#[export_name = "ahom_witnesses"]
+fn witnesses() -> usize {
+    me().witnesses.len()
+}
+
+#[export_name = "ahom_witness_cut"]
+fn witness_cut(n: usize) {
+    me().witnesses.truncate(n);
+}
+
+#[export_name = "ahom_witness"]
+fn witness(d: *const Desc, p: P) {
+    let text = brief(d, p);
+    me().witnesses.push(text);
+}
+
+/// Adds `name = value` to what a message shows.
+#[export_name = "ahom_show"]
+fn show(name: *const u8, len: usize, d: *const Desc, p: P) {
+    // A part of a box that was moved away has an address near zero.
+    if p as usize > 4096 && !gone(d, p) {
+        let text = "{text(name, len)} = {brief(d, p)}";
+        me().shown.push(text);
+    }
+}
+
+#[export_name = "ahom_shown"]
+fn shown(out: *mut List) {
+    let me = me();
+    let mut text = String::new();
+    for s in &me.shown {
+        text.push_str(if text.is_empty() { "; " } else { ", " });
+        text.push_str(s);
+    }
+    if !me.witnesses.is_empty() {
+        text.push_str(if text.is_empty() { "; " } else { ", " });
+        text.push_str("false for ");
+        for i in (0..me.witnesses.len()).rev() {
+            text.push_str(&me.witnesses[i]);
+            if i > 0 {
+                text.push_str(", then ");
+            }
+        }
+    }
+    me.shown.clear();
+    me.witnesses.clear();
+    push_bytes(out, text.as_ptr(), text.len());
+}
+
+/// Whether a value was moved away as a whole.
+fn gone(d: *const Desc, p: P) -> bool {
+    unsafe {
+        match (*d).kind {
+            STRING | VEC | BOX | ITER => (*(p as *const P)).is_null(),
+            ADT | TUPLE => {
+                if (*d).drops == 0 {
+                    return false;
+                }
+                let v = parts(d, p);
+                let mut any = false;
+                for i in 0..(*v).count {
+                    let f = (*v).parts.add(i);
+                    if (*(*f).desc).drops > 0 {
+                        if !gone((*f).desc, p.add((*f).at)) {
+                            return false;
+                        }
+                        any = true;
+                    }
+                }
+                any
+            }
+            _ => false,
+        }
+    }
+}
+
+fn brief(d: *const Desc, p: P) -> String {
+    let mut out = String::new();
+    sketch(d, p, 0, &mut out);
+    let (mut at, mut count, mut cut) = (0, 0, 0);
+    while at < out.len() {
+        if count == LONGEST - 2 {
+            cut = at;
+        }
+        at += decode(out.as_ptr(), at).1;
+        count += 1;
+    }
+    if count > LONGEST {
+        out.truncate(cut);
+        out.push_str("..");
+    }
+    out
+}
+
+fn least(a: usize, b: usize) -> usize {
+    if a < b { a } else { b }
+}
+
+/// A text for any value that never runs code of the program.
+fn sketch(d: *const Desc, p: P, n: usize, out: &mut String) {
+    if out.len() > 4 * LONGEST {
+        return;
+    }
+    unsafe {
+        let kind = (*d).kind;
+        if (kind == STRING || kind == VEC || kind == BOX || kind == ITER) && gone(d, p) {
+            return out.push_str("a moved value");
+        }
+        match kind {
+            TUPLE => {
+                let v = parts(d, p);
+                out.push('(');
+                sketch_parts(v, p, false, out);
+                out.push_str(if (*v).count == 1 { ",)" } else { ")" });
+            }
+            ADT => {
+                let v = parts(d, p);
+                out.push_str((*v).name.get());
+                if (*v).shape == 1 {
+                    out.push('(');
+                    sketch_parts(v, p, false, out);
+                    out.push(')');
+                } else if (*v).shape == 2 {
+                    out.push_str(" {{ ");
+                    sketch_parts(v, p, true, out);
+                    out.push_str(" }}");
+                }
+            }
+            ARRAY | SLICE | VEC => {
+                let t = items(d, p, n);
+                out.push('[');
+                for i in 0..least(t.n, LONGEST) {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    sketch(t.d, t.p.add(i * (*t.d).size), 0, out);
+                }
+                out.push(']');
+            }
+            ITER => {
+                let all = whole(p as *const Iter);
+                let it = &all.it;
+                let of = (*d).of;
+                out.push('[');
+                let mut spare = none();
+                for i in 0..least(it.end - it.start, LONGEST) {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    sketch(of, item(it, (*of).size, i, &mut spare), 0, out);
+                }
+                out.push(']');
+            }
+            BOX | REF => {
+                let t = target(d, p);
+                sketch(t.d, t.p, t.n, out);
+            }
+            FN | CLOSURE => out.push_str("a function"),
+            _ => write(d, p, n, true, out),
+        }
+    }
+}
+
+fn sketch_parts(v: *const Variant, p: P, named: bool, out: &mut String) {
+    unsafe {
+        for i in 0..least((*v).count, LONGEST) {
+            let f = (*v).parts.add(i);
+            if i > 0 {
+                out.push_str(", ");
+            }
+            if named {
+                out.push_str((*f).name.get());
+                out.push_str(": ");
+            }
+            sketch((*f).desc, p.add((*f).at), 0, out);
+        }
+    }
+}
+
+/// A part of a value that may change.
+#[derive(Copy, Clone)]
+struct Open {
+    d: *const Desc,
+    p: P,
+}
+
+/// What a `&mut` parameter led to at the start of a call.
+struct Before {
+    desc: *const Desc,
+    now: P,
+    len: usize,
+    copy: P,
+    /// The parts of the copy that may change.
+    open: Vec<Open>,
+}
+
+/// Copies what the reference at `p` leads to.
+#[export_name = "ahom_before"]
+fn before(d: *const Desc, p: P) -> *mut u8 {
+    unsafe {
+        let copy = obtain((*d).size, (*d).align);
+        duplicate(d, p, copy, DEEP);
+        let t = target(d, p);
+        let out = obtain(size_of::<Before>(), 8);
+        let all = Before { desc: d, now: t.p, len: t.n, copy, open: Vec::new() };
+        (out as *mut Before).write(all);
+        out
+    }
+}
+
+/// Lets a part change. `d` is its type and `p` where it is now.
+#[export_name = "ahom_open"]
+fn open(b: P, d: *const Desc, p: P, _n: usize) {
+    unsafe {
+        let b = &mut *(b as *mut Before);
+        let t = target(b.desc, b.copy);
+        // `self` stands for everything behind it.
+        let part = if (*d).kind == REF {
+            let q = target(d, p);
+            Open { d: q.d, p: q.p }
+        } else {
+            Open { d, p }
+        };
+        locate(t.d, b.now, t.p, b.len, part, &mut b.open);
+    }
+}
+
+/// Finds a part in a value, and gives the same part of its copy.
+fn locate(of: *const Desc, now: P, copy: P, n: usize, part: Open, out: &mut Vec<Open>) {
+    unsafe {
+        if of == part.d && now == part.p {
+            return out.push(Open { d: of, p: copy });
+        }
+        match (*of).kind {
+            ADT | TUPLE => {
+                let v = parts(of, now);
+                for i in 0..(*v).count {
+                    let f = (*v).parts.add(i);
+                    let at = (*f).at;
+                    locate((*f).desc, now.add(at), copy.add(at), 0, part, out);
+                }
+            }
+            ARRAY | SLICE | VEC => {
+                let (a, b) = (items(of, now, n), items(of, copy, n));
+                let size = (*a.d).size;
+                for i in 0..a.n {
+                    locate(a.d, a.p.add(i * size), b.p.add(i * size), 0, part, out);
+                }
+            }
+            BOX | REF => {
+                let (a, b) = (target(of, now), target(of, copy));
+                if !a.p.is_null() {
+                    locate(a.d, a.p, b.p, a.n, part, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Writes the way to a part that changed to `out`. Gives 0 if there is none.
+#[export_name = "ahom_changed"]
+fn changed(b: P, out: *mut List) -> u8 {
+    unsafe {
+        let all = (b as *const Before).read();
+        give_back(b, size_of::<Before>());
+        let t = target(all.desc, all.copy);
+        let found = difference(t.d, t.p, all.now, t.n, all.len, &all.open);
+        end(all.desc, all.copy, true);
+        give_back(all.copy, (*all.desc).size);
+        match found {
+            Some(path) => {
+                push_bytes(out, path.as_ptr(), path.len());
+                1
+            }
+            None => 0,
+        }
+    }
+}
+
+fn unless(same: bool) -> Option<String> {
+    if same { None } else { Some(String::new()) }
+}
+
+fn difference(d: *const Desc, a: P, b: P, n: usize, m: usize, open: &[Open]) -> Option<String> {
+    unsafe {
+        for o in open {
+            if o.d == d && o.p == a {
+                return None;
+            }
+        }
+        match (*d).kind {
+            FLOAT => if (*d).n == 32 {
+                unless(*(a as *const u32) == *(b as *const u32))
+            } else {
+                unless(*(a as *const u64) == *(b as *const u64))
+            },
+            STR | STRING => unless(of_words(words(d, a, n), words(d, b, m)) == 0),
+            ADT | TUPLE => {
+                if variant(d, a) != variant(d, b) {
+                    return Some(String::new());
+                }
+                let v = parts(d, a);
+                for i in 0..(*v).count {
+                    let f = (*v).parts.add(i);
+                    let at = (*f).at;
+                    if let Some(rest) = difference((*f).desc, a.add(at), b.add(at), 0, 0, open) {
+                        return Some(".{(*f).name.get()}{rest}");
+                    }
+                }
+                None
+            }
+            ARRAY | SLICE | VEC => {
+                let (x, y) = (items(d, a, n), items(d, b, m));
+                if x.n != y.n {
+                    return Some(String::new());
+                }
+                let size = (*x.d).size;
+                for i in 0..x.n {
+                    let (p, q) = (x.p.add(i * size), y.p.add(i * size));
+                    if let Some(rest) = difference(x.d, p, q, 0, 0, open) {
+                        return Some("[{i}]{rest}");
+                    }
+                }
+                None
+            }
+            ITER => {
+                let (x, y) = (whole(a as *const Iter), whole(b as *const Iter));
+                let count = x.it.end - x.it.start;
+                if count != y.it.end - y.it.start {
+                    return Some(String::new());
+                }
+                let of = (*d).of;
+                let (mut s, mut t) = (none(), none());
+                for i in 0..count {
+                    let p = item(&x.it, (*of).size, i, &mut s);
+                    let q = item(&y.it, (*of).size, i, &mut t);
+                    if let Some(rest) = difference(of, p, q, 0, 0, open) {
+                        return Some("[{i}]{rest}");
+                    }
+                }
+                None
+            }
+            BOX | REF => {
+                let (x, y) = (target(d, a), target(d, b));
+                if x.d != y.d || x.p.is_null() != y.p.is_null() {
+                    return Some(String::new());
+                }
+                if x.p.is_null() { None } else { difference(x.d, x.p, y.p, x.n, y.n, open) }
+            }
+            RANGE => unless(same_ends(d, a, b)),
+            SIGNED | UNSIGNED => unless(number(d, a) == number(d, b)),
+            BOOL => unless(*a == *b),
+            CHAR => unless(*(a as *const u32) == *(b as *const u32)),
+            _ => None,
+        }
+    }
+}
+
+fn measured(d: *const Desc, p: P, what: &str, loc: *const Loc) -> Long {
+    let v = number(d, p);
+    if unsafe { (*d).kind == SIGNED } && v.is_negative() {
+        let mut size = String::new();
+        write_long(v.size(), &mut size);
+        stop(&"`decreases {what}` went below zero, to -{size}", loc);
+    }
+    v
+}
+
+fn measure(d: *const Desc, p: P, what: *const Name, loc: *const Loc) -> Measure {
+    unsafe {
+        let what = (*what).get();
+        let mut all: Vec<Long> = Vec::new();
+        if (*d).kind != TUPLE {
+            all.push(measured(d, p, what, loc));
+            return Measure { all };
+        }
+        let v = parts(d, p);
+        for i in 0..(*v).count {
+            let f = (*v).parts.add(i);
+            all.push(measured((*f).desc, p.add((*f).at), what, loc));
+        }
+        Measure { all }
+    }
+}
+
+fn is_less(now: &Measure, last: &Measure) -> bool {
+    for i in 0..least(now.all.len(), last.all.len()) {
+        // Nothing here is negative, except for a large `u128`.
+        let o = now.all[i].order(last.all[i], false);
+        if o != 0 {
+            return o < 0;
+        }
+    }
+    false
+}
+
+fn listed(m: &Measure) -> String {
+    let mut out = String::new();
+    if m.all.len() != 1 {
+        out.push('(');
+    }
+    for (i, v) in m.all.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        write_long(*v, &mut out);
+    }
+    if m.all.len() != 1 {
+        out.push(')');
+    }
+    out
+}
+
+#[export_name = "ahom_call_measure"]
+fn call_measure(
+    id: usize,
+    name: *const Name,
+    what: *const Name,
+    d: *const Desc,
+    p: P,
+    site: *const Loc,
+    loc: *const Loc,
+) {
+    let now = measure(d, p, what, loc);
+    let all = &mut me().measures;
+    let mut at = all.len();
+    while at > 0 {
+        at -= 1;
+        if all[at].0 == id {
+            let last = &all[at].1;
+            if !is_less(&now, last) {
+                let (name, what) = unsafe { ((*name).get(), (*what).get()) };
+                let message = "`{name}` calls itself, but `{what}` does not decrease: it was \
+                    {listed(last)} and is {listed(&now)}";
+                stop_with(&message, site, "declared here", loc);
+            }
+            break;
+        }
+    }
+    all.push((id, now));
+}
+
+#[export_name = "ahom_call_measured"]
+fn call_measured() {
+    me().measures.pop();
+}
+
+/// `last` holds what the turn before gave. It is forgotten when the loop starts again.
+#[export_name = "ahom_loop_measure"]
+fn loop_measure(last: *mut P, what: *const Name, d: *const Desc, p: P, loc: *const Loc) {
+    unsafe {
+        let now = measure(d, p, what, loc);
+        if (*last).is_null() {
+            *last = obtain(size_of::<Measure>(), 8);
+            (*last as *mut Measure).write(now);
+            return;
+        }
+        let old = &mut *(*last as *mut Measure);
+        if !is_less(&now, old) {
+            let what = (*what).get();
+            let (old, now) = (listed(old), listed(&now));
+            stop(&"the loop did not decrease `{what}`: it was {old} and is {now}", loc);
+        }
+        *old = now;
+    }
+}
+
+#[export_name = "ahom_loop_start"]
+fn loop_start(last: *mut P) {
+    unsafe {
+        if !(*last).is_null() {
+            let _old = (*last as *const Measure).read();
+            give_back(*last, size_of::<Measure>());
+            *last = none();
+        }
+    }
+}
+
+/// Checks every value of the struct `own` inside of a value.
+#[export_name = "ahom_keeps"]
+fn keeps(d: *const Desc, p: P, own: *const Desc, by: *const Name, loc: *const Loc) {
+    unsafe {
+        if d == own && has((*d).invariant) {
+            let f = *(&(*d).invariant as *const usize as *const fn(P, *const Name, *const Loc));
+            f(p, by, loc);
+        }
+        match (*d).kind {
+            ADT | TUPLE => {
+                let v = parts(d, p);
+                for i in 0..(*v).count {
+                    let f = (*v).parts.add(i);
+                    keeps((*f).desc, p.add((*f).at), own, by, loc);
+                }
+            }
+            ARRAY | VEC => {
+                let t = items(d, p, 0);
+                for i in 0..t.n {
+                    keeps(t.d, t.p.add(i * (*t.d).size), own, by, loc);
+                }
+            }
+            BOX => if (*(*d).of).kind != DYN {
+                let t = target(d, p);
+                if !t.p.is_null() {
+                    keeps(t.d, t.p, own, by, loc);
+                }
+            },
+            _ => {}
+        }
+    }
+}

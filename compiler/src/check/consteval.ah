@@ -524,8 +524,7 @@ impl Eval {
         }
         if let [of, limit] = &p.segments[..]
             && !p.global
-            && let Some(t) = IntTy::from_name(&of.ident.name)
-        {
+            && let Some(t) = IntTy::from_name(&of.ident.name) {
             let v = match limit.ident.name.as_str() {
                 "MIN" => Some(t.min()),
                 "MAX" => to_i128(t.max()),

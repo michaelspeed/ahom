@@ -81,6 +81,8 @@ pub struct Fn {
     pub keeps: Vec<usize>,
     /// The name that C knows it by. Then `body` holds nothing.
     pub foreign: Option<String>,
+    /// The name by which C can call it.
+    pub export: Option<String>,
     /// Whether it belongs to `std`.
     pub std: bool,
     /// Whether it comes with the names that every program has.

@@ -1,0 +1,518 @@
+//! Runs a test in every order that its tasks can have.
+//!
+//! Only one task runs at a time. Before anything that another task could notice, it stops, and one
+//! of the tasks that can go on does so. Each order is a run in a process of its own, which follows
+//! a list of choices and goes on with the first choice after the end of that list. The next list
+//! changes the last choice that has not been tried in all ways.
+//!
+//! Two steps that have nothing to do with each other lead to the same state in both orders. So a
+//! task that was tried at some point sleeps in the other ways from there, until a step happens that
+//! matters to it. This leaves out most orders, but no outcome.
+
+use crate::number::shifted;
+use crate::start::{begin, complain, stop};
+use crate::system::now;
+use crate::types::*;
+use crate::world::{me, world};
+
+extern "C" {
+    fn _exit(status: i32) -> !;
+    fn fork() -> i32;
+    fn waitpid(id: i32, status: *mut i32, options: i32) -> i32;
+    fn mmap(at: usize, len: usize, may: i32, how: i32, file: i32, from: i64) -> P;
+    fn creat(path: *const u8, mode: u32) -> i32;
+    fn dup2(from: i32, to: i32) -> i32;
+}
+
+pub const TAKES: &str = "takes a lock";
+pub const LOOKS: &str = "looks at a lock again";
+
+/// What a task does next.
+#[derive(Copy, Clone)]
+pub struct Op {
+    /// The address that it is about, or 0.
+    at: usize,
+    write: bool,
+    /// It has to do with a group that stops.
+    stop: bool,
+    what: Name,
+}
+
+fn name(s: &str) -> Name {
+    Name { ptr: s.as_ptr(), len: s.len() }
+}
+
+impl Op {
+    pub fn write(at: usize, what: &str) -> Op {
+        Op { at, write: true, stop: false, what: name(what) }
+    }
+
+    pub fn read(at: usize, what: &str) -> Op {
+        Op { at, write: false, stop: false, what: name(what) }
+    }
+
+    pub fn look(what: &str) -> Op {
+        Op { at: 0, write: false, stop: true, what: name(what) }
+    }
+
+    pub fn or_stop(self) -> Op {
+        Op { at: self.at, write: self.write, stop: true, what: self.what }
+    }
+
+    /// Whether it stops a group.
+    fn decides(&self) -> bool {
+        self.stop && self.at == 0 && self.write
+    }
+
+    /// Whether the order of the two steps matters.
+    fn matters(&self, other: &Op) -> bool {
+        self.at != 0 && self.at == other.at && (self.write || other.write)
+            || self.stop && other.stop && (self.decides() || other.decides())
+    }
+
+    /// Nothing depends on when this happens.
+    fn alone(&self) -> bool {
+        self.at == 0 && !self.stop
+    }
+}
+
+struct One {
+    over: bool,
+    op: Op,
+    /// Whether it can go on. This belongs to the task, which stays where it is. Without one, it
+    /// always can.
+    ready: Fat,
+    until: Option<u64>,
+    asleep: bool,
+    /// How often the address had changed when the task last looked at it.
+    looked: Vec<(usize, usize)>,
+}
+
+pub struct Order {
+    tasks: Vec<One>,
+    current: usize,
+    /// Time only passes when every task waits.
+    now: u64,
+    depth: usize,
+    changes: Vec<(usize, usize)>,
+    story: Vec<(usize, Op)>,
+}
+
+/// A point where several tasks could go on, as bits.
+#[derive(Copy, Clone)]
+struct Choice {
+    could: u64,
+    tried: u64,
+    taken: u64,
+}
+
+/// Choices in one run.
+const MOST: usize = 4000;
+const ORDERS: usize = 20_000;
+
+/// What a run and the process that started it share. The choices follow it.
+pub struct Board {
+    /// How many choices the run has to follow, and how many there were.
+    given: usize,
+    count: usize,
+    /// It turned out to be the same as an earlier one, or too long.
+    same: bool,
+    long: bool,
+}
+
+const BOARD: usize = 32;
+
+fn choice(at: usize) -> &mut Choice {
+    unsafe { &mut *((world().board as P).add(BOARD + at * 24) as *mut Choice) }
+}
+
+fn board() -> &mut Board {
+    unsafe { &mut *world().board }
+}
+
+fn bit(i: usize) -> u64 {
+    shifted(1, i)
+}
+
+pub fn on() -> bool {
+    world().ordered != 0
+}
+
+/// Gives the status of a run, or `None` if none can start.
+fn once(loud: bool) -> Option<i32> {
+    unsafe {
+        let id = fork();
+        if id < 0 {
+            return None;
+        }
+        if id == 0 {
+            if !loud {
+                let hidden = creat("/dev/null\0".as_ptr(), 0);
+                dup2(hidden, 1);
+                dup2(hidden, 2);
+            }
+            attempt(loud);
+        }
+        let mut status: i32 = 0;
+        while waitpid(id, &mut status, 0) != id {}
+        // Zero for an end without an error, else the status or the signal.
+        Some(if status & 127 != 0 { 128 + (status & 127) } else { status >> 8 & 255 })
+    }
+}
+
+/// Runs the test again and again. Only goes on in the processes that do so.
+pub fn explore() -> ! {
+    unsafe {
+        let p = mmap(0, BOARD + MOST * 24, 3, 0x1001, -1, 0);
+        if p as usize == usize::MAX {
+            stop("there is no memory for the choices of a test", nowhere());
+        }
+        world().board = p as *mut Board;
+    }
+    let b = board();
+    let start = now();
+    let (mut orders, mut whole) = (0, true);
+    loop {
+        let status = try_order(false);
+        if status != 0 && !b.same {
+            // Once more, now for people.
+            let status = try_order(true);
+            complain(&"order {orders + 1} of its tasks fails\n");
+            unsafe { _exit(if status == 0 { 101 } else { status }) }
+        }
+        if !b.same {
+            orders += 1;
+        }
+        whole = whole && !b.long;
+        if orders >= ORDERS || now() - start >= 60_000_000_000 {
+            whole = false;
+            break;
+        }
+        // The next one differs in the last choice that has more ways.
+        while b.count > 0 {
+            let c = choice(b.count - 1);
+            c.tried |= bit(c.taken as usize);
+            let left = c.could & !c.tried;
+            if left != 0 {
+                c.taken = 0;
+                while left & bit(c.taken as usize) == 0 {
+                    c.taken += 1;
+                }
+                break;
+            }
+            b.count -= 1;
+        }
+        if b.count == 0 {
+            break;
+        }
+        b.given = b.count;
+    }
+    complain(&"orders {orders} {if whole { "all" } else { "some" }}\n");
+    unsafe { _exit(0) }
+}
+
+fn try_order(loud: bool) -> i32 {
+    let b = board();
+    if loud {
+        b.given = b.count;
+    }
+    b.count = 0;
+    b.same = false;
+    b.long = false;
+    match once(loud) {
+        Some(status) => status,
+        None => stop("the system cannot start another process", nowhere()),
+    }
+}
+
+/// The rest of this process is the test.
+fn attempt(loud: bool) -> ! {
+    let w = world();
+    w.loud = if loud { 1 } else { 0 };
+    w.order = Some(Order {
+        tasks: Vec::from([One::new()]),
+        current: 0,
+        now: 0,
+        depth: 0,
+        changes: Vec::new(),
+        story: Vec::new(),
+    });
+    w.ordered = 1;
+    begin()
+}
+
+impl One {
+    fn new() -> One {
+        One {
+            over: false,
+            op: Op { at: 0, write: false, stop: false, what: name("starts") },
+            ready: Fat { ptr: none(), meta: 0 },
+            until: None,
+            asleep: false,
+            looked: Vec::new(),
+        }
+    }
+
+    fn can(&self, now: u64) -> bool {
+        if self.over {
+            return false;
+        }
+        if self.ready.meta == 0 {
+            return true;
+        }
+        let f = unsafe { *(&self.ready as *const Fat as *const &dyn Fn() -> bool) };
+        f() || self.until.is_some_and(|u| u <= now)
+    }
+}
+
+fn found(all: &[(usize, usize)], at: usize) -> Option<usize> {
+    for (a, n) in all {
+        if *a == at {
+            return Some(*n);
+        }
+    }
+    None
+}
+
+fn set(all: &mut Vec<(usize, usize)>, at: usize, n: usize) {
+    for x in all.iter_mut() {
+        if x.0 == at {
+            x.1 = n;
+            return;
+        }
+    }
+    all.push((at, n));
+}
+
+/// Forgets what happened before the test.
+pub fn anew() {
+    if let Some(o) = &mut world().order {
+        o.tasks.truncate(1);
+        o.story.clear();
+    }
+}
+
+/// Adds a task, which does not run yet.
+pub fn add() -> usize {
+    let w = world();
+    if w.ordered == 0 {
+        return 0;
+    }
+    w.order_lock.lock();
+    let mut count = 0;
+    if let Some(o) = &mut w.order {
+        o.tasks.push(One::new());
+        count = o.tasks.len();
+    }
+    w.order_lock.unlock();
+    if count > 64 {
+        stop("a test in every order can have 63 tasks at most", nowhere());
+    }
+    count - 1
+}
+
+fn current() -> usize {
+    match &world().order {
+        Some(o) => o.current,
+        None => 0,
+    }
+}
+
+/// Waits for its turn, and gives the lock back.
+fn wait() {
+    let w = world();
+    let mine = me().number;
+    while current() != mine {
+        w.turn.wait(&mut w.order_lock);
+    }
+    w.order_lock.unlock();
+}
+
+pub fn begin_task() {
+    if on() {
+        world().order_lock.lock();
+        wait();
+    }
+}
+
+pub fn end() {
+    if on() {
+        let w = world();
+        w.order_lock.lock();
+        if let Some(o) = &mut w.order {
+            o.tasks[me().number].over = true;
+            pick(o);
+        }
+        w.order_lock.unlock();
+    }
+}
+
+/// Lets the others go first in some of the orders, and waits until `ready` holds. With `after`,
+/// it also goes on when that many milliseconds are over.
+pub fn step(op: Op, after: Option<u64>, ready: &dyn Fn() -> bool) {
+    let w = world();
+    w.order_lock.lock();
+    if let Some(o) = &mut w.order {
+        let now = o.now;
+        let mine = &mut o.tasks[me().number];
+        mine.op = op;
+        mine.until = after.map(|a| now.saturating_add(a));
+        // It is only used until this function ends.
+        mine.ready = unsafe { *(&ready as *const &dyn Fn() -> bool as *const Fat) };
+        pick(o);
+    }
+    wait();
+}
+
+/// Chooses who goes on. The lock has to be held.
+fn pick(o: &mut Order) {
+    let w = world();
+    let b = board();
+    let taken = loop {
+        let mut can: Vec<usize> = Vec::new();
+        let mut fresh: Vec<usize> = Vec::new();
+        for i in 0..o.tasks.len() {
+            let t = &o.tasks[i];
+            if t.can(o.now) {
+                can.push(i);
+                // A task that looks at the same thing again and again waits for it to change.
+                let version = found(&o.changes, t.op.at).unwrap_or(0);
+                if t.op.write || t.until.is_some() || found(&t.looked, t.op.at) != Some(version) {
+                    fresh.push(i);
+                }
+            }
+        }
+        if !fresh.is_empty() {
+            can = fresh;
+        }
+        if can.is_empty() {
+            let mut next: Option<u64> = None;
+            for t in &o.tasks {
+                if let Some(u) = t.until && !t.over && next.is_none_or(|n| u < n) {
+                    next = Some(u);
+                }
+            }
+            let Some(next) = next else {
+                w.order_lock.unlock();
+                stop("every task waits for another one", nowhere());
+            };
+            o.now = next;
+            continue;
+        }
+        let mut alone: Option<usize> = None;
+        let mut could: u64 = 0;
+        let mut first: Option<usize> = None;
+        for i in &can {
+            let t = &o.tasks[*i];
+            if t.op.alone() && alone.is_none() {
+                alone = Some(*i);
+            }
+            if !t.asleep {
+                could |= bit(*i);
+                if first.is_none() || *i == o.current {
+                    first = Some(*i);
+                }
+            }
+        }
+        if let Some(i) = alone {
+            break i;
+        }
+        let Some(first) = first else {
+            b.same = true;
+            unsafe { _exit(0) }
+        };
+        if can.len() == 1 {
+            break can[0];
+        }
+        let at = o.depth;
+        o.depth += 1;
+        if at >= MOST {
+            b.long = true;
+            unsafe { _exit(0) }
+        }
+        if at >= b.given {
+            *choice(at) = Choice { could, tried: 0, taken: first as u64 };
+        }
+        b.count = at + 1;
+        let c = *choice(at);
+        if c.could != could {
+            w.loud = 1;
+            w.order_lock.unlock();
+            let message = "this test does something else in each run, even with the same order";
+            stop(message, nowhere());
+        }
+        for i in 0..o.tasks.len() {
+            if c.tried & bit(i) != 0 {
+                o.tasks[i].asleep = true;
+            }
+        }
+        break c.taken as usize;
+    };
+    let op = o.tasks[taken].op;
+    for t in o.tasks.iter_mut() {
+        if t.op.matters(&op) {
+            t.asleep = false;
+        }
+    }
+    let version = found(&o.changes, op.at).unwrap_or(0);
+    if op.write {
+        set(&mut o.changes, op.at, version + 1);
+    } else {
+        set(&mut o.tasks[taken].looked, op.at, version);
+    }
+    if taken > 0 || op.what.get() != "starts" {
+        o.story.push((taken, op));
+    }
+    o.current = taken;
+    w.turn.wake_all();
+}
+
+/// The steps that led here, for a test that failed.
+pub fn told() -> String {
+    let w = world();
+    let mut out = String::new();
+    // Whoever stops the program may have been choosing.
+    if w.ordered == 0 || w.loud == 0 || !w.order_lock.try_lock() {
+        return out;
+    }
+    const SHOWN: usize = 40;
+    if let Some(o) = &w.order {
+        out.push_str("  the steps that lead here:\n");
+        let count = o.story.len();
+        if count > SHOWN {
+            out.push_str(&"    .. {count - SHOWN} more\n");
+        }
+        // Locks have no names here, so they get numbers.
+        let mut locks: Vec<usize> = Vec::new();
+        for (i, (who, op)) in o.story.iter().enumerate() {
+            let what = op.what.get();
+            let (takes, looks) = (what == TAKES, what == LOOKS);
+            let mut lock = 0;
+            if takes || looks {
+                lock = locks.iter().position(|l| *l == op.at).unwrap_or(locks.len());
+                if lock == locks.len() {
+                    locks.push(op.at);
+                }
+                lock += 1;
+            }
+            if i + SHOWN < count {
+                continue;
+            }
+            if *who == 0 {
+                out.push_str("    the test ");
+            } else {
+                out.push_str(&"    task {who} ");
+            }
+            if takes {
+                out.push_str(&"takes lock {lock}");
+            } else if looks {
+                out.push_str(&"looks at lock {lock} again");
+            } else {
+                out.push_str(what);
+            }
+            out.push('\n');
+        }
+    }
+    w.order_lock.unlock();
+    out
+}

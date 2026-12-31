@@ -1,0 +1,567 @@
+//! Files, programs and the rest of the system. `std::os` calls this with a number for each thing to
+//! do, and gets a number back. Bytes wait in `left` until it takes them.
+
+use crate::crypto;
+use crate::pieces::lossy;
+use crate::socket;
+use crate::start::flush;
+use crate::system::{c_text, clock, now, variable, write_all, wrong};
+use crate::task::stopped;
+use crate::types::*;
+use crate::world::{me, world};
+
+extern "C" {
+    fn ahom_raw_open(path: *const u8, how: usize, mode: usize) -> usize;
+    fn close(file: i32) -> i32;
+    fn read(file: i32, to: P, n: usize) -> isize;
+    fn access(path: *const u8, how: i32) -> i32;
+    fn stat(path: *const u8, out: P) -> i32;
+    fn lstat(path: *const u8, out: P) -> i32;
+    #[link_name = "rename"]
+    fn c_rename(from: *const u8, to: *const u8) -> i32;
+    fn unlink(path: *const u8) -> i32;
+    fn rmdir(path: *const u8) -> i32;
+    fn mkdir(path: *const u8, mode: u32) -> i32;
+    fn opendir(path: *const u8) -> usize;
+    fn readdir(d: usize) -> *const u8;
+    fn closedir(d: usize) -> i32;
+    fn realpath(path: *const u8, out: usize) -> *const u8;
+    fn strerror(n: i32) -> *const u8;
+    fn free(p: *const u8);
+    fn arc4random_buf(to: P, n: usize);
+    fn usleep(n: u32) -> i32;
+    fn _exit(status: i32) -> !;
+    #[link_name = "signal"]
+    fn on_signal(number: i32, f: fn(i32)) -> usize;
+    fn pipe(out: *mut i32) -> i32;
+    fn waitpid(id: i32, status: *mut i32, options: i32) -> i32;
+    fn _NSGetEnviron() -> *const *const *const u8;
+    fn posix_spawnp(
+        id: *mut i32,
+        path: *const u8,
+        files: *const usize,
+        how: *const usize,
+        arguments: *const *const u8,
+        variables: *const *const u8,
+    ) -> i32;
+    fn posix_spawnattr_init(a: *mut usize) -> i32;
+    fn posix_spawnattr_setflags(a: *mut usize, flags: i32) -> i32;
+    fn posix_spawnattr_destroy(a: *mut usize) -> i32;
+    fn posix_spawn_file_actions_init(a: *mut usize) -> i32;
+    fn posix_spawn_file_actions_adddup2(a: *mut usize, from: i32, to: i32) -> i32;
+    fn posix_spawn_file_actions_addchdir_np(a: *mut usize, path: *const u8) -> i32;
+    fn posix_spawn_file_actions_destroy(a: *mut usize) -> i32;
+}
+
+/// An error that has no number of its own. Its text waits in `left`.
+pub fn other(message: &str) -> i64 {
+    let left = &mut me().left;
+    left.clear();
+    crate::list::push_bytes(left as *mut Vec<u8> as *mut List, message.as_ptr(), message.len());
+    -7
+}
+
+/// The number for the last error of the system.
+pub fn failed() -> i64 {
+    failed_with(wrong())
+}
+
+fn failed_with(n: i32) -> i64 {
+    match n {
+        2 => -1,
+        1 | 13 => -2,
+        17 => -3,
+        32 | 53 | 54 | 57 => -4,
+        61 => -5,
+        _ => {
+            let why = c_text(unsafe { strerror(n) });
+            other(&"{text(why.as_ptr(), why.len())} (os error {n})")
+        }
+    }
+}
+
+/// Whether the last call only has to be made again.
+pub fn retry() -> bool {
+    let n = wrong();
+    n == 4 || n == 35
+}
+
+fn number(s: &[u8]) -> u64 {
+    let mut n: u64 = 0;
+    for b in s {
+        if *b < 48 || *b > 57 || n > 1 << 60 {
+            return 0;
+        }
+        n = n * 10 + (*b - 48) as u64;
+    }
+    n
+}
+
+/// How many bytes, and how long to wait for them.
+pub fn numbers(a: &str) -> (u64, u64) {
+    let all = bytes_of(a);
+    let at = all.iter().position(|b| *b == 32).unwrap_or(all.len());
+    (number(&all[..at]), if at < all.len() { number(&all[at + 1..]) } else { 0 })
+}
+
+/// A path as C wants it.
+fn path(a: &str) -> Result<String, i64> {
+    if a.contains("\0") {
+        return Err(other("file name contained an unexpected NUL byte"));
+    }
+    Ok("{a}\0")
+}
+
+fn done(status: i32) -> Result<i64, i64> {
+    if status == 0 { Ok(0) } else { Err(failed()) }
+}
+
+/// Opens a file, which other programs do not get.
+fn open(name: &str, how: usize) -> Result<i32, i64> {
+    let p = path(name)?;
+    loop {
+        let file = unsafe { ahom_raw_open(p.as_ptr(), how | 0x100_0000, 0o666) } & 0xffff_ffff;
+        if file < 1 << 31 {
+            return Ok(file as i32);
+        }
+        if wrong() != 4 {
+            return Err(failed());
+        }
+    }
+}
+
+fn read_file(name: &str) -> Result<i64, i64> {
+    let file = open(name, 0)?;
+    let left = &mut me().left;
+    left.clear();
+    let l = left as *mut Vec<u8> as *mut List;
+    let mut room: usize = 65536;
+    loop {
+        crate::memory::grow(l, room, 1, 1);
+        let n = unsafe { read(file, (*l).ptr.add((*l).len), room) };
+        if n > 0 {
+            unsafe { (*l).len += n as usize };
+            if n as usize == room && room < 1 << 24 {
+                room *= 2;
+            }
+        } else if n == 0 {
+            unsafe { close(file) };
+            return Ok(0);
+        } else if wrong() != 4 {
+            let e = failed();
+            unsafe { close(file) };
+            return Err(e);
+        }
+    }
+}
+
+fn write_file(name: &str, how: usize, all: &[u8]) -> Result<i64, i64> {
+    let file = open(name, how)?;
+    let fine = write_all(file, all.as_ptr(), all.len());
+    let out = if fine { Ok(0) } else { Err(failed()) };
+    unsafe { close(file) };
+    out
+}
+
+/// Whether something is a folder. A link is none, unless it is followed.
+fn is_folder(path: &str, follow: bool) -> bool {
+    let mut room = [0 as u64; 18];
+    let p = room.as_mut_ptr() as P;
+    unsafe {
+        let status = if follow { stat(path.as_ptr(), p) } else { lstat(path.as_ptr(), p) };
+        status == 0 && *(p.add(4) as *const u16) & 0xf000 == 0x4000
+    }
+}
+
+fn make_folders(name: &str) -> Result<i64, i64> {
+    if name.is_empty() {
+        return Ok(0);
+    }
+    let p = path(name)?;
+    if unsafe { mkdir(p.as_ptr(), 0o777) } == 0 {
+        return Ok(0);
+    }
+    if wrong() != 2 {
+        let e = failed();
+        return if is_folder(&p, true) { Ok(0) } else { Err(e) };
+    }
+    // The folder around it, without the slashes at the end of both.
+    let all = bytes_of(name);
+    let mut end = all.len();
+    while end > 0 && all[end - 1] == 47 {
+        end -= 1;
+    }
+    while end > 0 && all[end - 1] != 47 {
+        end -= 1;
+    }
+    while end > 1 && all[end - 1] == 47 {
+        end -= 1;
+    }
+    make_folders(&name[..end])?;
+    let status = unsafe { mkdir(p.as_ptr(), 0o777) };
+    if status == 0 || is_folder(&p, true) { Ok(0) } else { Err(failed()) }
+}
+
+/// The names in a folder, each with a zero at its end.
+fn names_in(name: &str, out: &mut Vec<u8>) -> Result<i64, i64> {
+    let p = path(name)?;
+    let d = unsafe { opendir(p.as_ptr()) };
+    if d == 0 {
+        return Err(failed());
+    }
+    loop {
+        let entry = unsafe { readdir(d) };
+        if entry.is_null() {
+            break;
+        }
+        let one = unsafe { bytes(entry.add(21), *(entry.add(18) as *const u16) as usize) };
+        let hidden = one.len() < 3 && one.iter().all(|b| *b == 46);
+        if !hidden {
+            lossy(one, out);
+            out.push(0);
+        }
+    }
+    unsafe { closedir(d) };
+    Ok(0)
+}
+
+fn remove(name: &str) -> Result<i64, i64> {
+    let p = path(name)?;
+    let status = unsafe {
+        if is_folder(&p, false) { rmdir(p.as_ptr()) } else { unlink(p.as_ptr()) }
+    };
+    done(status)
+}
+
+fn remove_all(name: &str) -> Result<i64, i64> {
+    let p = path(name)?;
+    if is_folder(&p, false) {
+        let mut all: Vec<u8> = Vec::new();
+        names_in(name, &mut all)?;
+        for one in split(&all) {
+            remove_all(&"{name}/{one}")?;
+        }
+    }
+    remove(name)
+}
+
+/// The parts of a text that end with a zero each.
+fn split(all: &[u8]) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut first = 0;
+    for i in 0..all.len() {
+        if all[i] == 0 {
+            out.push(unsafe { text(all.as_ptr().add(first), i - first) });
+            first = i + 1;
+        }
+    }
+    out
+}
+
+fn leave(all: &[u8]) {
+    let mut new: Vec<u8> = Vec::new();
+    lossy(all, &mut new);
+    me().left = new;
+}
+
+/// The addresses of texts that end with a zero, and a zero after the last one.
+fn addresses(all: &Vec<String>) -> Vec<*const u8> {
+    let mut out: Vec<*const u8> = Vec::new();
+    for s in all {
+        out.push(s.as_ptr());
+    }
+    out.push(0 as *const u8);
+    out
+}
+
+/// Runs another program to its end. `a` holds its folder, how many variables follow, their names
+/// and values, its name and its arguments. It leaves the length of what the program wrote, that,
+/// and its errors. Gives its status.
+fn program(a: &str, input: &[u8]) -> Result<i64, i64> {
+    let whole = "{a}\0";
+    let parts = split(bytes_of(&whole));
+    let folder = "{parts[0]}\0";
+    let count = number(bytes_of(parts[1])) as usize;
+    let mut variables: Vec<String> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    for i in 0..count {
+        let (name, value) = (parts[2 + i * 2], parts[3 + i * 2]);
+        let start = "{name}=";
+        variables.retain(|v| !v.starts_with(start.as_str()));
+        variables.push("{name}={value}\0");
+        names.push(start);
+    }
+    let mut old: Vec<*const u8> = Vec::new();
+    unsafe {
+        let mut at = *_NSGetEnviron();
+        while !(*at).is_null() {
+            let one = c_text(*at);
+            let one = text(one.as_ptr(), one.len());
+            if !names.iter().any(|n| one.starts_with(n.as_str())) {
+                old.push(*at);
+            }
+            at = at.add(1);
+        }
+    }
+    for v in addresses(&variables) {
+        old.push(v);
+    }
+    let first = 2 + count * 2;
+    let mut arguments: Vec<String> = Vec::new();
+    for i in first..parts.len() {
+        arguments.push("{parts[i]}\0");
+    }
+    let given = addresses(&arguments);
+    flush();
+    let mut ends = [0 as i32; 6];
+    unsafe {
+        let p = ends.as_mut_ptr();
+        for i in 0..3 {
+            if pipe(p.add(i * 2)) != 0 {
+                let e = failed();
+                for j in 0..i * 2 {
+                    close(ends[j]);
+                }
+                return Err(e);
+            }
+        }
+        let (mut how, mut files): (usize, usize) = (0, 0);
+        posix_spawnattr_init(&mut how);
+        // `POSIX_SPAWN_CLOEXEC_DEFAULT`: it gets no files but these three.
+        posix_spawnattr_setflags(&mut how, 0x4000);
+        posix_spawn_file_actions_init(&mut files);
+        posix_spawn_file_actions_adddup2(&mut files, ends[0], 0);
+        posix_spawn_file_actions_adddup2(&mut files, ends[3], 1);
+        posix_spawn_file_actions_adddup2(&mut files, ends[5], 2);
+        if folder.len() > 1 {
+            posix_spawn_file_actions_addchdir_np(&mut files, folder.as_ptr());
+        }
+        let mut id: i32 = 0;
+        let name = arguments[0].as_ptr();
+        let status = posix_spawnp(&mut id, name, &files, &how, given.as_ptr(), old.as_ptr());
+        posix_spawn_file_actions_destroy(&mut files);
+        posix_spawnattr_destroy(&mut how);
+        close(ends[0]);
+        close(ends[3]);
+        close(ends[5]);
+        if status != 0 {
+            close(ends[1]);
+            close(ends[2]);
+            close(ends[4]);
+            return Err(failed_with(status));
+        }
+        let (out, errors) = socket::talk(ends[1], input, ends[2], ends[4]);
+        let mut status: i32 = 0;
+        while waitpid(id, &mut status, 0) != id {
+            if wrong() != 4 {
+                return Err(failed());
+            }
+        }
+        let mut left: Vec<u8> = Vec::new();
+        for i in 0..8 {
+            left.push((out.len() >> (i * 8) & 0xff) as u8);
+        }
+        left.extend_from_slice(&out);
+        left.extend_from_slice(&errors);
+        me().left = left;
+        // A program that was stopped by a signal has no status of its own.
+        Ok(if status & 127 != 0 { 256 } else { (status >> 8 & 255) as i64 })
+    }
+}
+
+/// Reads a line. Gives `false` at the end of the input.
+fn line() -> Result<i64, i64> {
+    // Whoever types should see the question first.
+    flush();
+    let w = world();
+    let left = &mut me().left;
+    left.clear();
+    w.typed_lock.lock();
+    let mut any = false;
+    loop {
+        if w.typed_at == w.typed.len() {
+            w.typed.clear();
+            w.typed_at = 0;
+            let l = &mut w.typed as *mut Vec<u8> as *mut List;
+            crate::memory::grow(l, 8192, 1, 1);
+            let n = unsafe { read(0, (*l).ptr, 8192) };
+            if n < 0 {
+                if wrong() == 4 {
+                    continue;
+                }
+                let e = failed();
+                w.typed_lock.unlock();
+                return Err(e);
+            }
+            unsafe { (*l).len = n as usize };
+            if n == 0 {
+                break;
+            }
+        }
+        any = true;
+        let from = w.typed_at;
+        let mut at = from;
+        while at < w.typed.len() && w.typed[at] != 10 {
+            at += 1;
+        }
+        let l = &mut *left as *mut Vec<u8> as *mut List;
+        crate::list::push_bytes(l, unsafe { w.typed.as_ptr().add(from) }, at - from);
+        if at < w.typed.len() {
+            w.typed_at = at + 1;
+            if left.last() == Some(&13) {
+                left.pop();
+            }
+            break;
+        }
+        w.typed_at = at;
+    }
+    w.typed_lock.unlock();
+    Ok(if any { 1 } else { 0 })
+}
+
+fn ask(_: i32) {
+    // Whoever asks twice does not want to wait.
+    if crate::world::swap(&mut world().asked, 1) != 0 { unsafe { _exit(130) } }
+}
+
+fn act(what: u32, a: &str, b: &[u8], n: i64) -> Result<i64, i64> {
+    match what {
+        1 => read_file(a),
+        // To write, make and empty it, and to write at its end and make it.
+        2 => write_file(a, 0x601, b),
+        3 => write_file(a, 0x209, b),
+        4 => {
+            if a.contains("\0") {
+                return Ok(0);
+            }
+            let p = "{a}\0";
+            Ok(if unsafe { access(p.as_ptr(), 0) } == 0 { 1 } else { 0 })
+        }
+        5 => remove(a),
+        6 => {
+            let mut to: Vec<u8> = Vec::new();
+            lossy(b, &mut to);
+            let to = path(text(to.as_ptr(), to.len()))?;
+            let from = path(a)?;
+            done(unsafe { c_rename(from.as_ptr(), to.as_ptr()) })
+        }
+        7 => make_folders(a),
+        8 => {
+            let mut all: Vec<u8> = Vec::new();
+            names_in(a, &mut all)?;
+            me().left = all;
+            Ok(0)
+        }
+        9 => {
+            let w = world();
+            let mut all: Vec<u8> = Vec::new();
+            for i in 1..w.argument_count {
+                let p = unsafe { *(w.arguments as *const *const u8).add(i) };
+                lossy(c_text(p), &mut all);
+                all.push(0);
+            }
+            me().left = all;
+            Ok(0)
+        }
+        10 => {
+            // The system does not like other names.
+            if a.is_empty() || a.contains("=") || a.contains("\0") {
+                return Err(-1);
+            }
+            let Some(value) = variable(&"{a}\0") else { return Err(-1) };
+            leave(value);
+            Ok(0)
+        }
+        11 => {
+            let mut v: u32 = 0;
+            unsafe { arc4random_buf(&mut v as *mut u32 as P, 4) };
+            Ok(v as i64)
+        }
+        12 => Ok((clock(0) / 1_000_000) as i64),
+        13 => Ok((now() - world().since) as i64),
+        14 => line(),
+        15 => {
+            if a.contains("\0") {
+                return Ok(0);
+            }
+            let p = "{a}\0";
+            Ok(if is_folder(&p, true) { 1 } else { 0 })
+        }
+        16 => {
+            let p = path(a)?;
+            let full = unsafe { realpath(p.as_ptr(), 0) };
+            if full.is_null() {
+                return Err(failed());
+            }
+            leave(c_text(full));
+            unsafe { free(full) };
+            Ok(0)
+        }
+        17 => remove_all(a),
+        18 => program(a, b),
+        // Which system this is.
+        19 => Ok(2),
+        20 => socket::connect(a),
+        21 => socket::listen(a),
+        22 => socket::port(n),
+        23 => socket::accept(n),
+        24 => socket::read(n, a),
+        25 => socket::write(n, a, b),
+        26 => Ok(socket::close(n)),
+        30 => {
+            unsafe {
+                // SIGINT and SIGTERM
+                on_signal(2, ask);
+                on_signal(15, ask);
+            }
+            while crate::world::add(&mut world().asked, 0) == 0 {
+                if stopped() {
+                    return Err(-6);
+                }
+                unsafe { usleep(20_000) };
+            }
+            Ok(0)
+        }
+        _ => {
+            let at = if n < 0 {
+                0
+            } else if n as usize > b.len() {
+                b.len()
+            } else {
+                n as usize
+            };
+            let mut out = [0 as u64; 4];
+            let to = out.as_mut_ptr() as P;
+            let fine = match what {
+                40 => crypto::sha256(b, to),
+                41 => crypto::hmac(&b[..at], &b[at..], to),
+                _ => {
+                    let rounds = number(bytes_of(a));
+                    let wrong = rounds > 0xffff_ffff || rounds == 0 && a != "0";
+                    let rounds = if wrong { 1 } else { rounds as u32 };
+                    crypto::pbkdf2(&b[..at], &b[at..], rounds, to)
+                }
+            };
+            if !fine {
+                return Err(other("no such library"));
+            }
+            me().left = bytes(to, 32).to_vec();
+            Ok(0)
+        }
+    }
+}
+
+#[export_name = "ahom_os_call"]
+fn call(what: u32, a: *const u8, a_len: usize, b: *const u8, b_len: usize, n: i64) -> i64 {
+    match act(what, text(a, a_len), bytes(b, b_len), n) {
+        Ok(v) => v,
+        Err(e) => e,
+    }
+}
+
+/// Moves the bytes into an empty `Vec<u8>`.
+#[export_name = "ahom_os_take"]
+fn give(to: *mut Vec<u8>) {
+    let all = take(&mut me().left);
+    unsafe { to.write(all) };
+}

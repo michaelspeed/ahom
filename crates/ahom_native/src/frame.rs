@@ -256,6 +256,16 @@ impl<'a, 'f, 'p> Gen<'a, 'f, 'p> {
         Ok(())
     }
 
+    /// What C calls instead of the function itself.
+    pub fn export(&mut self, i: usize) -> Result<(), String> {
+        let ty = self.cx.p.fns[i].body.ty.clone();
+        self.returns(&ty);
+        let params = std::mem::take(&mut self.params);
+        let v = self.call(self.cx.fns[i], &params, &ty, self.ret);
+        self.finish(v);
+        Ok(())
+    }
+
     fn foreign(
         &mut self,
         symbol: &str,
@@ -267,8 +277,16 @@ impl<'a, 'f, 'p> Gen<'a, 'f, 'p> {
         sig.params.extend(params.iter().map(Cx::c_abi));
         sig.returns.extend(reg(ret).map(AbiParam::new));
         let sig = self.b.import_signature(sig);
-        let id = self.cx.foreign(symbol)?;
-        let code = self.data(id);
+        let code = match self.cx.exports.get(symbol).copied() {
+            Some(id) => {
+                let f = self.func(id);
+                self.b.ins().func_addr(types::I64, f)
+            }
+            None => {
+                let id = self.cx.foreign(symbol)?;
+                self.data(id)
+            }
+        };
         Ok(self.call_address(code, sig, args, ret, self.ret))
     }
 

@@ -36,6 +36,10 @@ pub fn build(ck: &Checker, main: FnId) -> Result<(Program, Vec<FnId>), Diagnosti
         m.implements.extend(imp.fns.values().map(|f| (*f, i)));
     }
     let main = m.function(main, Vec::new());
+    for id in ck.exported() {
+        m.function(id, Vec::new());
+        m.native = true;
+    }
     let mut examples = ck.examples.clone();
     m.native |= examples.iter().any(|x| x.orders);
     for x in &mut examples {
@@ -63,6 +67,7 @@ pub fn build(ck: &Checker, main: FnId) -> Result<(Program, Vec<FnId>), Diagnosti
                 f.std = ck.is_std(ck.fns[id].module);
                 f.prelude = ck.fns[id].module == crate::defs::PRELUDE;
                 f.marks = ck.marks(id);
+                f.export = ck.export(id).cloned();
                 m.fns[at] = Some(f);
             }
             Todo::Const(at, id, args) => {
@@ -108,6 +113,7 @@ fn no_fn() -> Fn {
         own: None,
         keeps: Vec::new(),
         foreign: None,
+        export: None,
         std: false,
         prelude: false,
         marks: Marks::default(),
@@ -504,6 +510,7 @@ impl Mono<'_, '_> {
             own: None,
             keeps: Vec::new(),
             foreign: None,
+            export: None,
             std: false,
             prelude: false,
             marks: Marks::default(),
