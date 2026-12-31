@@ -3278,7 +3278,9 @@ mod crypto {
     fn hash(kind: usize, key: &[u8], data: &[u8], out: &mut [u8]) -> bool {
         let (Ok(k), Ok(n)) = (key.len().try_into(), data.len().try_into()) else { return false };
         let (o, len) = (out.as_mut_ptr(), out.len() as u32);
-        unsafe { BCryptHash(kind, key.as_ptr(), k, data.as_ptr(), n, o, len) == 0 }
+        // An address without a length would be a mistake.
+        let key = if k == 0 { std::ptr::null() } else { key.as_ptr() };
+        unsafe { BCryptHash(kind, key, k, data.as_ptr(), n, o, len) == 0 }
     }
 
     pub fn sha256(data: &[u8], out: &mut [u8]) -> bool {
@@ -3286,7 +3288,8 @@ mod crypto {
     }
 
     pub fn hmac(key: &[u8], data: &[u8], out: &mut [u8]) -> bool {
-        hash(HMAC_SHA256, key, data, out)
+        // The method fills short keys up with zeros, so this is the same as none.
+        hash(HMAC_SHA256, if key.is_empty() { &[0] } else { key }, data, out)
     }
 
     pub fn pbkdf2(password: &[u8], salt: &[u8], rounds: u32, out: &mut [u8]) -> bool {

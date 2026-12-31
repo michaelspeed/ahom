@@ -1,5 +1,5 @@
-//! Digests, keys and passwords. The library of the system does the work: CommonCrypto on macOS, and
-//! OpenSSL on Linux.
+//! Digests, keys and passwords. The library of the system does the work: CommonCrypto on macOS,
+//! OpenSSL on Linux, and CNG on Windows.
 
 use super::os::{call, taken};
 use super::random::Random;

@@ -261,6 +261,8 @@ const WINDOW_FLAGS: &[&str] = if cfg!(target_os = "macos") {
         "-lobjc",
         "-liconv",
     ]
+} else if cfg!(windows) {
+    &["user32.lib", "gdi32.lib", "imm32.lib", "dwmapi.lib", "uxtheme.lib", "ole32.lib"]
 } else {
     &["-lgcc_s", "-lutil", "-lrt"]
 };
