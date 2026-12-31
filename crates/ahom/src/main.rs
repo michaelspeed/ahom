@@ -13,6 +13,9 @@ Commands:
   test [PATH] [--only TEXT] [--seed N]
                           check a program and run its examples and tests; --only picks those
                           with a text in their name, --seed makes up other values
+  verify [PATH] [--only TEXT] [--all]
+                          prove that contracts hold for all arguments, with the solver Z3;
+                          --all also proves that functions without one do not panic
   fmt [--check] PATH...   rewrite files in the standard layout; --check only lists them
   lsp                     talk to an editor over standard input and output
 
@@ -75,6 +78,25 @@ fn command(args: &[String]) -> u8 {
                 None => 1,
             })
         }
+        Some("verify") => {
+            let (mut only, mut paths) = (String::new(), Vec::new());
+            let mut how: Check = ahom_check::check_to_prove;
+            let mut rest = rest.iter();
+            while let Some(a) = rest.next() {
+                match a.as_str() {
+                    "--all" => how = ahom_check::check_to_prove_all,
+                    "--only" => match rest.next() {
+                        Some(text) => only = text.clone(),
+                        None => return usage("`--only` needs a text"),
+                    },
+                    _ => paths.push(a.clone()),
+                }
+            }
+            one_path(&paths, |p| match checked(p, how) {
+                Some((mut program, map)) => verify(&mut program, &map, &only),
+                None => 1,
+            })
+        }
         Some("fmt") => fmt(rest),
         Some("lsp") => {
             let (input, output) = (std::io::stdin().lock(), std::io::stdout().lock());
@@ -128,7 +150,30 @@ fn report(diags: &[Diagnostic], map: &SourceMap) {
     }
 }
 
+type Check = fn(&mut SourceMap, &ahom_syntax::ast::File) -> ahom_check::Checked;
+
+/// Checks a program, and proves what its attributes ask for.
 fn check(path: &Path) -> Option<(ahom_check::tir::Program, SourceMap)> {
+    let (program, map) = checked(path, ahom_check::check)?;
+    let report = ahom_verify::prove_marked(&program);
+    for d in &report.diags {
+        eprintln!("{}", d.render(&map));
+    }
+    report.diags.is_empty().then_some((program, map))
+}
+
+fn verify(program: &mut ahom_check::tir::Program, map: &SourceMap, only: &str) -> u8 {
+    program.proofs.retain(|p| p.name.contains(only));
+    let r = ahom_verify::prove_marked(program);
+    for d in &r.diags {
+        eprintln!("{}", d.render(map));
+    }
+    let more = if r.skipped > 0 { format!(", {} not tried", r.skipped) } else { String::new() };
+    println!("{} proved, {} not proved{more}", r.proved, r.failed);
+    !r.diags.is_empty() as u8
+}
+
+fn checked(path: &Path, how: Check) -> Option<(ahom_check::tir::Program, SourceMap)> {
     let loaded = root_file(path)
         .and_then(|p| loader::load(&p).map_err(|e| format!("cannot read {}: {e}", p.display())));
     let mut loaded = match loaded {
@@ -143,7 +188,7 @@ fn check(path: &Path) -> Option<(ahom_check::tir::Program, SourceMap)> {
         report(&loaded.diags, &loaded.map);
         return None;
     }
-    let checked = ahom_check::check(&mut loaded.map, &loaded.root);
+    let checked = how(&mut loaded.map, &loaded.root);
     report(&checked.diags, &loaded.map);
     Some((checked.program?, loaded.map))
 }

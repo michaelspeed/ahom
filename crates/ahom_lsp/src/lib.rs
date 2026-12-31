@@ -76,6 +76,16 @@ struct Server<W> {
     last: Option<Program>,
 }
 
+/// How far a program is looked at.
+#[derive(Clone, Copy, PartialEq)]
+enum Depth {
+    /// Even if it does not parse.
+    Broken,
+    Whole,
+    /// Functions with `#[verified]` are proved as well.
+    Proofs,
+}
+
 impl<W: Write> Server<W> {
     fn send(&mut self, mut m: Vec<(&str, Json)>) -> std::io::Result<()> {
         m.insert(0, ("jsonrpc", "2.0".into()));
@@ -110,7 +120,8 @@ impl<W: Write> Server<W> {
                 }
                 _ => return Ok(()),
             }
-            return self.check(&path);
+            // Proofs can take a moment, which is too long while someone types.
+            return self.check(&path, method != "textDocument/didChange");
         }
         let result = match method {
             "initialize" => capabilities(),
@@ -186,19 +197,24 @@ impl<W: Write> Server<W> {
         loader::load_with(path, &read).ok()
     }
 
-    /// Checks a program. With `anyway`, this also happens if it does not parse.
+    /// Checks a program.
     fn program(
         &self,
         path: &Path,
         new: &HashMap<PathBuf, String>,
-        anyway: bool,
+        depth: Depth,
     ) -> Option<Program> {
         let check = || {
             let mut l = self.load(path, new)?;
-            if !anyway && l.diags.iter().any(Diagnostic::is_error) {
+            if depth != Depth::Broken && l.diags.iter().any(Diagnostic::is_error) {
                 return Some(Program { map: l.map, diags: l.diags, notes: Notes::default() });
             }
-            let checked = ahom_check::inspect(&mut l.map, &l.root);
+            let mut checked = ahom_check::inspect(&mut l.map, &l.root);
+            if depth == Depth::Proofs
+                && let Some(p) = &checked.program
+            {
+                checked.diags.extend(ahom_verify::prove_marked(p).diags);
+            }
             Some(Program { map: l.map, diags: checked.diags, notes: checked.notes })
         };
         // A bug in the checker says nothing about the program, and must not end the server.
@@ -225,8 +241,9 @@ impl<W: Write> Server<W> {
         find().unwrap_or(Json::Null)
     }
 
-    fn check(&mut self, path: &Path) -> std::io::Result<()> {
-        let program = self.program(path, &HashMap::new(), false);
+    fn check(&mut self, path: &Path, prove: bool) -> std::io::Result<()> {
+        let program =
+            self.program(path, &HashMap::new(), if prove { Depth::Proofs } else { Depth::Whole });
         let Some(program) = program else { return Ok(()) };
         let mut all: BTreeMap<PathBuf, Vec<Json>> = BTreeMap::new();
         for (_, f) in program.map.files().filter(|(_, f)| is_real(f)) {

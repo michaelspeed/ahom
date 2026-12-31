@@ -2,7 +2,8 @@
 //!
 //! `//# name: kind` starts a program, and `//= text` lines give the output that it must print.
 //! The kinds are `run`, `status N`, `panic TEXT`, `error CODE TEXT` and `warn CODE`, where the text
-//! must appear in the message. `passes` and `fails TEXT` run the examples and tests instead.
+//! must appear in the message. Cases with `#[verified]` functions need the solver Z3, and are left
+//! out without it. `passes` and `fails TEXT` run the examples and tests instead.
 
 use ahom_syntax::{Diagnostic, SourceMap, parser};
 use std::collections::BTreeSet;
@@ -67,6 +68,11 @@ fn judge(case: &Case) -> Result<(), String> {
         let checked = ahom_check::check(&mut map, &parsed.file);
         diags = checked.diags;
         program = checked.program;
+        if let Some(p) = program.as_mut().filter(|p| !p.proofs.is_empty()) {
+            let Some(z3) = ahom_verify::find() else { return Ok(()) };
+            let cache = ahom_verify::Cache::open(None);
+            diags.extend(ahom_verify::prove_with(p, Some(&z3), &cache).diags);
+        }
     }
     let shown: String = diags.iter().map(|d| d.render(&map)).collect();
     let (kind, rest) = case.kind.split_once(' ').unwrap_or((&case.kind, ""));
@@ -284,8 +290,11 @@ fn compare(programs: &[(String, String)], fuel: Option<u64>) -> usize {
 }
 
 fn runnable() -> Vec<Case> {
+    programs(&["run", "status", "panic"])
+}
+
+fn programs(kinds: &[&str]) -> Vec<Case> {
     let only = std::env::var("AHOM_CASE").unwrap_or_default();
-    let kinds = ["run", "status", "panic"];
     let mut all = all_cases();
     all.retain(|c| kinds.contains(&c.kind.split(' ').next().unwrap()) && c.name.contains(&only));
     // The interpreter cannot run these, and a change could make them do anything.
@@ -482,6 +491,25 @@ fn damage(source: &str, kind: usize, random: &mut impl FnMut(usize) -> usize) ->
             words[names[to]] = words[names[from]];
             words.concat()
         }
+        // Slightly wrong numbers and comparisons.
+        7 | 8 => {
+            const SAME: [&str; 12] = [
+                " < ", " <= ", " > ", " >= ", " == ", " != ", " + ", " - ", " * ", " / ", "0", "1",
+            ];
+            let found: Vec<(usize, &str)> =
+                SAME.iter().flat_map(|s| source.match_indices(s).map(|(at, s)| (at, s))).collect();
+            if found.is_empty() {
+                return source.to_string();
+            }
+            let (at, old) = found[random(found.len())];
+            let kind = SAME.iter().position(|s| *s == old).unwrap();
+            let new = match kind {
+                0..6 => SAME[random(6)],
+                6..10 => SAME[6 + random(4)],
+                _ => ["0", "1", "2", "9"][random(4)],
+            };
+            format!("{}{new}{}", &source[..at], &source[at + old.len()..])
+        }
         0 => cut(a),
         1 => cut(a) + &rest(a + b),
         2 => cut(a) + pieces[random(pieces.len())] + &rest(a),
@@ -541,6 +569,88 @@ fn broken_programs_are_survived() {
     if let Some(e) = failed {
         std::panic::resume_unwind(e);
     }
+}
+
+/// Tries to prove everything in a program. If that works, it must not fail in any run. Gives what
+/// stood in the way of a proof, if anything did.
+fn prove_and_run(source: &str, z3: &Path) -> Option<Vec<String>> {
+    let mut map = SourceMap::default();
+    let id = map.add("case.ah".into(), source.to_string());
+    let parsed = parser::parse(id, source);
+    if parsed.diags.iter().any(Diagnostic::is_error) {
+        return None;
+    }
+    let program = ahom_check::check_to_prove_all(&mut map, &parsed.file).program?;
+    let cache = ahom_verify::Cache::open(None);
+    let outcomes = ahom_verify::prove(&program, Some(z3), &cache)
+        .unwrap_or_else(|e| panic!("{e}, for\n{source}"));
+    let mut problems = Vec::new();
+    for (p, o) in program.proofs.iter().zip(outcomes) {
+        match o {
+            ahom_verify::Outcome::Proved => {}
+            ahom_verify::Outcome::Failed(all) => {
+                problems.extend(all.into_iter().map(|x| format!("{}: {}", p.name, x.message)));
+            }
+            ahom_verify::Outcome::Skipped(x) => {
+                problems.push(format!("{}: SKIPPED {}", p.name, x.message));
+            }
+        }
+    }
+    if !problems.is_empty() || program.native {
+        return Some(problems);
+    }
+    let fine = |m: &str| {
+        // Proofs are not about how long something takes, or how much memory it needs.
+        ["too long", "the stack is full"].iter().any(|t| m.contains(t))
+    };
+    let (_, status, message) = interpret(&program, &map, Some(20_000));
+    assert!(status != 101 || fine(&message), "proved, but fails: {message}\n{source}");
+    for s in &program.subjects {
+        if let Some(t) = ahom_interp::try_function(&program, s, 0, STACK)
+            && let Some((args, p)) = t.failure
+        {
+            assert!(fine(&p.message), "proved, but fails with {args}: {}\n{source}", p.message);
+        }
+    }
+    Some(problems)
+}
+
+/// Whatever was proved holds in every run, also for programs that were changed.
+#[test]
+fn proofs_hold_when_programs_run() {
+    let Some(z3) = ahom_verify::find() else { return };
+    let rounds = std::env::var("AHOM_PROOF_ROUNDS").map_or(1, |n| n.parse().unwrap());
+    let mut random = random(std::env::var("AHOM_SEED").map_or(0, |n| n.parse().unwrap()));
+    let mut all = Vec::new();
+    for case in programs(&["run", "status", "panic", "passes", "fails"]) {
+        for round in 0..=rounds {
+            let text = match round {
+                0 => case.source.clone(),
+                _ => damage(&case.source, 4 + random(5), &mut random),
+            };
+            all.push((case.name.clone(), round, text));
+        }
+    }
+    let found = each(all.len(), |i| {
+        std::panic::catch_unwind(|| prove_and_run(&all[i].2, &z3)).map_err(|_| i)
+    });
+    let (mut proved, mut tried) = (0, 0);
+    let mut wrong = Vec::new();
+    for ((name, round, _), f) in all.iter().zip(found) {
+        match f {
+            Ok(Some(problems)) => {
+                tried += 1;
+                proved += problems.is_empty() as usize;
+                if *round == 0 && std::env::var("AHOM_PROOF_REPORT").is_ok() {
+                    problems.iter().for_each(|p| println!("{name}: {p}"));
+                }
+            }
+            Ok(None) => {}
+            Err(_) => wrong.push(name),
+        }
+    }
+    println!("{proved} of {tried} programs were proved");
+    assert!(wrong.is_empty(), "{wrong:?}");
 }
 
 #[test]

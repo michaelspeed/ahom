@@ -454,3 +454,18 @@ fn text_has_colours() {
     ];
     assert_eq!(data, wanted.concat());
 }
+
+/// Needs the solver Z3, and does nothing without it.
+#[test]
+fn failed_proofs_are_shown() {
+    if ahom_verify::find().is_none() {
+        return;
+    }
+    let text =
+        "#[verified]\nfn next(n: i32) -> i32 {\n    n + 1\n}\n\nfn main() {\n    next(1);\n}\n";
+    let mut s = Session::new("proofs", &[("a.ah", text)]);
+    s.open("a.ah", text);
+    let a = s.end();
+    let errors = a.errors("a.ah");
+    assert!(errors[0][0].contains("may overflow"), "{errors:?}");
+}

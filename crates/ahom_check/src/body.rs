@@ -261,7 +261,19 @@ pub fn check_fn<'a>(ck: &mut Checker<'a>, id: FnId) -> tir::Fn {
     let name = ast.name.name.clone();
     let foreign = ck.fns[id].foreign.clone();
     let (contracts, keeps) = (Vec::new(), Vec::new());
-    tir::Fn { name, params: pats, body, olds, contracts, own: None, keeps, foreign }
+    tir::Fn {
+        name,
+        params: pats,
+        body,
+        olds,
+        contracts,
+        own: None,
+        keeps,
+        foreign,
+        std: false,
+        prelude: false,
+        marks: Default::default(),
+    }
 }
 
 pub fn check_const(ck: &mut Checker, id: usize) -> tir::Body {

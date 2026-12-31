@@ -8,3 +8,4 @@ publish.workspace = true
 ahom_syntax.workspace = true
 ahom_fmt.workspace = true
 ahom_check.workspace = true
+ahom_verify.workspace = true

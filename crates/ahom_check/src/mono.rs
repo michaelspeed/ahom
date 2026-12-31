@@ -42,6 +42,7 @@ pub fn build(ck: &Checker, main: FnId) -> Result<(Program, Vec<FnId>), Diagnosti
         x.params.iter_mut().for_each(|p| m.pat(p, &[]));
     }
     let subjects = m.subjects();
+    let mut proofs = m.proofs();
     let mut missing = Vec::new();
     while let Some(t) = m.todo.pop() {
         match t {
@@ -58,6 +59,9 @@ pub fn build(ck: &Checker, main: FnId) -> Result<(Program, Vec<FnId>), Diagnosti
                 f.olds.iter_mut().for_each(|o| m.expr(&mut o.1, &args));
                 m.contracts(&mut f, id, &args);
                 m.native |= f.foreign.is_some();
+                f.std = ck.is_std(ck.fns[id].module);
+                f.prelude = ck.fns[id].module == crate::defs::PRELUDE;
+                f.marks = ck.marks(id);
                 m.fns[at] = Some(f);
             }
             Todo::Const(at, id, args) => {
@@ -74,6 +78,7 @@ pub fn build(ck: &Checker, main: FnId) -> Result<(Program, Vec<FnId>), Diagnosti
             return Err(e);
         }
     }
+    m.used_proofs(&mut proofs);
     let program = Program {
         fns: m.fns.into_iter().map(Option::unwrap).collect(),
         consts: m.consts.into_iter().map(Option::unwrap).collect(),
@@ -83,6 +88,7 @@ pub fn build(ck: &Checker, main: FnId) -> Result<(Program, Vec<FnId>), Diagnosti
         tables: m.tables,
         examples,
         subjects,
+        proofs,
         libraries: ck.libraries.clone(),
         native: m.native,
         main,
@@ -101,6 +107,9 @@ fn no_fn() -> Fn {
         own: None,
         keeps: Vec::new(),
         foreign: None,
+        std: false,
+        prelude: false,
+        marks: Marks::default(),
     }
 }
 
@@ -229,44 +238,125 @@ impl Mono<'_, '_> {
         at
     }
 
+    /// Whether a function of the program has a contract, or belongs to a trait where it has one.
+    fn has_contract(&self, id: FnId) -> bool {
+        let ck = self.ck;
+        let f = &ck.fns[id];
+        !ck.is_std(f.module)
+            && (f.contract.is_some()
+                || self.implements.get(&id).is_some_and(|&i| {
+                    let tr = ck.trait_impls[i].of_trait.as_ref().unwrap();
+                    let wanted = ck.traits[tr.id].fns.get(&f.name);
+                    wanted.is_some_and(|w| ck.fns[*w].contract.is_some())
+                }))
+    }
+
+    /// Numbers, which stand in for type parameters, or `None` if these need something else.
+    fn stand_in(&self, id: FnId) -> Option<Vec<Ty>> {
+        let f = &self.ck.fns[id];
+        let args = f.generics.iter().map(|g| match g.of {
+            Some(_) => Ty::Num(3),
+            None => Ty::Int(IntTy::I32),
+        });
+        let args: Vec<Ty> = args.collect();
+        let fits = f.outer_preds.iter().chain(&f.preds).all(|p| {
+            let p = p.subst(&args);
+            p.assoc.is_empty() && matches!(self.ck.solve(&p.ty, &p.tr), Answer::Yes(_))
+        });
+        fits.then_some(args)
+    }
+
+    /// Whether `ahom_verify` has to look at a function.
+    fn to_prove(&self, id: FnId) -> bool {
+        let f = &self.ck.fns[id];
+        self.ck.marks(id).verified
+            || f.foreign.is_none()
+                && match self.ck.prove {
+                    crate::Prove::Marked => false,
+                    crate::Prove::Contracts => self.has_contract(id),
+                    crate::Prove::All => !self.ck.is_std(f.module),
+                }
+    }
+
+    /// The functions to prove, whether or not the program uses them.
+    fn proofs(&mut self) -> Vec<Proof> {
+        let mut out = Vec::new();
+        for id in 0..self.ck.fns.len() {
+            let f = &self.ck.fns[id];
+            if !self.to_prove(id) || f.in_trait.is_some() && f.ast.body.is_none() {
+                continue;
+            }
+            let args = self.stand_in(id);
+            let marks = self.ck.marks(id);
+            let mut proof = Proof {
+                id: None,
+                name: f.name.clone(),
+                span: f.span,
+                marks,
+                names: self.param_names(id),
+                args: String::new(),
+            };
+            if let Some(args) = args {
+                proof.args = self.written(&args);
+                proof.id = Some(self.function(id, args));
+            }
+            out.push(proof);
+        }
+        out
+    }
+
+    /// Adds what the program uses with other types.
+    fn used_proofs(&mut self, out: &mut Vec<Proof>) {
+        let mut used: Vec<(FnId, Vec<Ty>, usize)> =
+            self.fn_ids.iter().map(|((f, args), at)| (*f, args.clone(), *at)).collect();
+        used.sort_by_key(|u| u.2);
+        for (id, args, at) in used {
+            if args.is_empty() || !self.to_prove(id) || out.iter().any(|p| p.id == Some(at)) {
+                continue;
+            }
+            let f = &self.ck.fns[id];
+            out.retain(|p| p.id.is_some() || p.span != f.span);
+            out.push(Proof {
+                id: Some(at),
+                name: f.name.clone(),
+                span: f.span,
+                marks: self.ck.marks(id),
+                names: self.param_names(id),
+                args: self.written(&args),
+            });
+        }
+    }
+
+    fn written(&self, args: &[Ty]) -> String {
+        args.iter().map(|t| self.ck.show(t)).collect::<Vec<_>>().join(", ")
+    }
+
+    fn param_names(&self, id: FnId) -> Vec<String> {
+        let ck = self.ck;
+        let names = ck.fns[id].ast.params.iter().map(|p| match &p.kind {
+            ahom_syntax::ast::ParamKind::Typed(p, _) => {
+                let span = p.span;
+                ck.map.file(span.file).text[span.lo as usize..span.hi as usize].to_string()
+            }
+            _ => "self".to_string(),
+        });
+        names.collect()
+    }
+
     /// The functions that promise something and need nothing from outside.
     fn subjects(&mut self) -> Vec<Subject> {
         let ck = self.ck;
         let mut out = Vec::new();
         for (id, f) in ck.fns.iter().enumerate() {
-            let from_trait = self.implements.get(&id).is_some_and(|&i| {
-                let tr = ck.trait_impls[i].of_trait.as_ref().unwrap();
-                ck.traits[tr.id].fns.get(&f.name).is_some_and(|w| ck.fns[*w].contract.is_some())
-            });
-            if f.contract.is_none() && !from_trait
-                || ck.is_std(f.module)
+            if !self.has_contract(id)
                 || f.in_trait.is_some()
                 || !f.needs.is_empty()
                 || f.params.is_empty()
             {
                 continue;
             }
-            // Numbers stand in for type parameters.
-            let args = f.generics.iter().map(|g| match g.of {
-                Some(_) => Ty::Num(3),
-                None => Ty::Int(IntTy::I32),
-            });
-            let args: Vec<Ty> = args.collect();
-            let fits = f.outer_preds.iter().chain(&f.preds).all(|p| {
-                let p = p.subst(&args);
-                p.assoc.is_empty() && matches!(ck.solve(&p.ty, &p.tr), Answer::Yes(_))
-            });
-            if !fits {
-                continue;
-            }
-            let names = f.ast.params.iter().map(|p| match &p.kind {
-                ahom_syntax::ast::ParamKind::Typed(p, _) => {
-                    let span = p.span;
-                    ck.map.file(span.file).text[span.lo as usize..span.hi as usize].to_string()
-                }
-                _ => "self".to_string(),
-            });
-            let names = names.collect();
+            let Some(args) = self.stand_in(id) else { continue };
+            let names = self.param_names(id);
             out.push(Subject { id: self.function(id, args), names });
         }
         out
@@ -413,6 +503,9 @@ impl Mono<'_, '_> {
             own: None,
             keeps: Vec::new(),
             foreign: None,
+            std: false,
+            prelude: false,
+            marks: Marks::default(),
         }));
         self.fns.len() - 1
     }

@@ -10,4 +10,5 @@ ahom_fmt.workspace = true
 ahom_check.workspace = true
 ahom_interp.workspace = true
 ahom_native.workspace = true
+ahom_verify.workspace = true
 ahom_lsp.workspace = true

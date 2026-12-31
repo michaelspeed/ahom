@@ -111,7 +111,8 @@ A contract says what code promises, next to the code. It is checked while the pr
 - `contract.example` (now): `example e` on a function is a condition that uses no parameters, usually a call and its result. `ahom test` checks it.
 - `contract.search` (now): `ahom test` also calls each function that has a contract and needs no service with made-up arguments that its `requires` and the invariants allow. Numbers stand in for type parameters. It reports the smallest failing arguments that it finds. The arguments are the same on every run.
 - `test.item` (now): `ahom test` runs each `test "name" { .. }`, which fails if it panics. A test with parameters, `test "name" (n: i32, xs: Vec<u8>) { .. }`, runs with many made-up values. They are the same on every run; `--seed` picks others. A failure is shown with the smallest values that were found for it.
-- `contract.proof` (step 6): `ahom verify` and `#[verified]`.
+- `contract.proof` (now): `ahom verify` proves for all arguments that functions keep their contracts and do not panic, with the solver Z3, and shows values for which that may fail. `#[verified]` on a function makes it an error if it is not proved. A call of a function with a contract counts for what its contract says and no more. Functions without one are looked into. A generic function is proved for each set of types that the program uses, or else for `i32`. A clause is checked while the program runs even if it was proved. Proofs trust Z3, the compiler, `Drop` functions, and that functions of `std` with loops do what they say.
+- `contract.total` (now): `#[total]` is `#[verified]`, and the function also comes to an end: its loops and calls to itself have a `decreases`, and it waits for nothing.
 
 ## Programs
 

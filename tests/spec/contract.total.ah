@@ -1,0 +1,91 @@
+//# ends: run
+#[total]
+fn log2(n: u32) -> u32
+    requires n > 0
+{
+    let (mut n, mut out) = (n, 0);
+    while n > 1 {
+        invariant out as u64 + n as u64 <= u32::MAX as u64;
+        decreases n;
+        n /= 2;
+        out += 1;
+    }
+    out
+}
+
+#[total]
+fn depth(n: u32) -> u32
+    ensures result <= n
+    decreases n
+{
+    if n == 0 { 0 } else { depth(n / 2) }
+}
+
+#[total]
+fn has(xs: &[i32], x: i32) -> bool {
+    for y in xs {
+        if *y == x {
+            return true;
+        }
+    }
+    false
+}
+
+fn main() {
+    println("{log2(1024)} {depth(9)} {has(&[1, 2], 2)}");
+}
+//= 10 0 true
+
+//# loop: error E0701 this loop needs `decreases` to show that it ends
+#[total]
+fn down(n: u32) -> u32 {
+    let mut n = n;
+    while n > 0 {
+        n -= 1;
+    }
+    n
+}
+
+fn main() {
+    println("{down(3)}");
+}
+
+//# recursion: error E0701 `down` calls itself, so it needs `decreases`
+#[total]
+fn down(n: u32) -> u32
+    ensures result == 0
+{
+    if n == 0 { 0 } else { down(n - 1) }
+}
+
+fn main() {
+    println("{down(3)}");
+}
+
+//# calls: error E0701 `wait` has a contract, but is not `#[total]`
+fn wait(n: u32) -> u32
+    ensures result >= n
+{
+    n
+}
+
+#[total]
+fn f(n: u32) -> u32 {
+    wait(n)
+}
+
+fn main() {
+    println("{f(3)}");
+}
+
+//# outside: error E0701 this waits for something outside of the program
+use std::time::sleep;
+
+#[total]
+fn f() {
+    sleep(1);
+}
+
+fn main() {
+    f();
+}

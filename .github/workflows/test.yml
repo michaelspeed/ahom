@@ -27,9 +27,18 @@ jobs:
           docker run -d --name db -p 54329:5432 -e POSTGRES_USER=ahom -e POSTGRES_PASSWORD=pw postgres:17
           for i in $(seq 30); do docker exec db pg_isready -h 127.0.0.1 -U ahom && break; sleep 1; done
           echo "AHOM_TEST_DB=postgres://ahom:pw@127.0.0.1:54329/ahom" >> "$GITHUB_ENV"
+      - name: Install the solver
+        run: |
+          python3 -m venv "$RUNNER_TEMP/z3"
+          "$RUNNER_TEMP/z3/bin/pip" install --only-binary :all: z3-solver==5.5.0.0
+          "$RUNNER_TEMP/z3/bin/z3" --version
+          echo "AHOM_Z3=$RUNNER_TEMP/z3/bin/z3" >> "$GITHUB_ENV"
+      # The tests link programs with the libraries that this puts next to `ahom`.
+      - run: cargo build --workspace
       - run: cargo test --workspace
       - run: cargo build --release
       - run: target/release/ahom test examples/tasks
+      - run: target/release/ahom verify examples/contracts.ah
       - name: Programs with windows link
         run: |
           target/release/ahom build examples/tasks/src/window.ah -o window

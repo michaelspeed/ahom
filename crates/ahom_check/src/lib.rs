@@ -44,6 +44,25 @@ pub fn check(map: &mut SourceMap, root: &File) -> Checked {
     start(map, root, false)
 }
 
+/// The same, along with what `ahom_verify` has to prove: every function that has a contract.
+pub fn check_to_prove(map: &mut SourceMap, root: &File) -> Checked {
+    run(map, root, Run { prove: Prove::Contracts, ..Run::default() })
+}
+
+/// The same, but with every function, which then must not panic.
+pub fn check_to_prove_all(map: &mut SourceMap, root: &File) -> Checked {
+    run(map, root, Run { prove: Prove::All, ..Run::default() })
+}
+
+/// Which functions to prove, besides those with an attribute that asks for it.
+#[derive(Clone, Copy, PartialEq, Default)]
+enum Prove {
+    #[default]
+    Marked,
+    Contracts,
+    All,
+}
+
 /// The same, along with what an editor wants to know.
 pub fn inspect(map: &mut SourceMap, root: &File) -> Checked {
     start(map, root, true)
@@ -124,14 +143,22 @@ fn standard(map: &mut SourceMap, items: &mut Vec<Item>, wanted: Option<&[&str]>)
 /// Looks at all of `std`, for the tests of the compiler.
 pub fn check_std(map: &mut SourceMap) -> Vec<Diagnostic> {
     let root = ahom_syntax::parser::parse(map.add("main.ah".into(), "".into()), "fn main() {}");
-    run(map, &root.file, false, true).diags
+    run(map, &root.file, Run { whole: true, ..Run::default() }).diags
 }
 
 fn start(map: &mut SourceMap, root: &File, notes: bool) -> Checked {
-    run(map, root, notes, false)
+    run(map, root, Run { notes, ..Run::default() })
 }
 
-fn run(map: &mut SourceMap, root: &File, notes: bool, whole: bool) -> Checked {
+#[derive(Default)]
+struct Run {
+    notes: bool,
+    whole: bool,
+    prove: Prove,
+}
+
+fn run(map: &mut SourceMap, root: &File, how: Run) -> Checked {
+    let Run { notes, whole, prove } = how;
     let wanted = if notes || whole { None } else { Some(reached(map)) };
     let text = include_str!("prelude.ah");
     let id = map.add("<prelude>".into(), text.into());
@@ -142,6 +169,7 @@ fn run(map: &mut SourceMap, root: &File, notes: bool, whole: bool) -> Checked {
     let mut checker = defs::Checker::new(map, &arena);
     checker.notes = notes.then(Default::default);
     checker.whole = whole;
+    checker.prove = prove;
     let mut out = checker.run(&prelude.file, root);
     // This one is only of use if there is nothing better to say.
     let better = |d: &Diagnostic| d.is_error() && d.message != flow::NO_VALUE;

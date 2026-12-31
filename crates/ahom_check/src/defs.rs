@@ -263,6 +263,9 @@ pub struct Checker<'a> {
     allow: bool,
     /// Whether to check all of `std`, even what the program does not use.
     pub whole: bool,
+    pub prove: crate::Prove,
+    /// The attributes of functions, by the places of their names.
+    marks: HashMap<Span, tir::Marks>,
     met: Vec<usize>,
     tests: Vec<(ModId, &'a TestItem)>,
     pub examples: Vec<tir::Example>,
@@ -355,6 +358,8 @@ impl<'a> Checker<'a> {
             arena,
             derives: Vec::new(),
             whole: false,
+            prove: Default::default(),
+            marks: HashMap::new(),
             services: Vec::new(),
             layers: Vec::new(),
             tasks: Vec::new(),
@@ -691,8 +696,13 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
-                ("total", _) => self.later(a.span, "`#[total]` is", 6),
-                ("verified", _) => self.later(a.span, "`#[verified]` is", 6),
+                ("total" | "verified", AttrArgs::None) if matches!(&item.kind, ItemKind::Fn(f) if f.body.is_some()) =>
+                {
+                    let ItemKind::Fn(f) = &item.kind else { unreachable!() };
+                    let marks = self.marks.entry(f.name.span).or_default();
+                    marks.verified = true;
+                    marks.total |= name == "total";
+                }
                 _ => self.error("E0101", a.span, "this attribute has no meaning here"),
             }
         }
@@ -1197,6 +1207,10 @@ impl<'a> Checker<'a> {
     }
 
     /// Whether a module comes with the compiler.
+    pub fn marks(&self, id: FnId) -> tir::Marks {
+        self.marks.get(&self.fns[id].span).copied().unwrap_or_default()
+    }
+
     pub fn is_std(&self, m: ModId) -> bool {
         m == PRELUDE || self.mods[m].parent.is_some_and(|p| self.is_std(p))
     }

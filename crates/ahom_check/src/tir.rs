@@ -19,6 +19,8 @@ pub struct Program {
     pub tables: Vec<Vec<FnId>>,
     pub examples: Vec<Example>,
     pub subjects: Vec<Subject>,
+    /// What `ahom_verify` has to prove.
+    pub proofs: Vec<Proof>,
     /// What a native program is linked with.
     pub libraries: Vec<Library>,
     /// Whether it uses raw pointers or functions of C, which the interpreter cannot do.
@@ -76,6 +78,32 @@ pub struct Fn {
     pub keeps: Vec<usize>,
     /// The name that C knows it by. Then `body` holds nothing.
     pub foreign: Option<String>,
+    /// Whether it belongs to `std`.
+    pub std: bool,
+    /// Whether it comes with the names that every program has.
+    pub prelude: bool,
+    pub marks: Marks,
+}
+
+/// The attributes of a function that ask for a proof.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct Marks {
+    pub verified: bool,
+    /// It also comes to an end, which includes `verified`.
+    pub total: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Proof {
+    /// `None` if no types are known that its type parameters allow.
+    pub id: Option<FnId>,
+    pub name: String,
+    pub span: Span,
+    pub marks: Marks,
+    /// Its parameters, as they are written.
+    pub names: Vec<String>,
+    /// The type arguments that it is proved for, as text. Empty if it has no type parameters.
+    pub args: String,
 }
 
 #[derive(Clone)]

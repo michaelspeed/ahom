@@ -162,6 +162,7 @@ dependencies = [
  "ahom_lsp",
  "ahom_native",
  "ahom_syntax",
+ "ahom_verify",
 ]
 
 [[package]]
@@ -193,6 +194,7 @@ dependencies = [
  "ahom_check",
  "ahom_fmt",
  "ahom_syntax",
+ "ahom_verify",
 ]
 
 [[package]]
@@ -224,6 +226,14 @@ dependencies = [
  "swash",
  "wgpu",
  "winit",
+]
+
+[[package]]
+name = "ahom_verify"
+version = "0.1.0"
+dependencies = [
+ "ahom_check",
+ "ahom_syntax",
 ]
 
 [[package]]

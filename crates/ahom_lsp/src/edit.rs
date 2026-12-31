@@ -2,7 +2,7 @@
 //! ones, and colours.
 
 use crate::json::{Json, map};
-use crate::{Program, Server, declaration, is_real, link, narrowest, range, to_uri};
+use crate::{Depth, Program, Server, declaration, is_real, link, narrowest, range, to_uri};
 use ahom_check::{Choice, Kind, MARK};
 use ahom_syntax::lexer::{RESERVED, StrTok, Tok, Token, lex};
 use ahom_syntax::source::SourceFile;
@@ -44,7 +44,7 @@ impl<W: Write> Server<W> {
             first = first.or(Some(text));
         }
         let new = HashMap::from([(path.to_path_buf(), first?)]);
-        let program = self.program(path, &new, true)?;
+        let program = self.program(path, &new, Depth::Broken)?;
         let id = program.map.files().find(|(_, f)| Path::new(&f.name) == path)?.0;
         Some((program, id))
     }
@@ -111,7 +111,9 @@ impl<W: Write> Server<W> {
         if !good || !fresh.diags.is_empty() || !fresh.comments.is_empty() {
             return Err(format!("`{new}` is not a name"));
         }
-        let p = self.program(path, &HashMap::new(), false).ok_or("the program cannot be read")?;
+        let p = self
+            .program(path, &HashMap::new(), Depth::Whole)
+            .ok_or("the program cannot be read")?;
         if p.diags.iter().any(Diagnostic::is_error) {
             return Err("fix the errors first; a name could be missed otherwise".into());
         }
@@ -148,7 +150,7 @@ impl<W: Write> Server<W> {
                 }
                 texts.insert(PathBuf::from(&f.name), out);
             }
-            let tried = self.program(path, &texts, false);
+            let tried = self.program(path, &texts, Depth::Whole);
             // The same names have to lead to the same places as before.
             if tried.is_some_and(|t| {
                 !t.diags.iter().any(Diagnostic::is_error)

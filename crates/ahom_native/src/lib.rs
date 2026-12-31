@@ -139,6 +139,9 @@ pub fn test(program: &mut Program, map: &SourceMap) -> Result<Vec<Ending>, Strin
             own: None,
             keeps: Vec::new(),
             foreign: None,
+            std: false,
+            prelude: false,
+            marks: Default::default(),
         });
     }
     if tests.is_empty() {
