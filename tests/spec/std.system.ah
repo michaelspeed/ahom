@@ -207,3 +207,29 @@ fn main() fails { IoError } {
 //= false 0 false
 //= Err(NotFound)
 //= some editor
+
+//# talk: run
+use std::os::IoError;
+use std::process::{Command, Programs};
+
+fn main() fails { IoError } {
+    let mut c = Command::new("cat", &["-u"]);
+    c.input = "one\n".bytes().collect();
+    let mut cat = Programs::start(&c)?;
+    for word in ["two", "three"] {
+        cat.write(&"{word}\n".bytes().collect())?;
+    }
+    let mut got = Vec::new();
+    while got.len() < 14 {
+        got.extend(cat.read(100)?);
+    }
+    println("{String::from_utf8(&got):?}");
+    let mut done = Programs::start(&Command::new("true", &[]))?;
+    println("{done.read(100)?.len()} {try { done.write(&[1, 2])? }:?}");
+    let none = try { Programs::start(&Command::new("no-such-program-here", &[]))? };
+    println("{none.err():?}");
+}
+
+//= Some("one\ntwo\nthree\n")
+//= 0 Err(Closed)
+//= Some(NotFound)

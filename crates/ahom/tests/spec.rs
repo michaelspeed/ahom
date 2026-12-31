@@ -52,8 +52,9 @@ fn expect(ok: bool, what: String) -> Result<(), String> {
 }
 
 fn judge(case: &Case) -> Result<(), String> {
-    // This library comes with every other system.
-    if cfg!(windows) && case.source.contains("#[link(name = \"z\")]") {
+    // Every other system has this library, and can talk to programs.
+    let missing = ["#[link(name = \"z\")]", "Programs::start"];
+    if cfg!(windows) && missing.iter().any(|m| case.source.contains(m)) {
         return Ok(());
     }
     let mut map = SourceMap::default();

@@ -2069,8 +2069,8 @@ mod task {
     use std::sync::{Arc, Condvar};
     use std::time::Duration;
 
-    /// Only the pages that a task touches take memory.
-    const STACK: usize = 16 << 20;
+    /// Only the pages that a task touches take memory. The prover of the compiler needs a lot.
+    const STACK: usize = 256 << 20;
 
     /// Something that waits for a change at an address.
     struct Waiter {
@@ -2942,6 +2942,21 @@ mod os {
     enum Socket {
         Stream(Arc<TcpStream>),
         Listener(Arc<TcpListener>),
+        /// A program that runs, and both of its ends.
+        #[cfg(unix)]
+        Program(Arc<TcpStream>, #[expect(dead_code)] Arc<Running>),
+    }
+
+    /// The program ends with this.
+    #[cfg(unix)]
+    struct Running(std::process::Child);
+
+    #[cfg(unix)]
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
     }
 
     static SOCKETS: Mutex<Vec<Option<Socket>>> = Mutex::new(Vec::new());
@@ -3040,6 +3055,8 @@ mod os {
     fn stream(at: i64) -> Result<Arc<TcpStream>, i64> {
         match lock(&SOCKETS).get(at as usize) {
             Some(Some(Socket::Stream(s))) => Ok(s.clone()),
+            #[cfg(unix)]
+            Some(Some(Socket::Program(s, _))) => Ok(s.clone()),
             _ => Err(-4),
         }
     }
@@ -3081,21 +3098,81 @@ mod os {
         drop(std::io::stdin().lock());
     }
 
-    /// Runs another program to its end. `a` holds its folder, how many variables follow, their
-    /// names and values, its name and its arguments. It leaves the length of what the program
-    /// wrote, that, and its errors. Gives its status.
-    fn program(a: &str, input: &[u8]) -> Result<i64, i64> {
-        use std::process::{Command, Stdio};
+    /// A program to run. `a` holds its folder, how many variables follow, their names and values,
+    /// its name and its arguments.
+    fn command(a: &str) -> std::process::Command {
         let mut parts = a.split('\0');
         let mut next = || parts.next().unwrap_or("");
         let folder = next();
         let count: usize = next().parse().unwrap_or(0);
         let vars: Vec<(&str, &str)> = (0..count).map(|_| (next(), next())).collect();
-        let mut c = Command::new(next());
+        let mut c = std::process::Command::new(next());
         if !folder.is_empty() {
             c.current_dir(folder);
         }
         c.envs(vars).args(parts);
+        c
+    }
+
+    /// Starts another program. What it reads and writes goes through one connection.
+    #[cfg(unix)]
+    fn start(a: &str, input: &[u8]) -> Result<i64, i64> {
+        use std::os::fd::OwnedFd;
+        use std::process::Stdio;
+        let (here, there) = std::os::unix::net::UnixStream::pair().map_err(wrong)?;
+        // Writing to a program that is gone is an error, and not the end of this one.
+        #[cfg(target_os = "macos")]
+        unsafe {
+            unsafe extern "C" {
+                fn setsockopt(fd: i32, level: i32, name: i32, value: *const i32, len: u32) -> i32;
+            }
+            // SOL_SOCKET and SO_NOSIGPIPE
+            setsockopt(here.as_raw_fd(), 0xffff, 0x1022, &1, 4);
+        }
+        here.set_nonblocking(true).map_err(wrong)?;
+        let mut c = command(a);
+        c.stdin(Stdio::from(OwnedFd::from(there.try_clone().map_err(wrong)?)));
+        c.stdout(Stdio::from(OwnedFd::from(there))).stderr(Stdio::null());
+        flush();
+        let child = Arc::new(Running(c.spawn().map_err(wrong)?));
+        let stream = Arc::new(TcpStream::from(OwnedFd::from(here)));
+        let at = keep(Socket::Program(stream, child));
+        if let Err(e) = send(at, input, 0) {
+            close(at);
+            return Err(e);
+        }
+        Ok(at)
+    }
+
+    #[cfg(not(unix))]
+    fn start(_: &str, _: &[u8]) -> Result<i64, i64> {
+        LEFT.set(b"programs cannot be talked to on this system yet".to_vec());
+        Err(-7)
+    }
+
+    fn send(at: i64, bytes: &[u8], ms: u64) -> Result<i64, i64> {
+        let s = stream(at)?;
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            match (&*s).write(rest) {
+                Ok(n) => rest = &rest[n..],
+                Err(e) if again(&e) => ready(&*s, true, ms)?,
+                Err(e) => return Err(wrong(e)),
+            }
+        }
+        Ok(0)
+    }
+
+    fn close(at: i64) {
+        let old = lock(&SOCKETS).get_mut(at as usize).and_then(|s| s.take());
+        drop(old);
+    }
+
+    /// Runs another program to its end. It leaves the length of what the program wrote, that, and
+    /// its errors. Gives its status.
+    fn program(a: &str, input: &[u8]) -> Result<i64, i64> {
+        use std::process::Stdio;
+        let mut c = command(a);
         c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         flush();
         let mut child = c.spawn().map_err(wrong)?;
@@ -3248,23 +3325,12 @@ mod os {
                     }
                 }
             }
-            25 => {
-                let s = stream(n)?;
-                let mut rest = b;
-                while !rest.is_empty() {
-                    match (&*s).write(rest) {
-                        Ok(n) => rest = &rest[n..],
-                        Err(e) if again(&e) => ready(&*s, true, numbers(a).1)?,
-                        Err(e) => return Err(wrong(e)),
-                    }
-                }
-                Ok(0)
-            }
+            25 => send(n, b, numbers(a).1),
             26 => {
-                let old = lock(&SOCKETS).get_mut(n as usize).and_then(|s| s.take());
-                drop(old);
+                close(n);
                 Ok(0)
             }
+            27 => start(a, b),
             30 => {
                 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
                 static ASKED: AtomicBool = AtomicBool::new(false);

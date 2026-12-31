@@ -76,6 +76,11 @@ impl Stream for TcpStream {
     }
 }
 
+/// The connection to a program that was started.
+pub(super) fn to_program(at: i64) -> Box<dyn Stream> {
+    Box::new(TcpStream { socket: Socket { at }, patience: 0 })
+}
+
 struct TcpListener {
     socket: Socket,
     port: u16,
