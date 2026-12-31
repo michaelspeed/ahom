@@ -223,6 +223,8 @@ fn link_file(
         System::Linux => args.extend(["-Wl,--gc-sections", "-lpthread", "-ldl", "-lm"]),
         System::Windows => args.extend([
             "/NOLOGO",
+            // The same program each time, without the hour in it.
+            "/Brepro",
             "/SUBSYSTEM:CONSOLE",
             "/DEFAULTLIB:msvcrt",
             "kernel32.lib",

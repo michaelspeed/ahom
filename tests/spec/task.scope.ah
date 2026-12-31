@@ -261,17 +261,21 @@ fn main() {
     let sum = scope {
         let mut all = Vec::new();
         for i in 0..300 {
-            all.push(spawn(move || {
-                sleep(100);
-                i
-            }));
+            all.push(
+                spawn(move || {
+                    sleep(100);
+                    i
+                }),
+            );
         }
         all.into_iter().map(|t| t.join()).sum()
     };
     let ms = (Clock::ticks() - start) / 1000000;
-    println("{sum} {ms >= 90 && ms < 10000}");
+    let fine = ms >= 90 && ms < 10000;
+    println("{sum} {if fine { "in time".to_string() } else { "{ms} ms" }}");
 }
-//= 44850 true
+
+//= 44850 in time
 
 //# many_never_wait: run
 use std::sync::Lock;
@@ -291,6 +295,7 @@ fn main() {
     }
     println("done");
 }
+
 //= done
 
 //# race_that_asks: run
@@ -310,6 +315,7 @@ fn main() {
     };
     println(&"{who}");
 }
+
 //= 2
 
 //# races_inside_each_other: run
@@ -320,27 +326,30 @@ fn main() {
     let sum = scope {
         let mut all = Vec::new();
         for i in 0..40 {
-            all.push(spawn(move || race {
-                {
-                    sleep(1 + i % 7);
-                    1
-                },
-                race {
+            all.push(
+                spawn(move || race {
                     {
-                        sleep(100000);
-                        100
+                        sleep(1 + i % 7);
+                        1
                     },
-                    {
-                        let (_keeps, waits) = channel::<i32>(1);
-                        waits.recv().unwrap_or(1000)
+                    race {
+                        {
+                            sleep(100000);
+                            100
+                        },
+                        {
+                            let (_keeps, waits) = channel::<i32>(1);
+                            waits.recv().unwrap_or(1000)
+                        },
                     },
-                },
-            }));
+                }),
+            );
         }
         all.into_iter().map(|t| t.join()).sum()
     };
     println(&"{sum}");
 }
+
 //= 40
 
 //# too_deep: panic the stack is full

@@ -224,7 +224,8 @@ W static int w_console(void) { die("there is no console"); return 0; }
 static u32 attributes(const struct stat *s, const char *path) {
     struct stat to;
     if (S_ISLNK(s->st_mode)) return !stat(path, &to) && S_ISDIR(to.st_mode) ? 1024 | 16 : 1024;
-    return S_ISDIR(s->st_mode) ? 16 : 128;
+    if (S_ISDIR(s->st_mode)) return 16;
+    return s->st_mode & S_IWUSR ? 128 : 1;
 }
 
 W static u32 w_GetFileAttributesW(const u16 *name) {
@@ -256,7 +257,25 @@ static int make(const char *p) {
     return e;
 }
 
-W static int w_DeleteFileW(const u16 *name) { return path_call(name, unlink); }
+// Windows does not remove a file that is marked as fixed.
+static int remove_file(const char *p) {
+    struct stat s;
+    if (!lstat(p, &s) && S_ISREG(s.st_mode) && !(s.st_mode & S_IWUSR)) {
+        errno = EACCES;
+        return -1;
+    }
+    return unlink(p);
+}
+
+W static int w_DeleteFileW(const u16 *name) { return path_call(name, remove_file); }
+
+W static int w_SetFileAttributesW(const u16 *name, u32 attributes) {
+    if (attributes != 128) die("SetFileAttributesW with unknown attributes");
+    char *p = path_of(name);
+    int e = chmod(p, 0644);
+    free(p);
+    return e ? fail() : 1;
+}
 
 static int remove_folder(const char *p) {
     struct stat s;
@@ -854,7 +873,7 @@ static const struct { const char *name; void *at; } names[] = {
     F(GetModuleFileNameW), F(GetStdHandle), F(GetSystemTimePreciseAsFileTime), F(MapViewOfFile),
     F(MoveFileExW), F(QueryPerformanceCounter), F(QueryPerformanceFrequency), F(ReadFile),
     F(ReleaseSRWLockExclusive), F(RemoveDirectoryW), F(SetConsoleCtrlHandler),
-    F(SetEnvironmentVariableW), F(SetHandleInformation), F(SetLastError), F(Sleep),
+    F(SetEnvironmentVariableW), F(SetFileAttributesW), F(SetHandleInformation), F(SetLastError), F(Sleep),
     F(SleepConditionVariableSRW), F(TerminateProcess), F(TlsAlloc), F(TlsGetValue), F(TlsSetValue),
     F(TryAcquireSRWLockExclusive), F(WSAPoll), F(WSASocketW), F(WSAStartup), F(WaitForSingleObject),
     F(WakeAllConditionVariable), F(WakeConditionVariable), F(WriteFile), F(_exit), F(accept),

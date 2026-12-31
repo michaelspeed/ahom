@@ -19,6 +19,7 @@ extern "C" {
     fn ReadConsoleW(file: usize, to: *mut u16, n: u32, done: *mut u32, zero: usize) -> i32;
     fn GetStdHandle(which: u32) -> usize;
     fn GetFileAttributesW(path: *const u16) -> u32;
+    fn SetFileAttributesW(path: *const u16, attributes: u32) -> i32;
     fn GetFileInformationByHandle(file: usize, out: *mut u32) -> i32;
     fn DeleteFileW(path: *const u16) -> i32;
     fn RemoveDirectoryW(path: *const u16) -> i32;
@@ -31,6 +32,8 @@ extern "C" {
 }
 
 const NONE: u32 = 0xffff_ffff;
+/// `FILE_ATTRIBUTE_READONLY`
+const FIXED: u32 = 1;
 const FOLDER: u32 = 16;
 /// `FILE_ATTRIBUTE_REPARSE_POINT`: links are such files.
 const LINK: u32 = 1024;
@@ -149,6 +152,12 @@ pub fn remove(path: &str) -> Result<i64, i64> {
     let a = attributes(path, false);
     let folder = a != NONE && a & FOLDER != 0;
     let p = wide(path);
+    if a != NONE && a & FIXED != 0 {
+        // Other systems remove such files as well. `git` makes many of them.
+        // 128 says that there is nothing else.
+        let rest = if a == FIXED { 128 } else { a & !FIXED };
+        unsafe { SetFileAttributesW(p.as_ptr(), rest) };
+    }
     done(unsafe { if folder { RemoveDirectoryW(p.as_ptr()) } else { DeleteFileW(p.as_ptr()) } })
 }
 

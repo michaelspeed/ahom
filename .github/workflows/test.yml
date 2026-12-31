@@ -52,11 +52,16 @@ jobs:
       - name: The compiler in Ahom makes itself
         run: |
           AHOM=$PWD/target/release/ahom sh compiler/bootstrap.sh own
-          mv ~/.cargo/bin ~/.cargo/no-bin
+          # From here on, whatever asks for Rust fails.
+          mkdir none
+          for name in cargo rustc rustup; do
+            printf '#!/bin/sh\necho "nothing here needs Rust" >&2\nexit 1\n' > none/$name
+            chmod +x none/$name
+          done
+          PATH=$PWD/none:$PATH
           own/bin/ahom run examples/hello.ah
           own/bin/ahom build examples/hello.ah -o hello && ./hello
           AHOM=$PWD/own/bin/ahom sh compiler/bootstrap.sh again
-          mv ~/.cargo/no-bin ~/.cargo/bin
       - run: target/release/ahom test examples/tasks
       - run: target/release/ahom verify examples/contracts.ah
       - name: Programs with windows link

@@ -35,6 +35,26 @@ fn main() fails { IoError } {
 //= Err(NotText) Err(NotFound)
 //= false
 
+//# marked_as_fixed: run
+use std::env::Env;
+use std::fs::{Files, write_text};
+use std::os::IoError;
+use std::process::{Command, Programs};
+use std::random::Random;
+
+fn main() fails { IoError } {
+    // `git` marks what it keeps, and Windows does not remove such files just so.
+    let dir = "{Env::var("TMPDIR").unwrap_or("/tmp".to_string())}/ahom-{Random::next()}";
+    Files::make_folder(&dir)?;
+    write_text("{dir}/a.txt", "a")?;
+    let init = Programs::run(&Command::new("git", &["-C", &dir, "init", "-q"]))?;
+    let add = Programs::run(&Command::new("git", &["-C", &dir, "add", "a.txt"]))?;
+    Files::remove_all(&dir)?;
+    println("{init.is_ok()} {add.is_ok()} {Files::exists(&dir)}");
+}
+
+//= true true false
+
 //# fixed: run
 use std::env::Env;
 use std::io::Stdin;
@@ -79,8 +99,12 @@ use std::random::random_below;
 use std::time::Clock;
 
 fn main() {
-    println("{Env::args():?} {Env::var("AHOM_NOT_SET"):?} {Env::var("a=b"):?} {Stdin::read_line():?} {Stdin::read_bytes():?}");
-    println("{Clock::now() > 1700000000000} {Clock::ticks() <= Clock::ticks()} {random_below(3) < 3}");
+    println(
+        "{Env::args():?} {Env::var("AHOM_NOT_SET"):?} {Env::var("a=b"):?} {Stdin::read_line():?} {Stdin::read_bytes():?}",
+    );
+    println(
+        "{Clock::now() > 1700000000000} {Clock::ticks() <= Clock::ticks()} {random_below(3) < 3}",
+    );
 }
 
 //= [] None None None []

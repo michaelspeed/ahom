@@ -880,7 +880,7 @@ fn programs(kinds: &[&str]) -> Vec<Case> {
     all.retain(|c| kinds.contains(&c.kind.split(' ').next().unwrap()) && c.name.contains(&only));
     // The interpreter cannot run these, and a change could make them do anything.
     all.retain(|c| {
-        !["unsafe", "impl Drop", "std::", "scope {", "race {"].iter().any(|w| c.source.contains(w))
+        !["unsafe", "size_of", "impl Drop", "std::", "scope {", "race {"].iter().any(|w| c.source.contains(w))
     });
     all
 }
@@ -1467,6 +1467,9 @@ fn both_loaders_agree() {
             String::from_utf8(out.stdout).unwrap()
         };
         let theirs = run();
+        if let Some(l) = lock {
+            assert!(l.exists(), "nothing was fetched: {theirs}");
+        }
         // What it fetched and noted is all that the other one gets.
         let noted = lock.map(|l| std::fs::read_to_string(l).unwrap());
         if lock.is_some() {
