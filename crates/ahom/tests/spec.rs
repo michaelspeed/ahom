@@ -388,7 +388,7 @@ fn every_rule_has_a_test() {
     let tested: BTreeSet<String> = all_cases()
         .iter()
         .map(|c| c.name.split('/').next().unwrap().to_string())
-        .chain(["mod.file".to_string()])
+        .chain(["mod.file", "mod.package", "mod.rights"].map(String::from))
         .filter(|n| n != "later")
         .collect();
     assert_eq!(now, tested);
@@ -410,6 +410,169 @@ fn modules_come_from_files() {
         assert_eq!(status, 1);
         assert!(err.contains("E0010") && err.contains(text), "{err}");
     }
+}
+
+/// A folder that goes away with its value.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Folder {
+        let dir = std::env::temp_dir().join(format!("ahom-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Folder(dir.canonicalize().unwrap())
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        let path = self.0.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn ahom(&self, args: &[&str]) -> (i32, String, String) {
+        let mut ahom = Command::new(env!("CARGO_BIN_EXE_ahom"));
+        ahom.args(args).current_dir(&self.0).env("AHOM_CACHE", self.0.join("cache"));
+        let out = ahom.output().unwrap();
+        let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
+        (out.status.code().unwrap(), text(out.stdout), text(out.stderr))
+    }
+
+    fn git(&self, args: &[&str]) {
+        let mut git = Command::new("git");
+        git.arg("-C").arg(self.0.join("far")).args(["-c", "user.name=a", "-c", "user.email=a@b.c"]);
+        let out = git.args(["-c", "commit.gpgsign=false"]).args(args).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn package(name: &str, uses: &str) -> String {
+    format!("[package]\nname = \"{name}\"\n\n[dependencies]\n{uses}\n")
+}
+
+#[test]
+fn packages_use_each_other() {
+    let f = Folder::new("packages");
+    f.write("app/ahom.toml", &package("app", "near = { path = \"../near\" } # beside this one"));
+    let main = "use near::{Pair, twice};\n\nfn main() {\n    let p = Pair::new(twice(2), 3);\n    \
+                println(\"{p.sum()} {::near::twice(1)} {app::name()} {near::deep()}\");\n}\n";
+    f.write("app/src/main.ah", main);
+    f.write("app/src/lib.ah", "pub fn name() -> i32 { near::twice(5) }\ntest \"own\" {}\n");
+    f.write("near/ahom.toml", &package("near", "deep = { path = \"../deep\" }"));
+    let near = "mod pair;\npub use pair::Pair;\n/// Twice as much.\npub fn twice(x: i32) -> i32 { x * 2 }\n\
+                pub fn deep() -> i32 { deep::seven() }\nfn hidden() {}\ntest \"not of app\" {}\n";
+    f.write("near/src/lib.ah", near);
+    let pair = "pub struct Pair { a: i32, b: i32 }\nimpl Pair {\n    pub fn new(a: i32, b: i32) -> \
+                Pair { Pair { a, b } }\n    pub fn sum(&self) -> i32 { crate::twice(self.a) + self.b \
+                }\n}\n";
+    f.write("near/src/pair.ah", pair);
+    f.write("deep/ahom.toml", &package("deep", ""));
+    f.write("deep/src/lib.ah", "pub fn seven() -> i32 { 7 }\n");
+    let ok = |out: &str| (0, out.to_string(), String::new());
+    assert_eq!(f.ahom(&["run", "app"]), ok("11 2 10 7\n"));
+    assert_eq!(f.ahom(&["test", "app"]), ok("1 passed, 0 failed\n"));
+    assert_eq!(f.ahom(&["test", "near"]), ok("1 passed, 0 failed\n"));
+
+    let fails = |args: &[&str], texts: &[&str]| {
+        let (status, _, err) = f.ahom(args);
+        assert_eq!(status, 1, "{err}");
+        for t in texts {
+            assert!(err.contains(t), "`{t}` in {err}");
+        }
+    };
+    f.write("app/src/main.ah", "fn main() { deep::seven(); }");
+    fails(&["check", "app"], &["E0101", "deep"]);
+    f.write("app/src/main.ah", "fn main() { near::hidden(); }");
+    fails(&["check", "app"], &["`hidden` is private"]);
+
+    let unsafe_code = "pub fn seven() -> i32 {\n    let x = 7;\n    let p = &x as *const i32;\n    \
+                       unsafe { *p }\n}\n";
+    f.write("deep/src/lib.ah", unsafe_code);
+    f.write("app/src/main.ah", main);
+    fails(&["run", "app"], &["E0013", "the package `deep` has unsafe code"]);
+    let allow = "near = { path = \"../near\", allow = [\"unsafe\"] }";
+    f.write("app/ahom.toml", &package("app", allow));
+    // Its own manifest does not give it on.
+    fails(&["run", "app"], &["E0013"]);
+    f.write(
+        "near/ahom.toml",
+        &package("near", "deep = { path = \"../deep\", allow = [\"unsafe\"] }"),
+    );
+    assert_eq!(f.ahom(&["run", "app"]), ok("11 2 10 7\n"));
+    f.write("app/ahom.toml", &package("app", "near = { path = \"../near\" }"));
+    fails(&["run", "app"], &["E0013"]);
+
+    let host = "use std::fs::Files;\npub fn seven() -> i32 { provide { Files::host() } { 7 } }\n";
+    f.write("deep/src/lib.ah", host);
+    fails(&["run", "app"], &["E0013", "reaches the system by itself", "allow = [\"system\"]"]);
+
+    for (manifest, text) in [
+        ("name = \"a\"", "belongs under `[package]`"),
+        ("[package]\nname = \"A b\"", "small letters"),
+        ("[package]\nname = \"a\"\nedition = \"9\"", "only knows edition 1"),
+        ("[package]\nname = \"a\"\n[dependencies]\nb = \"1.0\"", "a dependency is"),
+        ("[package]\nname = \"a\"\n[dependencies]\nb = { path = \"../gone\" }", "no folder"),
+        (
+            "[package]\nname = \"a\"\n[dependencies]\nb = { git = \"ext::sh\", rev = \"1\" }",
+            "address",
+        ),
+        (
+            "[package]\nname = \"a\"\n[dependencies]\nb = { git = \"https://a\", rev = \"--x\" }",
+            "not a tag",
+        ),
+    ] {
+        f.write("app/ahom.toml", manifest);
+        fails(&["check", "app"], &[text, "ahom.toml"]);
+    }
+}
+
+#[test]
+fn packages_come_from_git() {
+    let f = Folder::new("git");
+    f.write("far/ahom.toml", &package("far", ""));
+    f.write("far/src/lib.ah", "pub fn age() -> i32 { 1 }\n");
+    f.git(&["init", "-q", "-b", "main"]);
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-qm", "one"]);
+    let from =
+        format!("far = {{ git = \"file://{}\", rev = \"main\" }}", f.0.join("far").display());
+    f.write("app/ahom.toml", &package("app", &from));
+    f.write("app/src/main.ah", "fn main() { println(\"{far::age()}\"); }\n");
+    let run = || f.ahom(&["run", "app"]);
+    let (status, out, err) = run();
+    assert_eq!((status, out.as_str()), (0, "1\n"), "{err}");
+    assert!(err.starts_with("fetching "), "{err}");
+    assert_eq!(run(), (0, "1\n".into(), String::new()));
+
+    // A newer commit changes nothing until it is asked for, not even without the kept files.
+    f.write("far/src/lib.ah", "pub fn age() -> i32 { 2 }\n");
+    f.git(&["commit", "-qam", "two"]);
+    assert_eq!(run().1, "1\n");
+    std::fs::remove_dir_all(f.0.join("cache")).unwrap();
+    let (_, out, err) = run();
+    assert!(out == "1\n" || err.contains("another commit now"), "{out}{err}");
+    let (status, _, err) = f.ahom(&["update", "app"]);
+    assert_eq!(status, 0, "{err}");
+    assert_eq!(run().1, "2\n");
+}
+
+#[test]
+fn new_packages_work() {
+    let f = Folder::new("new");
+    assert_eq!(f.ahom(&["new", "my-app"]).0, 0);
+    assert_eq!(f.ahom(&["new", "--lib", "my_lib"]).0, 0);
+    assert_eq!(f.ahom(&["run", "my-app"]), (0, "Hello, world!\n".into(), String::new()));
+    for (dir, count) in [("my-app", 2), ("my_lib", 2)] {
+        assert_eq!(f.ahom(&["test", dir]).1, format!("{count} passed, 0 failed\n"));
+    }
+    assert_eq!(f.ahom(&["fmt", "--check", "my-app", "my_lib"]).0, 0);
+    let (status, _, err) = f.ahom(&["new", "my-app"]);
+    assert!(status == 1 && err.contains("cannot make"), "{err}");
+    assert_eq!(f.ahom(&["new", "9"]).0, 1);
 }
 
 #[test]

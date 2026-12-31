@@ -5,6 +5,8 @@
 - `name.resolve` (now): a path must name something in scope. Local names hide items, and items hide the prelude.
 - `name.duplicate` (now): two items in one module cannot share a name in the same namespace. Types and values are separate namespaces.
 - `mod.file` (now): `mod a;` loads `a.ah` or `a/mod.ah` next to the root file, or inside the parent module's folder. Having both is an error.
+- `mod.package` (now): a folder with a file `ahom.toml` is a package. Its library starts at `src/lib.ah`, and its program at `src/main.ah`, which uses the library by the name of the package. Names in `[dependencies]` stand for the libraries of other packages, from a `path` or from `git` and `rev`. Items of the same name hide them, but not after `::`, as in `::name::item`. Each package only sees the ones that it names itself. `ahom.lock` keeps the commits, so that the same program is built again.
+- `mod.rights` (now): a package that another one uses cannot have `unsafe` code or make a `host` layer of `std`, unless `allow` names `unsafe` or `system` for it. It cannot pass on a right that it does not have.
 - `mod.private` (now): an item or field without `pub` is visible only in its own module and the modules inside it.
 - `mod.use` (now): `use` brings an item into scope, optionally renamed with `as`. `use a::*` brings in every visible item, and named items win over those.
 - `name.late` (now): `let x;` declares a variable without a value. It needs one on every way to a use of it. Without `mut` it gets a value only once.

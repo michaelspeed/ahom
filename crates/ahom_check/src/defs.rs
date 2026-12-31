@@ -61,6 +61,22 @@ struct Module<'a> {
     uses: Vec<Use<'a>>,
 }
 
+/// A package, whose modules start at `root`.
+struct Home<'a> {
+    root: ModId,
+    name: &'a str,
+    uses: HashMap<&'a str, ModId>,
+    /// Whether it may do what each `Right` is about.
+    may: [bool; 2],
+}
+
+/// What a package may only do if whoever uses it allows that.
+#[derive(Clone, Copy)]
+pub enum Right {
+    Unsafe,
+    System,
+}
+
 #[derive(Clone)]
 struct Use<'a> {
     global: bool,
@@ -268,6 +284,8 @@ pub struct Checker<'a> {
     marks: HashMap<Span, tir::Marks>,
     met: Vec<usize>,
     tests: Vec<(ModId, &'a TestItem)>,
+    /// The program itself, and then the packages that it uses.
+    packages: Vec<Home<'a>>,
     pub examples: Vec<tir::Example>,
     /// The names of tests that run in every order.
     pub orders: Vec<Span>,
@@ -352,6 +370,7 @@ impl<'a> Checker<'a> {
             allow: false,
             met: Vec::new(),
             tests: Vec::new(),
+            packages: Vec::new(),
             examples: Vec::new(),
             orders: Vec::new(),
             libraries: Vec::new(),
@@ -382,11 +401,32 @@ impl<'a> Checker<'a> {
                 }
             }
         };
+        self.packages.push(Home { root: ROOT, name: "", uses: HashMap::new(), may: [true; 2] });
         self.declare(PRELUDE, &prelude.items);
         variants(&mut self);
         self.headers();
         self.find_tasks();
+        for p in &root.packages {
+            let id = self.mods.len();
+            self.mods.push(Module {
+                parent: None,
+                block: false,
+                items: HashMap::new(),
+                uses: Vec::new(),
+            });
+            let may = [p.may_unsafe, p.may_system];
+            self.packages.push(Home { root: id, name: &p.name, uses: HashMap::new(), may });
+        }
+        let uses = std::iter::once(&root.uses).chain(root.packages.iter().map(|p| &p.uses));
+        for (i, uses) in uses.enumerate() {
+            let to = |u: &'a (String, usize)| (u.0.as_str(), self.packages[u.1 + 1].root);
+            let uses = uses.iter().map(to).collect();
+            self.packages[i].uses = uses;
+        }
         self.declare(ROOT, &root.items);
+        for (i, p) in root.packages.iter().enumerate() {
+            self.declare(self.packages[i + 1].root, &p.items);
+        }
         self.headers();
         self.check_uses(ROOT);
         let mut next = (0, 0, 0, 0);
@@ -449,6 +489,15 @@ impl<'a> Checker<'a> {
             break;
         }
         self.note_items();
+        // What other packages do well enough is not up to this program.
+        let others: std::collections::HashSet<_> = root
+            .packages
+            .iter()
+            .skip(1)
+            .filter_map(|p| p.items.first())
+            .map(|i| i.span.file)
+            .collect();
+        self.diags.retain(|d| d.is_error() || !others.contains(&d.span.file));
         let notes = self.notes.take().map(|n| n.into_inner()).unwrap_or_default();
         Checked { program, diags: self.diags, notes }
     }
@@ -469,7 +518,9 @@ impl<'a> Checker<'a> {
         self.fns[id].out = Some(out);
         self.fns[id].contract = contract::check_contract(self, id);
         let examples = contract::check_examples(self, id);
-        self.examples.extend(examples);
+        if self.is_own(self.fns[id].module) {
+            self.examples.extend(examples);
+        }
     }
 
     fn flow(&mut self, shared: &crate::region::Shared, id: FnId, found: &mut Vec<Diagnostic>) {
@@ -905,7 +956,12 @@ impl<'a> Checker<'a> {
             }
             ItemKind::Service(s) => self.declare_service(module, item, s),
             ItemKind::Layer(l) => self.declare_layer(module, item, l),
-            ItemKind::Test(t) => self.tests.push((module, t)),
+            ItemKind::Test(t) => {
+                // Those of other packages are not about this program.
+                if self.is_own(module) {
+                    self.tests.push((module, t));
+                }
+            }
         }
     }
 
@@ -1219,6 +1275,36 @@ impl<'a> Checker<'a> {
         self.marks.get(&self.fns[id].span).copied().unwrap_or_default()
     }
 
+    fn home(&self, m: ModId) -> &Home<'a> {
+        let root = self.root_of(m);
+        self.packages.iter().find(|p| p.root == root).unwrap_or(&self.packages[0])
+    }
+
+    /// Whether a module belongs to the program itself or to the library next to it, and not to a
+    /// package that it uses.
+    pub fn is_own(&self, m: ModId) -> bool {
+        let root = self.root_of(m);
+        root == ROOT || self.packages.get(1).is_some_and(|p| p.root == root)
+    }
+
+    /// Reports what a package does without being allowed to.
+    pub fn may(&mut self, m: ModId, right: Right, span: Span) {
+        if self.is_std(m) || self.home(m).may[right as usize] {
+            return;
+        }
+        let name = self.home(m).name;
+        let (what, word) = match right {
+            Right::Unsafe => ("has unsafe code", "unsafe"),
+            Right::System => ("reaches the system by itself", "system"),
+        };
+        let message = format!("the package `{name}` {what}, which is not allowed");
+        let d = Diagnostic::error("E0013", span, message).help(format!(
+            "write `allow = [\"{word}\"]` for it in ahom.toml if you trust it, in each package on \
+             the way to it"
+        ));
+        self.diags.push(d);
+    }
+
     pub fn is_std(&self, m: ModId) -> bool {
         m == PRELUDE || self.mods[m].parent.is_some_and(|p| self.is_std(p))
     }
@@ -1284,15 +1370,22 @@ impl<'a> Checker<'a> {
         ns: Ns,
         seen: &mut Vec<(ModId, Ns, String)>,
     ) -> Resolved {
-        if global {
-            // Packages arrive in step 7, and there are none until then.
-            return Err(PathError::Missing(0));
-        }
         let ns_at = |i: usize| if i + 1 == path.len() { ns } else { Ns::Type };
         let mut i = 0;
         let mut at = self.real(m);
         let mut def = None;
-        while i < path.len() {
+        let package = || self.home(m).uses.get(path[0]).map(|p| Def::Mod(*p));
+        if global {
+            // `::std` works even if something else has the name.
+            let std = || self.mods[PRELUDE].items.get(&(Ns::Type, "std".into())).map(|i| i.0);
+            let std = if path[0] == "std" { std() } else { None };
+            def = package().or(std);
+            if def.is_none() {
+                return Err(PathError::Missing(0));
+            }
+            i = 1;
+        }
+        while i < path.len() && !global {
             match path[i] {
                 "crate" if i == 0 => at = self.root_of(m),
                 "self" if i == 0 => {}
@@ -1319,6 +1412,7 @@ impl<'a> Checker<'a> {
                 scope = if self.mods[s].block { self.mods[s].parent } else { None };
             }
             let found = def
+                .or_else(package)
                 .or_else(|| self.member(PRELUDE, path[0], ns_at(0), PRELUDE, seen)?.ok())
                 .or_else(|| Self::builtin(path[0], ns_at(0)));
             def = match found {

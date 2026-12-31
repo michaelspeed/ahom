@@ -4,7 +4,7 @@ use crate::builtins::TRIED;
 use crate::choices::{Kind, marked};
 use crate::contract::Outside;
 use crate::defs::{
-    Checker, ClosureDef, Def, Dep, Generic, ModId, Ns, PathError, SelfKind, TyScope,
+    Checker, ClosureDef, Def, Dep, Generic, ModId, Ns, PathError, Right, SelfKind, TyScope,
 };
 use crate::fail::Handler;
 use crate::tir::{self, Builtin, Expr, ExprKind, FnId, FnKind, LocalId, LoopId, Shape};
@@ -1757,6 +1757,7 @@ impl<'c, 'a> Body<'c, 'a> {
                 if self.fixed {
                     self.not_fixed(span, "a constant cannot use unsafe code");
                 }
+                self.ck.may(self.module, Right::Unsafe, span);
                 self.is_unsafe += 1;
                 let e = self.block(b, wanted);
                 self.is_unsafe -= 1;

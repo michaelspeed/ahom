@@ -185,7 +185,7 @@ impl<W: Write> Server<W> {
             None => self.text(p),
         };
         for dir in path.ancestors().skip(1) {
-            for root in [dir.join("src/main.ah"), dir.join("main.ah")] {
+            for root in ["src/main.ah", "main.ah", "src/lib.ah"].map(|f| dir.join(f)) {
                 if root.is_file()
                     && let Ok(l) = loader::load_with(&root, &read)
                     && l.map.files().any(|(_, f)| Path::new(&f.name) == path)

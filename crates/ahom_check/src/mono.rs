@@ -243,7 +243,7 @@ impl Mono<'_, '_> {
     fn has_contract(&self, id: FnId) -> bool {
         let ck = self.ck;
         let f = &ck.fns[id];
-        !ck.is_std(f.module)
+        ck.is_own(f.module)
             && (f.contract.is_some()
                 || self.implements.get(&id).is_some_and(|&i| {
                     let tr = ck.trait_impls[i].of_trait.as_ref().unwrap();
@@ -270,12 +270,12 @@ impl Mono<'_, '_> {
     /// Whether `ahom_verify` has to look at a function.
     fn to_prove(&self, id: FnId) -> bool {
         let f = &self.ck.fns[id];
-        self.ck.marks(id).verified
+        self.ck.marks(id).verified && self.ck.is_own(f.module)
             || f.foreign.is_none()
                 && match self.ck.prove {
                     crate::Prove::Marked => false,
                     crate::Prove::Contracts => self.has_contract(id),
-                    crate::Prove::All => !self.ck.is_std(f.module),
+                    crate::Prove::All => self.ck.is_own(f.module),
                 }
     }
 

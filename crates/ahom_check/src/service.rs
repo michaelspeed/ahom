@@ -7,7 +7,9 @@
 
 use crate::body::{Body, mk};
 use crate::builtins::OPTION;
-use crate::defs::{Checker, Def, FieldDef, Header, ModId, Ns, PathError, TyScope, VariantDef};
+use crate::defs::{
+    Checker, Def, FieldDef, Header, ModId, Ns, PathError, Right, TyScope, VariantDef,
+};
 use crate::tir::{self, Bind, Expr, ExprKind, FnId, Pat, PatKind, Shape, Stmt};
 use crate::ty::{AdtId, IntTy, TraitId, TraitRef, Ty};
 use ahom_syntax::ast::*;
@@ -568,6 +570,11 @@ impl<'a> Body<'_, 'a> {
             None | Some(Def::Error) => return,
             _ => return self.error("E0501", path.span, "this is not a layer"),
         };
+        if self.ck.is_std(self.ck.layers[id].module)
+            && path.segments.last().unwrap().ident.name == "host"
+        {
+            self.ck.may(self.module, Right::System, path.span);
+        }
         let l = &self.ck.layers[id];
         let (adt, needs, visible) = (l.adt, l.needs.clone(), l.visible);
         if l.service.is_none() {

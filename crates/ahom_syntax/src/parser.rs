@@ -15,7 +15,11 @@ pub fn parse(file: FileId, text: &str) -> Parsed {
     p.diags = lexed.diags;
     let span = Span::new(file, 0, text.len());
     let items = p.items(true);
-    Parsed { file: File { items, span }, comments: lexed.comments, diags: p.diags }
+    Parsed {
+        file: File { items, span, packages: Vec::new(), uses: Vec::new() },
+        comments: lexed.comments,
+        diags: p.diags,
+    }
 }
 
 /// The error was already reported.

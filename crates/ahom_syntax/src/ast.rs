@@ -34,6 +34,21 @@ pub enum GenericArg {
 pub struct File {
     pub items: Vec<Item>,
     pub span: Span,
+    /// The other packages of the program.
+    pub packages: Vec<Package>,
+    /// The names of packages that this one uses, and where they are in `packages`.
+    pub uses: Vec<(String, usize)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Package {
+    pub name: String,
+    pub items: Vec<Item>,
+    pub uses: Vec<(String, usize)>,
+    /// Whether it may have `unsafe` code.
+    pub may_unsafe: bool,
+    /// Whether it may use what a layer `host` gives access to.
+    pub may_system: bool,
 }
 
 #[derive(Clone, Debug)]

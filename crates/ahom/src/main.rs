@@ -1,4 +1,4 @@
-use ahom_syntax::{Diagnostic, FileId, SourceMap, loader};
+use ahom_syntax::{Diagnostic, FileId, SourceMap, loader, package};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -7,6 +7,7 @@ const HELP: &str = "\
 Usage: ahom <command> [path]
 
 Commands:
+  new [--lib] PATH        make a folder with a new package, for a program or a library
   run [PATH] [-- ARGS]    check a program and run it, with arguments for `Env::args`
   build [PATH] [-o FILE]  check a program and make a native one; FILE defaults to its name
   check [PATH]            check a program
@@ -17,10 +18,11 @@ Commands:
                           prove that contracts hold for all arguments, with the solver Z3;
                           --all also proves that functions without one do not panic
   fmt [--check] PATH...   rewrite files in the standard layout; --check only lists them
+  update [PATH]           take the newest commits of the packages that a package uses
   lsp                     talk to an editor over standard input and output
 
-PATH is a source file, or a folder that holds `src/main.ah` or `main.ah`. It defaults to the
-current folder. `fmt` also takes folders, and formats every `.ah` file inside.
+PATH is a source file, or a folder that holds `src/main.ah`, `main.ah` or `src/lib.ah`.
+It defaults to the current folder. `fmt` also takes folders, and formats every `.ah` file inside.
 ";
 
 /// The interpreter and checker recurse, so they get a large stack. It only uses what it touches.
@@ -98,6 +100,8 @@ fn command(args: &[String]) -> u8 {
             })
         }
         Some("fmt") => fmt(rest),
+        Some("new") => new(rest),
+        Some("update") => one_path(rest, update),
         Some("lsp") => {
             let (input, output) = (std::io::stdin().lock(), std::io::stdout().lock());
             ahom_lsp::serve(input, output)
@@ -133,11 +137,108 @@ fn root_file(path: &Path) -> Result<PathBuf, String> {
     if !path.is_dir() {
         return Ok(path.to_path_buf());
     }
-    let choices = [path.join("src/main.ah"), path.join("main.ah")];
-    choices
-        .into_iter()
-        .find(|p| p.is_file())
-        .ok_or_else(|| format!("{} holds neither src/main.ah nor main.ah", path.display()))
+    let choices = ["src/main.ah", "main.ah", "src/lib.ah"].map(|f| path.join(f));
+    choices.into_iter().find(|p| p.is_file()).ok_or_else(|| {
+        format!("{} holds none of src/main.ah, main.ah and src/lib.ah", path.display())
+    })
+}
+
+/// `ahom new [--lib] PATH`
+fn new(args: &[String]) -> u8 {
+    let (flags, paths): (Vec<_>, Vec<_>) = args.iter().partition(|a| a.starts_with('-'));
+    let library = match flags[..] {
+        [] => false,
+        [f] if f == "--lib" => true,
+        _ => return usage("`new` only knows `--lib`"),
+    };
+    let [path] = paths[..] else { return usage("`new` needs one path") };
+    let dir = Path::new(path);
+    let name = dir.file_name().map(|n| n.to_string_lossy().replace('-', "_").to_lowercase());
+    let Some(name) = name.filter(|n| package::is_name(n)) else {
+        eprintln!("error: a package is named with small letters, digits and `_`");
+        return 1;
+    };
+    let manifest = format!(
+        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"{}\"\n\n[dependencies]\n",
+        package::EDITION
+    );
+    let (file, text) = match library {
+        true => ("src/lib.ah", LIBRARY),
+        false => ("src/main.ah", PROGRAM),
+    };
+    let make = || -> std::io::Result<()> {
+        // It is an error if the folder is there, so nothing gets lost.
+        std::fs::create_dir(dir)?;
+        std::fs::create_dir(dir.join("src"))?;
+        std::fs::write(dir.join(package::MANIFEST), manifest)?;
+        std::fs::write(dir.join(file), text)
+    };
+    match make() {
+        Ok(()) => {
+            println!("made {}; try `ahom test {path}`", dir.join(file).display());
+            0
+        }
+        Err(e) => {
+            eprintln!("error: cannot make {path}: {e}");
+            1
+        }
+    }
+}
+
+const PROGRAM: &str = r#"fn greeting(name: &str) -> String
+    ensures result.contains(name)
+{
+    "Hello, {name}!"
+}
+
+fn main() {
+    println(&greeting("world"));
+}
+
+test "greets by name" {
+    assert(greeting("Ada") == "Hello, Ada!");
+}
+"#;
+
+const LIBRARY: &str = r#"/// Keeps `x` between `low` and `high`.
+pub fn clamp(x: i64, low: i64, high: i64) -> i64
+    requires low <= high
+    ensures low <= result && result <= high
+    example clamp(12, 0, 10) == 10
+{
+    if x < low {
+        low
+    } else if x > high {
+        high
+    } else {
+        x
+    }
+}
+"#;
+
+/// `ahom update`: forgets the commits that were kept, and looks them up again.
+fn update(path: &Path) -> u8 {
+    let Some(home) = root_file(path).ok().and_then(|p| package::home(&p)) else {
+        eprintln!("error: {} has no {}", path.display(), package::MANIFEST);
+        return 1;
+    };
+    let lock = home.join(package::LOCK);
+    let old = std::fs::read_to_string(&lock).ok();
+    if old.is_some()
+        && let Err(e) = std::fs::remove_file(&lock)
+    {
+        eprintln!("error: cannot remove {}: {e}", lock.display());
+        return 1;
+    }
+    let ok = checked(path, ahom_check::check).is_some();
+    // What does not even arrive leaves everything as it was.
+    if !lock.is_file()
+        && !ok
+        && let Some(old) = old
+    {
+        let _ = std::fs::write(&lock, old);
+    }
+    !ok as u8
 }
 
 fn report(diags: &[Diagnostic], map: &SourceMap) {
