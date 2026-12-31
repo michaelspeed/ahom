@@ -50,6 +50,19 @@ fn main() {
 //= ["a"] [1, 2, 3]
 //= true true false true false
 
+//# options_of_lists_and_boxes: run
+fn main() {
+    let v = Some(Vec::from([1, 2]));
+    let b = Some(Box::new(5));
+    println("{v.as_deref().unwrap_or(&[]).len()} {b.as_deref():?} {Some(Some(3)).flatten():?}");
+    let mut n = None;
+    *n.get_or_insert_with(|| 4) += 1;
+    *n.get_or_insert_with(|| 0) += 1;
+    println("{n:?}");
+}
+//= 2 Some(5) Some(3)
+//= Some(6)
+
 //# a_field_without_default: error E0205
 struct Plain {}
 

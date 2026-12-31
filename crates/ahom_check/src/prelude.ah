@@ -569,6 +569,33 @@ impl Option<String> {
     }
 }
 
+impl<T> Option<Vec<T>> {
+    pub fn as_deref(&self) -> Option<&[T]> {
+        match self {
+            Some(list) => Some(&list[..]),
+            None => None,
+        }
+    }
+}
+
+impl<T> Option<Box<T>> {
+    pub fn as_deref(&self) -> Option<&T> {
+        match self {
+            Some(x) => Some(&**x),
+            None => None,
+        }
+    }
+}
+
+impl<T> Option<Option<T>> {
+    pub fn flatten(self) -> Option<T> {
+        match self {
+            Some(x) => x,
+            None => None,
+        }
+    }
+}
+
 impl<T: Clone> Option<&T> {
     /// The value itself instead of a reference to it.
     pub fn cloned(self) -> Option<T> {
