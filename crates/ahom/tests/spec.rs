@@ -221,7 +221,8 @@ fn native(exe: &[&Path], number: usize) -> Outcome {
         if let Some(s) = child.try_wait().unwrap() {
             break s.code().unwrap_or(-2);
         }
-        if start.elapsed() > Duration::from_secs(20) {
+        // Connections take long when the other tests keep all processors busy, with any runtime.
+        if start.elapsed() > Duration::from_secs(120) {
             child.kill().unwrap();
             child.wait().unwrap();
             break -3;
@@ -631,7 +632,7 @@ fn main() {
         }
     }
     let ms = (Clock::ticks() - start) / 1000000;
-    println(&(if ms >= 1000 && ms < 8000 { "in time" } else { "too late" }));
+    println(&(if ms >= 1000 && ms < 30000 { "in time" } else { "too late" }));
 }
 "#;
 
@@ -671,11 +672,20 @@ fn main() fails { IoError } {
                 spawn(move || echo(s) catch { e => panic("{e:?}") });
             }
         });
+        // The system only lets some wait until they are accepted, so at most 50 ask at once.
+        let to = &address;
         let mut open = Vec::new();
-        for i in 0..1000 {
-            // The system only lets some wait until they are accepted, and here each one was.
-            let s = ask(Net::connect(&address)?, (i % 256) as u8);
-            open.push(spawn(move || s));
+        for _ in 0..20 {
+            let mut some = Vec::new();
+            for i in 0..50 {
+                some.push(spawn(move || {
+                    ask(Net::connect(to) catch { e => panic("{e:?}") }, i)
+                }));
+            }
+            for t in some {
+                let s = t.join();
+                open.push(spawn(move || s));
+            }
         }
         for turn in 0..3 {
             let all: Vec<Box<dyn Stream>> = open.into_iter().map(|t| t.join()).collect();

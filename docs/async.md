@@ -22,6 +22,7 @@ A task that waits must not hold a thread of the system, and starting one must be
 - A task is only taken off its worker when it waits, sleeps, or asks `stopped()`. The watcher helps the others after 10 to 20 ms, one round of workers at a time, so fifty calls of C that wait 50 ms each take about 230 ms on ten processors. There are at most 1024 workers.
 - A waiting task takes about 33 KB on macOS: one page of stack and one that lists the pages of this stack, 16 KB each. Systems with pages of 4 KB should need less.
 - Every change of a `Lock` wakes all tasks that wait in `when`, `send` or `recv` for that lock, as before. Thousands of them at one lock are slow.
+- The first task and the others wake each other through the system. When other programs keep all processors busy (30 of them on ten processors), a message there and back took about 60 µs, and 6 µs with a thread for each task.
 - The system limits open files. Ten thousand connections need `ulimit -n` to allow them.
 - On Windows, the list of sockets goes to the system each time, which is slow for many thousands, and `connect` keeps a thread.
 - The code for Linux and Windows was only tried with `crates/ahom/tests/linux.c` and `windows.c`, which take the place of these systems on a Mac.
@@ -48,4 +49,4 @@ On an Apple computer with ten processors, which also did other work. Before mean
 | 40 long computations | 2.26 s | 2.33 s |
 | the compiler makes itself | 5.55 s | 5.58 s |
 
-One client alone is slower, because a second worker starts to wait for the system whenever the first one has something to do.
+One client alone is about 30% slower. The reason is not known: it stayed the same when no second worker waited for the system at the same time.
