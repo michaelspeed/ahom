@@ -134,7 +134,7 @@ fn judge(case: &Case) -> Result<(), String> {
     let (out, status, message) = if program.native {
         let exe = temp_file();
         ahom_native::build(&mut program, &map, &exe, false)?;
-        let out = native(&exe, 0);
+        let out = native(&[&exe], 0);
         let _ = std::fs::remove_file(&exe);
         out
     } else {
@@ -188,13 +188,13 @@ fn without_hashes(out: Outcome) -> Outcome {
     (out.0, out.1, text)
 }
 
-fn native(exe: &Path, number: usize) -> Outcome {
+fn native(exe: &[&Path], number: usize) -> Outcome {
     // A wrong program may never end.
     let mut child = if cfg!(windows) {
-        Command::new(exe)
+        Command::new(exe[0])
     } else {
         let mut sh = Command::new("sh");
-        sh.args(["-c", "ulimit -t 10; exec \"$0\""]).arg(exe);
+        sh.args(["-c", "ulimit -t 10; exec \"$0\" \"$@\""]).args(exe);
         sh
     };
     let mut child = child
@@ -316,9 +316,9 @@ fn compare(programs: &[(String, String)], fuel: Option<u64>, debug: bool) -> usi
     }
     if OWN_CODE && !debug {
         let of = |i: &usize| (*i, programs[*i].1.as_str());
-        let made = own_objects(&ready.iter().map(|r| of(&r.0)).collect::<Vec<_>>());
+        let made = own_objects(&ready.iter().map(|r| of(&r.0)).collect::<Vec<_>>(), OWN);
         static RUNTIME: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-        let got = run_all(&made, Some(RUNTIME.get_or_init(|| own_runtime(false))));
+        let got = run_all(&made, Some(RUNTIME.get_or_init(|| own_runtime(false, OWN))));
         for ((i, wanted), got) in ready.iter().zip(got) {
             // There, the program has its number as a name.
             let got = (got.0, got.1, got.2.replace(&format!("{i}.ah:"), "case.ah:"));
@@ -334,13 +334,87 @@ fn compare(programs: &[(String, String)], fuel: Option<u64>, debug: bool) -> usi
 /// Whether the compiler in Ahom can write machine code for this system.
 const OWN_CODE: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
 
+/// The name that it has for this machine.
+const OWN: &str = "arm64-macos";
+
 /// Puts programs into one file, and runs each.
 fn run_all(objects: &[(usize, Vec<u8>)], runtime: Option<&[u8]>) -> Vec<Outcome> {
     let exe = temp_file();
     ahom_native::bundle(objects, runtime, &exe).unwrap();
-    let got = each(objects.len(), |n| native(&exe, objects[n].0));
+    let got = each(objects.len(), |n| native(&[&exe], objects[n].0));
     let _ = std::fs::remove_file(&exe);
     got
+}
+
+/// The same for another system or processor, as far as this machine can run such programs. For Linux
+/// and Windows, `linux.c` and `windows.c` take the place of the system.
+fn run_all_for(target: &str, objects: &[(usize, Vec<u8>)], runtime: &[u8]) -> Vec<Outcome> {
+    let f = Folder::new(target);
+    f.write("choose.c", &ahom_native::chooser(objects));
+    std::fs::write(f.0.join("rt.o"), runtime).unwrap();
+    for (i, o) in objects {
+        std::fs::write(f.0.join(format!("{i}.o")), o).unwrap();
+    }
+    let run = |tool: &Path, args: &[&str]| {
+        let ran = Command::new(tool).args(args).current_dir(&f.0).output().unwrap();
+        assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+        ran.stdout
+    };
+    let cc = Path::new("cc");
+    let names: Vec<String> = objects.iter().map(|o| format!("{}.o", o.0)).collect();
+    let names = names.iter().map(|n| n.as_str());
+    let (processor, system) = target.split_once('-').unwrap();
+    if system == "macos" {
+        let mut args = vec!["-arch", processor, "choose.c", "rt.o", "-o", "all"];
+        args.extend(["-Wl,-dead_strip", "-Wl,-stack_size,0x20000000"]);
+        run(cc, &args.into_iter().chain(names).collect::<Vec<_>>());
+        return each(objects.len(), |n| native(&[f.0.join("all").as_path()], objects[n].0));
+    }
+    let lld = linker().unwrap();
+    // The C program that takes the place of the system, and the names that it knows.
+    let source = format!("crates/ahom/tests/{system}.c");
+    let source = root().canonicalize().unwrap().join(source);
+    let host = f.0.join("host");
+    run(cc, &["-O1", "-w", "-arch", processor, source.to_str().unwrap(), "-o", "host"]);
+    let known = run(&host, &[]);
+    let go = || each(objects.len(), |n| native(&[&host, &f.0.join("all")], objects[n].0));
+    if system == "windows" {
+        std::fs::write(f.0.join("system.def"), known).unwrap();
+        let args =
+            ["-flavor", "link", "/lib", "/def:system.def", "/out:system.lib", "/machine:x64"];
+        run(&lld, &args);
+        let kind = "--target=x86_64-pc-windows-msvc";
+        run(cc, &[kind, "-fno-builtin", "-w", "-c", "choose.c"]);
+        let mut args = vec!["-flavor", "link", "/subsystem:console", "/entry:main", "/opt:ref"];
+        args.extend(["/nodefaultlib", "/dynamicbase", "/out:all"]);
+        // This system has larger pages.
+        args.extend(["/align:16384", "choose.o", "rt.o", "system.lib"]);
+        run(&lld, &args.into_iter().chain(names).collect::<Vec<_>>());
+        return go();
+    }
+    std::fs::write(f.0.join("libc.c"), known).unwrap();
+    let kind = if processor == "arm64" { "aarch64" } else { processor };
+    let kind = format!("--target={kind}-linux-gnu");
+    run(cc, &[&kind, "-fPIC", "-fno-builtin", "-w", "-c", "libc.c", "choose.c"]);
+    run(&lld, &["-flavor", "gnu", "-shared", "libc.o", "-o", "libc.so"]);
+    let mut args = vec!["-flavor", "gnu", "-pie", "--gc-sections", "-e", "main", "-o", "all"];
+    args.extend(["-z", "max-page-size=0x4000", "-z", "separate-loadable-segments"]);
+    args.extend(["choose.o", "rt.o", "libc.so"]);
+    run(&lld, &args.into_iter().chain(names).collect::<Vec<_>>());
+    go()
+}
+
+/// The linker that comes with Rust, which knows every format.
+fn linker() -> Option<PathBuf> {
+    let ran = Command::new("rustc").args(["--print", "target-libdir"]).output().ok()?;
+    let lib = PathBuf::from(String::from_utf8(ran.stdout).ok()?.trim());
+    let path = lib.parent()?.join("bin/rust-lld");
+    path.exists().then_some(path)
+}
+
+fn has_rosetta() -> bool {
+    let ran = Command::new("arch").args(["-x86_64", "/usr/bin/true"]).output();
+    ran.is_ok_and(|r| r.status.success())
 }
 
 /// The compiler in Ahom, as the one in Rust makes it.
@@ -355,8 +429,10 @@ fn ahomc() -> &'static Path {
 }
 
 /// The runtime in Ahom, as the compiler in Ahom makes it. It can count memory that is lost.
-fn own_runtime(count: bool) -> Vec<u8> {
-    let f = Folder::new(if count { "runtime-count" } else { "runtime" });
+fn own_runtime(count: bool, target: &str) -> Vec<u8> {
+    // Several tests make one at the same time.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let f = Folder::new(&format!("runtime-{}", NEXT.fetch_add(1, Relaxed)));
     for file in std::fs::read_dir(root().join("compiler/rt")).unwrap() {
         let path = file.unwrap().path();
         let mut text = std::fs::read_to_string(&path).unwrap();
@@ -366,7 +442,7 @@ fn own_runtime(count: bool) -> Vec<u8> {
         f.write(path.file_name().unwrap().to_str().unwrap(), &text);
     }
     let ran = Command::new(ahomc())
-        .args(["dev", "runtime", "main.ah", "rt.o"])
+        .args(["dev", "--target", target, "runtime", "main.ah", "rt.o"])
         .env("AHOM_STD", root().canonicalize().unwrap().join("crates/ahom_check/src"))
         .current_dir(&f.0)
         .output()
@@ -376,7 +452,7 @@ fn own_runtime(count: bool) -> Vec<u8> {
 }
 
 /// Lets the compiler in Ahom make object files of programs.
-fn own_objects(programs: &[(usize, &str)]) -> Vec<(usize, Vec<u8>)> {
+fn own_objects(programs: &[(usize, &str)], target: &str) -> Vec<(usize, Vec<u8>)> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let f = Folder::new(&format!("objects-{}", NEXT.fetch_add(1, Relaxed)));
     for (i, source) in programs {
@@ -385,7 +461,7 @@ fn own_objects(programs: &[(usize, &str)]) -> Vec<(usize, Vec<u8>)> {
     let jobs: Vec<_> = programs.chunks(12).collect();
     each(jobs.len(), |j| {
         let ran = Command::new(ahomc())
-            .args(["dev", "objects", "."])
+            .args(["dev", "--target", target, "objects", "."])
             .args(jobs[j].iter().map(|p| format!("{}.ah", p.0)))
             .env("AHOM_STD", root().canonicalize().unwrap().join("crates/ahom_check/src"))
             .current_dir(&f.0)
@@ -416,12 +492,29 @@ fn both_compilers_make_the_same_programs() {
         let mut program = ahom_check::check(&mut map, &parsed.file).program.unwrap();
         (i, ahom_native::object(&mut program, &map, &format!("ahom_start_{i}"), false).unwrap())
     });
-    let (wanted, own) = (run_all(&theirs, None), own_objects(&sources));
-    let got = run_all(&own, Some(&own_runtime(true)));
-    for (c, (wanted, got)) in all.iter().zip(wanted.iter().zip(&got)) {
-        assert_eq!(got, wanted, "{}", c.name);
+    let wanted = run_all(&theirs, None);
+    let compare = |target: &str, got: Vec<Outcome>| {
+        for (c, (wanted, got)) in all.iter().zip(wanted.iter().zip(&got)) {
+            // Nobody can talk to programs there yet.
+            if target.contains("windows") && c.source.contains("Programs::start") {
+                continue;
+            }
+            assert_eq!(got, wanted, "{} for {target}", c.name);
+        }
+        assert!(got.len() > 350);
+    };
+    let own = own_objects(&sources, OWN);
+    compare(OWN, run_all(&own, Some(&own_runtime(true, OWN))));
+    for target in ["x86_64-macos", "arm64-linux", "x86_64-linux", "x86_64-windows"] {
+        if target.starts_with("x86") && !has_rosetta()
+            || !target.contains("macos") && linker().is_none()
+        {
+            println!("{target} was left out, because something for it is missing here");
+            continue;
+        }
+        let own = own_objects(&sources, target);
+        compare(target, run_all_for(target, &own, &own_runtime(true, target)));
     }
-    assert!(got.len() > 350);
 }
 
 /// The commands of the compiler in Ahom say and write the same.
@@ -431,7 +524,7 @@ fn both_command_lines_do_the_same() {
         return;
     }
     let f = Folder::new("commands");
-    std::fs::write(f.0.join("rt.o"), own_runtime(false)).unwrap();
+    std::fs::write(f.0.join("rt.o"), own_runtime(false, OWN)).unwrap();
     let all: &[&[&str]] = &[
         &[],
         &["nope"],
@@ -494,7 +587,7 @@ fn the_compiler_makes_itself() {
         return;
     }
     let f = Folder::new("itself");
-    std::fs::write(f.0.join("rt.o"), own_runtime(false)).unwrap();
+    std::fs::write(f.0.join("rt.o"), own_runtime(false, OWN)).unwrap();
     let make = |with: &Path, to: &str| {
         std::fs::create_dir(f.0.join(to)).unwrap();
         // The name of the file is a part of what the linker writes.
@@ -521,7 +614,7 @@ fn windows_need_no_rust() {
         return;
     }
     let f = Folder::new("windows");
-    std::fs::write(f.0.join("rt.o"), own_runtime(false)).unwrap();
+    std::fs::write(f.0.join("rt.o"), own_runtime(false, OWN)).unwrap();
     let source = r#"
         use std::ui::{self, Color, View, Window};
 

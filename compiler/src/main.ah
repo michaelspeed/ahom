@@ -19,6 +19,7 @@ mod verify;
 mod walk;
 
 use diag::Diagnostic;
+use native::target::Target;
 use source::SourceMap;
 use std::env::Env;
 use std::fs::{Files, read_text};
@@ -38,9 +39,15 @@ fn main() -> u8 {
 
 /// What the tests of the compiler want to know, about many files at once.
 fn dev(args: &[String]) needs { Env, Files, Programs, Random, Stdio } {
+    let mut target = Target::own();
+    if args.len() > 2 && args[0] == "--target" {
+        let Some(named) = Target::named(&args[1]) else { return eprintln("no such target") };
+        target = named;
+    }
+    let args = if args.len() > 2 && args[0] == "--target" { &args[2..] } else { args };
     if args.len() < 2 {
         eprintln(
-            "usage: ahom dev tokens|tree|format|load|check|found|prove|outcomes FILE.., or ahom dev objects FOLDER FILE..",
+            "usage: ahom dev tokens|tree|format|load|check|found|prove|outcomes FILE.., or ahom dev [--target NAME] objects FOLDER FILE..",
         );
         return;
     }
@@ -60,7 +67,7 @@ fn dev(args: &[String]) needs { Env, Files, Programs, Random, Stdio } {
         for path in args[2..].iter() {
             let name = path.split("/").last().unwrap_or(path);
             let name = name.strip_suffix(".ah").unwrap_or(name);
-            if let Some(bytes) = object_of(path, &"ahom_start_{name}") {
+            if let Some(bytes) = object_of(path, &"ahom_start_{name}", target) {
                 Files::write(&"{args[1]}/{name}.o", &bytes) catch {
                     e => eprintln("cannot write the object of {path}: {e:?}"),
                 };
@@ -70,9 +77,9 @@ fn dev(args: &[String]) needs { Env, Files, Programs, Random, Stdio } {
     }
     if args[0] == "runtime" || args[0] == "library" {
         let made = if args[0] == "runtime" {
-            tools::make_runtime(&args[1])
+            tools::make_runtime(&args[1], target)
         } else {
-            tools::make_library(&args[1])
+            tools::make_library(&args[1], target)
         };
         match made {
             Ok(bytes) => Files::write(&args[2], &bytes) catch {
@@ -231,8 +238,9 @@ fn checked<
 fn object_of(
     path: &str,
     start: &str,
+    target: Target,
 ) -> Option<Vec<u8>> needs { Env, Files, Programs, Random, Stdio } {
-    checked(path, |p, map| native::object(p, map, start))
+    checked(path, |p, map| native::object(p, map, start, target))
 }
 
 /// Reads programs with all their modules and packages, and prints them.

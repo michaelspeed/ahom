@@ -4,7 +4,7 @@ use crate::memory::{give_back, obtain};
 use crate::order;
 use crate::order::Op;
 use crate::start::stop;
-use crate::system::{Cond, Mutex, now};
+use crate::system::{Cond, Mutex, join_thread, now, set_word, start_thread};
 use crate::types::*;
 use crate::world::{Local, add, me, world};
 
@@ -13,17 +13,11 @@ extern "C" {
     fn ahom_raw_store(p: *mut usize, v: usize) -> usize;
     fn ahom_raw_change(p: *mut usize, from: usize, to: usize) -> usize;
     fn ahom_raw_stack() -> usize;
-    fn pthread_attr_init(a: P) -> i32;
-    fn pthread_attr_setstacksize(a: P, n: usize) -> i32;
-    fn pthread_attr_destroy(a: P) -> i32;
-    fn pthread_create(id: *mut usize, how: P, code: fn(P) -> P, data: P) -> i32;
-    fn pthread_join(id: usize, out: usize) -> i32;
-    fn pthread_setspecific(key: usize, value: P) -> i32;
     fn memset(p: P, byte: i32, n: usize) -> P;
 }
 
 /// Only the pages that a task touches take memory. The prover of the compiler needs a lot.
-const STACK: usize = 256 << 20;
+pub const STACK: usize = 256 << 20;
 
 const STUCK: &str = "every task waits for another one";
 
@@ -292,7 +286,7 @@ fn join(threads: &Vec<*mut Thread>, all: bool) -> Vec<*mut Thread> {
     for t in threads {
         unsafe {
             if all || load(&(**t).over) != 0 {
-                pthread_join((**t).id, 0);
+                join_thread((**t).id);
                 give_back(*t as P, size_of::<Thread>());
             } else {
                 rest.push(*t);
@@ -338,7 +332,7 @@ fn run(from: P) -> P {
     let room = obtain(size_of::<Local>(), 8);
     unsafe {
         memset(room, 0, size_of::<Local>());
-        pthread_setspecific(w.first.key, room);
+        set_word(room);
     }
     let this = unsafe { &mut *(room as *mut Local) };
     this.wake.start();
@@ -365,7 +359,7 @@ fn run(from: P) -> P {
     unsafe {
         this.wake.end();
         let _old = (room as *const Local).read();
-        pthread_setspecific(w.first.key, none());
+        set_word(none());
     }
     give_back(room, size_of::<Local>());
     unsafe { store(&mut (*s.thread).over, 1) };
@@ -387,13 +381,8 @@ fn spawn(code: fn(P), data: P, group: P) {
         let start = obtain(size_of::<Start>(), 8);
         let number = order::add();
         *(start as *mut Start) = Start { code, data, group: group as *mut Group, thread, number };
-        let mut how = [0 as u64; 16];
-        let a = how.as_mut_ptr() as P;
-        pthread_attr_init(a);
-        pthread_attr_setstacksize(a, STACK);
-        let status = pthread_create(&mut (*thread).id, a, run, start);
-        pthread_attr_destroy(a);
-        if status != 0 {
+        (*thread).id = start_thread(run, start, STACK);
+        if (*thread).id == 0 {
             stop("the system cannot start another task", nowhere());
         }
         // Those that are over need no place anymore.

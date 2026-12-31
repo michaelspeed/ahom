@@ -1,10 +1,13 @@
 //! Functions of the runtime that are only a few instructions, which no Ahom code can say.
 
 use crate::native::code::{FuncId, Param, Signature, Type};
-use crate::native::object::{Fill, Module, Reloc, Target, push_u32};
+use crate::native::object::{Fill, Module, Reloc, Symbol, push_u32};
+use crate::native::target::{Processor, System, Target};
 
 /// The name, how many parameters of 64 bits there are, and the instructions, where `call` stands
-/// for a call of the function that is named last.
+/// for how far the function is that is named last.
+type Raw = (&str, u32, &str, &str);
+
 // ldaddal x1, x0, [x0]
 // swpal x1, x0, [x0]
 // casal x1, x2, [x0]; mov x0, x1
@@ -13,14 +16,8 @@ use crate::native::object::{Fill, Module, Reloc, Target, push_u32};
 // mov x0, sp
 // umulh x0, x0, x1
 // clz x0, x0
-// mrs x0, tpidrro_el0; and x0, x0, #-8
-// These take a varying number of arguments, which lie on the stack.
-const RAW: &[(
-    &str,
-    u32,
-    &str,
-    &str,
-)] = &[
+// mov x0, #2
+const ARM64: &[Raw] = &[
     ("ahom_raw_add", 2, "f8e10000", ""),
     ("ahom_raw_swap", 2, "f8e18000", ""),
     ("ahom_raw_change", 3, "c8e1fc02 aa0103e0", ""),
@@ -29,37 +26,94 @@ const RAW: &[(
     ("ahom_raw_stack", 0, "910003e0", ""),
     ("ahom_raw_high", 2, "9bc17c00", ""),
     ("ahom_raw_zeros", 1, "dac01000", ""),
-    ("ahom_raw_thread", 0, "d53bd060 927df000", ""),
-    ("ahom_raw_open", 3, LAST_ON_STACK, "open"),
-    ("ahom_raw_fcntl", 3, LAST_ON_STACK, "fcntl"),
+    ("ahom_raw_processor", 0, "d2800040", ""),
 ];
 
-/// sub sp, sp, #32; stp x29, x30, [sp, #16]; add x29, sp, #16; str x2, [sp]; the call;
-/// ldp x29, x30, [sp, #16]; add sp, sp, #32
-const LAST_ON_STACK: &str = "d10083ff a9017bfd 910043fd f90003e2 call a9417bfd 910083ff";
+// These take a varying number of arguments, which lie on the stack on macOS:
+// sub sp, sp, #32; stp x29, x30, [sp, #16]; add x29, sp, #16; str x2, [sp]; the call;
+// ldp x29, x30, [sp, #16]; add sp, sp, #32
+const ARM64_MACOS: &[Raw] = &[
+    ("ahom_raw_open", 3, "d10083ff a9017bfd 910043fd f90003e2 call a9417bfd 910083ff", "open"),
+    ("ahom_raw_fcntl", 3, "d10083ff a9017bfd 910043fd f90003e2 call a9417bfd 910083ff", "fcntl"),
+];
+
+// Elsewhere they are like others:
+// stp x29, x30, [sp, #-16]!; mov x29, sp; the call; ldp x29, x30, [sp], #16
+const ARM64_LINUX: &[Raw] = &[
+    ("ahom_raw_open", 3, "a9bf7bfd 910003fd call a8c17bfd", "open"),
+    ("ahom_raw_fcntl", 3, "a9bf7bfd 910003fd call a8c17bfd", "fcntl"),
+];
+
+// mov rax, rsi; lock xadd [rdi], rax
+// mov rax, rsi; xchg [rdi], rax
+// mov rax, rsi; lock cmpxchg [rdi], rdx
+// mov rax, [rdi]
+// xchg [rdi], rsi
+// mov rax, rsp
+// mov rax, rdi; mul rsi; mov rax, rdx
+// mov ecx, 127; bsr rax, rdi; cmovz rax, rcx; xor rax, 63
+// mov eax, 1
+// xor eax, eax, since no floats are among the arguments that vary; jmp to it
+const X86_64_UNIX: &[Raw] = &[
+    ("ahom_raw_add", 2, "48 89 f0 f0 48 0f c1 07", ""),
+    ("ahom_raw_swap", 2, "48 89 f0 48 87 07", ""),
+    ("ahom_raw_change", 3, "48 89 f0 f0 48 0f b1 17", ""),
+    ("ahom_raw_load", 1, "48 8b 07", ""),
+    ("ahom_raw_store", 2, "48 87 37", ""),
+    ("ahom_raw_stack", 0, "48 89 e0", ""),
+    ("ahom_raw_high", 2, "48 89 f8 48 f7 e6 48 89 d0", ""),
+    ("ahom_raw_zeros", 1, "b9 7f 00 00 00 48 0f bd c7 48 0f 44 c1 48 83 f0 3f", ""),
+    ("ahom_raw_processor", 0, "b8 01 00 00 00", ""),
+    ("ahom_raw_open", 3, "31 c0 e9 call", "open"),
+    ("ahom_raw_fcntl", 3, "31 c0 e9 call", "fcntl"),
+];
+
+// The same, with arguments in `rcx`, `rdx` and `r8`.
+const X86_64_WINDOWS: &[Raw] = &[
+    ("ahom_raw_add", 2, "48 89 d0 f0 48 0f c1 01", ""),
+    ("ahom_raw_swap", 2, "48 89 d0 48 87 01", ""),
+    ("ahom_raw_change", 3, "48 89 d0 f0 4c 0f b1 01", ""),
+    ("ahom_raw_load", 1, "48 8b 01", ""),
+    ("ahom_raw_store", 2, "48 87 11", ""),
+    ("ahom_raw_stack", 0, "48 89 e0", ""),
+    ("ahom_raw_high", 2, "48 89 c8 48 f7 e2 48 89 d0", ""),
+    ("ahom_raw_zeros", 1, "ba 7f 00 00 00 48 0f bd c1 48 0f 44 c2 48 83 f0 3f", ""),
+    ("ahom_raw_processor", 0, "b8 01 00 00 00", ""),
+];
 
 /// Defines all of them. Gives their names.
-pub fn define(m: &mut Module) -> Vec<(String, FuncId)> {
+pub fn define(m: &mut Module, target: Target) -> Vec<(String, FuncId)> {
     let sig = |n: u32| Signature {
         params: (0..n).map(|_| Param::new(Type::I64)).collect(),
         returns: Some(Type::I64),
     };
+    let arm = target.processor == Processor::Arm64;
+    let all: Vec<&Raw> = match (target.processor, target.system) {
+        (Processor::Arm64, System::MacOs) => ARM64.iter().chain(ARM64_MACOS).collect(),
+        (Processor::Arm64, _) => ARM64.iter().chain(ARM64_LINUX).collect(),
+        (_, System::Windows) => X86_64_WINDOWS.iter().collect(),
+        _ => X86_64_UNIX.iter().collect(),
+    };
     let mut out = Vec::new();
-    for (name, params, words, calls) in RAW {
+    for (name, params, words, calls) in all {
         let id = m.declare(name, sig(*params), true);
         let mut code = Vec::new();
         let mut relocs = Vec::new();
         for w in words.split(" ") {
             let mut word = u32::from_digits(w, 16).unwrap_or(0);
             if w == "call" {
-                let to = Target::Func(m.declare(calls, sig(*params), true));
+                let to = Symbol::Func(m.declare(calls, sig(*params), true));
                 relocs.push(Reloc { at: code.len() as u64, fill: Fill::Call, to });
-                word = 0x9400_0000;
+                word = if arm { 0x9400_0000 } else { 0 };
             }
-            push_u32(&mut code, word);
+            if w.len() == 2 { code.push(word as u8) } else { push_u32(&mut code, word) }
         }
         // ret
-        push_u32(&mut code, 0xd65f_03c0);
+        if arm {
+            push_u32(&mut code, 0xd65f_03c0)
+        } else {
+            code.push(0xc3)
+        }
         m.define(id, &code, &relocs);
         out.push((name.to_string(), id));
     }

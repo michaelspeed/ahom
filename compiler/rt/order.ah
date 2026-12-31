@@ -11,18 +11,10 @@
 
 use crate::number::shifted;
 use crate::start::{begin, complain, stop};
+use crate::system;
 use crate::system::now;
 use crate::types::*;
 use crate::world::{me, world};
-
-extern "C" {
-    fn _exit(status: i32) -> !;
-    fn fork() -> i32;
-    fn waitpid(id: i32, status: *mut i32, options: i32) -> i32;
-    fn mmap(at: usize, len: usize, may: i32, how: i32, file: i32, from: i64) -> P;
-    fn creat(path: *const u8, mode: u32) -> i32;
-    fn dup2(from: i32, to: i32) -> i32;
-}
 
 pub const TAKES: &str = "takes a lock";
 pub const LOOKS: &str = "looks at a lock again";
@@ -138,36 +130,15 @@ pub fn on() -> bool {
     world().ordered != 0
 }
 
-/// Gives the status of a run, or `None` if none can start.
-fn once(loud: bool) -> Option<i32> {
-    unsafe {
-        let id = fork();
-        if id < 0 {
-            return None;
-        }
-        if id == 0 {
-            if !loud {
-                let hidden = creat("/dev/null\0".as_ptr(), 0);
-                dup2(hidden, 1);
-                dup2(hidden, 2);
-            }
-            attempt(loud);
-        }
-        let mut status: i32 = 0;
-        while waitpid(id, &mut status, 0) != id {}
-        // Zero for an end without an error, else the status or the signal.
-        Some(if status & 127 != 0 { 128 + (status & 127) } else { status >> 8 & 255 })
-    }
-}
-
 /// Runs the test again and again. Only goes on in the processes that do so.
 pub fn explore() -> ! {
-    unsafe {
-        let p = mmap(0, BOARD + MOST * 24, 3, 0x1001, -1, 0);
-        if p as usize == usize::MAX {
-            stop("there is no memory for the choices of a test", nowhere());
-        }
-        world().board = p as *mut Board;
+    let (p, run) = system::board(BOARD + MOST * 24);
+    if p.is_null() {
+        stop("there is no memory for the choices of a test", nowhere());
+    }
+    world().board = p as *mut Board;
+    if let Some(loud) = run {
+        attempt(loud);
     }
     let b = board();
     let start = now();
@@ -178,7 +149,7 @@ pub fn explore() -> ! {
             // Once more, now for people.
             let status = try_order(true);
             complain(&"order {orders + 1} of its tasks fails\n");
-            unsafe { _exit(if status == 0 { 101 } else { status }) }
+            system::leave(if status == 0 { 101 } else { status })
         }
         if !b.same {
             orders += 1;
@@ -208,7 +179,7 @@ pub fn explore() -> ! {
         b.given = b.count;
     }
     complain(&"orders {orders} {if whole { "all" } else { "some" }}\n");
-    unsafe { _exit(0) }
+    system::leave(0)
 }
 
 fn try_order(loud: bool) -> i32 {
@@ -219,14 +190,14 @@ fn try_order(loud: bool) -> i32 {
     b.count = 0;
     b.same = false;
     b.long = false;
-    match once(loud) {
+    match system::once(loud, attempt) {
         Some(status) => status,
         None => stop("the system cannot start another process", nowhere()),
     }
 }
 
 /// The rest of this process is the test.
-fn attempt(loud: bool) -> ! {
+fn attempt(loud: bool) {
     let w = world();
     w.loud = if loud { 1 } else { 0 };
     w.order = Some(Order {
@@ -419,7 +390,7 @@ fn pick(o: &mut Order) {
         }
         let Some(first) = first else {
             b.same = true;
-            unsafe { _exit(0) }
+            system::leave(0)
         };
         if can.len() == 1 {
             break can[0];
@@ -428,7 +399,7 @@ fn pick(o: &mut Order) {
         o.depth += 1;
         if at >= MOST {
             b.long = true;
-            unsafe { _exit(0) }
+            system::leave(0)
         }
         if at >= b.given {
             *choice(at) = Choice { could, tried: 0, taken: first as u64 };

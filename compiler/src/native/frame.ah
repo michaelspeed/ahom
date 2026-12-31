@@ -8,6 +8,7 @@
 use crate::native::data::{Cx, param_types, refuse};
 use crate::native::layout::{captured, is_nothing, reg};
 use crate::native::scan::{FrameId, Info};
+use crate::native::target::System;
 use crate::check::tir::{Bind, LocalId, LoopId, Pat, PatKind};
 use crate::native::code::{
     Block,
@@ -194,7 +195,10 @@ impl Gen {
     pub fn end(mut self) -> Result<Code, String> {
         self.b.switch_to_block(self.prologue);
         if let Some(slot) = self.task {
-            let p = self.b.task(self.cx.globals.first);
+            let first = self.cx.globals.first;
+            // Only macOS keeps it where every program finds it in the same way.
+            let near = self.cx.target.system == System::MacOs;
+            let p = if near { self.b.task(first) } else { self.rt("task", &[]) };
             self.b.stack_store(p, slot, 0);
         }
         for (slot, size, align) in take(&mut self.heap) {

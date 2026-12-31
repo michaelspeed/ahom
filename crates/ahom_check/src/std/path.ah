@@ -2,7 +2,7 @@
 
 use super::env::system;
 
-fn parts_at(c: char) -> bool {
+pub(super) fn parts_at(c: char) -> bool {
     c == '/' || c == '\\' && system() == "windows"
 }
 

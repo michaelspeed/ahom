@@ -10,6 +10,7 @@ use crate::interp;
 use crate::loader;
 use crate::lsp;
 use crate::native;
+use crate::native::target::{System, Target};
 use crate::package;
 use crate::parser;
 use crate::source::SourceMap;
@@ -31,9 +32,10 @@ Usage: ahom <command> [path]
 Commands:
   new [--lib] PATH        make a folder with a new package, for a program or a library
   run [PATH] [-- ARGS]    check a program and run it, with arguments for `Env::args`
-  build [PATH] [-o FILE] [--debug]
+  build [PATH] [-o FILE] [--debug] [--target NAME]
                           check a program and make a native one; FILE defaults to its name;
-                          --debug adds what a debugger needs, and leaves out optimizations
+                          --debug adds what a debugger needs, and leaves out optimizations;
+                          --target picks another system, such as `x86_64-linux`
   check [PATH]            check a program
   test [PATH] [--only TEXT] [--seed N]
                           check a program and run its examples and tests; --only picks those
@@ -117,6 +119,7 @@ struct Given {
     seed: u64,
     out: Option<String>,
     debug: bool,
+    target: Option<String>,
     all: bool,
     std: bool,
 }
@@ -139,6 +142,7 @@ fn options(args: &[String], known: &[&str]) -> Result<Given, u8> needs { Stdio }
         match (a, value) {
             ("--only", Some(v)) => g.only = v,
             ("-o", Some(v)) => g.out = Some(v),
+            ("--target", Some(v)) => g.target = Some(v),
             ("--seed", Some(v)) => {
                 let Some(n) = v.parse::<u64>() else {
                     return Err(usage("`--seed` needs a number"));
@@ -147,6 +151,7 @@ fn options(args: &[String], known: &[&str]) -> Result<Given, u8> needs { Stdio }
             }
             ("--only", None) => return Err(usage("`--only` needs a text")),
             ("-o", None) => return Err(usage("`-o` needs a file")),
+            ("--target", None) => return Err(usage("`--target` needs a name")),
             ("--seed", None) => return Err(usage("`--seed` needs a number")),
             _ => {
                 g.debug |= a == "--debug";
@@ -282,7 +287,7 @@ fn run(args: &[String]) -> u8 needs { Env, Files, Programs, Random, Stdio } {
     one_path(&args[..at], |p| {
         let Some((mut program, map)) = checked(p) else { return 1 };
         let exe = spare("run");
-        if let Err(message) = native::build(&mut program, &map, &exe) {
+        if let Err(message) = native::build(&mut program, &map, &exe, Target::own()) {
             failed(&message);
             return 70;
         }
@@ -303,12 +308,19 @@ fn run(args: &[String]) -> u8 needs { Env, Files, Programs, Random, Stdio } {
 }
 
 fn build(args: &[String]) -> u8 needs { Env, Files, Programs, Random, Stdio } {
-    let g = match options(args, &["-o", "--debug"]) {
+    let g = match options(args, &["-o", "--debug", "--target"]) {
         Ok(g) => g,
         Err(status) => return status,
     };
     if g.debug {
         return failed("this `ahom` cannot make programs for debuggers yet");
+    }
+    let mut target = Target::own();
+    if let Some(name) = &g.target {
+        let Some(named) = Target::named(name) else {
+            return failed(&"there is no target `{name}`; one is `x86_64-linux`");
+        };
+        target = named;
     }
     let Some((mut program, map)) = checked(g.path()) else { return 1 };
     // A folder gives its own name to the program.
@@ -319,13 +331,13 @@ fn build(args: &[String]) -> u8 needs { Env, Files, Programs, Random, Stdio } {
         _ => name,
     };
     let mut out = g.out.clone().unwrap_or(name.to_string());
-    if system() == "windows" && !path::name(&out).is_some_and(|n| n.contains(".")) {
+    if target.system == System::Windows && !path::name(&out).is_some_and(|n| n.contains(".")) {
         out.push_str(".exe");
     }
     if Files::is_folder(&out) {
         return failed(&"{out} is a folder; choose another name with `-o`");
     }
-    match native::build(&mut program, &map, &out) {
+    match native::build(&mut program, &map, &out, target) {
         Ok(_) => 0,
         Err(message) => failed(&message),
     }

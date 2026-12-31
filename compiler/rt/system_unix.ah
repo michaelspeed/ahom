@@ -1,0 +1,301 @@
+//! Locks, threads and other things of the system that several modules need.
+
+use crate::own;
+use crate::types::*;
+use crate::world::world;
+
+extern "C" {
+    fn pthread_mutex_init(m: *mut Mutex, how: usize) -> i32;
+    fn pthread_mutex_lock(m: *mut Mutex) -> i32;
+    fn pthread_mutex_trylock(m: *mut Mutex) -> i32;
+    fn pthread_mutex_unlock(m: *mut Mutex) -> i32;
+    fn pthread_cond_destroy(c: *mut Cond) -> i32;
+    fn pthread_cond_wait(c: *mut Cond, m: *mut Mutex) -> i32;
+    fn pthread_cond_signal(c: *mut Cond) -> i32;
+    fn pthread_cond_broadcast(c: *mut Cond) -> i32;
+    fn pthread_attr_init(a: P) -> i32;
+    fn pthread_attr_setstacksize(a: P, n: usize) -> i32;
+    fn pthread_attr_destroy(a: P) -> i32;
+    fn pthread_create(id: *mut usize, how: P, code: fn(P) -> P, data: P) -> i32;
+    fn pthread_join(id: usize, out: usize) -> i32;
+    fn pthread_key_create(key: *mut usize, end: usize) -> i32;
+    fn pthread_getspecific(key: usize) -> usize;
+    fn pthread_setspecific(key: usize, value: P) -> i32;
+    fn clock_gettime(which: i32, out: *mut Time) -> i32;
+    fn getenv(name: *const u8) -> *const u8;
+    fn strlen(s: *const u8) -> usize;
+    fn strerror(n: i32) -> *const u8;
+    fn write(to: i32, from: *const u8, n: usize) -> isize;
+    fn usleep(n: u32) -> i32;
+    fn sysconf(name: i32) -> i64;
+    #[link_name = "signal"]
+    fn on_signal(number: i32, f: fn(i32)) -> usize;
+    fn _exit(status: i32) -> !;
+    fn fork() -> i32;
+    fn waitpid(id: i32, status: *mut i32, options: i32) -> i32;
+    fn mmap(at: usize, len: usize, may: i32, how: i32, file: i32, from: i64) -> P;
+    fn creat(path: *const u8, mode: u32) -> i32;
+    fn dup2(from: i32, to: i32) -> i32;
+}
+
+/// Which system this is, for `std::env::system`.
+pub const NUMBER: i64 = own::SYSTEM;
+
+pub struct Mutex {
+    words: [u64; 8],
+}
+
+pub struct Cond {
+    words: [u64; 6],
+}
+
+pub struct Time {
+    pub seconds: i64,
+    pub nanos: i64,
+}
+
+impl Mutex {
+    pub fn start(&mut self) {
+        unsafe { pthread_mutex_init(self, 0) };
+    }
+
+    pub fn lock(&mut self) {
+        unsafe { pthread_mutex_lock(self) };
+    }
+
+    pub fn try_lock(&mut self) -> bool {
+        unsafe { pthread_mutex_trylock(self) == 0 }
+    }
+
+    pub fn unlock(&mut self) {
+        unsafe { pthread_mutex_unlock(self) };
+    }
+}
+
+impl Cond {
+    pub fn start(&mut self) {
+        own::start_condition(self as *mut Cond as P);
+    }
+
+    pub fn end(&mut self) {
+        unsafe { pthread_cond_destroy(self) };
+    }
+
+    pub fn wait(&mut self, m: &mut Mutex) {
+        unsafe { pthread_cond_wait(self, m) };
+    }
+
+    pub fn wait_for(&mut self, m: &mut Mutex, nanos: u64) {
+        let t = Time {
+            seconds: (nanos / 1_000_000_000) as i64,
+            nanos: (nanos % 1_000_000_000) as i64,
+        };
+        own::wait_for(self as *mut Cond as P, m as *mut Mutex as P, t);
+    }
+
+    pub fn wake_one(&mut self) {
+        unsafe { pthread_cond_signal(self) };
+    }
+
+    pub fn wake_all(&mut self) {
+        unsafe { pthread_cond_broadcast(self) };
+    }
+}
+
+/// Runs `code(data)` in a new thread. Gives a number for `join_thread`, or 0.
+pub fn start_thread(code: fn(P) -> P, data: P, stack: usize) -> usize {
+    let mut id: usize = 0;
+    let mut how = [0 as u64; 16];
+    let a = how.as_mut_ptr() as P;
+    unsafe {
+        pthread_attr_init(a);
+        pthread_attr_setstacksize(a, stack);
+        let status = pthread_create(&mut id, a, code, data);
+        pthread_attr_destroy(a);
+        if status == 0 { id } else { 0 }
+    }
+}
+
+pub fn join_thread(id: usize) {
+    unsafe { pthread_join(id, 0) };
+}
+
+pub fn random(to: P, n: usize) {
+    own::random(to, n);
+}
+
+/// Runs the program itself, where there is a large stack.
+pub fn begin_with(code: fn(P) -> P) {
+    own::begin(code);
+}
+
+/// Prepares the word that each thread has for itself, which is 0 at first.
+pub fn start_word() {
+    unsafe { pthread_key_create(&mut world().first.key, 0) };
+}
+
+pub fn word() -> usize {
+    unsafe { pthread_getspecific(world().first.key) }
+}
+
+pub fn set_word(value: P) {
+    unsafe { pthread_setspecific(world().first.key, value) };
+}
+
+pub fn stamp(which: i32) -> Time {
+    let mut t = Time { seconds: 0, nanos: 0 };
+    unsafe { clock_gettime(which, &mut t) };
+    t
+}
+
+fn clock(which: i32) -> u64 {
+    let t = stamp(which);
+    if t.seconds < 0 {
+        return 0;
+    }
+    t.seconds as u64 * 1_000_000_000 + t.nanos as u64
+}
+
+/// Nanoseconds that only go forward.
+pub fn now() -> u64 {
+    clock(own::FORWARD)
+}
+
+/// Milliseconds since 1970.
+pub fn date() -> u64 {
+    clock(0) / 1_000_000
+}
+
+pub fn pause(ms: u32) {
+    unsafe { usleep(ms * 1000) };
+}
+
+/// Text of C, which ends with a zero.
+pub fn c_text(p: *const u8) -> &[u8] {
+    if p.is_null() {
+        return bytes(1 as *const u8, 0);
+    }
+    bytes(p, unsafe { strlen(p) })
+}
+
+/// A variable of the environment. The name has to end with a zero.
+pub fn variable(name: &str) -> Option<Vec<u8>> {
+    let p = unsafe { getenv(name.as_ptr()) };
+    if p.is_null() {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    crate::pieces::lossy(c_text(p), &mut out);
+    Some(out)
+}
+
+pub fn is_set(name: &str) -> bool {
+    !unsafe { getenv(name.as_ptr()) }.is_null()
+}
+
+/// The arguments of the program, each with a zero at its end.
+pub fn arguments(out: &mut Vec<u8>) {
+    let w = world();
+    for i in 1..w.argument_count {
+        let p = unsafe { *(w.arguments as *const *const u8).add(i) };
+        crate::pieces::lossy(c_text(p), out);
+        out.push(0);
+    }
+}
+
+/// The path of the program itself.
+pub fn executable() -> Option<Vec<u8>> {
+    let mut path = [0 as u8; 4096];
+    if own::executable(path.as_mut_ptr(), 4096) {
+        Some(c_text(path.as_ptr()).to_vec())
+    } else {
+        None
+    }
+}
+
+pub fn processors() -> i64 {
+    unsafe { sysconf(own::PROCESSORS) }
+}
+
+/// The number of the last error of the system.
+pub fn wrong() -> i32 {
+    own::wrong()
+}
+
+pub fn kind(n: i32) -> i64 {
+    own::kind(n)
+}
+
+/// What the system says about an error.
+pub fn message(n: i32, out: &mut Vec<u8>) {
+    crate::pieces::lossy(c_text(unsafe { strerror(n) }), out);
+}
+
+/// Whether the last call only has to be made again.
+pub fn retry() -> bool {
+    let n = wrong();
+    // `EINTR`
+    n == 4 || n == own::AGAIN
+}
+
+/// Writes all of it to the output, or with 2 to the errors, unless that does not work.
+pub fn write_all(to: i32, from: *const u8, len: usize) -> bool {
+    let mut at = 0;
+    while at < len {
+        let n = unsafe { write(to, from.add(at), len - at) };
+        if n < 0 {
+            // 4 says that a signal came in between.
+            if wrong() != 4 {
+                return false;
+            }
+        } else if n == 0 {
+            return false;
+        } else {
+            at += n as usize;
+        }
+    }
+    true
+}
+
+/// Ends the program at once.
+pub fn leave(status: i32) -> ! {
+    unsafe { _exit(status) }
+}
+
+/// Calls `ask` when somebody wants the program to end.
+pub fn when_asked() {
+    unsafe {
+        // SIGINT and SIGTERM
+        on_signal(2, crate::os::ask);
+        on_signal(15, crate::os::ask);
+    }
+}
+
+/// Memory for the choices of a test, all zeros, that `once` shares with this process, or 0. It is
+/// also said whether this is one of the runs that `once` starts, and whether that is a loud one.
+pub fn board(size: usize) -> (P, Option<bool>) {
+    let p = unsafe { mmap(0, size, 3, own::SHARED, -1, 0) };
+    (if p as usize == usize::MAX { none() } else { p }, None)
+}
+
+/// Lets `attempt` go on in another process. Gives its status, or `None` if none can start.
+pub fn once(loud: bool, attempt: fn(bool)) -> Option<i32> {
+    unsafe {
+        let id = fork();
+        if id < 0 {
+            return None;
+        }
+        if id == 0 {
+            if !loud {
+                let hidden = creat("/dev/null\0".as_ptr(), 0);
+                dup2(hidden, 1);
+                dup2(hidden, 2);
+            }
+            attempt(loud);
+        }
+        let mut status: i32 = 0;
+        while waitpid(id, &mut status, 0) != id {}
+        // Zero for an end without an error, else the status or the signal.
+        Some(if status & 127 != 0 { 128 + (status & 127) } else { status >> 8 & 255 })
+    }
+}

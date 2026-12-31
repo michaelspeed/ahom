@@ -1,0 +1,79 @@
+//! What a program is made for: a system and a processor.
+
+use std::env;
+
+#[derive(Copy, Clone, Eq, Debug)]
+pub enum System {
+    MacOs,
+    Linux,
+    Windows,
+}
+
+#[derive(Copy, Clone, Eq, Debug)]
+pub enum Processor {
+    Arm64,
+    X86_64,
+}
+
+#[derive(Copy, Clone, Eq, Debug)]
+pub struct Target {
+    pub system: System,
+    pub processor: Processor,
+}
+
+impl Target {
+    /// The machine that this program runs on.
+    pub fn own() -> Target {
+        Target::named(&"{env::processor()}-{env::system()}").expect("the compiler runs here")
+    }
+
+    /// The target with a name such as `x86_64-linux`.
+    pub fn named(name: &str) -> Option<Target> {
+        let (processor, system) = name.split_once("-")?;
+        let processor = match processor {
+            "arm64" => Processor::Arm64,
+            "x86_64" => Processor::X86_64,
+            _ => return None,
+        };
+        let system = match system {
+            "macos" => System::MacOs,
+            "linux" => System::Linux,
+            // There is only code for x86 yet.
+            "windows" if processor == Processor::X86_64 => System::Windows,
+            _ => return None,
+        };
+        Some(Target { system, processor })
+    }
+
+    /// The name that the library of the system has for a function of C.
+    pub fn symbol(self, name: &str) -> String {
+        let old = [
+            "stat",
+            "lstat",
+            "fstat",
+            "fstatat",
+            "statfs",
+            "fstatfs",
+            "getfsstat",
+            "getmntinfo",
+            "opendir",
+            "fdopendir",
+            "readdir",
+            "readdir_r",
+            "rewinddir",
+            "seekdir",
+            "telldir",
+            "scandir",
+            "alphasort",
+            "glob",
+            "ftw",
+            "nftw",
+        ];
+        if self == (Target { system: System::MacOs, processor: Processor::X86_64 })
+                && old.contains(&name) {
+            // The plain names have small numbers for files there, from before 2007.
+            return "{name}$INODE64";
+        }
+        name.to_string()
+    }
+}

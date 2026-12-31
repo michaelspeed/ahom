@@ -1,10 +1,12 @@
 //! Finds what belongs to the compiler besides its own file: the standard library and the runtime.
 //! They stand in the folder `lib/ahom`, next to the program or next to its folder.
 
+use crate::ast::{Item, ItemKind};
 use crate::check::tir::Program;
 use crate::check::{Library, Options, check};
 use crate::loader;
 use crate::native;
+use crate::native::target::{Processor, System, Target};
 use crate::package::{is_file, real};
 use crate::source::SourceMap;
 use std::env::Env;
@@ -74,33 +76,70 @@ pub fn library() -> Result<Library, String> needs { Env, Files } {
 }
 
 /// The file with the runtime, which is linked to every program. If there is only its source, this
-/// makes it at `spare`.
+/// makes it at `spare`. That is always so for other targets than this machine.
 pub fn runtime(
     spare: &str,
+    target: Target,
 ) -> Result<String, String> needs { Env, Files, Programs, Random, Stdio } {
-    if let Some(path) = Env::var("AHOM_RT").or(own("ahom/rt.o")) {
+    let ready = if target == Target::own() { own("ahom/rt.o") } else { None };
+    if let Some(path) = Env::var("AHOM_RT").or(ready) {
         return Ok(path);
     }
     let Some(dir) = folder() else {
         return Err(missing("runtime"));
     };
-    let bytes = make_runtime(&"{dir}/rt/main.ah")?;
+    let bytes = make_runtime(&"{dir}/rt/main.ah", target)?;
     Files::write(spare, &bytes) catch {
         e => return Err("cannot write {spare}: {e}"),
     };
     Ok(spare.to_string())
 }
 
+/// Leaves out the modules of the runtime for other systems, whose names say so, and calls the rest as
+/// if there were no others.
+fn pick_modules(items: &mut Vec<Item>, system: System) {
+    let unix = system != System::Windows;
+    let endings = [
+        ("_macos", system == System::MacOs),
+        ("_linux", system == System::Linux),
+        ("_windows", !unix),
+        ("_unix", unix),
+    ];
+    let mut picked = Vec::new();
+    for item in take(items) {
+        let mut item = item;
+        let mut wanted = true;
+        if let ItemKind::Mod(m) = &mut item.kind {
+            for (ending, here) in &endings {
+                if let Some(name) = m.name.name.strip_suffix(ending) {
+                    m.name.name = name.to_string();
+                    wanted = *here;
+                    break;
+                }
+            }
+        }
+        if wanted {
+            picked.push(item);
+        }
+    }
+    *items = picked;
+}
+
 /// The library for windows, which is linked to programs that have some. It is written in Ahom for
-/// macOS only. If there is only its source, this makes it at `spare`.
+/// macOS on ARM only. If there is only its source, this makes it at `spare`.
 pub fn window_library(
     spare: &str,
+    target: Target,
 ) -> Result<Option<String>, String> needs { Env, Files, Programs, Random, Stdio } {
-    if let Some(path) = Env::var("AHOM_UI").or(own("ahom/ui.o")) {
+    if target.system != System::MacOs || target.processor != Processor::Arm64 {
+        return Ok(None);
+    }
+    let ready = if target == Target::own() { own("ahom/ui.o") } else { None };
+    if let Some(path) = Env::var("AHOM_UI").or(ready) {
         return Ok(Some(path));
     }
     let Some(source) = own("ahom/ui/macos/main.ah") else { return Ok(None) };
-    let bytes = make_library(&source)?;
+    let bytes = make_library(&source, target)?;
     Files::write(spare, &bytes) catch {
         e => return Err("cannot write {spare}: {e}"),
     };
@@ -110,29 +149,33 @@ pub fn window_library(
 /// The object file of a runtime.
 pub fn make_runtime(
     path: &str,
+    target: Target,
 ) -> Result<Vec<u8>, String> needs { Env, Files, Programs, Random, Stdio } {
-    let (mut program, map) = load(path, "runtime")?;
-    native::runtime(&mut program, &map)
+    let (mut program, map) = load(path, "runtime", target)?;
+    native::runtime(&mut program, &map, target)
 }
 
 /// The object file of a module whose functions other programs call by their names in C. It uses the
 /// runtime of those programs.
 pub fn make_library(
     path: &str,
+    target: Target,
 ) -> Result<Vec<u8>, String> needs { Env, Files, Programs, Random, Stdio } {
-    let (mut program, map) = load(path, "library")?;
-    native::object(&mut program, &map, "ahom_library_unused")
+    let (mut program, map) = load(path, "library", target)?;
+    native::object(&mut program, &map, "ahom_library_unused", target)
 }
 
 fn load(
     path: &str,
     what: &str,
+    target: Target,
 ) -> Result<(Program, SourceMap), String> needs { Env, Files, Programs, Random, Stdio } {
     let std = library()?;
     let mut loaded = loader::load(path).map_err(|e| "cannot read {path}: {e}")?;
     if let Some(d) = loaded.diags.first() {
         return Err("the {what} has errors:\n{d.render(&loaded.map)}");
     }
+    pick_modules(&mut loaded.root.items, target.system);
     let found = check(&std, &mut loaded.map, &loaded.root, Options::new());
     if let Some(d) = found.diags.first() {
         return Err("the {what} has errors:\n{d.render(&loaded.map)}");

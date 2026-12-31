@@ -6,7 +6,7 @@ use crate::check::repeat;
 use std::collections::HashMap;
 use crate::native::code::{Block, Code, FuncId, Op, Signature};
 use crate::native::improve::improve;
-use crate::native::object::{Module, Target};
+use crate::native::object::{Module, Symbol};
 
 pub struct Body {
     pub id: FuncId,
@@ -110,7 +110,7 @@ fn called(code: &Code, places: &HashMap<FuncId, usize>) -> Vec<usize> {
 fn taken(bodies: &[Body], module: &Module, places: &HashMap<FuncId, usize>) -> Vec<usize> {
     let mut out = Vec::new();
     for r in &module.const_relocs {
-        if let Target::Func(id) = r.to {
+        if let Symbol::Func(id) = r.to {
             if let Some(i) = places.get(&id) {
                 out.push(*i);
             }

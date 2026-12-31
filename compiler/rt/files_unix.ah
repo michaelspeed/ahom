@@ -1,0 +1,156 @@
+//! Files and folders.
+
+use crate::os::failed;
+use crate::own;
+use crate::pieces::lossy;
+use crate::system::{c_text, write_all, wrong};
+use crate::types::*;
+
+extern "C" {
+    fn ahom_raw_open(path: *const u8, how: usize, mode: usize) -> usize;
+    fn close(file: i32) -> i32;
+    #[link_name = "read"]
+    fn c_read(file: i32, to: P, n: usize) -> isize;
+    fn access(path: *const u8, how: i32) -> i32;
+    #[link_name = "rename"]
+    fn c_rename(from: *const u8, to: *const u8) -> i32;
+    fn unlink(path: *const u8) -> i32;
+    fn rmdir(path: *const u8) -> i32;
+    fn mkdir(path: *const u8, mode: u32) -> i32;
+    fn opendir(path: *const u8) -> usize;
+    fn readdir(d: usize) -> *const u8;
+    fn closedir(d: usize) -> i32;
+    fn realpath(path: *const u8, out: usize) -> *const u8;
+    fn free(p: *const u8);
+}
+
+fn done(status: i32) -> Result<i64, i64> {
+    if status == 0 { Ok(0) } else { Err(failed()) }
+}
+
+/// Opens a file, which other programs do not get. All paths here end with a zero.
+pub fn open(path: &str, how: usize) -> Result<i32, i64> {
+    loop {
+        let file = unsafe { ahom_raw_open(path.as_ptr(), how, 0o666) } & 0xffff_ffff;
+        if file < 1 << 31 {
+            return Ok(file as i32);
+        }
+        if wrong() != 4 {
+            return Err(failed());
+        }
+    }
+}
+
+/// Reads up to `room` bytes. Gives none at the end.
+fn some(file: i32, to: P, room: usize) -> Result<usize, i64> {
+    loop {
+        let n = unsafe { c_read(file, to, room) };
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        if wrong() != 4 {
+            return Err(failed());
+        }
+    }
+}
+
+/// The same for the input of the program.
+pub fn typed(to: P, room: usize) -> Result<usize, i64> {
+    some(0, to, room)
+}
+
+pub fn read(path: &str, l: *mut List) -> Result<i64, i64> {
+    let file = open(path, own::READS)?;
+    let mut room: usize = 65536;
+    let mut out = Ok(0);
+    loop {
+        crate::memory::grow(l, room, 1, 1);
+        match some(file, unsafe { (*l).ptr.add((*l).len) }, room) {
+            Ok(n) => {
+                unsafe { (*l).len += n };
+                if n == 0 {
+                    break;
+                }
+                if n == room && room < 1 << 24 {
+                    room *= 2;
+                }
+            }
+            Err(e) => {
+                out = Err(e);
+                break;
+            }
+        }
+    }
+    unsafe { close(file) };
+    out
+}
+
+/// Writes a file anew, or at its end.
+pub fn write(path: &str, adds: bool, all: &[u8]) -> Result<i64, i64> {
+    let file = open(path, if adds { own::ADDS } else { own::EMPTIES })?;
+    let fine = write_all(file, all.as_ptr(), all.len());
+    let out = if fine { Ok(0) } else { Err(failed()) };
+    unsafe { close(file) };
+    out
+}
+
+pub fn exists(path: &str) -> bool {
+    unsafe { access(path.as_ptr(), 0) == 0 }
+}
+
+/// Whether something is a folder. A link is none, unless it is followed.
+pub fn is_folder(path: &str, follow: bool) -> bool {
+    own::mode(path, follow) & 0xf000 == 0x4000
+}
+
+/// Removes a file or an empty folder.
+pub fn remove(path: &str) -> Result<i64, i64> {
+    let folder = is_folder(path, false);
+    done(unsafe { if folder { rmdir(path.as_ptr()) } else { unlink(path.as_ptr()) } })
+}
+
+pub fn rename(from: &str, to: &str) -> Result<i64, i64> {
+    done(unsafe { c_rename(from.as_ptr(), to.as_ptr()) })
+}
+
+/// Makes a folder. The error is -1 if the one around it is missing.
+pub fn make_folder(path: &str) -> Result<i64, i64> {
+    done(unsafe { mkdir(path.as_ptr(), 0o777) })
+}
+
+pub fn is_slash(b: u8) -> bool {
+    b == 47
+}
+
+/// The names in a folder, each with a zero at its end.
+pub fn names_in(path: &str, out: &mut Vec<u8>) -> Result<i64, i64> {
+    let d = unsafe { opendir(path.as_ptr()) };
+    if d == 0 {
+        return Err(failed());
+    }
+    loop {
+        let entry = unsafe { readdir(d) };
+        if entry.is_null() {
+            break;
+        }
+        let one = own::name_of(entry);
+        let hidden = one.len() < 3 && one.iter().all(|b| *b == 46);
+        if !hidden {
+            lossy(one, out);
+            out.push(0);
+        }
+    }
+    unsafe { closedir(d) };
+    Ok(0)
+}
+
+/// The path of something without links and dots.
+pub fn full(path: &str, out: &mut Vec<u8>) -> Result<i64, i64> {
+    let full = unsafe { realpath(path.as_ptr(), 0) };
+    if full.is_null() {
+        return Err(failed());
+    }
+    lossy(c_text(full), out);
+    unsafe { free(full) };
+    Ok(0)
+}

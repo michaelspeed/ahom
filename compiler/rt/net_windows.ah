@@ -1,0 +1,186 @@
+//! The calls of the system that `socket` is made of.
+
+use crate::os::{failed, failed_with, other};
+use crate::system::wrong;
+use crate::types::*;
+
+extern "C" {
+    fn WSAStartup(version: u16, out: P) -> i32;
+    fn WSAPoll(all: *mut Poll, count: u32, ms: i32) -> i32;
+    fn WSASocketW(family: i32, kind: i32, protocol: i32, info: usize, group: u32, how: u32) -> File;
+    fn getaddrinfo(host: *const u8, port: *const u8, how: *const Address, out: *mut usize) -> i32;
+    fn freeaddrinfo(all: usize);
+    fn connect(s: File, to: usize, len: i32) -> i32;
+    fn bind(s: File, to: usize, len: i32) -> i32;
+    #[link_name = "listen"]
+    fn c_listen(s: File, most: i32) -> i32;
+    #[link_name = "accept"]
+    fn c_accept(s: File, from: usize, len: usize) -> File;
+    fn setsockopt(s: File, level: i32, name: i32, value: *const i32, len: i32) -> i32;
+    fn getsockname(s: File, out: P, len: *mut i32) -> i32;
+    fn recv(s: File, to: P, n: i32, how: i32) -> i32;
+    fn send(s: File, from: *const u8, n: i32, how: i32) -> i32;
+    fn ioctlsocket(s: File, what: i32, value: *mut u32) -> i32;
+    fn closesocket(s: File) -> i32;
+    fn SetHandleInformation(what: usize, which: u32, how: u32) -> i32;
+}
+
+pub type File = usize;
+
+/// `INVALID_SOCKET`
+const NONE: File = usize::MAX;
+
+struct Poll {
+    file: File,
+    wanted: i16,
+    found: i16,
+}
+
+/// `addrinfo` of C.
+pub struct Address {
+    pub flags: i32,
+    pub family: i32,
+    pub kind: i32,
+    pub protocol: i32,
+    pub len: usize,
+    pub name: usize,
+    pub at: usize,
+    pub next: *const Address,
+}
+
+pub const READ: i16 = 0x300;
+pub const WRITE: i16 = 0x10;
+
+/// Waits until something can be read or written. Gives 0 when the time is over, and less than that
+/// for an error.
+pub fn look(file: File, wanted: i16, ms: i32) -> i32 {
+    let mut p = Poll { file, wanted, found: 0 };
+    unsafe { WSAPoll(&mut p, 1, ms) }
+}
+
+/// Makes calls give an error where they would wait, or not.
+pub fn set_waits(file: File, waits: bool) {
+    let mut yes: u32 = if waits { 0 } else { 1 };
+    // `FIONBIO`
+    unsafe { ioctlsocket(file, -2147195266, &mut yes) };
+}
+
+pub fn close(file: File) {
+    unsafe { closesocket(file) };
+}
+
+fn length(n: usize) -> i32 {
+    if n > 1 << 30 { 1 << 30 } else { n as i32 }
+}
+
+pub fn read(file: File, to: P, n: usize) -> isize {
+    unsafe { recv(file, to, length(n), 0) as isize }
+}
+
+pub fn write(file: File, from: *const u8, n: usize) -> isize {
+    unsafe { send(file, from, length(n), 0) as isize }
+}
+
+pub fn calm(file: File) {
+    set_waits(file, false);
+}
+
+/// Writes at once instead of waiting for more.
+pub fn hurry(file: File) {
+    let yes: i32 = 1;
+    // `IPPROTO_TCP` and `TCP_NODELAY`
+    unsafe { setsockopt(file, 6, 1, &yes, 4) };
+}
+
+/// Tries `f` with every address that a name and a port stand for, until it works.
+pub fn each(
+    host: &str,
+    port: &str,
+    f: &dyn Fn(&Address) -> Result<File, i64>,
+) -> Result<File, i64> {
+    // Version 2.2. The system counts how often this is called, which does not matter.
+    let mut about = [0 as u64; 64];
+    let status = unsafe { WSAStartup(0x202, about.as_mut_ptr() as P) };
+    if status != 0 {
+        return Err(failed_with(status));
+    }
+    // A stream of bytes, and a port that is a number.
+    let how = Address {
+        flags: 8,
+        family: 0,
+        kind: 1,
+        protocol: 0,
+        len: 0,
+        name: 0,
+        at: 0,
+        next: 0 as *const Address,
+    };
+    let mut found: usize = 0;
+    let status = unsafe { getaddrinfo(host.as_ptr(), port.as_ptr(), &how, &mut found) };
+    if status != 0 {
+        return Err(failed_with(status));
+    }
+    if found == 0 {
+        return Err(other("could not resolve to any addresses"));
+    }
+    let mut out = Err(-1);
+    let mut a = found as *const Address;
+    while !a.is_null() {
+        out = unsafe { f(&*a) };
+        if out.is_ok() {
+            break;
+        }
+        a = unsafe { (*a).next };
+    }
+    unsafe { freeaddrinfo(found) };
+    out
+}
+
+/// A socket that connects to an address, or listens there.
+pub fn attempt(a: &Address, listens: bool) -> Result<File, i64> {
+    unsafe {
+        // `WSA_FLAG_OVERLAPPED` and `WSA_FLAG_NO_HANDLE_INHERIT`: other programs do not get it.
+        let s = WSASocketW(a.family, 1, 0, 0, 0, 0x81);
+        if s == NONE {
+            return Err(failed());
+        }
+        let len = a.len as i32;
+        let fine = if listens {
+            bind(s, a.at, len) == 0 && c_listen(s, 128) == 0
+        } else {
+            connect(s, a.at, len) == 0
+        };
+        if fine {
+            return Ok(s);
+        }
+        let e = failed();
+        close(s);
+        Err(e)
+    }
+}
+
+/// Takes the next connection, or gives `None` for an error.
+pub fn accept(s: File) -> Option<File> {
+    let new = unsafe { c_accept(s, 0, 0) };
+    if new == NONE {
+        return None;
+    }
+    // Other programs do not get it.
+    unsafe { SetHandleInformation(new, 1, 0) };
+    Some(new)
+}
+
+/// Whether the last error only says that whoever connected is gone again.
+pub fn gone() -> bool {
+    let n = wrong();
+    n == 10053 || n == 10054
+}
+
+pub fn port(s: File) -> Result<i64, i64> {
+    let mut room = [0 as u8; 128];
+    let mut len: i32 = 128;
+    if unsafe { getsockname(s, room.as_mut_ptr(), &mut len) } != 0 {
+        return Err(failed());
+    }
+    Ok(room[2] as i64 * 256 + room[3] as i64)
+}

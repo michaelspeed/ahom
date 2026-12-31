@@ -5,8 +5,8 @@ use crate::check::tir::{BinOp, Body, Builtin, Expr, ExprKind, Fn, Program, Stmt}
 use crate::check::ty::Ty;
 use crate::native::data;
 use crate::native::link;
-use crate::native::object;
 use crate::native::scan;
+use crate::native::target::Target;
 use crate::source::SourceMap;
 use std::env::{Env, processors};
 use std::fs::Files;
@@ -63,11 +63,12 @@ pub fn run(
     if tests.is_empty() {
         return Ok(Vec::new());
     }
+    let target = Target::own();
     let scan = scan::scan(program);
-    let mut cx = data::Cx::new(program, map, object::Module::new(), scan);
+    let mut cx = data::Cx::new(program, map, target, scan);
     cx.program("ahom_start", &tests)?;
     let bytes = cx.finish();
-    link(&bytes, program, exe)?;
+    link(&bytes, program, exe, target)?;
     let ran = run_all(exe, &orders, bench);
     Files::remove(exe) catch {
         _ => {}

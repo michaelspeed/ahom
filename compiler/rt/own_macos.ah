@@ -1,0 +1,185 @@
+//! What macOS does in another way than Linux.
+
+use crate::system::Time;
+use crate::types::*;
+use crate::world::world;
+
+extern "C" {
+    fn __error() -> *const i32;
+    fn arc4random_buf(to: P, n: usize);
+    fn pthread_cond_init(c: P, how: usize) -> i32;
+    fn pthread_cond_timedwait_relative_np(c: P, m: P, t: *const Time) -> i32;
+    fn pthread_self() -> usize;
+    fn _NSGetMachExecuteHeader() -> *const u8;
+    fn _NSGetExecutablePath(out: P, size: *mut u32) -> i32;
+    fn pthread_get_stackaddr_np(thread: usize) -> usize;
+    fn pthread_get_stacksize_np(thread: usize) -> usize;
+    fn stat(path: *const u8, out: P) -> i32;
+    fn lstat(path: *const u8, out: P) -> i32;
+    fn pipe(out: *mut i32) -> i32;
+    fn write(to: i32, from: *const u8, n: usize) -> isize;
+    fn accept(s: i32, from: usize, len: usize) -> i32;
+    fn setsockopt(s: i32, level: i32, name: i32, value: *const i32, len: u32) -> i32;
+    fn posix_spawnattr_setflags(a: P, flags: i32) -> i32;
+    fn ahom_raw_fcntl(s: usize, what: usize, value: usize) -> usize;
+}
+
+pub const SYSTEM: i64 = 2;
+/// `CLOCK_UPTIME_RAW`
+pub const FORWARD: i32 = 8;
+/// `_SC_NPROCESSORS_ONLN`
+pub const PROCESSORS: i32 = 58;
+/// `MAP_SHARED` and `MAP_ANON`
+pub const SHARED: i32 = 0x1001;
+/// How to open a file for reading, to write it anew, and to write at its end. Other programs do not
+/// get it.
+pub const READS: usize = 0x100_0000;
+pub const EMPTIES: usize = 0x100_0601;
+pub const ADDS: usize = 0x100_0209;
+/// `O_NONBLOCK`
+pub const HURRIES: usize = 4;
+/// What the kind of a new socket needs, so that other programs do not get it.
+pub const ALONE: i32 = 0;
+/// `SOL_SOCKET` and `SO_REUSEADDR`
+pub const SOCKET: i32 = 0xffff;
+pub const REUSE: i32 = 4;
+/// `AI_NUMERICSERV`
+pub const NUMBER: i32 = 0x1000;
+/// `EAGAIN`, `EISCONN` and `ECONNABORTED`
+pub const AGAIN: i32 = 35;
+pub const CONNECTED: i32 = 56;
+pub const GONE: i32 = 53;
+
+/// `addrinfo` of C.
+pub struct Address {
+    pub flags: i32,
+    pub family: i32,
+    pub kind: i32,
+    pub protocol: i32,
+    pub len: u32,
+    pub name: usize,
+    pub at: usize,
+    pub next: *const Address,
+}
+
+/// The number of the last error.
+pub fn wrong() -> i32 {
+    unsafe { *__error() }
+}
+
+/// The errors that have a number for programs, or 0.
+pub fn kind(n: i32) -> i64 {
+    match n {
+        2 => -1,
+        1 | 13 => -2,
+        17 => -3,
+        32 | 53 | 54 | 57 => -4,
+        61 => -5,
+        _ => 0,
+    }
+}
+
+pub fn random(to: P, n: usize) {
+    unsafe { arc4random_buf(to, n) };
+}
+
+pub fn start_condition(c: P) {
+    unsafe { pthread_cond_init(c, 0) };
+}
+
+pub fn wait_for(c: P, m: P, limit: Time) {
+    unsafe { pthread_cond_timedwait_relative_np(c, m, &limit) };
+}
+
+/// Runs the program itself. Only the first thread of a program may open windows. The linker made its
+/// stack large.
+pub fn begin(code: fn(P) -> P) {
+    unsafe {
+        let this = pthread_self();
+        let mut size = main_stack();
+        if size == 0 {
+            size = pthread_get_stacksize_np(this);
+        }
+        world().first.floor = pthread_get_stackaddr_np(this) - size + (1 << 20);
+    }
+    code(none());
+}
+
+/// The size of the stack that the linker asked for, or 0. Threads do not know it if a program for x86
+/// runs on ARM.
+fn main_stack() -> usize {
+    unsafe {
+        let header = _NSGetMachExecuteHeader();
+        let mut at = header.add(32);
+        for _ in 0..*(header.add(16) as *const u32) {
+            // `LC_MAIN`
+            if *(at as *const u32) == 0x8000_0028 {
+                return *(at.add(16) as *const usize);
+            }
+            at = at.add(*(at.add(4) as *const u32) as usize);
+        }
+    }
+    0
+}
+
+/// The path of the program, with a zero at its end.
+pub fn executable(to: P, room: u32) -> bool {
+    let mut size = room;
+    unsafe { _NSGetExecutablePath(to, &mut size) == 0 }
+}
+
+/// What kind of file something is, as `st_mode` says it, or 0. The path has to end with a zero.
+pub fn mode(path: &str, follow: bool) -> u16 {
+    let mut room = [0 as u64; 18];
+    let p = room.as_mut_ptr() as P;
+    unsafe {
+        let status = if follow { stat(path.as_ptr(), p) } else { lstat(path.as_ptr(), p) };
+        if status == 0 { *(p.add(4) as *const u16) } else { 0 }
+    }
+}
+
+/// The name in what `readdir` gives.
+pub fn name_of(entry: *const u8) -> &[u8] {
+    unsafe { bytes(entry.add(21), *(entry.add(18) as *const u16) as usize) }
+}
+
+pub fn make_pipe(out: *mut i32) -> bool {
+    unsafe { pipe(out) == 0 }
+}
+
+/// Lets another program get no files but those that it is given.
+pub fn hide_files(how: P) {
+    // `POSIX_SPAWN_CLOEXEC_DEFAULT`
+    unsafe { posix_spawnattr_setflags(how, 0x4000) };
+}
+
+/// Writing to a socket whose other side is gone is an error, and not the end of this program.
+pub fn calm(s: i32) {
+    let yes: i32 = 1;
+    // `SO_NOSIGPIPE`
+    unsafe { setsockopt(s, SOCKET, 0x1022, &yes, 4) };
+}
+
+pub fn send(s: i32, from: *const u8, n: usize) -> isize {
+    unsafe { write(s, from, n) }
+}
+
+/// The same for a pipe. Gives what the system says to each of the calls.
+pub fn feed(file: i32, from: *const u8, n: usize) -> isize {
+    unsafe {
+        // `F_SETNOSIGPIPE`
+        ahom_raw_fcntl(file as usize, 73, 1);
+        write(file, from, n)
+    }
+}
+
+pub fn take_in(s: i32) -> i32 {
+    unsafe {
+        let new = accept(s, 0, 0);
+        if new >= 0 {
+            // `F_SETFD` and `FD_CLOEXEC`
+            ahom_raw_fcntl(new as usize, 2, 1);
+        }
+        new
+    }
+}
