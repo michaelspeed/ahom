@@ -66,6 +66,7 @@ const RUNTIME: &[(
     ("misfit", "ppppp", ""),
     ("is", "ii", "b"),
     ("vec_push", "ppp", ""),
+    ("vec_grow", "ppp", ""),
     ("vec_pop", "ppp", "b"),
     ("vec_insert", "ppppp", ""),
     ("vec_remove", "ppppp", ""),

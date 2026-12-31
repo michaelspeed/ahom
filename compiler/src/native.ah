@@ -77,12 +77,12 @@ pub fn link(
     out: &str,
     target: Target,
 ) -> Result<(), String> needs { Env, Files, Programs, Random, Stdio } {
-    let (file, spare) = ("{out}.o", "{out}.rt.o");
+    let (file, spare, spare_ui) = ("{out}.o", "{out}.rt.o", "{out}.ui.o");
     Files::write(&file, object) catch {
         e => return Err("cannot write {file}: {e}"),
     };
-    let done = link_file(&file, &spare, program, out, target);
-    for f in [&file, &spare] {
+    let done = link_file(&file, &spare, &spare_ui, program, out, target);
+    for f in [&file, &spare, &spare_ui] {
         Files::remove(f) catch {
             _ => {}
         };
@@ -90,7 +90,16 @@ pub fn link(
     done
 }
 
-/// What the library for windows uses of the system.
+/// What the library for windows in Ahom uses of the system.
+const FRAMEWORKS: [&str; 5] = [
+    "AppKit",
+    "CoreFoundation",
+    "CoreGraphics",
+    "CoreText",
+    "Foundation",
+];
+
+/// The same for the one in Rust.
 const WINDOW_FRAMEWORKS: [&str; 10] = [
     "AppKit",
     "ApplicationServices",
@@ -109,6 +118,7 @@ const WINDOW_FRAMEWORKS: [&str; 10] = [
 fn link_file(
     file: &str,
     spare: &str,
+    spare_ui: &str,
     program: &Program,
     out: &str,
     target: Target,
@@ -116,10 +126,12 @@ fn link_file(
     let windows = program.fns.iter().any(|f| {
         f.foreign.as_ref().is_some_and(|n| n.starts_with("ahom_ui_"))
     });
-    // The library for windows has a runtime of its own.
-    let runtime = if windows {
+    let library = if windows { tools::window_library(spare_ui, target)? } else { None };
+    // The library for windows in Rust has a runtime of its own.
+    let theirs = windows && library.is_none();
+    let runtime = if theirs {
         if target != Target::own() {
-            return Err("programs with windows can only be made for this machine".to_string());
+            return Err("programs with windows cannot be made for this target here".to_string());
         }
         match tools::own("libahom_ui.a") {
             Some(path) => path,
@@ -138,9 +150,16 @@ fn link_file(
     let exe = "/OUT:{out}";
     let mut args: Vec<&str> = Vec::from([file, &runtime]);
     if microsoft {
-        args.push(&exe)
+        args.push(&exe);
     } else {
-        args.extend(["-o", out])
+        args.extend(["-o", out]);
+    }
+    if let Some(l) = &library {
+        args.push(l);
+        for name in FRAMEWORKS {
+            args.extend(["-framework", name]);
+        }
+        args.push("-lobjc");
     }
     let mut names: Vec<String> = Vec::new();
     for l in &program.libraries {
@@ -157,7 +176,7 @@ fn link_file(
         }
     }
     args.extend(names.iter().map(|n| n.as_str()));
-    if windows {
+    if theirs {
         for name in WINDOW_FRAMEWORKS {
             args.extend(["-framework", name]);
         }

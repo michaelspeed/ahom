@@ -80,6 +80,12 @@ pub fn grow(l: *mut List, more: usize, size: usize, align: usize) {
     }
 }
 
+/// Makes room for at least one more item.
+#[export_name = "ahom_vec_grow"]
+fn grow_list(l: *mut List, size: usize, align: usize) {
+    grow(l, 1, size, align);
+}
+
 #[export_name = "ahom_alloc"]
 fn alloc(size: usize, align: usize) -> P {
     obtain(size, align)

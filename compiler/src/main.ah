@@ -75,8 +75,13 @@ fn dev(args: &[String]) needs { Env, Files, Programs, Random, Stdio } {
         }
         return;
     }
-    if args[0] == "runtime" {
-        match tools::make_runtime(&args[1], target) {
+    if args[0] == "runtime" || args[0] == "library" {
+        let made = if args[0] == "runtime" {
+            tools::make_runtime(&args[1], target)
+        } else {
+            tools::make_library(&args[1], target)
+        };
+        match made {
             Ok(bytes) => Files::write(&args[2], &bytes) catch {
                 e => eprintln("cannot write {args[2]}: {e}"),
             },

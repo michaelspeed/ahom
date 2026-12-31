@@ -1,0 +1,320 @@
+//! Draws boxes and texts with CoreGraphics, into a window or a picture.
+//!
+//! Everything here is in pixels, with the top left corner at 0.
+
+use crate::objc::{Four, Id, Owned};
+
+extern "C" {
+    fn CGColorSpaceCreateDeviceRGB() -> Id;
+    fn CGBitmapContextCreate(
+        data: usize,
+        width: usize,
+        height: usize,
+        bits: usize,
+        row: usize,
+        space: Id,
+        kind: u32,
+    ) -> Id;
+    fn CGBitmapContextGetData(c: Id) -> *const u8;
+    fn CGBitmapContextGetBytesPerRow(c: Id) -> usize;
+    fn CGContextSaveGState(c: Id);
+    fn CGContextRestoreGState(c: Id);
+    fn CGContextScaleCTM(c: Id, x: f64, y: f64);
+    fn CGContextTranslateCTM(c: Id, x: f64, y: f64);
+    fn CGContextSetBlendMode(c: Id, mode: i32);
+    fn CGContextSetRGBFillColor(c: Id, r: f64, g: f64, b: f64, a: f64);
+    fn CGContextSetShouldSmoothFonts(c: Id, on: bool);
+    fn CGContextFillRect(c: Id, x: f64, y: f64, width: f64, height: f64);
+    fn CGContextClipToRect(c: Id, x: f64, y: f64, width: f64, height: f64);
+    fn CGContextBeginPath(c: Id);
+    fn CGContextMoveToPoint(c: Id, x: f64, y: f64);
+    fn CGContextAddArcToPoint(c: Id, x: f64, y: f64, to_x: f64, to_y: f64, radius: f64);
+    fn CGContextClosePath(c: Id);
+    fn CGContextFillPath(c: Id);
+    fn CGContextEOFillPath(c: Id);
+    /// The six numbers are passed by their address.
+    fn CGContextSetTextMatrix(c: Id, m: *const f64);
+    fn CGContextSetTextPosition(c: Id, x: f64, y: f64);
+    fn CGContextDrawImage(c: Id, x: f64, y: f64, width: f64, height: f64, image: Id);
+    fn CGDataProviderCreateWithCFData(data: Id) -> Id;
+    fn CGImageMaskCreate(
+        width: usize,
+        height: usize,
+        bits: usize,
+        pixel: usize,
+        row: usize,
+        from: Id,
+        decode: usize,
+        smooth: bool,
+    ) -> Id;
+    fn CFDataCreate(how: usize, bytes: *const u8, len: isize) -> Id;
+    fn CTLineDraw(line: Id, c: Id);
+}
+
+pub enum Item {
+    /// How wide the edge is.
+    /// How far the outline is blurred, in both directions.
+    Box { rect: Four, radius: f64, fill: u32, edge: u32, width: f64, soft: f64 },
+    /// The letters are laid out in points, of which each has `scale` pixels.
+    Line { line: Owned, x: f64, y: f64, scale: f64, color: u32 },
+}
+
+/// Something to draw, and where it shows.
+pub struct Drawn {
+    pub item: Item,
+    pub clip: Four,
+}
+
+/// How dark a shadow is at each pixel.
+struct Shadow {
+    size: [usize; 2],
+    radius: f64,
+    soft: f64,
+    mask: Owned,
+}
+
+pub struct Painter {
+    shadows: Vec<Shadow>,
+}
+
+/// The parts of `0xrrggbbaa`, from 0 to 1.
+fn parts(color: u32) -> Four {
+    let part = |shift: u32| (color >> shift & 255) as f64 / 255.0;
+    [part(24), part(16), part(8), part(0)]
+}
+
+fn set_fill(c: Id, color: u32) {
+    let [r, g, b, a] = parts(color);
+    unsafe { CGContextSetRGBFillColor(c, r, g, b, a) };
+}
+
+fn round_corners(c: Id, [x, y, width, height]: Four, radius: f64) {
+    let r = radius.min(width / 2.0).min(height / 2.0).max(0.0);
+    let (right, bottom) = (x + width, y + height);
+    unsafe {
+        CGContextMoveToPoint(c, x + r, y);
+        CGContextAddArcToPoint(c, right, y, right, bottom, r);
+        CGContextAddArcToPoint(c, right, bottom, x, bottom, r);
+        CGContextAddArcToPoint(c, x, bottom, x, y, r);
+        CGContextAddArcToPoint(c, x, y, right, y, r);
+        CGContextClosePath(c);
+    }
+}
+
+/// Fills a box with round corners.
+fn fill(c: Id, rect: Four, radius: f64, color: u32) {
+    if color & 255 == 0 || rect[2] <= 0.0 || rect[3] <= 0.0 {
+        return;
+    }
+    set_fill(c, color);
+    unsafe {
+        if radius <= 0.0 {
+            CGContextFillRect(c, rect[0], rect[1], rect[2], rect[3]);
+        } else {
+            CGContextBeginPath(c);
+            round_corners(c, rect, radius);
+            CGContextFillPath(c);
+        }
+    }
+}
+
+/// The radius that a box of this size can have.
+fn fit(radius: f64, rect: Four) -> f64 {
+    radius.min(rect[2] / 2.0).min(rect[3] / 2.0)
+}
+
+impl Painter {
+    pub fn new() -> Painter {
+        Painter { shadows: Vec::new() }
+    }
+
+    /// Draws everything. In `c`, a pixel has to be one unit large.
+    pub fn paint(&mut self, c: Id, width: f64, height: f64, items: &[Drawn], back: u32) {
+        unsafe {
+            CGContextSaveGState(c);
+            // `kCGBlendModeCopy`, as nothing of what was there before stays.
+            CGContextSetBlendMode(c, 17);
+            set_fill(c, back);
+            CGContextFillRect(c, 0.0, 0.0, width, height);
+            CGContextSetBlendMode(c, 0);
+            // The system would make letters bolder than designs want them.
+            CGContextSetShouldSmoothFonts(c, false);
+        }
+        let mut clip: Option<Four> = None;
+        for d in items {
+            if clip != Some(d.clip) {
+                unsafe {
+                    if clip.is_some() {
+                        CGContextRestoreGState(c);
+                    }
+                    CGContextSaveGState(c);
+                    CGContextClipToRect(c, d.clip[0], d.clip[1], d.clip[2], d.clip[3]);
+                }
+                clip = Some(d.clip);
+            }
+            self.item(c, &d.item);
+        }
+        unsafe {
+            if clip.is_some() {
+                CGContextRestoreGState(c);
+            }
+            CGContextRestoreGState(c);
+        }
+    }
+
+    fn item(&mut self, c: Id, item: &Item) {
+        match item {
+            Item::Line { line, x, y, scale, color } => {
+                // The letters of the system stand upside down here.
+                let m = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+                set_fill(c, *color);
+                unsafe {
+                    CGContextSaveGState(c);
+                    CGContextTranslateCTM(c, *x, *y);
+                    CGContextScaleCTM(c, *scale, -*scale);
+                    CGContextSetTextMatrix(c, m.as_ptr());
+                    CGContextSetTextPosition(c, 0.0, 0.0);
+                    CTLineDraw(line.0, c);
+                    CGContextRestoreGState(c);
+                }
+            }
+            Item::Box { rect, radius, fill: inside, edge, width, soft } => {
+                let radius = fit(*radius, *rect);
+                if *soft > 0.0 {
+                    self.shadow(c, *rect, radius, *soft, *inside);
+                } else if *width <= 0.0 {
+                    fill(c, *rect, radius, *inside);
+                } else {
+                    let w = *width;
+                    let [x, y, wide, high] = *rect;
+                    let inner = [x + w, y + w, wide - 2.0 * w, high - 2.0 * w];
+                    let small = (radius - w).max(0.0);
+                    if inside & 255 == 255 && edge & 255 == 255 {
+                        fill(c, *rect, radius, *edge);
+                    } else if edge & 255 != 0 {
+                        // Only the ring, as the inside would show through it.
+                        set_fill(c, *edge);
+                        unsafe { CGContextBeginPath(c) };
+                        round_corners(c, *rect, radius);
+                        if inner[2] > 0.0 && inner[3] > 0.0 {
+                            round_corners(c, inner, small);
+                        }
+                        unsafe { CGContextEOFillPath(c) };
+                    }
+                    fill(c, inner, small, *inside);
+                }
+            }
+        }
+    }
+
+    fn shadow(&mut self, c: Id, rect: Four, radius: f64, soft: f64, color: u32) {
+        let more = soft.ceil();
+        let whole = |v: f64| (v.max(0.0) + 2.0 * more) as usize;
+        let size = [whole(rect[2]), whole(rect[3])];
+        let known = self.shadows.iter().position(|s| {
+            s.size == size && s.radius == radius && s.soft == soft
+        });
+        let at = match known {
+            Some(i) => i,
+            None => {
+                if self.shadows.len() == 8 {
+                    self.shadows.remove(0);
+                }
+                self.shadows.push(Shadow { size, radius, soft, mask: blurred(size, radius, soft) });
+                self.shadows.len() - 1
+            }
+        };
+        set_fill(c, color);
+        let (x, y) = (rect[0] - more, rect[1] - more);
+        let mask = self.shadows[at].mask.0;
+        unsafe { CGContextDrawImage(c, x, y, size[0] as f64, size[1] as f64, mask) };
+    }
+}
+
+/// A mask for the shadow of a box, together with the space around it. Its parts are the same in all
+/// four directions.
+fn blurred(size: [usize; 2], radius: f64, soft: f64) -> Owned {
+    let [width, height] = size;
+    let more = soft.ceil();
+    let (half_x, half_y) = (width as f64 / 2.0, height as f64 / 2.0);
+    let mut all: Vec<u8> = Vec::new();
+    for y in 0..height {
+        if y >= height - height / 2 {
+            // The lower half mirrors the upper one.
+            let from = (height - 1 - y) * width;
+            for x in 0..width {
+                all.push(all[from + x]);
+            }
+            continue;
+        }
+        // How far this row is from the straight part, and each column.
+        let dy = half_y - (y as f64 + 0.5) - (half_y - more) + radius;
+        for x in 0..width {
+            if x >= width - width / 2 {
+                all.push(all[y * width + width - 1 - x]);
+                continue;
+            }
+            let dx = half_x - (x as f64 + 0.5) - (half_x - more) + radius;
+            let (a, b) = (dx.max(0.0), dy.max(0.0));
+            let d = (a * a + b * b).sqrt() + dx.max(dy).min(0.0) - radius;
+            let t = ((d + soft) / (2.0 * soft)).max(0.0).min(1.0);
+            // 255 is where nothing is painted.
+            all.push((t * t * (3.0 - 2.0 * t) * 255.0 + 0.5) as u8);
+        }
+    }
+    unsafe {
+        let data = Owned::new(CFDataCreate(0, all.as_ptr(), all.len() as isize));
+        let from = Owned::new(CGDataProviderCreateWithCFData(data.0));
+        Owned::new(CGImageMaskCreate(width, height, 8, 8, width, from.0, 0, false))
+    }
+}
+
+/// A target without a window.
+pub struct Picture {
+    pub context: Owned,
+    width: usize,
+    height: usize,
+}
+
+impl Picture {
+    pub fn new(width: usize, height: usize) -> Option<Picture> {
+        let context = unsafe {
+            let space = Owned::new(CGColorSpaceCreateDeviceRGB());
+            // Blue, green, red and how solid it is, which the others are multiplied by.
+            Owned::new(CGBitmapContextCreate(0, width, height, 8, width * 4, space.0, 0x2002))
+        };
+        if context.is_none() {
+            return None;
+        }
+        unsafe {
+            CGContextTranslateCTM(context.0, 0.0, height as f64);
+            CGContextScaleCTM(context.0, 1.0, -1.0);
+        }
+        Some(Picture { context, width, height })
+    }
+
+    pub fn draw(&self, painter: &mut Painter, items: &[Drawn], back: u32) {
+        painter.paint(self.context.0, self.width as f64, self.height as f64, items, back);
+    }
+
+    /// The content of a BMP file.
+    pub fn bmp(&self) -> Vec<u8> {
+        let (w, h) = (self.width as u32, self.height as u32);
+        let mut out: Vec<u8> = Vec::from([66, 77]);
+        // The size of the file, and where the pixels start. A negative height starts at the top.
+        let up = h.wrapping_neg();
+        for n in [54 + w * 4 * h, 0, 54, 40, w, up, 1 | 32 << 16, 0, 0, 0, 0, 0, 0] {
+            for i in 0..4 {
+                out.push((n >> (i * 8) & 255) as u8);
+            }
+        }
+        unsafe {
+            let data = CGBitmapContextGetData(self.context.0);
+            let row = CGBitmapContextGetBytesPerRow(self.context.0);
+            for y in 0..self.height {
+                out.extend_from_slice(crate::objc::bytes(data.add(y * row), self.width * 4));
+            }
+        }
+        out
+    }
+}

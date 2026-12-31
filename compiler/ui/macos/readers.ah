@@ -1,0 +1,485 @@
+//! Tells screen readers and other helpers what the window shows.
+//!
+//! They ask for objects, and each element that was described has one, of the class `AhomNode`. It
+//! only knows who it is, and looks everything else up in the newest frame.
+
+use crate::host;
+use crate::objc::{Class, Four, Id, Owned, class, get, global, name, send, send_above};
+use crate::objc::{send_with, string, yes, yes_with};
+use crate::window::{ACTION, tell};
+use std::collections::HashMap;
+
+extern "C" {
+    fn NSAccessibilityPostNotification(element: Id, name: Id);
+    fn NSAccessibilityRoleDescription(role: Id, more: Id) -> Id;
+}
+
+// `std::ui` has the same numbers for them.
+const WINDOW: u32 = 0;
+const TEXT: u32 = 1;
+const BUTTON: u32 = 2;
+const FIELD: u32 = 3;
+const PASSWORD: u32 = 4;
+const CHECK: u32 = 5;
+const TITLE: u32 = 6;
+const LIST: u32 = 7;
+const ITEM: u32 = 8;
+
+const OFF: u32 = 1;
+const ON: u32 = 2;
+const FOCUS: u32 = 4;
+
+pub struct Node {
+    pub id: u64,
+    pub parent: u64,
+    pub role: u32,
+    /// In points, from the top left corner of the window.
+    pub area: Four,
+    pub label: String,
+    pub value: String,
+    pub flags: u32,
+}
+
+impl Node {
+    fn title(&self) -> &str {
+        // The text of a label is its value. The window itself has its title already.
+        if self.role == TEXT || self.role == WINDOW { "" } else { &self.label }
+    }
+
+    fn shown_value(&self) -> String {
+        match self.role {
+            TEXT => self.label.clone(),
+            FIELD => self.value.clone(),
+            CHECK => if self.flags & ON != 0 { "1".to_string() } else { "0".to_string() },
+            _ => String::new(),
+        }
+    }
+
+    fn clicks(&self) -> bool {
+        self.flags & OFF == 0 && (self.role == BUTTON || self.role == CHECK)
+    }
+
+    fn takes_focus(&self) -> bool {
+        self.clicks() || self.flags & OFF == 0 && (self.role == FIELD || self.role == PASSWORD)
+    }
+}
+
+pub struct Readers {
+    /// The elements of the frame that is being made, and of the one that shows.
+    pub next: Vec<Node>,
+    nodes: Vec<Node>,
+    focus: u64,
+    /// Whether anybody ever asked. Until then, only the nodes are kept.
+    active: bool,
+    places: HashMap<u64, usize>,
+    /// The parts of each node, as places in `nodes`.
+    parts: Vec<Vec<usize>>,
+    elements: HashMap<u64, Owned>,
+    ids: HashMap<usize, u64>,
+}
+
+impl Readers {
+    pub fn new() -> Readers {
+        Readers {
+            next: Vec::new(),
+            nodes: Vec::new(),
+            focus: 0,
+            active: false,
+            places: HashMap::new(),
+            parts: Vec::new(),
+            elements: HashMap::new(),
+            ids: HashMap::new(),
+        }
+    }
+
+    fn sort(&mut self) {
+        self.places.clear();
+        self.parts.clear();
+        for i in 0..self.nodes.len() {
+            self.places.insert(self.nodes[i].id, i);
+            self.parts.push(Vec::new());
+        }
+        for i in 1..self.nodes.len() {
+            if let Some(p) = self.places.get(&self.nodes[i].parent).copied() {
+                self.parts[p].push(i);
+            }
+        }
+    }
+
+    /// Whether the node at a place is worth to be told about. Those that only hold others are not.
+    fn told(&self, i: usize) -> bool {
+        i == 0 || self.nodes[i].role <= ITEM || self.nodes[i].id == self.focus
+    }
+
+    fn told_parts(&self, i: usize, out: &mut Vec<usize>) {
+        for p in &self.parts[i] {
+            if self.told(*p) {
+                out.push(*p);
+            } else {
+                self.told_parts(*p, out);
+            }
+        }
+    }
+
+    /// The object of a node.
+    fn element(&mut self, i: usize) -> Id {
+        let id = self.nodes[i].id;
+        if let Some(e) = self.elements.get(&id) {
+            return e.0;
+        }
+        let e = send(send(class("AhomNode\0"), "alloc\0"), "init\0");
+        self.elements.insert(id, Owned::new(e));
+        self.ids.insert(e as usize, id);
+        e
+    }
+
+    fn place_of(&self, element: Id) -> Option<usize> {
+        let id = self.ids.get(&(element as usize))?;
+        self.places.get(id).copied()
+    }
+
+    /// The node that has the focus, if that is more than the window.
+    fn focused(&self) -> Option<usize> {
+        let i = self.places.get(&self.focus).copied()?;
+        if self.nodes[i].role != WINDOW { Some(i) } else { None }
+    }
+
+    /// Makes the frame that was described the one that shows. Gives what has to be announced.
+    fn change(&mut self) -> Vec<(Owned, &str)> {
+        let old = take(&mut self.nodes);
+        self.nodes = take(&mut self.next);
+        let before = self.focus;
+        self.focus = self.nodes.first().map_or(0, |n| n.id);
+        for n in &self.nodes {
+            if n.flags & FOCUS != 0 {
+                self.focus = n.id;
+            }
+        }
+        let mut out: Vec<(Owned, &str)> = Vec::new();
+        if !self.active {
+            return out;
+        }
+        self.sort();
+        let mut last = None;
+        for n in &old {
+            let Some(i) = self.places.get(&n.id).copied() else {
+                if let Some(e) = self.elements.remove(&n.id) {
+                    self.ids.remove(&(e.0 as usize));
+                    out.push((e, "NSAccessibilityUIElementDestroyedNotification\0"));
+                }
+                continue;
+            };
+            if !self.told(i) {
+                continue;
+            }
+            let new_title = n.title() != self.nodes[i].title();
+            let new_value = n.shown_value() != self.nodes[i].shown_value();
+            if new_title {
+                let e = Owned::share(self.element(i));
+                out.push((e, "NSAccessibilityTitleChangedNotification\0"));
+            }
+            if new_value {
+                let e = Owned::share(self.element(i));
+                if n.id == self.focus {
+                    // What comes last is what gets read.
+                    last = Some(e);
+                } else {
+                    out.push((e, "NSAccessibilityValueChangedNotification\0"));
+                }
+            }
+        }
+        if let Some(e) = last {
+            out.push((e, "NSAccessibilityValueChangedNotification\0"));
+        }
+        if self.focus != before {
+            if let Some(e) = self.focus_change() {
+                out.push(e);
+            }
+        }
+        out
+    }
+
+    fn focus_change(&mut self) -> Option<(Owned, &str)> {
+        let i = self.focused()?;
+        let e = Owned::share(self.element(i));
+        Some((e, "NSAccessibilityFocusedUIElementChangedNotification\0"))
+    }
+}
+
+/// Hands over the elements of a new frame.
+pub fn show() {
+    let h = host();
+    let key = !h.window.is_null() && yes(h.window, "isKeyWindow\0");
+    announce(h.readers.change(), key);
+}
+
+/// The window can be typed into from now on.
+pub fn got_focus() {
+    let r = &mut host().readers;
+    if r.active {
+        let mut all = Vec::new();
+        all.extend(r.focus_change());
+        announce(all, true);
+    }
+}
+
+/// Readers may ask for anything while they hear of this, so nothing is borrowed here.
+fn announce(all: Vec<(Owned, &str)>, key: bool) {
+    for (element, what) in &all {
+        if key || !what.contains("Focused") {
+            unsafe { NSAccessibilityPostNotification(element.0, global(what)) };
+        }
+    }
+}
+
+fn wake_up() -> &mut Readers {
+    let r = &mut host().readers;
+    if !r.active {
+        r.active = true;
+        r.sort();
+    }
+    r
+}
+
+/// Gives an object to somebody who does not have to give it back.
+pub fn lend(x: Owned) -> Id {
+    send(send(x.0, "retain\0"), "autorelease\0")
+}
+
+fn list(all: &[usize]) -> Id {
+    let out = send(class("NSMutableArray\0"), "array\0");
+    for i in all {
+        let e = host().readers.element(*i);
+        send_with(out, "addObject:\0", e as usize);
+    }
+    out
+}
+
+/// Where something shows on the screen, whose corner is at the bottom.
+pub fn on_screen(area: Four) -> Four {
+    let h = host();
+    if h.window.is_null() {
+        return [0.0; 4];
+    }
+    let [x, y, _, _] = get(h.window, "frame\0");
+    let [_, _, _, height] = get(h.view, "bounds\0");
+    [x + area[0], y + height - area[1] - area[3], area[2], area[3]]
+}
+
+// What the view answers
+
+pub fn view_parts(_me: Id, _what: Id) -> Id {
+    let r = wake_up();
+    if r.nodes.is_empty() { list(&[]) } else { list(&[0]) }
+}
+
+pub fn view_focus(_me: Id, _what: Id) -> Id {
+    let r = wake_up();
+    match r.focused() {
+        Some(i) => r.element(i),
+        None => 0 as Id,
+    }
+}
+
+pub fn view_hit(_me: Id, _what: Id, x: f64, y: f64) -> Id {
+    let r = wake_up();
+    for i in (0..r.nodes.len()).rev() {
+        if r.told(i) {
+            let [left, bottom, width, height] = on_screen(r.nodes[i].area);
+            let inside = x >= left && x < left + width && y >= bottom && y < bottom + height;
+            if inside || i == 0 {
+                return r.element(i);
+            }
+        }
+    }
+    0 as Id
+}
+
+// What each element answers
+
+fn find(me: Id) -> Option<&Node> {
+    let r = &host().readers;
+    r.place_of(me).map(|i| &r.nodes[i])
+}
+
+fn parent(me: Id, _what: Id) -> Id {
+    let r = &mut host().readers;
+    let Some(mut i) = r.place_of(me) else { return 0 as Id };
+    while i != 0 {
+        i = r.places.get(&r.nodes[i].parent).copied().unwrap_or(0);
+        if r.told(i) {
+            return r.element(i);
+        }
+    }
+    send(host().view, "accessibilityParent\0")
+}
+
+fn window(_me: Id, _what: Id) -> Id {
+    host().window
+}
+
+fn parts(me: Id, _what: Id) -> Id {
+    let r = &host().readers;
+    let mut all = Vec::new();
+    if let Some(i) = r.place_of(me) {
+        r.told_parts(i, &mut all);
+    }
+    list(&all)
+}
+
+fn role_name(role: u32) -> &str {
+    match role {
+        TEXT => "AXStaticText",
+        BUTTON => "AXButton",
+        FIELD | PASSWORD => "AXTextField",
+        CHECK => "AXCheckBox",
+        TITLE => "AXHeading",
+        LIST => "AXList",
+        _ => "AXGroup",
+    }
+}
+
+fn role(me: Id, _what: Id) -> Id {
+    lend(Owned::text(find(me).map_or("AXUnknown", |n| role_name(n.role))))
+}
+
+fn subrole(me: Id, _what: Id) -> Id {
+    let secret = find(me).is_some_and(|n| n.role == PASSWORD);
+    if secret { lend(Owned::text("AXSecureTextField")) } else { 0 as Id }
+}
+
+fn role_words(me: Id, what: Id) -> Id {
+    unsafe { NSAccessibilityRoleDescription(role(me, what), subrole(me, what)) }
+}
+
+fn title(me: Id, _what: Id) -> Id {
+    match find(me) {
+        Some(n) if !n.title().is_empty() => lend(Owned::text(n.title())),
+        _ => 0 as Id,
+    }
+}
+
+fn value(me: Id, _what: Id) -> Id {
+    match find(me) {
+        Some(n) if n.role == CHECK => {
+            let on = if n.flags & ON != 0 { 1 } else { 0 };
+            send_with(class("NSNumber\0"), "numberWithBool:\0", on)
+        }
+        Some(n) if n.role == TEXT || n.role == FIELD => lend(Owned::text(&n.shown_value())),
+        _ => 0 as Id,
+    }
+}
+
+fn is_there(me: Id, _what: Id) -> usize {
+    if find(me).is_some() { 1 } else { 0 }
+}
+
+fn is_enabled(me: Id, _what: Id) -> usize {
+    if find(me).is_some_and(|n| n.flags & OFF == 0) { 1 } else { 0 }
+}
+
+fn is_focused(me: Id, _what: Id) -> usize {
+    let r = &host().readers;
+    if r.focused().is_some() && r.focused() == r.place_of(me) { 1 } else { 0 }
+}
+
+/// Which of its methods an element really has.
+fn is_allowed(me: Id, _what: Id, which: Id) -> usize {
+    let Some(n) = find(me) else { return 0 };
+    let allowed = if which == name("setAccessibilityFocused:\0") {
+        n.takes_focus()
+    } else if which == name("accessibilityPerformPress\0") {
+        n.clicks()
+    } else if which == name("setAccessibilityValue:\0") {
+        n.role == FIELD && n.flags & OFF == 0
+    } else {
+        ANSWERS.iter().any(|a| which == name(a))
+    };
+    if allowed { 1 } else { 0 }
+}
+
+const ANSWERS: [&str; 16] = [
+    "accessibilityParent\0",
+    "accessibilityWindow\0",
+    "accessibilityTopLevelUIElement\0",
+    "accessibilityChildren\0",
+    "accessibilityChildrenInNavigationOrder\0",
+    "accessibilityFrame\0",
+    "accessibilityRole\0",
+    "accessibilitySubrole\0",
+    "accessibilityRoleDescription\0",
+    "accessibilityTitle\0",
+    "accessibilityValue\0",
+    "isAccessibilityElement\0",
+    "isAccessibilityEnabled\0",
+    "isAccessibilityFocused\0",
+    "accessibilityNotifiesWhenDestroyed\0",
+    "isAccessibilitySelectorAllowed:\0",
+];
+
+fn act(id: u64, value: &str, kind: u32) {
+    tell(ACTION, 0.0, 0.0, &"{id} {value}", kind);
+}
+
+fn press(me: Id, _what: Id) -> usize {
+    match find(me) {
+        Some(n) if n.clicks() => {
+            act(n.id, "", 1);
+            1
+        }
+        _ => 0,
+    }
+}
+
+fn set_focused(me: Id, _what: Id, on: usize) {
+    if let Some(n) = find(me) {
+        if on & 1 != 0 && n.takes_focus() {
+            act(n.id, "", 2);
+        }
+    }
+}
+
+fn set_value(me: Id, _what: Id, value: Id) {
+    let text = !value.is_null()
+        && yes_with(value, "isKindOfClass:\0", class("NSString\0") as usize);
+    if let Some(n) = find(me) {
+        if text && n.role == FIELD && n.flags & OFF == 0 {
+            act(n.id, &string(value), 3);
+        }
+    }
+}
+
+/// The frame is a rectangle, which only an invocation can give.
+fn forward(me: Id, what: Id, call: Id) {
+    if send(call, "selector\0") == name("accessibilityFrame\0") {
+        let area = find(me).map_or([0.0; 4], |n| on_screen(n.area));
+        send_with(call, "setReturnValue:\0", area.as_ptr() as usize);
+    } else {
+        send_above(me, class("NSAccessibilityElement\0"), what, call);
+    }
+}
+
+pub fn make_class() {
+    let c = Class::new("AhomNode\0", "NSAccessibilityElement\0");
+    c.method("accessibilityParent\0", "@@:\0", parent);
+    c.method("accessibilityWindow\0", "@@:\0", window);
+    c.method("accessibilityTopLevelUIElement\0", "@@:\0", window);
+    c.method("accessibilityChildren\0", "@@:\0", parts);
+    c.method("accessibilityChildrenInNavigationOrder\0", "@@:\0", parts);
+    c.forwarded("accessibilityFrame\0", "{{CGRect={{CGPoint=dd}}{{CGSize=dd}}}}@:\0");
+    c.method("forwardInvocation:\0", "v@:@\0", forward);
+    c.method("accessibilityRole\0", "@@:\0", role);
+    c.method("accessibilitySubrole\0", "@@:\0", subrole);
+    c.method("accessibilityRoleDescription\0", "@@:\0", role_words);
+    c.method("accessibilityTitle\0", "@@:\0", title);
+    c.method("accessibilityValue\0", "@@:\0", value);
+    c.method("setAccessibilityValue:\0", "v@:@\0", set_value);
+    c.method("isAccessibilityElement\0", "B@:\0", is_there);
+    c.method("isAccessibilityEnabled\0", "B@:\0", is_enabled);
+    c.method("isAccessibilityFocused\0", "B@:\0", is_focused);
+    c.method("setAccessibilityFocused:\0", "v@:B\0", set_focused);
+    c.method("accessibilityPerformPress\0", "B@:\0", press);
+    c.method("accessibilityNotifiesWhenDestroyed\0", "B@:\0", is_there);
+    c.method("isAccessibilitySelectorAllowed:\0", "B@::\0", is_allowed);
+    c.done();
+}

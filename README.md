@@ -444,6 +444,7 @@ language-servers = ["ahom"]
 | `crates/ahom_lsp` | language server |
 | `crates/ahom` | the `ahom` command |
 | `compiler` | the compiler in Ahom, so far its first parts |
+| `compiler/ui` | what `crates/ahom_ui` does, in Ahom, for macOS on ARM |
 | `tests/spec/` | programs that test each rule of the specification |
 
 The compiler in Ahom also makes programs for other systems: `ahom build PATH -o FILE --target NAME`, where the name is `arm64-macos`, `x86_64-macos`, `arm64-linux`, `x86_64-linux` or `x86_64-windows`. This needs a linker for that system, which `AHOM_LINKER` names. In `compiler/rt`, a module whose name ends with `_macos`, `_linux`, `_unix` or `_windows` is only for those systems. The tests run programs for Linux and Windows on macOS, where `linux.c` and `windows.c` in `crates/ahom/tests` take the place of the system.

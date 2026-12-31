@@ -1,11 +1,10 @@
 //! Decides where each value of a function lives: in a register, or on the stack.
 //!
-//! The blocks are put in a row. Each value then has the parts of this row where it is needed, at
-//! most one for each block. Two values can share a register if their parts do not touch. The values
+//! The blocks are put in a row. Each value then has the parts of this row where it is needed. Two values can share a register if their parts do not touch. The values
 //! that would cost the most on the stack choose first.
 
 use crate::check::repeat;
-use crate::native::code::{Block, Code, Op, Step, Value};
+use crate::native::code::{Block, Code, One, Op, Step, Value};
 
 /// The registers that values can have, in the order in which they are taken.
 pub struct Registers {
@@ -125,13 +124,33 @@ struct Stretch {
     value: usize,
     lo: usize,
     hi: usize,
-    /// The parts of a value that more than one block uses, in the order of the row.
+    /// The parts of a value that has more than one, in the order of the row.
     parts: Vec<(usize, usize)>,
     /// How often it is read and written, where what is in loops counts more.
     uses: u64,
 }
 
 impl Stretch {
+    /// Adds a part behind the others.
+    fn add(&mut self, lo: usize, hi: usize) {
+        if self.lo == NEVER {
+            (self.lo, self.hi) = (lo, hi);
+            return;
+        }
+        if lo <= self.hi + 1 {
+            self.hi = self.hi.max(hi);
+            if let Some(p) = self.parts.last_mut() {
+                p.1 = self.hi;
+            }
+            return;
+        }
+        if self.parts.is_empty() {
+            self.parts.push((self.lo, self.hi));
+        }
+        self.parts.push((lo, hi));
+        self.hi = hi;
+    }
+
     /// What a register for it is worth, for each position that it takes.
     fn worth(&self) -> u64 {
         let size = if self.parts.is_empty() {
@@ -151,6 +170,14 @@ impl Stretch {
             fits((self.lo, self.hi))
         } else {
             self.parts.iter().all(|p| fits(*p))
+        }
+    }
+
+    fn leave(&self, taken: &mut Vec<(usize, usize)>) {
+        let own = [(self.lo, self.hi)];
+        for p in if self.parts.is_empty() { &own[..] } else { &self.parts[..] } {
+            let i = taken.partition_point(|t| t.1 < p.0);
+            taken.remove(i);
         }
     }
 
@@ -320,63 +347,56 @@ pub fn homes(code: &Code, regs: &Registers, wishes: &[Option<u8>]) -> Homes {
     > = (0..count).map(
         |value| Stretch { value, lo: NEVER, hi: 0, parts: Vec::new(), uses: 0 },
     ).collect();
+    // Each block is read from its end, where a value starts to be needed by its last read, up to
+    // the write. `open` has the last position where that is so.
+    let mut open = repeat(&NEVER, count);
+    let mut here: Vec<(usize, usize, usize)> = Vec::new();
+    let mut touched: Vec<usize> = Vec::new();
     for (i, b) in order.iter().enumerate() {
         let cost = if ends[i] { 8u64.pow(if depth[i] > 5 { 5 } else { depth[i] }) } else { 0 };
-        let mut at = starts[i];
-        let (first, last) = (at, starts[i + 1] - 1);
-        let mut note = |v: Value, at: usize| {
-            let x = &mut all[v.0 as usize];
-            x.uses += cost;
-            x.lo = x.lo.min(at);
-            x.hi = x.hi.max(at);
-            let w = wide[v.0 as usize];
-            if w == NEVER {
-                return;
-            }
-            // This part may still grow, but not into the ones of other blocks.
-            let lo = if has(&before[i], w) { first } else { at };
-            let hi = if has(&after[i], w) { last } else { at };
-            match x.parts.last_mut() {
-                Some(p) if p.1 + 1 >= first => p.1 = p.1.max(hi),
-                _ => x.parts.push((lo, hi)),
-            }
-        };
-        for s in &code.blocks[b.0 as usize] {
-            s.reads(|v| {
-                if code.known(v).is_none() {
-                    note(v, at);
-                }
-            });
-            if let Some(v) = s.out {
-                note(v, at + 1);
-            }
-            at += 2;
-        }
-        // Those that only pass through.
+        let (first, last) = (starts[i], starts[i + 1] - 1);
         for w in 0..words {
-            let through = before[i][w] & after[i][w];
-            if through == 0 {
-                continue;
-            }
-            for j in 0..64 {
-                if through >> j & 1 == 1 {
-                    let x = &mut all[wides[w * 64 + j]];
-                    x.lo = x.lo.min(first);
-                    x.hi = x.hi.max(last);
-                    match x.parts.last_mut() {
-                        Some(p) if p.1 + 1 >= first => p.1 = last,
-                        _ => x.parts.push((first, last)),
+            if after[i][w] != 0 {
+                for j in 0..64 {
+                    if after[i][w] >> j & 1 == 1 {
+                        let v = wides[w * 64 + j];
+                        open[v] = last;
+                        touched.push(v);
                     }
                 }
             }
         }
-    }
-    all.retain(|x| x.lo != NEVER);
-    for x in all.iter_mut() {
-        if let (Some(a), Some(b)) = (x.parts.first().copied(), x.parts.last().copied()) {
-            (x.lo, x.hi) = (a.0, b.1);
+        let mut at = last + 1;
+        for s in code.blocks[b.0 as usize].iter().rev() {
+            at -= 2;
+            if let Some(v) = s.out {
+                let v = v.0 as usize;
+                all[v].uses += cost;
+                here.push((v, at + 1, if open[v] == NEVER { at + 1 } else { open[v] }));
+                open[v] = NEVER;
+            }
+            s.reads(|v| {
+                if code.known(v).is_none() {
+                    let v = v.0 as usize;
+                    all[v].uses += cost;
+                    if open[v] == NEVER {
+                        open[v] = at;
+                        touched.push(v);
+                    }
+                }
+            });
+        }
+        while let Some(v) = touched.pop() {
+            if open[v] != NEVER {
+                here.push((v, first, open[v]));
+                open[v] = NEVER;
+            }
+        }
+        while let Some((v, lo, hi)) = here.pop() {
+            all[v].add(lo, hi);
         }
     }
+    all.retain(|x| x.lo != NEVER);
     let mut ranks: Vec<
         (u64, usize),
     > = all.iter().enumerate().map(|(i, x)| (x.worth(), i)).collect();
@@ -489,6 +509,30 @@ fn share(
                 homes[x.value] = if float { Home::Float(r) } else { Home::Int(r) };
             }
             None => spilled.push(*i),
+        }
+    }
+    // A copy costs nothing if both values have the same register, so one of them may move.
+    let mut index = repeat(&NEVER, code.types.len());
+    for (i, x) in all.iter().enumerate() {
+        index[x.value] = i;
+    }
+    for steps in &code.blocks {
+        for s in steps {
+            let (Op::One(One::Copy, from), Some(to)) = (&s.op, s.out) else { continue };
+            for (v, other) in [(from.0 as usize, to.0 as usize), (to.0 as usize, from.0 as usize)] {
+                let (a, b) = match (homes[v], homes[other]) {
+                    (Home::Int(a), Home::Int(b)) if !float => (a, b),
+                    (Home::Float(a), Home::Float(b)) if float => (a, b),
+                    _ => continue,
+                };
+                let x = &all[index[v]];
+                let allowed = kept.contains(&b) || !over_calls[v];
+                if a != b && allowed && x.fits(&taken[b as usize]) {
+                    x.leave(&mut taken[a as usize]);
+                    x.take(&mut taken[b as usize]);
+                    homes[v] = if float { Home::Float(b) } else { Home::Int(b) };
+                }
+            }
         }
     }
 }

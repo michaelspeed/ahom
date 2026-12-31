@@ -645,11 +645,19 @@ impl Gen {
         let (at, t) = x;
         let size = self.size(&t);
         let (room, full) = (self.b.create_block(), self.b.create_block());
-        let done = self.b.create_block();
         let len = self.b.load(Type::I64, list, 16);
         let cap = self.b.load(Type::I64, list, 8);
         let more = self.b.icmp(IntCC::UnsignedLessThan, len, cap);
         self.b.brif(more, room, full);
+        self.b.switch_to_block(full);
+        // The runtime gets a copy, so that the list itself does not have to be in memory.
+        let spare = self.slot_of(&Ty::String);
+        self.copy_value(At::Mem(list, 0), spare, &Ty::String);
+        let align = self.cx.layouts.of(&t).get().align;
+        let args = [self.addr(spare), self.int(size as i64), self.int(align as i64)];
+        self.rt("vec_grow", &args);
+        self.copy_value(spare, At::Mem(list, 0), &Ty::String);
+        self.b.jump(room, None);
         self.b.switch_to_block(room);
         let first = self.b.load(Type::I64, list, 0);
         let to = self.item(first, len, &t);
@@ -662,12 +670,6 @@ impl Gen {
         }
         let len = self.b.iadd_imm(len, 1);
         self.b.store(len, list, 16);
-        self.b.jump(done, None);
-        self.b.switch_to_block(full);
-        let args = [self.desc(&t), list, self.addr(at)];
-        self.rt("vec_push", &args);
-        self.b.jump(done, None);
-        self.b.switch_to_block(done);
     }
 
     /// Moves the last item of a list to `out`. Gives 0 if there is none.
