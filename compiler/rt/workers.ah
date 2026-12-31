@@ -544,7 +544,7 @@ fn rest(w: &mut Worker) -> bool {
             }
             due = again;
         }
-        events::look(if is_work(2) { 0 } else { due });
+        events::look(if is_work(2) { 0 } else { due }, true);
         p.lock.lock();
         store(&mut p.poller, 0);
         store(&mut p.until, 0);
@@ -558,6 +558,7 @@ fn rest(w: &mut Worker) -> bool {
     if p.idle_count >= p.limit {
         w.used = false;
         add(&mut p.threads, usize::MAX);
+        call_for_work(p);
         p.lock.unlock();
         return false;
     }
@@ -565,10 +566,7 @@ fn rest(w: &mut Worker) -> bool {
     w.next_idle = p.idle;
     p.idle = &mut *w;
     p.idle_count += 1;
-    // Something may have come since this one looked, when it still counted.
-    if is_work(2) && load(&p.searching) == 0 && load(&p.busy) < p.limit {
-        call();
-    }
+    call_for_work(p);
     while !w.called {
         w.wake.wait(&mut p.lock);
     }
@@ -576,10 +574,25 @@ fn rest(w: &mut Worker) -> bool {
     true
 }
 
+/// Something may have come since a worker looked for the last time, when it still counted. The lock
+/// has to be held.
+fn call_for_work(p: &mut Pool) {
+    if is_work(2) && load(&p.searching) == 0 && load(&p.busy) < p.limit {
+        call();
+    }
+}
+
 /// Sees what the system has to say, without waiting for it.
 fn look_around() {
-    events::look(0);
+    events::look(0, false);
     timers::ring();
+}
+
+/// The one who waits for the system was called, but another one heard it.
+pub fn pass_on() {
+    if load(&pool().poller) != 0 {
+        events::poke();
+    }
 }
 
 /// Some task waits for a time that is earlier than those before.
@@ -733,7 +746,7 @@ fn watch(_: P) -> P {
     let mut quiet = 0;
     loop {
         pause(10);
-        if load(&p.busy) > 0 {
+        if load(&p.busy) > 0 || is_work(1) {
             quiet = 0;
             tick(p);
             continue;
@@ -753,8 +766,8 @@ fn watch(_: P) -> P {
         }
         p.watcher_lock.lock();
         store(&mut p.watcher_rests, 1);
-        // This order counts as one with that in `count_in`.
-        while add(&mut p.busy, 0) == 0 && load(&p.watcher_rests) != 0 {
+        // Whoever adds work after this wakes a worker, and that one looks at `watcher_rests`.
+        while load(&p.busy) == 0 && !is_work(1) && load(&p.watcher_rests) != 0 {
             p.watcher_wake.wait(&mut p.watcher_lock);
         }
         store(&mut p.watcher_rests, 0);

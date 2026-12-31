@@ -8,6 +8,7 @@ use crate::socket::Waits;
 use crate::system::{Time, now, wrong};
 use crate::timers::NEVER;
 use crate::types::*;
+use crate::workers::pass_on;
 use crate::world::world;
 
 extern "C" {
@@ -68,8 +69,9 @@ pub fn want(file: File, w: &mut Waits, _: i16) -> bool {
     w.known || unsafe { kevent(q, both.as_ptr(), 2, 0 as *mut Event, 0, none) } == 0
 }
 
-/// Waits for the system until a time, and says who can go on.
-pub fn look(until: usize) {
+/// Waits for the system until a time, and says who can go on. Only one worker at a time may wait, for
+/// which `poke` is meant. Others may look with 0.
+pub fn look(until: usize, waits: bool) {
     let mut all = [Event { file: 0, kind: 0, how: 0, more: 0, data: 0, who: 0 }; 64];
     let mut t = Time { seconds: 0, nanos: 0 };
     if until > 0 && until != NEVER {
@@ -86,10 +88,16 @@ pub fn look(until: usize) {
         }
         return;
     }
+    let mut poked = false;
     for i in 0..n as usize {
         let e = &all[i];
         if e.who != 0 {
             unsafe { (*(e.who as *mut Waits)).happens(e.kind == READS, e.kind == WRITES) };
+        } else {
+            poked = true;
         }
+    }
+    if poked && !waits {
+        pass_on();
     }
 }

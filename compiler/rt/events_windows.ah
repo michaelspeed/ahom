@@ -9,7 +9,7 @@ use crate::socket::Waits;
 use crate::system::{Mutex, now};
 use crate::timers::NEVER;
 use crate::types::*;
-use crate::workers::forever;
+use crate::workers::{forever, pass_on};
 use crate::world::world;
 
 extern "C" {
@@ -149,8 +149,9 @@ impl Asked {
     }
 }
 
-/// Waits for the system until a time, and says who can go on.
-pub fn look(until: usize) {
+/// Waits for the system until a time, and says who can go on. Only one worker at a time may wait, for
+/// which `poke` is meant. Others may look with 0.
+pub fn look(until: usize, waits: bool) {
     let l = list();
     let mut ms: i32 = if until == NEVER { -1 } else { 0 };
     if until > 0 && until != NEVER {
@@ -176,10 +177,12 @@ pub fn look(until: usize) {
     let found = unsafe { WSAPoll(all, n as u32 + 1, ms) };
     l.lock.lock();
     l.asking -= 1;
+    let mut poked = false;
     if found > 0 {
         unsafe {
             let mut some = [0 as u8; 8];
             if (*all).found != 0 {
+                poked = true;
                 while recv(world().poked, some.as_mut_ptr(), 8, 0) > 0 {}
             }
             // From the last one, because others take the place of those that are done.
@@ -193,4 +196,7 @@ pub fn look(until: usize) {
     }
     l.lock.unlock();
     unsafe { free(all as P) };
+    if poked && !waits {
+        pass_on();
+    }
 }
