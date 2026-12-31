@@ -797,7 +797,17 @@ impl Body {
         let e = self.coerce(e, &ty);
         self.change_place(outer);
         for d in &mut self.ck.diags[before..] {
-            d.notes.push((Some(span), "for what this attribute describes".to_string()));
+            let at = d.span;
+            let inside = at.file == ast.body.span.file
+                && at.lo >= ast.body.span.lo
+                && at.hi <= ast.body.span.hi;
+            if inside {
+                // Who uses an attribute can do something about it, so that place comes first.
+                d.span = span;
+                d.notes.push((Some(at), "in what the attribute stands for".to_string()));
+            } else {
+                d.notes.push((Some(span), "for what this attribute describes".to_string()));
+            }
         }
         Some(e)
     }
