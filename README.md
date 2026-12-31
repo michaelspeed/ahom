@@ -283,7 +283,7 @@ test "late after the due time" {
     }
 }
 ```
-- **Tasks end where they started:** the end of `scope { .. }` waits for what was spawned in it, and programs in which two tasks could change the same value do not compile. There is no `async`.
+- **Tasks end where they started:** the end of `scope { .. }` waits for what was spawned in it, and programs in which two tasks could change the same value do not compile. There is no `async`: any function can wait, and a task that does so needs no thread, so there can be [many thousands](docs/async.md).
 
 ```rust
 use std::sync::channel;

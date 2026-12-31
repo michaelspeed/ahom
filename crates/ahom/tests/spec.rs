@@ -673,8 +673,9 @@ fn main() fails { IoError } {
         });
         let mut open = Vec::new();
         for i in 0..1000 {
-            let s = Net::connect(&address)?;
-            open.push(spawn(move || ask(s, (i % 256) as u8)));
+            // The system only lets some wait until they are accepted, and here each one was.
+            let s = ask(Net::connect(&address)?, (i % 256) as u8);
+            open.push(spawn(move || s));
         }
         for turn in 0..3 {
             let all: Vec<Box<dyn Stream>> = open.into_iter().map(|t| t.join()).collect();
@@ -689,15 +690,45 @@ fn main() fails { IoError } {
 }
 "#;
 
+/// The first task and another one take turns, and a third one has a time limit again and again.
+const MANY_TURNS: &str = r#"
+use std::sync::channel;
+use std::time::sleep;
+
+fn main() {
+    let (ask, asked) = channel::<u64>(1);
+    let (say, said) = channel::<u64>(1);
+    scope {
+        spawn(move || for x in asked {
+            let _ = say.send(x + 1);
+        });
+        spawn(|| for _ in 0..200 {
+            race {
+                drop(sleep(1)),
+                drop(sleep(100000)),
+            };
+        });
+        let mut x = 0;
+        while x < 50000 {
+            let _ = ask.send(x);
+            x = said.recv().unwrap();
+        }
+        drop(ask);
+    }
+    println("done");
+}
+"#;
+
+/// This also passes with `AHOM_WORKERS=1`, which lets one thread run all tasks but the first.
 #[test]
 fn many_tasks_can_wait() {
     if !OWN_CODE {
         return;
     }
-    let sources = [(0, MANY_SLEEP), (1, MANY_TALK)];
+    let sources = [(0, MANY_SLEEP), (1, MANY_TALK), (2, MANY_TURNS)];
     let check = |target: &str, got: Vec<Outcome>| {
-        assert_eq!(got.len(), 2);
-        for (got, wanted) in got.iter().zip(["in time\n", "done\n"]) {
+        assert_eq!(got.len(), 3);
+        for (got, wanted) in got.iter().zip(["in time\n", "done\n", "done\n"]) {
             assert_eq!(*got, (wanted.to_string(), 0, String::new()), "{target}");
         }
     };
