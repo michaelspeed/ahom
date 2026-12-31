@@ -180,7 +180,7 @@ impl Checker {
             }
             Ty::Dyn(tr, assoc) => {
                 let p = Pred { ty: ty.clone(), tr: tr.clone(), assoc: assoc.clone() };
-                self.elaborate(Vec::from([p]))
+                self.elaborate(self.split(p))
             }
             _ => Vec::new(),
         }
@@ -519,7 +519,7 @@ impl Checker {
     pub fn bounds(&mut self, on: &Ty, bounds: &[Type], within: &mut TyScope, out: &mut Vec<Pred>) {
         for b in bounds {
             if let Some(p) = self.bound(on, b, within) {
-                out.push(p);
+                out.append(&mut self.split(p));
             }
         }
     }
@@ -575,7 +575,11 @@ impl Checker {
                     args.push(self.generic_arg(a, of, within));
                 }
                 GenericArg::Assoc(name, t) => {
-                    let known = self.assoc_names(id).contains(&name.name.as_str());
+                    let known = self.assoc_names(id).contains(&name.name.as_str())
+                        || {
+                            let args = repeat(&Ty::Error, self.traits[id].generics.len() - 1);
+                            self.owner(on, &TraitRef { id, args }, &name.name).is_some()
+                        };
                     if !known {
                         let message = "`{self.traits[id].name}` has no type `{name.name}`";
                         self.error("E0207", name.span, message);
@@ -608,6 +612,56 @@ impl Checker {
         Some(Pred { ty: on.clone(), tr: TraitRef { id, args }, assoc })
     }
 
+    /// The trait above `tr` that has an associated type, as `Iterator` has `Item` for all others.
+    fn owner(&self, on: &Ty, tr: &TraitRef, name: &str) -> Option<TraitRef> {
+        let mut todo = Vec::from([tr.clone()]);
+        let mut seen = Vec::new();
+        while let Some(at) = todo.pop() {
+            if seen.contains(&at.id) {
+                continue;
+            }
+            seen.push(at.id);
+            if at.id != tr.id && self.assoc_names(at.id).contains(&name) {
+                return Some(at);
+            }
+            let args: Vec<Ty> = once(on.clone()).chain(at.args.clone()).collect();
+            for s in &self.traits[at.id].supers {
+                if (match &s.ty {
+                        Ty::Param(0, _) => true,
+                        _ => false,
+                    }) {
+                    todo.push(s.subst(&args).tr);
+                }
+            }
+        }
+        None
+    }
+
+    /// The same as one bound for each trait that has one of the associated types.
+    fn split(&self, p: Pred) -> Vec<Pred> {
+        let own = self.assoc_names(p.tr.id);
+        if p.assoc.iter().all(|a| own.contains(&a.0.as_str())) {
+            return Vec::from([p]);
+        }
+        let Pred { ty, tr, assoc } = p;
+        let (
+            mine,
+            others,
+        ): (
+            Vec<(String, Ty)>,
+            Vec<(String, Ty)>,
+        ) = assoc.into_iter().partition(|a| own.contains(&a.0.as_str()));
+        let mut more = Vec::new();
+        for (name, t) in others {
+            if let Some(tr) = self.owner(&ty, &tr, &name) {
+                more.push(Pred { ty: ty.clone(), tr, assoc: Vec::from([(name, t)]) });
+            }
+        }
+        let mut out = Vec::from([Pred { ty, tr, assoc: mine }]);
+        out.append(&mut more);
+        out
+    }
+
     pub fn assoc_names(&self, id: TraitId) -> Vec<&str> {
         let ast = self.traits[id].ast;
         let names = ast.members.iter().filter_map(|m| match &m.kind {
@@ -623,7 +677,7 @@ impl Checker {
             let on = Ty::Param(first + i, p.name.name.clone());
             for b in &p.bounds {
                 if let Some(p) = self.bound(&on, b, within) {
-                    within.preds.push(p);
+                    within.preds.append(&mut self.split(p));
                 }
             }
         }
@@ -631,7 +685,7 @@ impl Checker {
             let on = self.ty(t, within);
             for b in bounds {
                 if let Some(p) = self.bound(&on, b, within) {
-                    within.preds.push(p);
+                    within.preds.append(&mut self.split(p));
                 }
             }
         }
@@ -1122,14 +1176,36 @@ impl Checker {
             if let Some(why) = all.iter().find_map(|p| not_dyn(self, p.tr.id)) {
                 let message = "`{name}` cannot be used as `dyn {name}`, because {why}";
                 self.error("E0205", span, message);
-            } else if let Some(
-                    (n, _),
-                ) = self.traits[id].assoc.iter().find(|(n, _)| !given.contains(n)) {
+            } else if let Some(n) = self.not_said(&all, &given) {
                 let message = "`dyn {name}` has to say what `{n}` is";
                 let help = "write `dyn {name}<{n} = ..>`";
                 self.diags.push(Diagnostic::error("E0205", span, message).help(help));
             }
         }
+    }
+
+    /// An associated type that neither `dyn Trait<..>` nor the traits say.
+    fn not_said(&self, all: &[Pred], given: &[String]) -> Option<String> {
+        for p in all {
+            for (n, _) in &self.traits[p.tr.id].assoc {
+                if !given.contains(n) && !p.assoc.iter().any(|a| a.0 == *n) {
+                    return Some(n.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// The traits that a `dyn Trait` can become a `dyn` of, in order.
+    pub fn above(&self, tr: &TraitRef) -> Vec<Pred> {
+        let this = Ty::Dyn(tr.clone(), Vec::new());
+        let mut out: Vec<Pred> = Vec::new();
+        for p in self.own_bounds(&this) {
+            if p.ty == this && p.tr.id != tr.id && !out.iter().any(|q| q.tr == p.tr) {
+                out.push(p);
+            }
+        }
+        out
     }
 
     /// The functions in the table of a `dyn Trait`, in order.

@@ -1,0 +1,12 @@
+//# of_lists_texts_and_boxes: run
+fn main() {
+    let mut m: HashMap<u8, Vec<u8>> = HashMap::new();
+    m.entry(1).or_insert_with(Vec::new).push(4);
+    let mut t: HashMap<u8, String> = HashMap::new();
+    t.entry(1).or_insert_with(String::new).push('c');
+    let b: Vec<Box<i32>> = [1, 2].into_iter().map(Box::new).collect();
+    let o: Vec<Option<i32>> = [1, 2].into_iter().map(Some).collect();
+    println("{m:?} {t:?} {b:?} {o:?} {None.unwrap_or_else(String::new).len()}");
+}
+
+//= {1: [4]} {1: "c"} [1, 2] [Some(1), Some(2)] 0

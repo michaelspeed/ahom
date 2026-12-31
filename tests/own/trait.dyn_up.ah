@@ -1,0 +1,80 @@
+//# to_the_traits_above: run
+trait Shape {
+    fn area(&self) -> f64;
+}
+
+trait Named {
+    fn name(&self) -> String;
+}
+
+trait Solid: Shape + Named {
+    fn weight(&self) -> f64 {
+        self.area() * 2.0
+    }
+}
+
+trait Part: Solid {
+    fn id(&self) -> u32;
+}
+
+struct Cube(f64, String);
+
+impl Shape for Cube {
+    fn area(&self) -> f64 {
+        self.0 * self.0 * 6.0
+    }
+}
+
+impl Named for Cube {
+    fn name(&self) -> String {
+        self.1.clone()
+    }
+}
+
+impl Solid for Cube {}
+
+impl Part for Cube {
+    fn id(&self) -> u32 {
+        7
+    }
+}
+
+impl Drop for Cube {
+    fn drop(&mut self) {}
+}
+
+fn total(all: &[Box<dyn Shape>]) -> f64 {
+    all.iter().map(|s| s.area()).sum()
+}
+
+fn tell(n: &dyn Named) -> String {
+    n.name()
+}
+
+fn main() {
+    let p: Box<dyn Part> = Box::new(Cube(1.0, "one".into()));
+    println("{tell(&*p)} {p.id()} {p.weight()}");
+    let s: &dyn Solid = &*p;
+    let n: &dyn Named = s;
+    println("{s.weight()} {n.name()}");
+    let b: Box<dyn Solid> = Box::new(Cube(2.0, "two".into()));
+    let all: Vec<Box<dyn Shape>> = Vec::from([p as Box<dyn Shape>, b as Box<dyn Shape>]);
+    println("{total(&all)}");
+}
+
+//= one 7 12.0
+//= 12.0 one
+//= 30.0
+
+//# not_down: error E0201 expected `&dyn Low`, found `&dyn High`
+trait High {}
+
+trait Low: High {}
+
+fn low(x: &dyn Low) {}
+
+fn f(x: &dyn High) {
+    low(x);
+}
+
+fn main() {}

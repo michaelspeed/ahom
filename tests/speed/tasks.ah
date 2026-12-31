@@ -1,0 +1,51 @@
+//! How long tasks take to start, to wait and to be joined. It only prints numbers, for comparing
+//! systems.
+use std::sync::channel;
+use std::time::{Clock, sleep};
+
+fn timed(name: &str, f: impl FnOnce()) needs { Clock, Stdio } {
+    let start = Clock::ticks();
+    f();
+    println("{name:<34} {(Clock::ticks() - start) as f64 / 1000000.0:>9.2} ms");
+}
+
+fn main() {
+    for round in 1..=2 {
+        println("round {round}");
+        timed("300 tasks that do nothing", || scope {
+            for _ in 0..300 {
+                spawn(|| {});
+            }
+        });
+        timed("300 sleep for 100 ms", || scope {
+            for _ in 0..300 {
+                spawn(|| sleep(100));
+            }
+        });
+        timed("300 sleep, joined one by one", || scope {
+            let mut all = Vec::new();
+            for _ in 0..300 {
+                all.push(spawn(|| sleep(100)));
+            }
+            for t in all {
+                t.join();
+            }
+        });
+        timed("one sleeps 20 times for 1 ms", || {
+            for _ in 0..20 {
+                sleep(1);
+            }
+        });
+        timed("2000 messages between two tasks", || {
+            let (send, mut receive) = channel::<u32>(1);
+            scope {
+                spawn(move || {
+                    for i in 0..2000 {
+                        send.send(i);
+                    }
+                });
+                while let Some(_) = receive.next() {}
+            }
+        });
+    }
+}

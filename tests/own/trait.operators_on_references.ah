@@ -1,0 +1,126 @@
+//# an_impl_for_references: run
+use std::collections::{HashMap, VecDeque};
+
+struct Lru<K, V> {
+    cap: usize,
+    map: HashMap<K, V>,
+    order: VecDeque<K>,
+}
+
+impl<K: Hash + Eq + Clone, V> Lru<K, V> {
+    fn new(cap: usize) -> Self {
+        Lru { cap, map: HashMap::with_capacity(cap), order: VecDeque::new() }
+    }
+
+    fn touch(&mut self, key: &K) {
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            let k = self.order.remove(pos).unwrap();
+            self.order.push_back(k);
+        }
+    }
+
+    fn get(&mut self, key: &K) -> Option<&V> {
+        if self.map.contains_key(key) {
+            self.touch(key);
+        }
+        self.map.get(key)
+    }
+
+    fn put(&mut self, key: K, value: V) {
+        if self.map.insert(key.clone(), value).is_some() {
+            self.touch(&key);
+            return;
+        }
+        self.order.push_back(key);
+        if self.order.len() > self.cap {
+            if let Some(old) = self.order.pop_front() {
+                self.map.remove(&old);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord)]
+enum Suit {
+    Clubs,
+    Hearts,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Matrix {
+    rows: usize,
+    cols: usize,
+    data: Vec<f64>,
+}
+
+impl Matrix {
+    fn new(rows: usize, cols: usize) -> Self {
+        Self { rows, cols, data: vec_of(rows * cols) }
+    }
+
+    fn identity(n: usize) -> Self {
+        let mut m = Self::new(n, n);
+        for i in 0..n {
+            m[(i, i)] = 1.0;
+        }
+        m
+    }
+}
+
+fn vec_of(n: usize) -> Vec<f64> {
+    std::iter::repeat(0.0).take(n).collect()
+}
+
+impl Index<(usize, usize)> for Matrix {
+    type Output = f64;
+
+    fn index(&self, (r, c): (usize, usize)) -> &f64 {
+        &self.data[r * self.cols + c]
+    }
+}
+
+impl IndexMut<(usize, usize)> for Matrix {
+    fn index_mut(&mut self, (r, c): (usize, usize)) -> &mut f64 {
+        &mut self.data[r * self.cols + c]
+    }
+}
+
+impl Mul<&Matrix> for &Matrix {
+    type Output = Matrix;
+
+    fn mul(self, o: &Matrix) -> Matrix {
+        let mut m = Matrix::new(self.rows, o.cols);
+        for i in 0..self.rows {
+            for j in 0..o.cols {
+                m[(i, j)] = (0..self.cols).map(|k| self[(i, k)] * o[(k, j)]).sum();
+            }
+        }
+        m
+    }
+}
+
+fn main() {
+    let mut c = Lru::new(2);
+    c.put("a", 1);
+    c.put("b", 2);
+    c.get(&"a");
+    c.put("c", 3);
+    println("{c.get(&"a"):?} {c.get(&"b"):?} {c.get(&"c"):?}");
+    let mut m = Matrix::identity(2);
+    m[(0, 1)] = 2.0;
+    m[(1, 0)] += 0.5;
+    println("{(&m * &m).data:?} {m.rows}");
+    let mut by: BTreeMap<Suit, Vec<u8>> = BTreeMap::new();
+    for (s, n) in [(Suit::Hearts, 3), (Suit::Clubs, 1), (Suit::Hearts, 2)] {
+        by.entry(s).or_default().push(n);
+    }
+    for (s, v) in &mut by {
+        v.sort_unstable();
+        println("{s:?}: {v:?}");
+    }
+}
+
+//= Some(1) None Some(3)
+//= [2.0, 4.0, 1.0, 2.0] 2
+//= Clubs: [1]
+//= Hearts: [2, 3]

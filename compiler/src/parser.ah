@@ -221,6 +221,12 @@ impl Parser {
     }
 
     fn unexpected<T>(&mut self, wanted: &str) -> Res<T> {
+        if let Tok::Label(name) = self.tok() {
+            let message = "`'{name}` has no meaning here";
+            let help = "there are no lifetimes to write: `fn f(a: &str, b: &str) -> &str from a` says what a result refers to, where that is not clear";
+            self.diags.push(Diagnostic::error("E0002", self.span(), message).help(help));
+            return Err(Failed);
+        }
         let found = describe(self.tok());
         // At the end of a line, the mistake is usually what is missing after the previous token.
         self.error(self.span(), "expected {wanted}, found {found}")

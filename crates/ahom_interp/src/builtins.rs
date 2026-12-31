@@ -175,7 +175,10 @@ pub fn call(b: B, mut args: Vec<Value>, ty: &Ty) -> Res {
                 Value::Str(s) => s.len(),
                 Value::Ref(p) => match p.items() {
                     Some((_, n)) => n,
-                    None => string(&args[0])?.len(),
+                    None => match p.iter_len() {
+                        Some(n) => n,
+                        None => string(&args[0])?.len(),
+                    },
                 },
                 _ => unreachable!(),
             };

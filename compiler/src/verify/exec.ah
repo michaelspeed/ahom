@@ -1361,6 +1361,17 @@ impl<Z: Fn() -> Started> Exec<Z> {
                         p;
                         return stop(span, "a `&mut dyn` reference");
                     }
+                    Val::Dyn(v, low) if (match &inner.ty {
+                        Ty::Box(t) => (match &**t {
+                            Ty::Dyn(..) => true,
+                            _ => false,
+                        }),
+                        _ => false,
+                    }) => {
+                        let p = &self.program;
+                        let at = *table - p.tables[low].len();
+                        Val::Dyn(v, p.above[low][at].1)
+                    }
                     v => Val::Dyn(Box::new(v), *table),
                 }
             }

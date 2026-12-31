@@ -1,0 +1,70 @@
+//# in_bounds_and_dyn: run
+trait Named {
+    type Name;
+    fn name(&self) -> Self::Name;
+}
+
+trait Animal: Named {
+    fn legs(&self) -> u32;
+}
+
+trait Pet: Animal {
+    fn owner(&self) -> String;
+}
+
+struct Dog;
+
+impl Named for Dog {
+    type Name = String;
+
+    fn name(&self) -> String {
+        "Rex".to_string()
+    }
+}
+
+impl Animal for Dog {
+    fn legs(&self) -> u32 {
+        4
+    }
+}
+
+impl Pet for Dog {
+    fn owner(&self) -> String {
+        "Ann".into()
+    }
+}
+
+fn show<P: Pet<Name = String>>(p: &P) -> usize {
+    p.name().len()
+}
+
+fn last_two(mut it: impl DoubleEndedIterator<Item = u8>) -> u8 {
+    it.next_back().unwrap() + it.next_back().unwrap()
+}
+
+fn boxed() -> Box<dyn DoubleEndedIterator<Item = i32>> {
+    Box::new((1..4).map(|x| x * x))
+}
+
+fn main() {
+    let d: Box<dyn Pet<Name = String>> = Box::new(Dog);
+    println("{show(&Dog)} {last_two(1u8..5)} {d.name()} {d.legs()} {d.owner()}");
+    let mut b = boxed();
+    println("{b.next_back():?} {b.next():?} {b.next_back():?} {b.next():?}");
+}
+
+//= 3 7 Rex 4 Ann
+//= Some(9) Some(1) Some(4) None
+
+//# dyn_has_to_say_them: error E0205 `dyn Animal` has to say what `Name` is
+trait Named {
+    type Name;
+
+    fn name(&self) -> Self::Name;
+}
+
+trait Animal: Named {}
+
+fn f(x: &dyn Animal) {}
+
+fn main() {}

@@ -129,6 +129,14 @@ impl Place {
         })?
     }
 
+    /// How many items are left if an iterator is here.
+    pub fn iter_len(&self) -> Option<usize> {
+        self.with(|v| match v {
+            Value::Iter(vs) => Some(vs.len()),
+            _ => None,
+        })?
+    }
+
     /// Runs `f` on the items of the list here.
     pub fn list<T>(&self, f: impl FnOnce(&mut [Value]) -> T) -> Option<T> {
         let (start, len) = self.items()?;

@@ -49,7 +49,9 @@ jobs:
       - run: cargo build --workspace
       - run: cargo test --workspace
       - run: cargo build --release
+        if: ${{ !cancelled() }}
       - name: The compiler in Ahom makes itself
+        if: ${{ !cancelled() }}
         run: |
           AHOM=$PWD/target/release/ahom sh compiler/bootstrap.sh own
           # From here on, whatever asks for Rust fails.
@@ -62,7 +64,11 @@ jobs:
           own/bin/ahom run examples/hello.ah
           own/bin/ahom build examples/hello.ah -o hello && ./hello
           AHOM=$PWD/own/bin/ahom sh compiler/bootstrap.sh again
+      - name: How long tasks take
+        if: ${{ !cancelled() }}
+        run: own/bin/ahom run tests/speed/tasks.ah
       - name: Safe connections to servers on the internet
+        if: ${{ !cancelled() }}
         run: own/bin/ahom run tests/net/https.ah
       - run: target/release/ahom test examples/tasks
       - run: target/release/ahom verify examples/contracts.ah

@@ -1551,6 +1551,20 @@ pub unsafe extern "C" fn ahom_part(
 
 // Iterators
 
+/// How many items are left.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_left(it: &Iter) -> usize {
+    if it.mode & 4 == 0 {
+        return it.end.saturating_sub(it.start);
+    }
+    let mut all = unsafe { std::ptr::read(it) };
+    let mut n = 0;
+    while unsafe { piece(&mut all) }.is_some() {
+        n += 1;
+    }
+    n
+}
+
 /// Moves the next item to `out`. Gives 0 if there is none.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ahom_next(d: &Desc, it: &mut Iter, out: P) -> u8 {

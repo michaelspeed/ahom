@@ -144,6 +144,11 @@ pub trait Iterator {
 
     fn next(&mut self) -> Option<Self::Item>;
 
+    /// The iterator itself, borrowed: what is not taken from it can be used later.
+    fn by_ref(&mut self) -> &mut Self {
+        self
+    }
+
     fn map<B, F: FnMut(Self::Item) -> B>(self, f: F) -> Map<Self, F, B> {
         Map { items: self, f }
     }
@@ -154,7 +159,7 @@ pub trait Iterator {
 
     /// Joins the items of the lists or iterators that `f` makes.
     fn flat_map<J: IntoIterator, F: FnMut(Self::Item) -> J>(self, f: F) -> FlatMap<Self, F, J> {
-        FlatMap { items: self, f, now: None }
+        FlatMap { items: self, f, now: None, back: None }
     }
 
     /// Joins the items, which are lists or iterators.
@@ -162,7 +167,7 @@ pub trait Iterator {
     where
         Self::Item: IntoIterator,
     {
-        Flatten { items: self, now: None }
+        Flatten { items: self, now: None, back: None }
     }
 
     /// The items themselves instead of references to them.
@@ -1402,6 +1407,7 @@ impl<T: Clone, I: Iterator<Item = &T>> Iterator for Cloned<I, T> {
 pub struct Flatten<I, J: IntoIterator> {
     items: I,
     now: Option<J::Iter>,
+    back: Option<J::Iter>,
 }
 
 impl<J: IntoIterator, I: Iterator<Item = J>> Iterator for Flatten<I, J> {
@@ -1416,7 +1422,7 @@ impl<J: IntoIterator, I: Iterator<Item = J>> Iterator for Flatten<I, J> {
             }
             match self.items.next() {
                 Some(x) => self.now = Some(x.into_iter()),
-                None => return None,
+                None => return self.back.as_mut()?.next(),
             }
         }
     }
@@ -1523,6 +1529,7 @@ pub struct FlatMap<I, F, J: IntoIterator> {
     items: I,
     f: F,
     now: Option<J::Iter>,
+    back: Option<J::Iter>,
 }
 
 impl<I: Iterator, J: IntoIterator, F: FnMut(I::Item) -> J> Iterator for FlatMap<I, F, J> {
@@ -1537,7 +1544,7 @@ impl<I: Iterator, J: IntoIterator, F: FnMut(I::Item) -> J> Iterator for FlatMap<
             }
             match self.items.next() {
                 Some(x) => self.now = Some((self.f)(x).into_iter()),
-                None => return None,
+                None => return self.back.as_mut()?.next(),
             }
         }
     }
@@ -1655,6 +1662,313 @@ impl<I: Iterator, F: FnMut(&I::Item) -> bool> Iterator for TakeWhile<I, F> {
         }
         self.done = true;
         None
+    }
+}
+
+/// An iterator that can give its items from the end as well.
+pub trait DoubleEndedIterator: Iterator {
+    /// The last of the items that are left.
+    fn next_back(&mut self) -> Option<Self::Item>;
+
+    /// The items from the last to the first.
+    fn rev(self) -> Rev<Self> {
+        Rev { items: self }
+    }
+
+    /// The last item for which `f` holds.
+    fn rfind<F: FnMut(&Self::Item) -> bool>(&mut self, f: F) -> Option<Self::Item> {
+        let mut f = f;
+        while let Some(x) = self.next_back() {
+            if f(&x) {
+                return Some(x);
+            }
+        }
+        None
+    }
+
+    fn rfold<B, F: FnMut(B, Self::Item) -> B>(self, start: B, f: F) -> B {
+        let mut items = self;
+        let mut f = f;
+        let mut out = start;
+        while let Some(x) = items.next_back() {
+            out = f(out, x);
+        }
+        out
+    }
+
+    /// The position of the last item for which `f` holds.
+    fn rposition<F: FnMut(Self::Item) -> bool>(&mut self, f: F) -> Option<usize>
+    where
+        Self: ExactSizeIterator,
+    {
+        let mut f = f;
+        while let Some(x) = self.next_back() {
+            if f(x) {
+                return Some(self.len());
+            }
+        }
+        None
+    }
+}
+
+/// An iterator that knows how many items are left.
+pub trait ExactSizeIterator: Iterator {
+    fn len(&self) -> usize;
+}
+
+/// The items from the last to the first, which `rev` gives.
+#[derive(Clone)]
+pub struct Rev<I> {
+    items: I,
+}
+
+impl<I: DoubleEndedIterator> Iterator for Rev<I> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<I::Item> {
+        self.items.next_back()
+    }
+}
+
+impl<I: DoubleEndedIterator> DoubleEndedIterator for Rev<I> {
+    fn next_back(&mut self) -> Option<I::Item> {
+        self.items.next()
+    }
+}
+
+impl<T> DoubleEndedIterator for Items<T> {
+    fn next_back(&mut self) -> Option<T> {
+        let mut all = replace(self, Vec::new().into_iter()).rev();
+        let x = all.next();
+        *self = all.rev();
+        x
+    }
+}
+
+impl<T> DoubleEndedIterator for Range<T> {
+    fn next_back(&mut self) -> Option<T> {
+        host_back(self)
+    }
+}
+
+impl<I: DoubleEndedIterator> DoubleEndedIterator for &mut I {
+    fn next_back(&mut self) -> Option<I::Item> {
+        (**self).next_back()
+    }
+}
+
+impl<T> DoubleEndedIterator for Once<T> {
+    fn next_back(&mut self) -> Option<T> {
+        self.item.take()
+    }
+}
+
+impl<T: Clone, I: Iterator<Item = &T> + DoubleEndedIterator> DoubleEndedIterator for Cloned<I, T> {
+    fn next_back(&mut self) -> Option<T> {
+        match self.items.next_back() {
+            Some(x) => Some(x.clone()),
+            None => None,
+        }
+    }
+}
+
+impl<B, I: DoubleEndedIterator, F: FnMut(I::Item) -> B> DoubleEndedIterator for Map<I, F, B> {
+    fn next_back(&mut self) -> Option<B> {
+        match self.items.next_back() {
+            Some(x) => Some((self.f)(x)),
+            None => None,
+        }
+    }
+}
+
+impl<I: DoubleEndedIterator, F: FnMut(&I::Item) -> bool> DoubleEndedIterator for Filter<I, F> {
+    fn next_back(&mut self) -> Option<I::Item> {
+        while let Some(x) = self.items.next_back() {
+            if (self.f)(&x) {
+                return Some(x);
+            }
+        }
+        None
+    }
+}
+
+impl<
+    B,
+    I: DoubleEndedIterator,
+    F: FnMut(I::Item) -> Option<B>,
+> DoubleEndedIterator for FilterMap<I, F, B> {
+    fn next_back(&mut self) -> Option<B> {
+        while let Some(x) = self.items.next_back() {
+            if let Some(y) = (self.f)(x) {
+                return Some(y);
+            }
+        }
+        None
+    }
+}
+
+impl<
+    J: IntoIterator,
+    I: Iterator<Item = J> + DoubleEndedIterator,
+> DoubleEndedIterator for Flatten<I, J>
+where
+    J::Iter: DoubleEndedIterator,
+{
+    fn next_back(&mut self) -> Option<J::Item> {
+        loop {
+            if let Some(back) = &mut self.back {
+                if let Some(x) = back.next_back() {
+                    return Some(x);
+                }
+            }
+            match self.items.next_back() {
+                Some(x) => self.back = Some(x.into_iter()),
+                None => return self.now.as_mut()?.next_back(),
+            }
+        }
+    }
+}
+
+impl<
+    I: DoubleEndedIterator,
+    J: IntoIterator,
+    F: FnMut(I::Item) -> J,
+> DoubleEndedIterator for FlatMap<I, F, J>
+where
+    J::Iter: DoubleEndedIterator,
+{
+    fn next_back(&mut self) -> Option<J::Item> {
+        loop {
+            if let Some(back) = &mut self.back {
+                if let Some(x) = back.next_back() {
+                    return Some(x);
+                }
+            }
+            match self.items.next_back() {
+                Some(x) => self.back = Some((self.f)(x).into_iter()),
+                None => return self.now.as_mut()?.next_back(),
+            }
+        }
+    }
+}
+
+impl<I: DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for Enumerate<I> {
+    fn next_back(&mut self) -> Option<(usize, I::Item)> {
+        let x = self.items.next_back()?;
+        Some((self.at + self.items.len(), x))
+    }
+}
+
+impl<
+    I: DoubleEndedIterator + ExactSizeIterator,
+    J: DoubleEndedIterator + ExactSizeIterator,
+> DoubleEndedIterator for Zip<I, J> {
+    fn next_back(&mut self) -> Option<(I::Item, J::Item)> {
+        while self.a.len() > self.b.len() {
+            self.a.next_back();
+        }
+        while self.b.len() > self.a.len() {
+            self.b.next_back();
+        }
+        Some((self.a.next_back()?, self.b.next_back()?))
+    }
+}
+
+impl<
+    I: DoubleEndedIterator,
+    J: Iterator<Item = I::Item> + DoubleEndedIterator,
+> DoubleEndedIterator for Chain<I, J> {
+    fn next_back(&mut self) -> Option<I::Item> {
+        if let Some(x) = self.b.next_back() {
+            return Some(x);
+        }
+        self.a.as_mut()?.next_back()
+    }
+}
+
+impl<I: DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for Take<I> {
+    fn next_back(&mut self) -> Option<I::Item> {
+        while self.items.len() > self.left {
+            self.items.next_back();
+        }
+        self.left = self.items.len();
+        if self.left == 0 {
+            return None;
+        }
+        self.left -= 1;
+        self.items.next_back()
+    }
+}
+
+impl<I: DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for Skip<I> {
+    fn next_back(&mut self) -> Option<I::Item> {
+        if self.items.len() > self.left { self.items.next_back() } else { None }
+    }
+}
+
+impl<T> ExactSizeIterator for Items<T> {
+    fn len(&self) -> usize {
+        self.len()
+    }
+}
+
+impl<T: Whole> ExactSizeIterator for Range<T> {
+    fn len(&self) -> usize {
+        self.len()
+    }
+}
+
+impl<I: ExactSizeIterator> ExactSizeIterator for &mut I {
+    fn len(&self) -> usize {
+        (**self).len()
+    }
+}
+
+impl<I: DoubleEndedIterator + ExactSizeIterator> ExactSizeIterator for Rev<I> {
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+}
+
+impl<T> ExactSizeIterator for Once<T> {
+    fn len(&self) -> usize {
+        if self.item.is_some() { 1 } else { 0 }
+    }
+}
+
+impl<T: Clone, I: Iterator<Item = &T> + ExactSizeIterator> ExactSizeIterator for Cloned<I, T> {
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+}
+
+impl<B, I: ExactSizeIterator, F: FnMut(I::Item) -> B> ExactSizeIterator for Map<I, F, B> {
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+}
+
+impl<I: ExactSizeIterator> ExactSizeIterator for Enumerate<I> {
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+}
+
+impl<I: ExactSizeIterator, J: ExactSizeIterator> ExactSizeIterator for Zip<I, J> {
+    fn len(&self) -> usize {
+        self.a.len().min(self.b.len())
+    }
+}
+
+impl<I: ExactSizeIterator> ExactSizeIterator for Take<I> {
+    fn len(&self) -> usize {
+        self.items.len().min(self.left)
+    }
+}
+
+impl<I: ExactSizeIterator> ExactSizeIterator for Skip<I> {
+    fn len(&self) -> usize {
+        self.items.len().saturating_sub(self.left)
     }
 }
 

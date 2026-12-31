@@ -693,7 +693,22 @@ impl Vm {
     }
 
     fn to_dyn(&mut self, e: &Expr, table: usize, f: &mut Frame) -> Res<Value> {
-        Ok(match self.eval(e, f)? {
+        let p = self.program;
+        let up = |low: usize| { p.above[low][table - p.tables[low].len()].1 };
+        let is_dyn = (match &e.ty {
+            Ty::Ref(_, t) | Ty::Box(t) => (match &**t {
+                Ty::Dyn(..) => true,
+                _ => false,
+            }),
+            _ => false,
+        });
+        let v = self.eval(e, f)?;
+        Ok(match v {
+            Value::Dyn(v, low) if is_dyn => Value::Dyn(v, up(low)),
+            Value::Ref(p) if is_dyn => {
+                let Some(View::Dyn(low)) = p.view else { panic("unreachable") };
+                Value::Ref(Place { view: Some(View::Dyn(up(low))), ..p })
+            }
             Value::Ref(p) => Value::Ref(Place { view: Some(View::Dyn(table)), ..p }),
             v => Value::Dyn(Box::new(v), table),
         })

@@ -177,6 +177,30 @@ impl<P: Pattern> Iterator for Split<P> {
     }
 }
 
+impl<P: Pattern> DoubleEndedIterator for Split<P> {
+    fn next_back(&mut self) -> Option<&str> {
+        let rest = self.rest?;
+        if self.open {
+            // The empty piece at the end is left out, whichever end comes first.
+            self.open = false;
+            if rest.is_empty() {
+                self.rest = None;
+                return None;
+            }
+            if let Some((at, end)) = self.by.last_in(rest) && end > at && end == rest.len() {
+                self.rest = Some(&rest[..at]);
+                return self.next_back();
+            }
+        }
+        if let Some((at, end)) = self.by.last_in(rest) && end > at {
+            self.rest = Some(&rest[..at]);
+            return Some(&rest[end..]);
+        }
+        self.rest = None;
+        Some(rest)
+    }
+}
+
 /// The pieces of a text between separators, the last one first.
 pub struct SplitBack<P> {
     rest: Option<&str>,
@@ -225,6 +249,11 @@ impl<P: Pattern> Iterator for SplitInclusive<P> {
 }
 
 impl str {
+    /// The same as `to_string`.
+    pub fn to_owned(&self) -> String {
+        self.to_string()
+    }
+
     /// The value that the text stands for, as in `"12".parse::<i32>()`.
     pub fn parse<T: Parse>(&self) -> Option<T> {
         T::parse_from(self)
@@ -574,6 +603,11 @@ impl String {
     }
 }
 
+/// `String::new` where it is a value.
+pub fn new_text() -> String {
+    String::new()
+}
+
 /// The characters of a text and where they start.
 pub struct CharIndices {
     rest: &str,
@@ -589,6 +623,15 @@ impl Iterator for CharIndices {
         self.at += n;
         self.rest = &self.rest[n..];
         Some((at, c))
+    }
+}
+
+impl DoubleEndedIterator for CharIndices {
+    fn next_back(&mut self) -> Option<(usize, char)> {
+        let c = self.rest.chars().rev().next()?;
+        let n = self.rest.len() - c.len_utf8();
+        self.rest = &self.rest[..n];
+        Some((self.at + n, c))
     }
 }
 

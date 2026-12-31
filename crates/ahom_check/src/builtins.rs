@@ -253,6 +253,7 @@ impl<'a> Body<'_, 'a> {
                 let made = ExprKind::Adt { adt: down, variant: 0, fields, base: None };
                 return Some(mk(made, Ty::Adt(down, vec![(**t).clone()]), span));
             }
+            (Ty::Iter(_), "len") => (B::Len, Ref, vec![], usize, None),
             (Ty::Iter(_), "rev") => (B::Rev, Value, vec![], ty.clone(), None),
             _ => {
                 let t = items?;

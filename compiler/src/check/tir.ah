@@ -18,6 +18,9 @@ pub struct Program {
     pub closures: Vec<ClosureCode>,
     /// The functions behind each `dyn Trait`, for each type used as one.
     pub tables: Vec<Vec<FnId>>,
+    /// The tables that each of these leads to: what the value is as a `dyn` of a trait that the
+    /// first one needs.
+    pub above: Vec<Vec<(Ty, usize)>>,
     pub examples: Vec<Example>,
     pub subjects: Vec<Subject>,
     pub edges: Vec<EdgeCheck>,
@@ -191,6 +194,8 @@ pub enum ExprKind {
     /// `&Vec<T>` or `&[T; N]` to `&[T]`, or `&String` to `&str`.
     Unsize(Box<Expr>),
     /// Makes a `&dyn Trait` or `Box<dyn Trait>`, with a table from `Program::tables`.
+    /// From another `dyn`, it is the place in that table: behind the functions are the tables of
+    /// `Program::above`.
     ToDyn(Box<Expr>, usize),
     Block(Vec<Stmt>, Option<Box<Expr>>),
     /// Tests a pattern, and binds its names when it matches.

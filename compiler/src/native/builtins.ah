@@ -326,6 +326,12 @@ impl Gen {
                 let what = word(self, what);
                 self.rt("is", &[c, what])
             }
+            B::Len if left_in(&es[0].ty).is_some() => {
+                let it = self.scalar(&es[0], Type::I64)?;
+                let spare = self.slot_of(left_in(&es[0].ty).unwrap());
+                let spare = self.addr(spare);
+                self.rt("left", &[it, spare])
+            }
             B::Len | B::IsEmpty => {
                 let v = self.operand(&es[0])?;
                 let v = self.peel(v);
@@ -891,5 +897,16 @@ impl Gen {
         };
         self.store(out, low);
         self.store(out.add(8), high);
+    }
+}
+
+/// The type of the items if this is a reference to an iterator that the compiler knows.
+fn left_in(ty: &Ty) -> Option<&Ty> {
+    match ty {
+        Ty::Ref(_, t) => match &**t {
+            Ty::Iter(t) => Some(t),
+            _ => None,
+        },
+        _ => None,
     }
 }

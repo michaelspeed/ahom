@@ -197,6 +197,23 @@ impl<T> Iterator for Windows<T> {
     }
 }
 
+impl<T> DoubleEndedIterator for Windows<T> {
+    fn next_back(&mut self) -> Option<&[T]> {
+        let rest = self.rest;
+        if rest.len() < self.size {
+            return None;
+        }
+        self.rest = &rest[..rest.len() - 1];
+        Some(&rest[rest.len() - self.size..])
+    }
+}
+
+impl<T> ExactSizeIterator for Windows<T> {
+    fn len(&self) -> usize {
+        (self.rest.len() + 1).saturating_sub(self.size)
+    }
+}
+
 /// What `chunks` gives.
 pub struct Chunks<T> {
     rest: &[T],
@@ -214,6 +231,25 @@ impl<T> Iterator for Chunks<T> {
         let n = self.size.min(rest.len());
         self.rest = &rest[n..];
         Some(&rest[..n])
+    }
+}
+
+impl<T> DoubleEndedIterator for Chunks<T> {
+    fn next_back(&mut self) -> Option<&[T]> {
+        let rest = self.rest;
+        if rest.is_empty() {
+            return None;
+        }
+        // Only the last part can be a short one.
+        let at = (rest.len() - 1) / self.size * self.size;
+        self.rest = &rest[..at];
+        Some(&rest[at..])
+    }
+}
+
+impl<T> ExactSizeIterator for Chunks<T> {
+    fn len(&self) -> usize {
+        self.rest.len().div_ceil(self.size)
     }
 }
 
@@ -465,6 +501,17 @@ impl<T: Clone, const N: usize> [[T; N]] {
     }
 }
 
+impl<T: Clone> [&[T]] {
+    /// The items of all lists in one.
+    pub fn concat(&self) -> Vec<T> {
+        let mut out = Vec::new();
+        for list in self {
+            out.extend_from_slice(*list);
+        }
+        out
+    }
+}
+
 impl<T: Clone> [Vec<T>] {
     /// The items of all lists in one.
     pub fn concat(&self) -> Vec<T> {
@@ -514,10 +561,20 @@ impl<T: Eq> Vec<T> {
     }
 }
 
-/// The numbers of a range, the last one first: `(0..3).rev()`.
+/// `Vec::new` where it is a value.
+pub fn new_list<T>() -> Vec<T> {
+    Vec::new()
+}
+
+/// `Box::new` where it is a value.
+pub fn in_box<T>(x: T) -> Box<T> {
+    Box::new(x)
+}
+
 /// What walks over the items of a list that is not needed any more.
 pub type IntoIter<T> = Items<T>;
 
+/// The numbers of a range, the last one first: `(0..3).rev()`.
 pub struct Down<T> {
     range: Range<T>,
 }
@@ -527,6 +584,18 @@ impl<T> Iterator for Down<T> {
 
     fn next(&mut self) -> Option<T> {
         host_back(&mut self.range)
+    }
+}
+
+impl<T> DoubleEndedIterator for Down<T> {
+    fn next_back(&mut self) -> Option<T> {
+        self.range.next()
+    }
+}
+
+impl<T: Whole> ExactSizeIterator for Down<T> {
+    fn len(&self) -> usize {
+        self.range.len()
     }
 }
 

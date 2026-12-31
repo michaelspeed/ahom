@@ -301,6 +301,11 @@ impl Gen<'_, '_, '_> {
             B::Len | B::IsEmpty => {
                 let v = self.operand(&es[0])?;
                 let v = self.peel(v);
+                if let Ty::Iter(_) = &v.1 {
+                    let it = self.addr(v.0);
+                    let n = self.rt("left", &[it]);
+                    return Ok(self.give(n, want));
+                }
                 let len = match &v.1 {
                     Ty::String => self.load(v.0.add(16), types::I64),
                     Ty::Ref(_, to) if **to == Ty::Str => self.load(v.0.add(8), types::I64),

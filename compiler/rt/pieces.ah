@@ -353,6 +353,23 @@ fn next(d: *const Desc, it: *mut Iter, out: P) -> u8 {
     }
 }
 
+/// How many items are left.
+#[export_name = "ahom_left"]
+fn left(it: *const Iter, out: P) -> usize {
+    unsafe {
+        if (*it).mode & 4 == 0 {
+            let (start, end) = ((*it).start, (*it).end);
+            return if start < end { end - start } else { 0 };
+        }
+        let mut all = it.read();
+        let mut n = 0;
+        while piece(&mut all as *mut Iter, out) {
+            n += 1;
+        }
+        n
+    }
+}
+
 #[export_name = "ahom_range_next"]
 fn range_next(d: *const Desc, p: P, out: P, loc: *const Loc) -> u8 {
     unsafe {

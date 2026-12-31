@@ -29,6 +29,9 @@ pub fn build(ck: &Checker, main: FnId) -> Result<(Program, Vec<FnId>), Diagnosti
         closures: Vec::new(),
         table_ids: HashMap::new(),
         tables: Vec::new(),
+        above: Vec::new(),
+        table_of: Vec::new(),
+        lifted: Vec::new(),
         error: None,
         implements: HashMap::new(),
         native: false,
@@ -54,7 +57,14 @@ pub fn build(ck: &Checker, main: FnId) -> Result<(Program, Vec<FnId>), Diagnosti
     let edges = m.edge_checks(first);
     let mut proofs = m.proofs();
     let mut missing = Vec::new();
-    while let Some(t) = m.todo.pop() {
+    loop {
+        let Some(t) = m.todo.pop() else {
+            m.lift();
+            if m.todo.is_empty() {
+                break;
+            }
+            continue;
+        };
         match t {
             Todo::Fn(at, id, args) => {
                 let Some(mut f) = ck.fns[id].out.clone() else {
@@ -97,6 +107,7 @@ pub fn build(ck: &Checker, main: FnId) -> Result<(Program, Vec<FnId>), Diagnosti
         adts: m.adts.into_iter().map(Option::unwrap).collect(),
         closures: m.closures.into_iter().map(|c| c.unwrap_or_else(no_code)).collect(),
         tables: m.tables,
+        above: m.above,
         examples,
         subjects,
         edges,
@@ -155,6 +166,11 @@ struct Mono {
     closures: Vec<Option<ClosureCode>>,
     table_ids: HashMap<(TraitRef, Ty), usize>,
     tables: Vec<Vec<FnId>>,
+    above: Vec<Vec<(Ty, usize)>>,
+    /// The trait and the type of each table.
+    table_of: Vec<(TraitRef, Ty)>,
+    /// The traits whose `dyn` becomes one of a trait above.
+    lifted: Vec<TraitRef>,
     error: Option<Diagnostic>,
     /// The `impl` of a trait that a function belongs to.
     implements: HashMap<FnId, usize>,
@@ -642,6 +658,8 @@ impl Mono {
         }
         let at = self.tables.len();
         self.tables.push(Vec::new());
+        self.above.push(Vec::new());
+        self.table_of.push((tr.clone(), ty.clone()));
         self.table_ids.insert(key, at);
         let mut fns = Vec::new();
         for (t, f) in self.ck.table(tr) {
@@ -651,6 +669,27 @@ impl Mono {
         }
         self.tables[at] = fns;
         at
+    }
+
+    /// Lets the tables of the traits in `lifted` lead to the ones of the traits above.
+    fn lift(&mut self) {
+        let mut at = 0;
+        while at < self.tables.len() {
+            let (tr, ty) = self.table_of[at].clone();
+            if self.above[at].is_empty() && self.lifted.contains(&tr) {
+                let mut above = Vec::new();
+                for p in self.ck.above(&tr) {
+                    let args = p.tr.args.iter().map(|t| self.concrete(t, &[])).collect();
+                    let assoc = p.assoc.iter().map(|(n, t)| (n.clone(), self.concrete(t, &[])));
+                    let assoc = assoc.collect();
+                    let up = TraitRef { id: p.tr.id, args };
+                    let table = self.table(&up, &ty);
+                    above.push((Ty::Dyn(up, assoc), table));
+                }
+                self.above[at] = above;
+            }
+            at += 1;
+        }
     }
 
     fn const_of(&self, id: ConstId, args: Vec<Ty>) -> (ConstId, Vec<Ty>) {
@@ -674,7 +713,17 @@ impl Mono {
             && let Ty::Ref(_, to) | Ty::Box(to) = self.concrete(&e.ty, args)
             && let Ty::Ref(_, from) | Ty::Box(from) = self.concrete(&inner.ty, args)
             && let Ty::Dyn(tr, _) = *to {
-            *at = self.table(&tr, &from);
+            *at = match &*from {
+                Ty::Dyn(low, _) => {
+                    if !self.lifted.contains(low) {
+                        self.lifted.push(low.clone());
+                    }
+                    let above = self.ck.above(low);
+                    let i = above.iter().position(|p| self.same(&p.tr, &tr));
+                    self.ck.table(low).len() + i.expect("a trait that the other one needs")
+                }
+                _ => self.table(&tr, &from),
+            };
         }
         e.ty = self.ty(&e.ty, args);
         self.native |= match &e.kind {

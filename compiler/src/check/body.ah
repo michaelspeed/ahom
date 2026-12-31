@@ -983,6 +983,9 @@ impl Body {
             let span = e.span;
             return mk(ExprKind::Unsize(Box::new(e)), to, span);
         }
+        if let (Ty::Box(goal), Ty::Box(inner)) = (&to, &from) && self.up(inner, goal) {
+            return self.to_dyn(e, inner, to.clone());
+        }
         if let (Ty::Box(goal), Ty::Box(inner)) = (&to, &from)
             && let (Ty::Dyn(..), false) = (
                 self.at(goal),
@@ -1039,10 +1042,11 @@ impl Body {
                     end = self.at(&t);
                 }
                 self.close_number(&end);
-                if !(match self.at(&end) {
-                        Ty::Dyn(..) | Ty::Infer(_) | Ty::Error => true,
-                        _ => false,
-                    }) {
+                if self.up(&inner, &goal)
+                        || !(match self.at(&end) {
+                            Ty::Dyn(..) | Ty::Infer(_) | Ty::Error => true,
+                            _ => false,
+                        }) {
                     let ty = Ty::Ref(*m_to, Box::new(inner.clone()));
                     let place = mk(ExprKind::Deref(Box::new(e)), inner.clone(), span);
                     let e = mk(ExprKind::Ref(*m_to, Box::new(place)), ty, span);
@@ -1113,6 +1117,12 @@ impl Body {
         e
     }
 
+    /// Whether `from` is a `dyn` of a trait that needs the trait of the `dyn` in `to`.
+    fn up(&self, from: &Ty, to: &Ty) -> bool {
+        let (Ty::Dyn(a, _), Ty::Dyn(b, _)) = (self.full(from), self.full(to)) else { return false };
+        a.id != b.id && self.ck.above(&a).iter().any(|p| p.tr.id == b.id)
+    }
+
     /// Gives an open number its default type, where more would have to be known.
     fn close_number(&mut self, ty: &Ty) {
         if let Ty::Infer(v) = self.at(ty) {
@@ -1130,7 +1140,12 @@ impl Body {
         let (Ty::Ref(_, goal) | Ty::Box(goal)) = &to else { panic("unreachable") };
         let Ty::Dyn(tr, assoc) = self.full(goal) else { panic("unreachable") };
         self.goals.push(Goal::Holds(Pred { ty: inner.clone(), tr, assoc }, span));
-        self.later.push(Later::Sized(inner.clone(), span));
+        if !(match self.at(inner) {
+                Ty::Dyn(..) => true,
+                _ => false,
+            }) {
+            self.later.push(Later::Sized(inner.clone(), span));
+        }
         self.progress();
         mk(ExprKind::ToDyn(Box::new(e), 0), to, span)
     }
@@ -2575,9 +2590,11 @@ impl Body {
             _ => false,
         });
         let a = self.expr(a, if op.is_comparison() { None } else { wanted });
+        let given_a = self.user_ref(&a);
         let a = self.peel(a);
         let hint = if shift { None } else { Some(a.ty.clone()) };
         let b = self.expr(b, hint.as_ref());
+        let given_b = self.user_ref(&b);
         let b = self.peel(b);
         let (mut at, bt) = (self.at(&a.ty), self.at(&b.ty));
         if op.is_comparison() {
@@ -2623,6 +2640,18 @@ impl Body {
             return mk(ExprKind::Call(f, Vec::new(), Vec::from([a, more])), Ty::String, span);
         }
         if is_user(&at) || is_user(&bt) {
+            // An `impl` for references comes first where there are some.
+            let both = [(&given_a, &given_b), (&given_a, &None), (&None, &given_b)];
+            for (x, y) in both {
+                if x.is_none() && y.is_none() {
+                    continue;
+                }
+                let (x, y) = (x.as_ref().unwrap_or(&a), y.as_ref().unwrap_or(&b));
+                let tr = TraitRef { id: op_trait(op), args: Vec::from([self.full(&y.ty)]) };
+                if let Answer::Yes(_) = self.ck.solve(&self.full(&x.ty), &tr) {
+                    return self.op_call(tr.id, Vec::from([x.clone(), y.clone()]), span);
+                }
+            }
             return self.op_call(op_trait(op), Vec::from([a, b]), span);
         }
         if shift {
@@ -2633,6 +2662,12 @@ impl Body {
         }
         self.later.push(Later::Num(at.clone(), op, span));
         mk(ExprKind::Binary(op, Box::new(a), Box::new(b)), at, span)
+    }
+
+    /// The expression itself, if it is a reference to a value of a type of the program.
+    fn user_ref(&self, e: &Expr) -> Option<Expr> {
+        let Ty::Ref(_, t) = self.at(&e.ty) else { return None };
+        if is_user(&self.at(&t)) { Some(e.clone()) } else { None }
     }
 
     /// The type of the items if these are two kinds of lists, which are compared as slices.
@@ -3188,6 +3223,21 @@ impl Body {
                     self.ck.diags.push(d);
                     return self.err(span);
                 }
+                mk(ExprKind::FnValue(id, targs), Ty::Fn(params, Box::new(ret)), span)
+            }
+            Value::Builtin(b @ (Builtin::VecNew | Builtin::StringNew | Builtin::BoxNew), ty) => {
+                // The library has functions that only call these.
+                let (module, name) = match b {
+                    Builtin::VecNew => ("list", "new_list"),
+                    Builtin::StringNew => ("text", "new_text"),
+                    _ => ("list", "in_box"),
+                };
+                let targs = match ty {
+                    Ty::Vec(t) | Ty::Box(t) => Vec::from([*t]),
+                    _ => Vec::new(),
+                };
+                let id = self.ck.library(module, name);
+                let (params, ret) = self.signature(id, &targs, span);
                 mk(ExprKind::FnValue(id, targs), Ty::Fn(params, Box::new(ret)), span)
             }
             Value::Builtin(..) => {

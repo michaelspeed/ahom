@@ -1785,7 +1785,13 @@ fn both_checkers_agree() {
                 c.args(["dev", "found"]).args(files).env("AHOM_STD", root().join("library"));
                 let out = c.output().unwrap();
                 // Only the compiler in Ahom knows edges, and these programs have none.
-                known_to_both(&String::from_utf8_lossy(&out.stdout).replace("edges: [], ", ""))
+                let mut text = String::from_utf8_lossy(&out.stdout).replace("edges: [], ", "");
+                // The same is true for where a `dyn` leads to one of a trait above.
+                while let Some(at) = text.find(", above: [") {
+                    let end = at + text[at..].find("], examples: [").expect("what comes after it");
+                    text.replace_range(at..=end, "");
+                }
+                known_to_both(&text)
             };
             let theirs = run(part);
             assert!(

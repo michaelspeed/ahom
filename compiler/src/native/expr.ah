@@ -771,8 +771,13 @@ impl Gen {
                     return Err(refuse("an odd `dyn`"));
                 };
                 self.expr(inner, Want::Mem(at))?;
-                let table = self.cx.table(*table, from, to)?;
-                let table = self.data(table);
+                let table = if let Ty::Dyn(..) = &**from {
+                    let low = self.load(at.add(8), Type::I64);
+                    self.load(At::Mem(low, 16 + 8 * *table as i32), Type::I64)
+                } else {
+                    let table = self.cx.table(*table, from, to)?;
+                    self.data(table)
+                };
                 self.store(at.add(8), table);
             }
             ExprKind::Ref(_, inner) => {

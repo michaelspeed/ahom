@@ -70,6 +70,11 @@ impl<K, V> HashMap<K, V> {
         HashMap { items: Vec::new(), slots: Vec::new(), len: 0 }
     }
 
+    /// The same as `new`. Room is made when it is needed.
+    pub fn with_capacity(_: usize) -> HashMap<K, V> {
+        HashMap::new()
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }
@@ -565,6 +570,11 @@ impl<T> HashSet<T> {
         HashSet { map: HashMap::new() }
     }
 
+    /// The same as `new`. Room is made when it is needed.
+    pub fn with_capacity(_: usize) -> HashSet<T> {
+        HashSet::new()
+    }
+
     pub fn len(&self) -> usize {
         self.map.len
     }
@@ -768,7 +778,7 @@ impl<K, V> BTreeMap<K, V> {
 
     /// The keys and values, the smallest key first.
     pub fn iter(&self) -> Sorted<K, V> {
-        Sorted { parts: &self.parts, part: 0, at: 0 }
+        Sorted { parts: &self.parts, part: 0, at: 0, to: self.parts.len(), to_at: 0 }
     }
 
     pub fn keys(&self) -> SortedKeys<K, V> {
@@ -963,13 +973,23 @@ impl<K: Ord, V> BTreeMap<K, V> {
         self.last()
     }
 
+    /// Where the first key is that is not smaller than `key`, or that is larger if `after`.
+    fn place(&self, key: &K, after: bool) -> (usize, usize) {
+        let (part, at, found) = self.find(key);
+        let at = if after && found { at + 1 } else { at };
+        if part == self.parts.len() {
+            (part, 0)
+        } else if at == self.parts[part].len() {
+            (part + 1, 0)
+        } else {
+            (part, at)
+        }
+    }
+
     /// The entries whose keys are not smaller than `key`, in their order.
     pub fn starting_at(&self, key: &K) -> Sorted<K, V> from self {
-        let (part, at, _) = self.find(key);
-        // A key after all others belongs to the end of the last part, where nothing is.
-        let over = part == self.parts.len() || at == self.parts[part].len();
-        let (part, at) = if over { (self.parts.len(), 0) } else { (part, at) };
-        Sorted { parts: &self.parts, part, at }
+        let (part, at) = self.place(key, false);
+        Sorted { parts: &self.parts, part, at, to: self.parts.len(), to_at: 0 }
     }
 
     /// The entry with the largest key that is smaller than `key`.
@@ -989,31 +1009,16 @@ impl<K: Ord, V> BTreeMap<K, V> {
 impl<K: Whole, V> BTreeMap<K, V> {
     /// The entries whose keys are in a range such as `10..20`. For other keys than numbers, there is
     /// `starting_at`.
-    pub fn range(&self, keys: Range<K>) -> SortedRange<K, V> from self {
-        let all = match keys.start() {
-            Some(key) => self.starting_at(&key),
-            None => self.iter(),
+    pub fn range(&self, keys: Range<K>) -> Sorted<K, V> from self {
+        let (part, at) = match keys.start() {
+            Some(key) => self.place(&key, false),
+            None => (0, 0),
         };
-        SortedRange { all, end: keys.end(), whole: keys.is_inclusive() }
-    }
-}
-
-/// What `BTreeMap::range` gives.
-pub struct SortedRange<K, V> {
-    all: Sorted<K, V>,
-    end: Option<K>,
-    whole: bool,
-}
-
-impl<K: Whole, V> Iterator for SortedRange<K, V> {
-    type Item = (&K, &V);
-
-    fn next(&mut self) -> Option<(&K, &V)> {
-        let (k, v) = self.all.next()?;
-        match self.end {
-            Some(end) if *k > end || *k == end && !self.whole => None,
-            _ => Some((k, v)),
-        }
+        let (to, to_at) = match keys.end() {
+            Some(key) => self.place(&key, keys.is_inclusive()),
+            None => (self.parts.len(), 0),
+        };
+        Sorted { parts: &self.parts, part, at, to, to_at }
     }
 }
 
@@ -1134,20 +1139,30 @@ impl<K, V> IntoIterator for &mut BTreeMap<K, V> {
     }
 }
 
+#[derive(Clone)]
 pub struct Sorted<K, V> {
     parts: &Vec<Vec<(K, V)>>,
     part: usize,
     at: usize,
+    /// The place of the first entry that does not belong to it.
+    to: usize,
+    to_at: usize,
+}
+
+impl<K, V> Sorted<K, V> {
+    fn at_end(&self) -> bool {
+        self.part > self.to || self.part == self.to && self.at >= self.to_at
+    }
 }
 
 impl<K, V> Iterator for Sorted<K, V> {
     type Item = (&K, &V);
 
     fn next(&mut self) -> Option<(&K, &V)> {
-        let parts = self.parts;
-        if self.part == parts.len() {
+        if self.at_end() {
             return None;
         }
+        let parts = self.parts;
         let p = &parts[self.part];
         let e = &p[self.at];
         self.at += 1;
@@ -1156,6 +1171,32 @@ impl<K, V> Iterator for Sorted<K, V> {
             self.part += 1;
         }
         Some((&e.0, &e.1))
+    }
+}
+
+impl<K, V> DoubleEndedIterator for Sorted<K, V> {
+    fn next_back(&mut self) -> Option<(&K, &V)> {
+        if self.at_end() {
+            return None;
+        }
+        let parts = self.parts;
+        if self.to_at == 0 {
+            self.to -= 1;
+            self.to_at = parts[self.to].len();
+        }
+        self.to_at -= 1;
+        let e = &parts[self.to][self.to_at];
+        Some((&e.0, &e.1))
+    }
+}
+
+impl<K, V> ExactSizeIterator for Sorted<K, V> {
+    fn len(&self) -> usize {
+        if self.at_end() {
+            return 0;
+        }
+        let whole: usize = self.parts[self.part..self.to].iter().map(|p| p.len()).sum();
+        whole + self.to_at - self.at
     }
 }
 
@@ -1172,6 +1213,19 @@ impl<K, V> Iterator for SortedKeys<K, V> {
     }
 }
 
+impl<K, V> DoubleEndedIterator for SortedKeys<K, V> {
+    fn next_back(&mut self) -> Option<&K> {
+        let (k, _) = self.all.next_back()?;
+        Some(k)
+    }
+}
+
+impl<K, V> ExactSizeIterator for SortedKeys<K, V> {
+    fn len(&self) -> usize {
+        self.all.len()
+    }
+}
+
 pub struct SortedValues<K, V> {
     all: Sorted<K, V>,
 }
@@ -1182,6 +1236,19 @@ impl<K, V> Iterator for SortedValues<K, V> {
     fn next(&mut self) -> Option<&V> {
         let (_, v) = self.all.next()?;
         Some(v)
+    }
+}
+
+impl<K, V> DoubleEndedIterator for SortedValues<K, V> {
+    fn next_back(&mut self) -> Option<&V> {
+        let (_, v) = self.all.next_back()?;
+        Some(v)
+    }
+}
+
+impl<K, V> ExactSizeIterator for SortedValues<K, V> {
+    fn len(&self) -> usize {
+        self.all.len()
     }
 }
 
@@ -1399,6 +1466,11 @@ impl<T> VecDeque<T> {
         VecDeque { slots: Vec::new(), first: 0, len: 0 }
     }
 
+    /// The same as `new`. Room is made when it is needed.
+    pub fn with_capacity(_: usize) -> VecDeque<T> {
+        VecDeque::new()
+    }
+
     pub fn from<I: IntoIterator<Item = T>>(items: I) -> VecDeque<T> {
         let mut out = VecDeque::new();
         out.extend(items);
@@ -1496,7 +1568,7 @@ impl<T> VecDeque<T> {
     }
 
     pub fn iter(&self) -> Queued<T> {
-        Queued { list: self, at: 0 }
+        Queued { list: self, at: 0, to: self.len }
     }
 
     pub fn front_mut(&mut self) -> Option<&mut T> {
@@ -1564,17 +1636,38 @@ impl<T> VecDeque<T> {
     }
 }
 
+#[derive(Clone)]
 pub struct Queued<T> {
     list: &VecDeque<T>,
     at: usize,
+    to: usize,
 }
 
 impl<T> Iterator for Queued<T> {
     type Item = &T;
 
     fn next(&mut self) -> Option<&T> {
+        if self.at >= self.to {
+            return None;
+        }
         self.at += 1;
         self.list.get(self.at - 1)
+    }
+}
+
+impl<T> DoubleEndedIterator for Queued<T> {
+    fn next_back(&mut self) -> Option<&T> {
+        if self.at >= self.to {
+            return None;
+        }
+        self.to -= 1;
+        self.list.get(self.to)
+    }
+}
+
+impl<T> ExactSizeIterator for Queued<T> {
+    fn len(&self) -> usize {
+        self.to - self.at
     }
 }
 

@@ -25,6 +25,28 @@ impl<I: Iterator> Iterator for StepBy<I> {
     }
 }
 
+impl<I: DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for StepBy<I> {
+    fn next_back(&mut self) -> Option<I::Item> {
+        let (step, n) = (self.skip + 1, self.items.len());
+        // What comes after the last one that is wanted.
+        let over = if self.first { n.checked_sub(1)? % step } else { n % step };
+        if !self.first && n < step {
+            return None;
+        }
+        for _ in 0..over {
+            self.items.next_back();
+        }
+        self.items.next_back()
+    }
+}
+
+impl<I: ExactSizeIterator> ExactSizeIterator for StepBy<I> {
+    fn len(&self) -> usize {
+        let (step, n) = (self.skip + 1, self.items.len());
+        if self.first { n.div_ceil(step) } else { n / step }
+    }
+}
+
 /// An iterator that can show its next item before giving it.
 pub struct Peekable<I: Iterator> {
     items: I,

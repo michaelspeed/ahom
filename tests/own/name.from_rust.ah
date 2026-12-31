@@ -21,3 +21,10 @@ fn main() {}
 fn main() {
     let (ref a, _) = (1, 2);
 }
+
+//# lifetimes: error E0002 `'a` has no meaning here
+fn first<'a>(x: &'a str) -> &'a str {
+    x
+}
+
+fn main() {}
