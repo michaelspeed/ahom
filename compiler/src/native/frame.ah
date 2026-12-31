@@ -6,7 +6,7 @@
 //! values starts as zeros, and why a `return` can simply drop all of them.
 
 use crate::native::data::{Cx, param_types, refuse};
-use crate::native::layout::{is_nothing, reg};
+use crate::native::layout::{captured, is_nothing, reg};
 use crate::native::scan::{FrameId, Info};
 use crate::check::tir::{Bind, LocalId, LoopId, Pat, PatKind};
 use crate::native::code::{
@@ -96,7 +96,7 @@ pub struct Gen {
     scopes: Vec<Vec<Ending>>,
     /// Everything that a `return` has to end.
     all: Vec<Ending>,
-    zeroed: Vec<(At, u64)>,
+    zeroed: Vec<Ending>,
     heap: Vec<(StackSlot, u64, u64)>,
     pub loops: Vec<Loop>,
     pub ret: Want,
@@ -194,7 +194,8 @@ impl Gen {
     pub fn end(mut self) -> Result<Code, String> {
         self.b.switch_to_block(self.prologue);
         if let Some(slot) = self.task {
-            let p = self.rt("task", &[]);
+            let id = *self.cx.rt.get(&"task".to_string()).expect("the runtime has it");
+            let p = self.b.same(id);
             self.b.stack_store(p, slot, 0);
         }
         for (slot, size, align) in take(&mut self.heap) {
@@ -202,8 +203,8 @@ impl Gen {
             let p = self.rt("alloc", &[size, align]);
             self.b.stack_store(p, slot, 0);
         }
-        for (at, size) in take(&mut self.zeroed) {
-            self.zero(at, size);
+        for (at, ty, end) in take(&mut self.zeroed) {
+            self.clear(at, &ty, end);
         }
         let body = self.body;
         self.b.jump(body, None);
@@ -509,8 +510,7 @@ impl Gen {
                 At::Stack(..) | At::Heap(..) => true,
                 _ => false,
             }) {
-            let size = if end == End::Measure { 8 } else { self.size(ty) };
-            self.zeroed.push((at, size));
+            self.zeroed.push((at, ty.clone(), end));
         }
         self.scopes.last_mut().unwrap().push((at, ty.clone(), end));
         self.all.push((at, ty.clone(), end));
@@ -531,7 +531,7 @@ impl Gen {
                     self.rt("release", &[d, a]);
                 }
                 if again {
-                    self.zero(at, self.size(ty));
+                    self.clear(at, ty, end);
                 }
             }
         }
@@ -625,6 +625,76 @@ impl Gen {
         out
     }
 
+    /// The pieces of a value that each fit in a register, if there are only a few. Code reads and
+    /// writes just these, so a value that is copied by them does not have to be in memory.
+    fn leaves(&self, ty: &Ty, at: u64, out: &mut Vec<(u64, Type)>) -> bool {
+        if out.len() > 8 {
+            return false;
+        }
+        if let Some(r) = reg(ty) {
+            if !out.contains(&(at, r)) {
+                let end = at + r.bytes();
+                if out.iter().any(|(o, t)| at < *o + t.bytes() && *o < end) {
+                    return false;
+                }
+                out.push((at, r));
+            }
+            return true;
+        }
+        let l = self.cx.layouts.of(ty);
+        let l = l.get();
+        match ty {
+            Ty::String
+            | Ty::Vec(_)
+            | Ty::Ref(..)
+            | Ty::Box(_)
+            | Ty::Int(
+                _,
+            ) => { (0..l.size / 8).all(|i| self.leaves(&Ty::Int(IntTy::U64), at + i * 8, out)) }
+            Ty::Range(of) => {
+                let size = self.size(of);
+                self.leaves(of, at, out)
+                    && self.leaves(of, at + size, out)
+                    && (0..3).all(|i| self.leaves(&Ty::Bool, at + 2 * size + i, out))
+            }
+            Ty::Tuple(
+                tys,
+            ) => { tys.iter().zip(&l.fields[0]).all(|(t, o)| self.leaves(t, at + *o, out)) }
+            Ty::Adt(id, _) => {
+                let adt = &self.cx.p.adts[*id];
+                let tag = !adt.is_enum || self.leaves(&Ty::Int(IntTy::U32), at, out);
+                let alive = l.alive.is_none_or(|a| self.leaves(&Ty::Bool, at + a, out));
+                tag
+                    && alive
+                    && adt.variants
+                        .iter()
+                        .zip(&l.fields)
+                        .all(|(
+                            v,
+                            all,
+                        )| {
+                            v.fields.iter().zip(all).all(|(f, o)| self.leaves(&f.1, at + *o, out))
+                        })
+            }
+            _ => l.size == 0,
+        }
+    }
+
+    /// Copies a value of a type.
+    pub fn copy_value(&mut self, from: At, to: At, ty: &Ty) {
+        let mut parts = Vec::new();
+        if from == to {
+            return;
+        }
+        if !self.leaves(ty, 0, &mut parts) {
+            return self.copy(from, to, self.size(ty));
+        }
+        // All of it is read first, because the two may overlap.
+        let all: Vec<_> = parts.into_iter().map(|(o, r)| (o, self.load(from.add(o), r))).collect();
+        all.into_iter().for_each(|(o, v)| self.store(to.add(o), v));
+    }
+
+    /// Copies bytes.
     pub fn copy(&mut self, from: At, to: At, size: u64) {
         if from == to {
             return;
@@ -659,10 +729,75 @@ impl Gen {
 
     /// Takes a value out of its place, and leaves nothing there.
     pub fn take(&mut self, from: At, to: At, ty: &Ty) {
-        self.copy(from, to, self.size(ty));
+        self.copy_value(from, to, ty);
         if self.drops(ty) {
-            self.zero(from, self.size(ty));
+            self.clear(from, ty, End::Drop);
         }
+    }
+
+    /// Marks a place as one that holds nothing which has to end.
+    fn clear(&mut self, at: At, ty: &Ty, end: End) {
+        let mut marks: Vec<(u64, u64)> = Vec::new();
+        match end {
+            End::Measure => marks.push((0, 8)),
+            End::Drop if self.marks(ty, 0, &mut marks) => {}
+            _ => {
+                marks.clear();
+                marks.push((0, self.size(ty)));
+            }
+        }
+        for (o, size) in marks {
+            self.zero(at.add(o), size);
+        }
+    }
+
+    /// Finds the parts of a value that tell whether something has to end: where they are, and
+    /// their sizes. Gives `false` if these are too many.
+    fn marks(&self, ty: &Ty, at: u64, out: &mut Vec<(u64, u64)>) -> bool {
+        let l = self.cx.layouts.of(ty);
+        let l = l.get();
+        if !l.drops {
+            return true;
+        }
+        if let Some(alive) = l.alive {
+            out.push((at + alive, 1));
+            return true;
+        }
+        let tys: Vec<Ty> = match ty {
+            Ty::Tuple(tys) => tys.clone(),
+            Ty::Closure(
+                id,
+                _,
+            ) => {
+                self.cx.layouts.captures
+                    .get(id)
+                    .map_or(&[][..], |c| c)
+                    .iter()
+                    .map(captured)
+                    .collect()
+            }
+            Ty::Adt(id, _) => {
+                let adt = &self.cx.p.adts[*id];
+                if adt.is_enum {
+                    // Zeros are the first variant.
+                    out.push((at, 4));
+                }
+                match adt.variants.first() {
+                    Some(v) => v.fields.iter().map(|f| f.1.clone()).collect(),
+                    None => Vec::new(),
+                }
+            }
+            _ => {
+                out.push((at, l.size));
+                return l.size <= 64;
+            }
+        };
+        for (t, o) in tys.iter().zip(l.fields.first().map_or(&[][..], |f| f)) {
+            if !self.marks(t, at + *o, out) {
+                return false;
+            }
+        }
+        out.len() <= 12
     }
 
     // Variables
@@ -823,7 +958,8 @@ impl Gen {
         }
         if deep && !self.cx.is_runtime {
             let sp = self.b.stack_pointer();
-            let floor = self.known(Known::Floor);
+            let p = self.task();
+            let floor = self.b.steady(p, Known::Floor as i32 * 8);
             let full = self.b.icmp(IntCC::UnsignedLessThan, sp, floor);
             self.panic_if(full, "the stack is full; this recursion is too deep", span);
         }

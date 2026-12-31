@@ -6,21 +6,29 @@
 
 use crate::check::repeat;
 use std::collections::HashMap;
+use crate::native::low;
 use crate::native::code::{Block, Code, IntCC, One, Op, Step, Two, Type, Value, compare};
 
 pub fn improve(code: &mut Code) {
+    settle(code);
     simplify(code);
     sweep(code);
     // An address that was kept in one piece may be what held back another one.
     let mut rounds = 0;
     while rounds < 4 && slots(code) {
+        settle(code);
         simplify(code);
         simplify(code);
         sweep(code);
         rounds += 1;
     }
     merge(code);
+    settle(code);
     simplify(code);
+    share(code);
+    simplify(code);
+    // Some ways are gone now, and with them what held back others.
+    merge(code);
     share(code);
     simplify(code);
     sweep(code);
@@ -169,6 +177,23 @@ fn fold(code: &mut Code, s: &mut Step, flags: &mut [bool]) {
                     None
                 }
             };
+            if let (Some(x), Some(y)) = (known(*a), known(*b)) {
+                let n = match op {
+                    Two::And => Some(x & y),
+                    Two::Or => Some(x | y),
+                    Two::Xor => Some(x ^ y),
+                    Two::Add if t == Type::I64 => Some(x.wrapping_add(y)),
+                    Two::Sub if t == Type::I64 => Some(x.wrapping_sub(y)),
+                    Two::Mul if t == Type::I64 => Some(x.wrapping_mul(y)),
+                    Two::Shl if t == Type::I64 && y < 64 => Some(x.wrapping_mul(1 << y)),
+                    Two::UShr if y < 64 => Some(x >> y),
+                    _ => None,
+                };
+                if let Some(n) = n {
+                    s.op = Op::One(One::Copy, code.iconst(t, bits(n)));
+                    return;
+                }
+            }
             match op {
                 Two::And => {
                     if other(0).is_some() {
@@ -206,6 +231,10 @@ fn fold(code: &mut Code, s: &mut Step, flags: &mut [bool]) {
                 _ => return,
             }
         }
+        Op::Int(cc, a, b) if a == b => {
+            let holds = compare(*cc, 1, 1, 64);
+            Op::One(One::Copy, code.iconst(Type::I8, holds as i64))
+        }
         Op::Int(cc, a, b) => match (known(*a), known(*b)) {
             (Some(x), Some(y)) => {
                 let holds = compare(*cc, x, y, code.type_of(*a).bytes() * 8);
@@ -219,16 +248,32 @@ fn fold(code: &mut Code, s: &mut Step, flags: &mut [bool]) {
             Some(n) => Op::One(One::Copy, if n != 0 { *a } else { *b }),
             None => return,
         },
-        Op::One(One::UExtend, v) => match known(*v) {
-            Some(n) if n < 1 << 32 => {
-                let t = code.type_of(s.out.expect("it gives a value"));
-                Op::One(One::Copy, code.iconst(t, n as i64))
-            }
-            _ => return,
-        },
+        Op::One(op, v) => {
+            let (Some(n), Some(out)) = (known(*v), s.out) else { return };
+            let to = code.type_of(out);
+            let n = match op {
+                One::UExtend | One::Reduce => bits(n),
+                One::SExtend => {
+                    // The bits above its own become like its highest one.
+                    let from = code.type_of(*v).bytes() * 8;
+                    if from < 64 && n >> (from - 1) & 1 == 1 {
+                        bits(n | !((1u64 << from) - 1))
+                    } else {
+                        bits(n)
+                    }
+                }
+                _ => return,
+            };
+            Op::One(One::Copy, code.iconst(to, n))
+        }
         _ => return,
     };
     s.op = new;
+}
+
+/// The same bits with a sign.
+fn bits(n: u64) -> i64 {
+    low(n as i128)
 }
 
 /// Which power of two a number is.
@@ -451,11 +496,141 @@ const LOAD: u64 = 1;
 const COPY: u64 = 2;
 const HOLDS: u64 = 3;
 const DATA: u64 = 4;
+const STEADY: u64 = 5;
+const STACK: u64 = 6;
+const SAME: u64 = 7;
 const ONE: u64 = 100;
 const TWO: u64 = 200;
 const INT: u64 = 300;
 const FLOAT: u64 = 400;
 const OVER: u64 = 500;
+
+/// The order of blocks in which each one comes after those that lead to it, apart from loops.
+fn forwards(code: &Code) -> Vec<usize> {
+    let mut seen = repeat(&false, code.blocks.len());
+    let mut out: Vec<usize> = Vec::new();
+    let mut work: Vec<(usize, bool)> = Vec::from([(0, false)]);
+    while let Some((b, done)) = work.pop() {
+        if done {
+            out.push(b);
+            continue;
+        }
+        if seen[b] {
+            continue;
+        }
+        seen[b] = true;
+        work.push((b, true));
+        for n in after(&code.blocks[b]) {
+            if let Some(n) = n && !seen[n.0 as usize] {
+                work.push((n.0 as usize, false));
+            }
+        }
+    }
+    out.reverse();
+    out
+}
+
+const NOBODY: usize = usize::MAX;
+
+/// For each block the closest one that every way to it goes through, and how many ways lead to it.
+fn gates(code: &Code, order: &[usize]) -> (Vec<usize>, Vec<u32>) {
+    let mut places = repeat(&NOBODY, code.blocks.len());
+    for (i, b) in order.iter().enumerate() {
+        places[*b] = i;
+    }
+    let mut ways = repeat(&(0 as u32), code.blocks.len());
+    let mut before: Vec<Vec<usize>> = repeat(&Vec::new(), order.len());
+    for (i, b) in order.iter().enumerate() {
+        for n in after(&code.blocks[*b]) {
+            if let Some(n) = n {
+                ways[n.0 as usize] += 1;
+                before[places[n.0 as usize]].push(i);
+            }
+        }
+    }
+    // By the places in the order, in which a gate comes first.
+    let mut gate = repeat(&NOBODY, order.len());
+    gate[0] = 0;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in 1..order.len() {
+            let mut new = NOBODY;
+            for p in &before[i] {
+                if gate[*p] == NOBODY {
+                    continue;
+                }
+                if new == NOBODY {
+                    new = *p;
+                    continue;
+                }
+                let mut other = *p;
+                while other != new {
+                    if other > new { other = gate[other] } else { new = gate[new] }
+                }
+            }
+            if gate[i] != new {
+                gate[i] = new;
+                changed = true;
+            }
+        }
+    }
+    let mut out = repeat(&NOBODY, code.blocks.len());
+    for i in 1..order.len() {
+        out[order[i]] = order[gate[i]];
+    }
+    (out, ways)
+}
+
+/// The blocks that each one is the gate of.
+fn behind(gate: &[usize], order: &[usize]) -> Vec<Vec<usize>> {
+    let mut out: Vec<Vec<usize>> = repeat(&Vec::new(), gate.len());
+    for b in order {
+        if gate[*b] != NOBODY {
+            out[gate[*b]].push(*b);
+        }
+    }
+    out
+}
+
+/// Variables that are written once, before anybody reads them, do not change at all.
+fn settle(code: &mut Code) {
+    let writes = writes(code);
+    let count = code.types.len();
+    let mut open: Vec<bool> = (0..count).map(|v| writes[v] == 1 && code.changes[v]).collect();
+    if !open.contains(&true) {
+        return;
+    }
+    let order = forwards(code);
+    let (gate, _) = gates(code, &order);
+    let behind = behind(&gate, &order);
+    // Those that are written on the way to a block.
+    let mut written = repeat(&false, count);
+    let mut work: Vec<(usize, bool)> = Vec::from([(0, false)]);
+    while let Some((b, done)) = work.pop() {
+        for s in &code.blocks[b] {
+            if !done {
+                s.reads(|v| {
+                    if !written[v.0 as usize] {
+                        open[v.0 as usize] = false;
+                    }
+                });
+            }
+            if let Some(v) = s.out {
+                written[v.0 as usize] = !done;
+            }
+        }
+        if !done {
+            work.push((b, true));
+            work.extend(behind[b].iter().map(|n| (*n, false)));
+        }
+    }
+    for v in 0..count {
+        if open[v] {
+            code.changes[v] = false;
+        }
+    }
+}
 
 /// Takes the values of steps that were taken on the way already, and jumps where the answer is
 /// known from an earlier question.
@@ -463,18 +638,9 @@ fn share(code: &mut Code) {
     let writes = writes(code);
     let count = code.types.len();
     let lasting: Vec<bool> = (0..count).map(|v| writes[v] <= 1 && !code.changes[v]).collect();
-    // How many ways lead to each block.
-    let mut ways = repeat(&(0 as u32), code.blocks.len());
-    let reached = reached(code);
-    for (i, steps) in code.blocks.iter().enumerate() {
-        if reached[i] {
-            for n in after(steps) {
-                if let Some(n) = n {
-                    ways[n.0 as usize] += 1;
-                }
-            }
-        }
-    }
+    let order = forwards(code);
+    let (gate, ways) = gates(code, &order);
+    let behind = behind(&gate, &order);
     let mut seen = Seen {
         all: HashMap::new(),
         log: Vec::new(),
@@ -484,36 +650,47 @@ fn share(code: &mut Code) {
         start: 0,
     };
     let mut blocks = take(&mut code.blocks);
-    for i in 0..blocks.len() {
-        if !reached[i] || (i != 0 && ways[i] == 1) {
-            continue;
+    seen.memory = seen.new_number();
+    // What each block starts with: how much of the log counts, and the state of memory. The answer
+    // is what the last jump knows.
+    struct Turn {
+        b: usize,
+        log: usize,
+        memory: u64,
+        start: u64,
+        answer: Option<(Value, bool)>,
+    }
+    let mut work: Vec<Turn> = Vec::new();
+    work.push(Turn { b: 0, log: 0, memory: seen.memory, start: seen.memory, answer: None });
+    while let Some(t) = work.pop() {
+        seen.undo(t.log);
+        if ways[t.b] == 1 || t.b == 0 && ways[0] == 0 {
+            (seen.memory, seen.start) = (t.memory, t.start);
+        } else {
+            // Something may have changed on another way.
+            seen.memory = seen.new_number();
+            seen.start = seen.memory;
         }
-        seen.undo(0);
-        seen.memory = seen.new_number();
-        seen.start = seen.memory;
-        // The blocks that only this way leads to. The answer is what the last jump knows.
-        let mut work: Vec<(usize, usize, u64, Option<(Value, bool)>)> = Vec::new();
-        work.push((i, 0, seen.memory, None));
-        while let Some((b, log, memory, answer)) = work.pop() {
-            seen.undo(log);
-            seen.memory = memory;
-            if let Some((v, holds)) = answer {
-                seen.add(key(HOLDS, v.0 as u64, 0, 0), Value(if holds { 1 } else { 0 }));
-            }
-            look(code, &mut blocks[b], &mut seen, &lasting);
-            let log = seen.log.len();
-            let question = match blocks[b].last().map(|s| &s.op) {
-                Some(Op::Branch(v, yes, no)) if lasting[v.0 as usize] && *yes != *no => Some(*v),
+        if let Some((v, holds)) = t.answer {
+            seen.add(key(HOLDS, v.0 as u64, 0, 0), Value(if holds { 1 } else { 0 }));
+        }
+        look(code, &mut blocks[t.b], &mut seen, &lasting);
+        let question = match blocks[t.b].last().map(|s| &s.op) {
+            Some(
+                Op::Branch(v, yes, no),
+            ) if lasting[v.0 as usize] && *yes != *no => { Some((*v, *yes, *no)) }
+            _ => None,
+        };
+        for n in &behind[t.b] {
+            let answer = match question {
+                Some((v, yes, no)) if ways[*n] == 1 => {
+                    let n = *n as u32;
+                    if yes.0 == n { Some((v, true)) } else { (no.0 == n).then_some((v, false)) }
+                }
                 _ => None,
             };
-            for (n, holds) in after(&blocks[b]).into_iter().zip([true, false]) {
-                if let Some(n) = n {
-                    let n = n.0 as usize;
-                    if ways[n] == 1 && n != 0 {
-                        work.push((n, log, seen.memory, question.map(|v| (v, holds))));
-                    }
-                }
-            }
+            let (log, memory, start) = (seen.log.len(), seen.memory, seen.start);
+            work.push(Turn { b: *n, log, memory, start, answer });
         }
     }
     code.blocks = blocks;
@@ -578,6 +755,12 @@ fn look(code: &mut Code, steps: &mut [Step], seen: &mut Seen, lasting: &[bool]) 
                 }
                 _ => None,
             },
+            Op::Steady(
+                p,
+                at,
+            ) => { part(*p).map(|(x, p)| key(STEADY, x, p, (*at as i64 + (1 << 32)) as u64)) }
+            Op::Same(id) => Some(key(SAME, id.0 as u64, 0, 0)),
+            Op::StackPointer => Some(key(STACK, 0, 0, 0)),
             Op::Data(id) => Some(key(DATA, id.0 as u64, 0, 0)),
             _ => None,
         };
@@ -695,7 +878,11 @@ fn sweep(code: &mut Code) {
             for j in (0..steps.len()).rev() {
                 let s = &steps[j];
                 let idle = s.out.is_some_and(|v| reads[v.0 as usize] == 0);
-                if idle && !s.is_call() {
+                let stays = match &s.op {
+                    Op::Same(_) => false,
+                    _ => s.is_call(),
+                };
+                if idle && !stays {
                     s.reads(|v| reads[v.0 as usize] -= 1);
                     keep[j] = false;
                     drops = true;

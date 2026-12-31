@@ -200,7 +200,7 @@ impl Gen {
                 } else if take {
                     self.read(p.at, &pat.ty, false, Want::Mem(to));
                 } else {
-                    self.copy(p.at, to, self.size(&pat.ty));
+                    self.copy_value(p.at, to, &pat.ty);
                 }
             }
             PatKind::Deref(sub) => {
@@ -383,14 +383,10 @@ impl Gen {
                 self.b.switch_to_block(head);
                 self.push();
                 let item = self.slot_of(t);
-                let a = self.addr(at);
-                let out = self.addr(item);
                 let more = if name == "next" {
-                    let d = self.desc(t);
-                    self.rt(name, &[d, a, out])
+                    self.next_item(at, t, item)
                 } else {
-                    let (d, loc) = (self.desc(&src.ty), self.loc(span));
-                    self.rt(name, &[d, a, out, loc])
+                    self.next_number(at, t, item, false, span)
                 };
                 self.need(more, exit);
                 self.register(item, t, End::Drop);

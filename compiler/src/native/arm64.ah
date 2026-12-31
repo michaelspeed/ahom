@@ -966,6 +966,12 @@ impl Asm {
                 self.put(0x9400_0000);
                 return self.result(s.out);
             }
+            Op::Same(f) => {
+                let at = self.words.len() as u64 * 4;
+                self.relocs.push(Reloc { at, fill: Fill::Call, to: Target::Func(*f) });
+                self.put(0x9400_0000);
+                return self.result(s.out);
+            }
             Op::CallPtr(sig, p, args) => {
                 self.pass(sig, args);
                 let p = self.base(*p, T1);
@@ -1015,7 +1021,7 @@ impl Asm {
             }
             Op::StackAddr(slot, at) => self.add(d, SP, self.slot(*slot, *at)),
             Op::StackLoad(slot, at) => self.memory(false, t, d, SP, self.slot(*slot, *at)),
-            Op::Load(p, at) => {
+            Op::Load(p, at) | Op::Steady(p, at) => {
                 let p = self.base(*p, T1);
                 self.memory(false, t, d, p, *at as i64);
             }

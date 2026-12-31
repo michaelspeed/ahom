@@ -230,6 +230,8 @@ pub enum Op {
     StackLoad(StackSlot, i32),
     StackStore(Value, StackSlot, i32),
     Load(Value, i32),
+    /// Reads memory that stays the same as long as the function runs.
+    Steady(Value, i32),
     Store(Value, Value, i32),
     /// The first one, and the second one times this power of two.
     Scaled(Value, Value, u32),
@@ -242,6 +244,8 @@ pub enum Op {
     Data(DataId),
     Func(FuncId),
     Call(FuncId, Vec<Value>),
+    /// Calls a function that gives the same each time, as long as this one runs.
+    Same(FuncId),
     /// A call of an address.
     CallPtr(Signature, Value, Vec<Value>),
     // The last step of a block
@@ -262,7 +266,8 @@ impl Step {
     pub fn reads<F: FnMut(Value)>(&self, f: F) {
         let mut f = f;
         match &self.op {
-            Op::One(_, a) | Op::StackStore(a, ..) | Op::Load(a, _) | Op::AtomicLoad(a) => f(*a),
+            Op::One(_, a) | Op::StackStore(a, ..) | Op::Load(a, _) => f(*a),
+            Op::Steady(a, _) | Op::AtomicLoad(a) => f(*a),
             Op::Branch(a, ..) | Op::Return(Some(a)) => f(*a),
             Op::Two(_, a, b) | Op::Int(_, a, b) | Op::Float(_, a, b) | Op::Store(a, b, _) => {
                 f(*a);
@@ -302,6 +307,7 @@ impl Step {
             Op::One(_, a)
             | Op::StackStore(a, ..)
             | Op::Load(a, _)
+            | Op::Steady(a, _)
             | Op::AtomicLoad(a) => *a = f(*a),
             Op::Branch(a, ..) | Op::Return(Some(a)) => *a = f(*a),
             Op::Two(_, a, b) | Op::Int(_, a, b) | Op::Float(_, a, b) | Op::Store(a, b, _) => {
@@ -328,7 +334,7 @@ impl Step {
 
     pub fn is_call(&self) -> bool {
         match &self.op {
-            Op::Call(..) | Op::CallPtr(..) => true,
+            Op::Call(..) | Op::CallPtr(..) | Op::Same(_) => true,
             _ => false,
         }
     }
@@ -813,6 +819,16 @@ impl Code {
 
     pub fn load(&mut self, t: Type, p: Value, at: i32) -> Value {
         self.step(t, Op::Load(p, at))
+    }
+
+    /// Loads a word that stays the same as long as the function runs.
+    pub fn steady(&mut self, p: Value, at: i32) -> Value {
+        self.step(Type::I64, Op::Steady(p, at))
+    }
+
+    /// Calls a function that gives the same address as long as this one runs.
+    pub fn same(&mut self, id: FuncId) -> Value {
+        self.step(Type::I64, Op::Same(id))
     }
 
     pub fn store(&mut self, v: Value, p: Value, at: i32) {

@@ -1,10 +1,10 @@
-//! The end of values, as code for each type. The runtime can do the same with a description of the
+//! How values end, are copied and compared, as code for each type. The runtime can do the same with a description of the
 //! type, but has to look at that each time.
 
-use crate::check::ty::Ty;
-use crate::native::code::{Block, IntCC, Type, Value};
-use crate::native::frame::Gen;
-use crate::native::layout::{captured, is_unsized};
+use crate::check::ty::{Cap, IntTy, Ty};
+use crate::native::code::{Block, FloatCC, IntCC, Type, Value};
+use crate::native::frame::{At, Gen};
+use crate::native::layout::{captured, is_unsized, reg};
 
 /// Whether there is code of its own for the end of such a value.
 pub fn has_code(ty: &Ty) -> bool {
@@ -21,14 +21,45 @@ pub fn has_code(ty: &Ty) -> bool {
     }
 }
 
+/// Whether there is code of its own that compares such values.
+fn can_equal(ty: &Ty) -> bool {
+    match ty {
+        Ty::Box(to) => !is_unsized(to),
+        Ty::Ref(_, to) => **to == Ty::Str,
+        Ty::String | Ty::Vec(_) | Ty::Array(..) | Ty::Tuple(_) | Ty::Adt(..) => true,
+        _ => false,
+    }
+}
+
+/// What there is a function for.
+#[derive(Copy, Clone, Eq, Hash)]
+pub enum Glue {
+    End,
+    /// Like `clone`, from the first address to the second one.
+    Copy,
+    /// Whether the values at two addresses are equal.
+    Equal,
+}
+
+/// What differs between the variants of an enum.
+type Each = &mut dyn FnMut(&mut Gen, usize, &[Ty]);
+
 impl Gen {
+    pub fn glue(&mut self, what: Glue, ty: &Ty) -> Result<(), String> {
+        match what {
+            Glue::End => self.ender(ty),
+            Glue::Copy => self.copier(ty),
+            Glue::Equal => self.equaler(ty),
+        }
+    }
+
     /// Ends the value at an address.
     pub fn end_at(&mut self, ty: &Ty, p: Value) {
         if !self.drops(ty) {
             return;
         }
         if has_code(ty) {
-            let id = self.cx.ender(ty);
+            let id = self.cx.glue(Glue::End, ty);
             self.b.call(id, None, &[p]);
         } else {
             let d = self.desc(ty);
@@ -37,7 +68,7 @@ impl Gen {
     }
 
     /// The function that ends values of a type. A value that was moved away is all zeros.
-    pub fn ender(&mut self, ty: &Ty) -> Result<(), String> {
+    fn ender(&mut self, ty: &Ty) -> Result<(), String> {
         self.returns(&Ty::unit());
         let p = self.params[0];
         match ty {
@@ -119,42 +150,47 @@ impl Gen {
             self.b.jump(after, None);
             self.b.switch_to_block(after);
         }
-        // Only some variants may have something to end.
+        self.variants(id, |g, t| g.drops(t), p, done, &mut |g, i, tys| g.end_fields(ty, i, tys, p));
+        self.b.jump(done, None);
+        self.b.switch_to_block(done);
+    }
+
+    /// Does something for the variant that a value has, if a field of it matters.
+    fn variants(
+        &mut self,
+        id: usize,
+        matters: impl Fn(&Gen, &Ty) -> bool,
+        p: Value,
+        done: Block,
+        each: Each,
+    ) {
+        let adt = &self.cx.p.adts[id];
         let mut all: Vec<(usize, Vec<Ty>)> = Vec::new();
         for (i, v) in adt.variants.iter().enumerate() {
             let tys: Vec<Ty> = v.fields.iter().map(|f| f.1.clone()).collect();
-            if tys.iter().any(|t| self.drops(t)) {
+            if tys.iter().any(|t| matters(self, t)) {
                 all.push((i, tys));
             }
         }
         if !adt.is_enum {
             for (i, tys) in &all {
-                self.end_fields(ty, *i, tys, p);
+                each(self, *i, tys);
             }
         } else if !all.is_empty() {
             let tag = self.b.load(Type::I32, p, 0);
-            self.end_variant(ty, &all, tag, p, done);
+            self.variant(&all, tag, done, each);
         }
-        self.b.jump(done, None);
-        self.b.switch_to_block(done);
     }
 
-    /// Finds the variant by halves, and ends its fields.
-    fn end_variant(
-        &mut self,
-        ty: &Ty,
-        all: &[(usize, Vec<Ty>)],
-        tag: Value,
-        p: Value,
-        done: Block,
-    ) {
+    /// Finds the variant by halves.
+    fn variant(&mut self, all: &[(usize, Vec<Ty>)], tag: Value, done: Block, each: Each) {
         if all.len() == 1 {
             let (i, tys) = &all[0];
             let this = self.b.create_block();
             let same = self.b.icmp_imm(IntCC::Equal, tag, *i as i64);
             self.b.brif(same, this, done);
             self.b.switch_to_block(this);
-            self.end_fields(ty, *i, tys, p);
+            each(self, *i, tys);
             return;
         }
         let half = all.len() / 2;
@@ -162,10 +198,10 @@ impl Gen {
         let below = self.b.icmp_imm(IntCC::UnsignedLessThan, tag, all[half].0 as i64);
         self.b.brif(below, low, high);
         self.b.switch_to_block(low);
-        self.end_variant(ty, &all[..half], tag, p, done);
+        self.variant(&all[..half], tag, done, each);
         self.b.jump(done, None);
         self.b.switch_to_block(high);
-        self.end_variant(ty, &all[half..], tag, p, done);
+        self.variant(&all[half..], tag, done, each);
     }
 
     fn end_fields(&mut self, ty: &Ty, variant: usize, tys: &[Ty], p: Value) {
@@ -184,11 +220,17 @@ impl Gen {
             return;
         }
         let size = self.size(of) as i64;
-        let (
-            head,
-            turn,
-            done,
-        ) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.times(count, |g, i| {
+            let far = g.b.imul_imm(i, size);
+            let p = g.b.iadd(first, far);
+            g.end_at(of, p);
+        });
+    }
+
+    /// Does something for each number below `count`.
+    fn times(&mut self, count: Value, turn: impl FnOnce(&mut Gen, Value)) {
+        let (head, body) = (self.b.create_block(), self.b.create_block());
+        let done = self.b.create_block();
         let i = self.b.declare_var(Type::I64);
         let zero = self.int(0);
         self.b.def_var(i, zero);
@@ -196,11 +238,9 @@ impl Gen {
         self.b.switch_to_block(head);
         let at = self.b.use_var(i);
         let more = self.b.icmp(IntCC::UnsignedLessThan, at, count);
-        self.b.brif(more, turn, done);
-        self.b.switch_to_block(turn);
-        let far = self.b.imul_imm(at, size);
-        let p = self.b.iadd(first, far);
-        self.end_at(of, p);
+        self.b.brif(more, body, done);
+        self.b.switch_to_block(body);
+        turn(self, at);
         let next = self.b.iadd_imm(at, 1);
         self.b.def_var(i, next);
         self.b.jump(head, None);
@@ -224,5 +264,251 @@ impl Gen {
         self.rt("free", &[p, bytes, align]);
         self.b.jump(done, None);
         self.b.switch_to_block(done);
+    }
+
+    // Copies
+
+    fn is_plain(&self, ty: &Ty) -> bool {
+        self.cx.layouts.of(ty).get().plain
+    }
+
+    /// Copies a value to another address like `clone` does.
+    pub fn copy_at(&mut self, ty: &Ty, from: Value, to: Value) {
+        if self.is_plain(ty) {
+            return self.copy_value(At::Mem(from, 0), At::Mem(to, 0), ty);
+        }
+        let own = match ty {
+            Ty::Iter(_) => false,
+            _ => has_code(ty),
+        };
+        if own {
+            let id = self.cx.glue(Glue::Copy, ty);
+            self.b.call(id, None, &[from, to]);
+        } else {
+            let d = self.desc(ty);
+            self.rt("clone", &[d, from, to]);
+        }
+    }
+
+    fn copier(&mut self, ty: &Ty) -> Result<(), String> {
+        self.returns(&Ty::unit());
+        let (from, to) = (self.params[0], self.params[1]);
+        let list = |g: &mut Gen, p: Value, len: Value| {
+            g.b.store(p, to, 0);
+            g.b.store(len, to, 8);
+            g.b.store(len, to, 16);
+        };
+        match ty {
+            Ty::String => {
+                let (q, len) = (self.b.load(Type::I64, from, 0), self.b.load(Type::I64, from, 16));
+                let one = self.int(1);
+                let p = self.rt("alloc", &[len, one]);
+                self.rt("memmove", &[p, q, len]);
+                list(self, p, len);
+            }
+            Ty::Vec(of) => {
+                let (q, len) = (self.b.load(Type::I64, from, 0), self.b.load(Type::I64, from, 16));
+                let p = self.copy_items(of, q, len);
+                list(self, p, len);
+            }
+            Ty::Array(of, n) => {
+                let n = self.int(n.len().unwrap() as i64);
+                self.copy_all(of, from, to, n);
+            }
+            Ty::Box(of) => {
+                let (q, one) = (self.b.load(Type::I64, from, 0), self.int(1));
+                let p = self.copy_items(of, q, one);
+                self.b.store(p, to, 0);
+            }
+            Ty::Tuple(tys) => self.copy_fields(ty, 0, tys, from, to),
+            Ty::Closure(id, _) => {
+                let all = self.cx.layouts.captures.get(id).map_or(&[][..], |c| c);
+                let tys: Vec<Ty> = all.iter().map(captured).collect();
+                self.copy_fields(ty, 0, &tys, from, to);
+            }
+            Ty::Adt(id, _) => {
+                if let Some(f) = self.cx.p.adts[*id].glue[Cap::Clone as usize] {
+                    let f = self.cx.fns[f];
+                    self.b.call(f, self.cx.returns(f), &[to, from]);
+                } else {
+                    self.copy_value(At::Mem(from, 0), At::Mem(to, 0), ty);
+                    let done = self.b.create_block();
+                    self.variants(
+                        *id,
+                        |g, t| !g.is_plain(t),
+                        from,
+                        done,
+                        &mut |g, i, tys| g.copy_fields(ty, i, tys, from, to),
+                    );
+                    self.b.jump(done, None);
+                    self.b.switch_to_block(done);
+                }
+            }
+            _ => {}
+        }
+        self.finish(None);
+        Ok(())
+    }
+
+    /// The fields of a tuple are all copied here. Those of an enum or a struct that need no code
+    /// are there already, and get the same once more.
+    fn copy_fields(&mut self, ty: &Ty, variant: usize, tys: &[Ty], from: Value, to: Value) {
+        let l = self.cx.layouts.of(ty);
+        for (i, t) in tys.iter().enumerate() {
+            let at = l.get().fields[variant][i] as i64;
+            if self.size(t) > 0 {
+                let (from, to) = (self.b.iadd_imm(from, at), self.b.iadd_imm(to, at));
+                self.copy_at(t, from, to);
+            }
+        }
+    }
+
+    /// Copies items into new memory.
+    fn copy_items(&mut self, of: &Ty, from: Value, count: Value) -> Value {
+        let l = self.cx.layouts.of(of);
+        let bytes = self.b.imul_imm(count, l.get().size as i64);
+        let align = self.int(l.get().align as i64);
+        let p = self.rt("alloc", &[bytes, align]);
+        if l.get().plain {
+            self.rt("memmove", &[p, from, bytes]);
+        } else {
+            self.copy_all(of, from, p, count);
+        }
+        p
+    }
+
+    fn copy_all(&mut self, of: &Ty, from: Value, to: Value, count: Value) {
+        let size = self.size(of) as i64;
+        self.times(count, |g, i| {
+            let far = g.b.imul_imm(i, size);
+            let (from, to) = (g.b.iadd(from, far), g.b.iadd(to, far));
+            g.copy_at(of, from, to);
+        });
+    }
+
+    // Equality
+
+    /// Whether two values are equal, as 0 or 1.
+    pub fn equal_at(&mut self, ty: &Ty, a: Value, b: Value) -> Value {
+        if let Ty::Ref(_, to) = ty && !is_unsized(to) {
+            let (a, b) = (self.b.load(Type::I64, a, 0), self.b.load(Type::I64, b, 0));
+            return self.equal_at(to, a, b);
+        }
+        match (ty, reg(ty)) {
+            (Ty::Int(_) | Ty::Bool | Ty::Char, Some(r)) => {
+                let (x, y) = (self.b.load(r, a, 0), self.b.load(r, b, 0));
+                return self.b.icmp(IntCC::Equal, x, y);
+            }
+            (Ty::Float(_), Some(r)) => {
+                let (x, y) = (self.b.load(r, a, 0), self.b.load(r, b, 0));
+                return self.b.fcmp(FloatCC::Equal, x, y);
+            }
+            _ => {}
+        }
+        if can_equal(ty) {
+            let id = self.cx.glue(Glue::Equal, ty);
+            return self.b.call(id, Some(Type::I8), &[a, b]).expect("it gives a value");
+        }
+        let (d, eq) = (self.desc(ty), self.b.iconst(Type::I8, 1));
+        let o = self.rt("order", &[d, a, d, b, eq]);
+        self.b.icmp_imm(IntCC::Equal, o, 0)
+    }
+
+    fn equaler(&mut self, ty: &Ty) -> Result<(), String> {
+        self.returns(&Ty::Bool);
+        let (a, b) = (self.params[0], self.params[1]);
+        // It is 0 until the end, which everything that differs jumps to.
+        let same = self.b.declare_var(Type::I8);
+        let zero = self.b.iconst(Type::I8, 0);
+        self.b.def_var(same, zero);
+        let (fine, done) = (self.b.create_block(), self.b.create_block());
+        match ty {
+            Ty::String | Ty::Ref(..) => {
+                let len = if *ty == Ty::String { 16 } else { 8 };
+                let (p, q) = (self.b.load(Type::I64, a, 0), self.b.load(Type::I64, b, 0));
+                let (n, m) = (self.b.load(Type::I64, a, len), self.b.load(Type::I64, b, len));
+                self.equal_bytes(p, n, q, m, done);
+            }
+            Ty::Vec(of) => {
+                let (p, q) = (self.b.load(Type::I64, a, 0), self.b.load(Type::I64, b, 0));
+                let (n, m) = (self.b.load(Type::I64, a, 16), self.b.load(Type::I64, b, 16));
+                if **of == Ty::Int(IntTy::U8) {
+                    self.equal_bytes(p, n, q, m, done);
+                } else {
+                    let alike = self.b.icmp(IntCC::Equal, n, m);
+                    self.need(alike, done);
+                    self.equal_all(of, p, q, n, done);
+                }
+            }
+            Ty::Array(of, n) => {
+                let n = self.int(n.len().unwrap() as i64);
+                self.equal_all(of, a, b, n, done);
+            }
+            Ty::Box(of) => {
+                let (p, q) = (self.b.load(Type::I64, a, 0), self.b.load(Type::I64, b, 0));
+                let alike = self.equal_at(of, p, q);
+                self.need(alike, done);
+            }
+            Ty::Tuple(tys) => self.equal_fields(ty, 0, tys, a, b, done),
+            Ty::Adt(id, _) => {
+                let adt = &self.cx.p.adts[*id];
+                if let Some(f) = adt.glue[Cap::Eq as usize] {
+                    let f = self.cx.fns[f];
+                    let v = self.b.call(f, self.cx.returns(f), &[a, b]).expect("it gives a value");
+                    self.need(v, done);
+                } else {
+                    if adt.is_enum {
+                        let (x, y) = (self.b.load(Type::I32, a, 0), self.b.load(Type::I32, b, 0));
+                        let alike = self.b.icmp(IntCC::Equal, x, y);
+                        self.need(alike, done);
+                    }
+                    self.variants(
+                        *id,
+                        |_, _| true,
+                        a,
+                        fine,
+                        &mut |g, i, tys| g.equal_fields(ty, i, tys, a, b, done),
+                    );
+                }
+            }
+            _ => {}
+        }
+        self.b.jump(fine, None);
+        self.b.switch_to_block(fine);
+        let one = self.b.iconst(Type::I8, 1);
+        self.b.def_var(same, one);
+        self.b.jump(done, None);
+        self.b.switch_to_block(done);
+        let v = self.b.use_var(same);
+        self.finish(Some(v));
+        Ok(())
+    }
+
+    fn equal_bytes(&mut self, p: Value, n: Value, q: Value, m: Value, no: Block) {
+        let alike = self.b.icmp(IntCC::Equal, n, m);
+        self.need(alike, no);
+        let o = self.rt("memcmp", &[p, q, n]);
+        let alike = self.b.icmp_imm(IntCC::Equal, o, 0);
+        self.need(alike, no);
+    }
+
+    fn equal_fields(&mut self, ty: &Ty, v: usize, tys: &[Ty], a: Value, b: Value, no: Block) {
+        let l = self.cx.layouts.of(ty);
+        for (i, t) in tys.iter().enumerate() {
+            let at = l.get().fields[v][i] as i64;
+            let (a, b) = (self.b.iadd_imm(a, at), self.b.iadd_imm(b, at));
+            let alike = self.equal_at(t, a, b);
+            self.need(alike, no);
+        }
+    }
+
+    fn equal_all(&mut self, of: &Ty, a: Value, b: Value, count: Value, no: Block) {
+        let size = self.size(of) as i64;
+        self.times(count, |g, i| {
+            let far = g.b.imul_imm(i, size);
+            let (a, b) = (g.b.iadd(a, far), g.b.iadd(b, far));
+            let alike = g.equal_at(of, a, b);
+            g.need(alike, no);
+        });
     }
 }

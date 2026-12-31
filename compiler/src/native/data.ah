@@ -8,6 +8,7 @@ use crate::native::arm64;
 use crate::native::improve::improve;
 use crate::native::code::{DataId, FuncId, Param, Signature, Type};
 use crate::native::macho;
+use crate::native::glue::Glue;
 use crate::native::inline::{Body, inline};
 use crate::native::object::{Blob, Module};
 use crate::native::raw;
@@ -93,6 +94,7 @@ const RUNTIME: &[(
     ("keeps", "ppppp", ""),
     ("memmove", "ppp", ""),
     ("memset", "pip", ""),
+    ("memcmp", "ppp", "i"),
 ];
 
 pub struct Globals {
@@ -144,9 +146,9 @@ pub struct Cx {
     new_bares: Vec<(usize, FuncId)>,
     /// The steps of all functions, until they become machine code together.
     bodies: Vec<Body>,
-    /// The functions that end values of each type.
-    enders: HashMap<Ty, FuncId>,
-    new_enders: Vec<(Ty, FuncId)>,
+    /// The functions that end, copy and compare values of each type.
+    glue: HashMap<(Glue, Ty), FuncId>,
+    new_glue: Vec<(Glue, Ty, FuncId)>,
 }
 
 pub fn refuse(e: &str) -> String {
@@ -212,8 +214,8 @@ impl Cx {
             bares: HashMap::new(),
             new_bares: Vec::new(),
             bodies: Vec::new(),
-            enders: HashMap::new(),
-            new_enders: Vec::new(),
+            glue: HashMap::new(),
+            new_glue: Vec::new(),
         }
     }
 
@@ -389,8 +391,8 @@ impl Cx {
             } else if let Some((i, id)) = self.new_getters.pop() {
                 let sig = self.getter_sig();
                 self.define(id, sig, |g| g.getter(i))?;
-            } else if let Some((ty, id)) = self.new_enders.pop() {
-                self.define(id, Cx::ender_sig(), |g| g.ender(&ty))?;
+            } else if let Some((what, ty, id)) = self.new_glue.pop() {
+                self.define(id, Cx::glue_sig(what), |g| g.glue(what, &ty))?;
             } else if let Some((ty, id)) = self.new_descs.pop() {
                 self.describe(&ty, id)?;
             } else {
@@ -445,18 +447,24 @@ impl Cx {
         Ok(id)
     }
 
-    fn ender_sig() -> Signature {
-        Signature { params: Vec::from([Param::new(Type::I64)]), returns: None }
+    fn glue_sig(what: Glue) -> Signature {
+        let p = || Param::new(Type::I64);
+        match what {
+            Glue::End => Signature { params: Vec::from([p()]), returns: None },
+            Glue::Copy => Signature { params: Vec::from([p(), p()]), returns: None },
+            Glue::Equal => Signature { params: Vec::from([p(), p()]), returns: Some(Type::I8) },
+        }
     }
 
-    /// The function that ends values of a type.
-    pub fn ender(&mut self, ty: &Ty) -> FuncId {
-        if let Some(id) = self.enders.get(ty) {
+    /// The function that does something with values of a type.
+    pub fn glue(&mut self, what: Glue, ty: &Ty) -> FuncId {
+        let key = (what, ty.clone());
+        if let Some(id) = self.glue.get(&key) {
             return *id;
         }
-        let id = self.declare(&"end.{self.enders.len()}", &Cx::ender_sig());
-        self.enders.insert(ty.clone(), id);
-        self.new_enders.push((ty.clone(), id));
+        let id = self.declare(&"glue.{self.glue.len()}", &Cx::glue_sig(what));
+        self.glue.insert(key, id);
+        self.new_glue.push((what, ty.clone(), id));
         id
     }
 
