@@ -176,6 +176,18 @@ fn interpret(program: &ahom_check::tir::Program, map: &SourceMap, fuel: Option<u
     (out, 101, message)
 }
 
+/// Hashes of maps are different each time a program runs, so what a message shows from there to the
+/// end of the value is left out.
+fn without_hashes(out: Outcome) -> Outcome {
+    let mut parts = out.2.split("{ hash: ");
+    let mut text = parts.next().unwrap_or_default().to_string();
+    for p in parts {
+        text += "{ hash";
+        text += p.find("..").map_or(p, |end| &p[end..]);
+    }
+    (out.0, out.1, text)
+}
+
 fn native(exe: &Path, number: usize) -> Outcome {
     // A wrong program may never end.
     let mut child = if cfg!(windows) {
@@ -298,18 +310,19 @@ fn compare(programs: &[(String, String)], fuel: Option<u64>, debug: bool) -> usi
     }
     let got = run_all(&objects, None);
     for ((i, wanted), got) in ready.iter().zip(got) {
-        if got != *wanted {
+        if without_hashes(got.clone()) != without_hashes(wanted.clone()) {
             differs(*i, wanted, format!("{got:?}"));
         }
     }
     if OWN_CODE && !debug {
         let of = |i: &usize| (*i, programs[*i].1.as_str());
         let made = own_objects(&ready.iter().map(|r| of(&r.0)).collect::<Vec<_>>());
-        let got = run_all(&made, None);
+        static RUNTIME: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        let got = run_all(&made, Some(RUNTIME.get_or_init(|| own_runtime(false))));
         for ((i, wanted), got) in ready.iter().zip(got) {
             // There, the program has its number as a name.
             let got = (got.0, got.1, got.2.replace(&format!("{i}.ah:"), "case.ah:"));
-            if got != *wanted {
+            if without_hashes(got.clone()) != without_hashes(wanted.clone()) {
                 differs(*i, wanted, format!("{got:?} from the compiler in Ahom"));
             }
         }
@@ -1211,7 +1224,9 @@ fn both_checkers_agree() {
         while let Some(part) = jobs.get(next.fetch_add(1, Relaxed)) {
             let run = |files: &[PathBuf]| {
                 let mut c = Command::new(&exe);
-                c.args(["dev", "found"]).args(files).env("AHOM_STD", root().join("crates/ahom_check/src"));
+                c.args(["dev", "found"])
+                    .args(files)
+                    .env("AHOM_STD", root().join("crates/ahom_check/src"));
                 let out = c.output().unwrap();
                 String::from_utf8_lossy(&out.stdout).into_owned()
             };

@@ -2,6 +2,7 @@
 //! block has steps that each give a value. Later parts put the values into registers (`alloc.ah`)
 //! and write the instructions of a processor (`arm64.ah`).
 
+use std::collections::HashMap;
 use crate::native::bits_of;
 
 /// The type of a value in a register. Integers have no sign here; the steps that care say so.
@@ -333,6 +334,16 @@ impl Step {
         }
     }
 
+    /// Whether the step changes nothing but its value, and needs no place on the stack.
+    pub fn is_plain(&self) -> bool {
+        match &self.op {
+            Op::Param(_) | Op::Const(_) | Op::One(..) | Op::Two(..) | Op::Int(..) => true,
+            Op::Over(..) | Op::Float(..) | Op::Select(..) | Op::Load(..) => true,
+            Op::Scaled(..) | Op::LoadAt(..) | Op::Data(_) => true,
+            _ => false,
+        }
+    }
+
     pub fn is_call(&self) -> bool {
         match &self.op {
             Op::Call(..) | Op::CallPtr(..) => true,
@@ -495,6 +506,110 @@ impl Code {
             self.changes[v.0 as usize] = true;
         }
         rest
+    }
+
+    /// The way through the function that only asks something and gives a result right away, like the
+    /// end of a recursion. Everything else is a call of the function itself. Callers take this in, so
+    /// that they do not need a call for the short way.
+    pub fn front(&self, id: FuncId, sig: &Signature) -> Option<Code> {
+        let mut out = Code::new(sig);
+        let mut names: HashMap<u32, Value> = HashMap::new();
+        let (short, long) = (out.create_block(), out.create_block());
+        let mut b = 0;
+        // Other questions can come first, if the program stops after one of their answers.
+        for _ in 0..4 {
+            let steps = &self.blocks[b];
+            let (last, first) = steps.split_last()?;
+            if first.len() > 8 || !first.iter().all(|s| s.is_plain()) {
+                return None;
+            }
+            self.copy_to(first, &mut out, &mut names);
+            let (v, x, y) = match &last.op {
+                Op::Jump(to) => {
+                    b = to.0 as usize;
+                    continue;
+                }
+                Op::Branch(v, x, y) => (*v, x.0 as usize, y.0 as usize),
+                _ => return None,
+            };
+            let v = self.name_in(v, &mut out, &mut names);
+            if self.stops(x) || self.stops(y) {
+                let next = out.create_block();
+                let (yes, no) = if self.stops(x) { (long, next) } else { (next, long) };
+                out.act(Op::Branch(v, yes, no));
+                out.switch_to_block(next);
+                b = if self.stops(x) { y } else { x };
+                continue;
+            }
+            let (way, yes, no) = match (self.short_way(x), self.short_way(y)) {
+                (Some(way), None) => (way, short, long),
+                (None, Some(way)) => (way, long, short),
+                _ => return None,
+            };
+            out.act(Op::Branch(v, yes, no));
+            out.switch_to_block(short);
+            for b in way {
+                let (last, first) = self.blocks[b].split_last()?;
+                self.copy_to(first, &mut out, &mut names);
+                if let Op::Return(v) = &last.op {
+                    let v = v.map(|v| self.name_in(v, &mut out, &mut names));
+                    out.return_(v);
+                }
+            }
+            out.switch_to_block(long);
+            let params = out.params();
+            let result = sig.returns.map(|t| out.fresh(t));
+            out.add(Op::Call(id, params), result);
+            out.return_(result);
+            return Some(out);
+        }
+        None
+    }
+
+    /// The blocks from here to the end of the function, if they do little.
+    fn short_way(&self, b: usize) -> Option<Vec<usize>> {
+        let mut out = Vec::from([b]);
+        let mut count = 0;
+        loop {
+            let steps = &self.blocks[out[out.len() - 1]];
+            let (last, first) = steps.split_last()?;
+            count += first.len();
+            if count > 8 || out.len() > 3 || !first.iter().all(|s| s.is_plain()) {
+                return None;
+            }
+            match &last.op {
+                Op::Jump(to) => out.push(to.0 as usize),
+                Op::Return(_) => return Some(out),
+                _ => return None,
+            }
+        }
+    }
+
+    /// Adds these steps of this function to another one.
+    fn copy_to(&self, steps: &[Step], to: &mut Code, names: &mut HashMap<u32, Value>) {
+        for s in steps {
+            if let (Op::Param(i), Some(out)) = (&s.op, s.out) {
+                names.insert(out.0, to.params[*i]);
+                continue;
+            }
+            let mut s = s.clone();
+            s.rename(|v| self.name_in(v, to, names));
+            let out = s.out.map(|v| self.name_in(v, to, names));
+            to.add(s.op, out);
+        }
+    }
+
+    /// What a value of this function is called in another one.
+    fn name_in(&self, v: Value, to: &mut Code, names: &mut HashMap<u32, Value>) -> Value {
+        if let Some(name) = names.get(&v.0) {
+            return *name;
+        }
+        let i = v.0 as usize;
+        let name = to.fresh(self.types[i]);
+        to.consts[name.0 as usize] = self.consts[i];
+        to.changes[name.0 as usize] = self.changes[i];
+        names.insert(v.0, name);
+        name
     }
 
     // Blocks
