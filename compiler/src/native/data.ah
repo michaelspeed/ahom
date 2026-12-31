@@ -10,6 +10,7 @@ use crate::native::target::{Processor, System, Target};
 use crate::native::improve::{self, improve};
 use crate::native::code::{DataId, FuncId, Param, Signature, Type};
 use crate::native::coff;
+use crate::native::debug::{self, Debug};
 use crate::native::elf;
 use crate::native::macho;
 use crate::native::glue::Glue;
@@ -150,6 +151,7 @@ pub struct Cx {
     new_getters: Vec<(usize, FuncId)>,
     bares: HashMap<usize, FuncId>,
     new_bares: Vec<(usize, FuncId)>,
+    pub debug: Debug,
     /// The steps of all functions, until they become machine code together.
     bodies: Vec<Body>,
     /// The functions that end, copy and compare values of each type.
@@ -221,6 +223,7 @@ impl Cx {
             new_getters: Vec::new(),
             bares: HashMap::new(),
             new_bares: Vec::new(),
+            debug: Debug::default(),
             bodies: Vec::new(),
             glue: HashMap::new(),
             new_glue: Vec::new(),
@@ -415,22 +418,43 @@ impl Cx {
         let mut g = Gen::new(self, &sig);
         body(&mut g)?;
         let mut code = g.end()?;
-        improve(&mut code);
+        // A debugger wants to find the steps as they were written.
+        if !self.debug.is_here() {
+            improve(&mut code);
+        }
+        self.debug.end(id, self.map);
         self.bodies.push(Body { id, sig, code });
         Ok(())
     }
 
     /// Gives the object file.
     pub fn finish(&mut self) -> Vec<u8> {
-        let bodies = inline(take(&mut self.bodies), &self.module);
+        let debug = self.debug.folder.is_some();
+        let bodies = take(&mut self.bodies);
+        let bodies = if debug { bodies } else { inline(bodies, &self.module) };
         let system = self.target.system;
         for mut b in bodies {
-            improve::finish(&mut b.code);
-            let (bytes, relocs) = match self.target.processor {
+            if b.code.places.is_empty() {
+                improve::finish(&mut b.code);
+            }
+            let code = match self.target.processor {
                 Processor::Arm64 => arm64::write(&self.module, system, &b.sig, &b.code),
                 Processor::X86_64 => x86_64::write(&self.module, system, &b.sig, &b.code),
             };
-            self.module.define(b.id, &bytes, &relocs);
+            self.module.define(b.id, &code.bytes, &code.relocs);
+            if debug {
+                self.debug.made(b.id, code);
+            }
+        }
+        if debug {
+            let processor = self.target.processor;
+            self.module.extras = debug::write(
+                &self.debug,
+                self.p,
+                &self.layouts,
+                self.map,
+                processor,
+            );
         }
         match system {
             System::MacOs => macho::write(&self.module, self.target.processor),

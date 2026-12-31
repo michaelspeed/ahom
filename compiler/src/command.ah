@@ -287,7 +287,7 @@ fn run(args: &[String]) -> u8 needs { Env, Files, Programs, Random, Stdio } {
     one_path(&args[..at], |p| {
         let Some((mut program, map)) = checked(p) else { return 1 };
         let exe = spare("run");
-        if let Err(message) = native::build(&mut program, &map, &exe, Target::own()) {
+        if let Err(message) = native::build(&mut program, &map, &exe, Target::own(), false) {
             failed(&message);
             return 70;
         }
@@ -312,9 +312,6 @@ fn build(args: &[String]) -> u8 needs { Env, Files, Programs, Random, Stdio } {
         Ok(g) => g,
         Err(status) => return status,
     };
-    if g.debug {
-        return failed("this `ahom` cannot make programs for debuggers yet");
-    }
     let mut target = Target::own();
     if let Some(name) = &g.target {
         let Some(named) = Target::named(name) else {
@@ -337,7 +334,7 @@ fn build(args: &[String]) -> u8 needs { Env, Files, Programs, Random, Stdio } {
     if Files::is_folder(&out) {
         return failed(&"{out} is a folder; choose another name with `-o`");
     }
-    match native::build(&mut program, &map, &out, target) {
+    match native::build(&mut program, &map, &out, target, g.debug) {
         Ok(_) => 0,
         Err(message) => failed(&message),
     }

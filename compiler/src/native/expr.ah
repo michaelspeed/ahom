@@ -22,8 +22,12 @@ impl Gen {
             }) {
             return self.expr_here(e, want);
         }
-        let v = self.expr_here(e, want);
-        v
+        let before = self.from_source(e.span);
+        let v = self.expr_here(e, want)?;
+        // Known numbers are no steps, but a debugger should be able to stop at them.
+        let v = v.map(|v| if self.cx.debug.is_here() { self.b.step_for(v) } else { v });
+        self.b.place = before;
+        Ok(v)
     }
 
     fn expr_here(&mut self, e: &Expr, want: Want) -> Res<Option<Value>> {
@@ -338,7 +342,9 @@ impl Gen {
             }) {
             return self.stmt_here(s);
         }
+        let before = self.from_source(e.span);
         self.stmt_here(s)?;
+        self.b.place = before;
         Ok(())
     }
 
@@ -356,6 +362,7 @@ impl Gen {
                 use crate::check::tir::PatKind;
                 if let PatKind::Bind(id, Bind::Copy | Bind::Move, None) = pat.kind
                     && !init.kind.is_place() {
+                    self.named(id, pat.span);
                     let at = self.declare(id, &pat.ty, false);
                     let want = reg(&pat.ty).map_or(Want::Mem(at), Want::Reg);
                     if let Some(v) = self.expr(init, want)? {

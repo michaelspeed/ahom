@@ -5,6 +5,7 @@
 //! when it moves away, so dropping what is left never does harm. That is why every slot for such
 //! values starts as zeros, and why a `return` can simply drop all of them.
 
+use crate::native::debug::Spot;
 use crate::native::data::{Cx, param_types, refuse};
 use crate::native::layout::{captured, is_nothing, reg};
 use crate::native::scan::{FrameId, Info};
@@ -223,6 +224,9 @@ impl Gen {
     pub fn function(&mut self, i: usize) -> Result<(), String> {
         let f = &self.cx.p.fns[i];
         self.frame = FrameId::Fn(i);
+        if !f.std {
+            self.debugged(&f.name, f.body.expr.span, &f.body.ty);
+        }
         self.returns(&f.body.ty);
         if self.cx.has_invariants && self.cx.fns[i] == self.cx.plain[i] {
             self.own = Some(self.known(Known::Own));
@@ -358,6 +362,7 @@ impl Gen {
     pub fn closure(&mut self, i: usize) -> Result<(), String> {
         let c = &self.cx.p.closures[i];
         self.frame = FrameId::Closure(i);
+        self.debugged("closure", c.body.span, &c.ret);
         self.returns(&c.ret);
         let env = self.params.remove(0);
         let ty = Ty::Closure(i, Vec::new());
@@ -370,6 +375,9 @@ impl Gen {
                 _ => at,
             };
             self.slots.insert(c.local, at);
+            // Its name stands where the closure uses it.
+            self.named(c.local, c.span);
+            self.spot(c.local, &c.ty, at);
         }
         let params = take(&mut self.params);
         self.enter(&c.params, &params);
@@ -448,6 +456,8 @@ impl Gen {
             };
             match p.kind {
                 PatKind::Bind(id, Bind::Copy | Bind::Move, None) if !self.pinned(id, &p.ty) => {
+                    self.named(id, p.span);
+                    self.spot(id, &p.ty, at);
                     self.slots.insert(id, at);
                 }
                 _ => self.bind(p, at.place(), true),
@@ -847,7 +857,8 @@ impl Gen {
     }
 
     fn pinned(&self, id: LocalId, ty: &Ty) -> bool {
-        reg(ty).is_some() && self.info().pinned.contains(&id)
+        // Only memory has a place that a debugger can look at.
+        reg(ty).is_some() && (self.cx.debug.is_here() || self.info().pinned.contains(&id))
     }
 
     /// Where the variable lives. Its value ends with the within that is open now.
@@ -867,7 +878,51 @@ impl Gen {
             self.register(at, ty, End::Drop);
         }
         self.slots.insert(id, at);
+        self.spot(id, ty, at);
         at
+    }
+
+    // Debugging
+
+    /// Says which function this is, if a debugger should know.
+    fn debugged(&mut self, name: &str, span: Span, ret: &Ty) {
+        // Files of `std` are not on the disk.
+        if self.cx.debug.folder.is_some() && !self.cx.map.file(span.file).name.starts_with("<") {
+            self.cx.debug.start(name, span, ret);
+            self.b.keep_places();
+        }
+    }
+
+    /// The code that follows belongs to this place. Gives the one before.
+    pub fn from_source(&mut self, span: Span) -> u32 {
+        let old = self.b.place;
+        if self.cx.debug.is_here() && span != Span::default() {
+            self.b.place = self.cx.debug.number(span);
+        }
+        old
+    }
+
+    pub fn named(&mut self, id: LocalId, span: Span) {
+        if self.cx.debug.is_here() && span != Span::default() {
+            self.cx.debug.name(id, span);
+        }
+    }
+
+    fn spot(&mut self, id: LocalId, ty: &Ty, at: At) {
+        if !self.cx.debug.is_here() {
+            return;
+        }
+        let spot = match at {
+            At::Stack(s, o) => Spot::Slot(s, o),
+            At::Heap(s, o) => Spot::Behind(s, o),
+            At::Mem(v, o) => {
+                let slot = self.b.stack_slot(8, 8);
+                self.b.stack_store(v, slot, 0);
+                Spot::Behind(slot, o)
+            }
+            At::Var(_) => return,
+        };
+        self.cx.debug.spot(id, ty, spot);
     }
 
     // Control flow

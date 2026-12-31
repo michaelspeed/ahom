@@ -22,7 +22,7 @@ use crate::native::code::{
     Type,
     Value,
 };
-use crate::native::object::{Fill, Module, Reloc, Symbol, push_u16, push_u32, push_u64};
+use crate::native::object::{Fill, Module, Reloc, Symbol, Written, push_u16, push_u32, push_u64};
 use crate::native::target::System;
 
 const T0: u32 = 0;
@@ -165,12 +165,17 @@ struct Asm {
     /// How often each value is read.
     reads: Vec<u32>,
     params: Vec<Arg>,
+    /// See `Written`.
+    /// These also have how many jumps there are before.
+    lines: Vec<(usize, usize, u32)>,
+    ends: Vec<(usize, usize)>,
+    start: u64,
     /// The sum, difference or product whose flags are there.
     flags: Option<Value>,
 }
 
-/// Writes a function. Gives its bytes, and the addresses that have to be filled in.
-pub fn write(m: &Module, system: System, sig: &Signature, code: &Code) -> (Vec<u8>, Vec<Reloc>) {
+/// Writes a function.
+pub fn write(m: &Module, system: System, sig: &Signature, code: &Code) -> Written {
     let rules = rules(system);
     let regs = registers(system);
     let homes = homes(code, &regs, &wishes(m, &rules, &regs, sig, code));
@@ -219,6 +224,9 @@ pub fn write(m: &Module, system: System, sig: &Signature, code: &Code) -> (Vec<u
         reads,
         params: args_of(&rules, sig).0,
         rules,
+        lines: Vec::new(),
+        start: 0,
+        ends: Vec::new(),
         flags: None,
     };
     a.function();
@@ -659,13 +667,18 @@ impl Asm {
         self.mov(FP, SP);
         self.open();
         self.save(true);
+        self.start = self.bytes.len() as u64;
         self.take_params();
         for i in 0..self.homes.order.len() {
             let b = self.homes.order[i];
             self.starts[b.0 as usize] = (self.bytes.len(), self.jumps.len());
             let next = self.homes.order.get(i + 1).copied();
             let steps = &self.code.blocks[b.0 as usize];
+            let places = self.code.places.get(b.0 as usize);
             for j in 0..steps.len() {
+                if let Some(all) = places {
+                    self.lines.push((self.bytes.len(), self.jumps.len(), all[j]));
+                }
                 // A comparison that only the jump after it reads is a part of that.
                 let joined = j + 2 == steps.len() && self.joins(&steps[j], &steps[j + 1]);
                 if let Some(Op::Over(op, signed, a, b, v)) = steps.get(j + 1).map(|s| &s.op) {
@@ -714,7 +727,7 @@ impl Asm {
     }
 
     /// Gives the jumps their bytes. They are short where that reaches far enough.
-    fn finish(&mut self) -> (Vec<u8>, Vec<Reloc>) {
+    fn finish(&mut self) -> Written {
         let jumps = take(&mut self.jumps);
         let mut long = repeat(&false, jumps.len());
         // How many bytes the jumps before each one have.
@@ -768,7 +781,22 @@ impl Asm {
             }
             r.at += before[i] as u64;
         }
-        (take(&mut self.bytes), relocs)
+        let lines = self.lines.iter().map(
+            |(at, count, place)| ((at + before[*count]) as u64, *place),
+        );
+        let ends = self.ends.iter().map(|(at, count)| (at + before[*count]) as u64);
+        let (lines, ends) = (lines.collect(), ends.collect());
+        Written {
+            bytes: take(&mut self.bytes),
+            relocs,
+            lines,
+            kept: take(&mut self.homes.kept),
+            saved: self.saved,
+            start: self.start,
+            frame: self.frame,
+            slots: take(&mut self.slots),
+            ends,
+        }
     }
 
     /// How far a jump goes, from its end.
@@ -1432,6 +1460,7 @@ impl Asm {
                 self.save(false);
                 // leave; ret
                 self.byte(0xc9);
+                self.ends.push((self.bytes.len(), self.jumps.len()));
                 return self.byte(0xc3);
             }
             Op::Trap => {

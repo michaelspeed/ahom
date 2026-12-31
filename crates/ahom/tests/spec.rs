@@ -314,9 +314,9 @@ fn compare(programs: &[(String, String)], fuel: Option<u64>, debug: bool) -> usi
             differs(*i, wanted, format!("{got:?}"));
         }
     }
-    if OWN_CODE && !debug {
+    if OWN_CODE {
         let of = |i: &usize| (*i, programs[*i].1.as_str());
-        let made = own_objects(&ready.iter().map(|r| of(&r.0)).collect::<Vec<_>>(), OWN);
+        let made = own_objects(&ready.iter().map(|r| of(&r.0)).collect::<Vec<_>>(), OWN, debug);
         static RUNTIME: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
         let got = run_all(&made, Some(RUNTIME.get_or_init(|| own_runtime(false, OWN))));
         for ((i, wanted), got) in ready.iter().zip(got) {
@@ -349,7 +349,9 @@ fn run_all(objects: &[(usize, Vec<u8>)], runtime: Option<&[u8]>) -> Vec<Outcome>
 /// The same for another system or processor, as far as this machine can run such programs. For Linux
 /// and Windows, `linux.c` and `windows.c` take the place of the system.
 fn run_all_for(target: &str, objects: &[(usize, Vec<u8>)], runtime: &[u8]) -> Vec<Outcome> {
-    let f = Folder::new(target);
+    // Several tests do this at the same time.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let f = Folder::new(&format!("{target}-{}", NEXT.fetch_add(1, Relaxed)));
     f.write("choose.c", &ahom_native::chooser(objects));
     std::fs::write(f.0.join("rt.o"), runtime).unwrap();
     for (i, o) in objects {
@@ -451,8 +453,8 @@ fn own_runtime(count: bool, target: &str) -> Vec<u8> {
     std::fs::read(f.0.join("rt.o")).unwrap()
 }
 
-/// Lets the compiler in Ahom make object files of programs.
-fn own_objects(programs: &[(usize, &str)], target: &str) -> Vec<(usize, Vec<u8>)> {
+/// Lets the compiler in Ahom make object files of programs, with `debug` for debuggers.
+fn own_objects(programs: &[(usize, &str)], target: &str, debug: bool) -> Vec<(usize, Vec<u8>)> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let f = Folder::new(&format!("objects-{}", NEXT.fetch_add(1, Relaxed)));
     for (i, source) in programs {
@@ -461,7 +463,9 @@ fn own_objects(programs: &[(usize, &str)], target: &str) -> Vec<(usize, Vec<u8>)
     let jobs: Vec<_> = programs.chunks(12).collect();
     each(jobs.len(), |j| {
         let ran = Command::new(ahomc())
-            .args(["dev", "--target", target, "objects", "."])
+            .args(["dev", "--target", target])
+            .args(debug.then_some("--debug"))
+            .args(["objects", "."])
             .args(jobs[j].iter().map(|p| format!("{}.ah", p.0)))
             .env("AHOM_STD", root().canonicalize().unwrap().join("crates/ahom_check/src"))
             .current_dir(&f.0)
@@ -477,6 +481,16 @@ fn own_objects(programs: &[(usize, &str)], target: &str) -> Vec<(usize, Vec<u8>)
 /// in Ahom comes with a runtime in Ahom, too.
 #[test]
 fn both_compilers_make_the_same_programs() {
+    make_the_same_programs(false);
+}
+
+/// What debuggers need changes the code of the compiler in Ahom, but not what it does.
+#[test]
+fn programs_for_debuggers_do_the_same() {
+    make_the_same_programs(true);
+}
+
+fn make_the_same_programs(debug: bool) {
     if !OWN_CODE {
         return;
     }
@@ -503,16 +517,17 @@ fn both_compilers_make_the_same_programs() {
         }
         assert!(got.len() > 350);
     };
-    let own = own_objects(&sources, OWN);
+    let own = own_objects(&sources, OWN, debug);
     compare(OWN, run_all(&own, Some(&own_runtime(true, OWN))));
     for target in ["x86_64-macos", "arm64-linux", "x86_64-linux", "x86_64-windows"] {
         if target.starts_with("x86") && !has_rosetta()
             || !target.contains("macos") && linker().is_none()
+            || target.contains("windows") && debug
         {
-            println!("{target} was left out, because something for it is missing here");
+            println!("{target} was left out, because something for it is missing");
             continue;
         }
-        let own = own_objects(&sources, target);
+        let own = own_objects(&sources, target, debug);
         compare(target, run_all_for(target, &own, &own_runtime(true, target)));
     }
 }
@@ -702,42 +717,173 @@ fn native_programs_behave_the_same() {
     }
 }
 
-/// A debugger stops at lines and shows variables. This needs `gdb`, and `AHOM_GDB` insists on it.
+const DEBUGGED: &str = r#"struct Point { x: i32, name: String }
+
+fn sum(p: &Point, more: i32) -> i32 {
+    let twice = more * 2;
+    p.x + twice
+}
+
+fn main() {
+    let p = Point { x: 40, name: "corner".to_string() };
+    let xs = Vec::from([5, 6]);
+    println("{sum(&p, 1)} {xs.len()}");
+}
+"#;
+
+/// Waits for a program, but not longer than a minute.
+fn within_a_minute(c: &mut Command) -> String {
+    let f = temp_file();
+    let to = std::fs::File::create(&f).unwrap();
+    let mut child =
+        c.stdin(Stdio::null()).stdout(to.try_clone().unwrap()).stderr(to).spawn().unwrap();
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > Duration::from_secs(60) {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("{c:?} does not end: {}", std::fs::read_to_string(&f).unwrap());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let text = String::from_utf8_lossy(&std::fs::read(&f).unwrap()).into_owned();
+    let _ = std::fs::remove_file(&f);
+    text
+}
+
+/// Whether `lldb` may look at programs. If not, it would ask somebody for a password.
+fn may_debug() -> bool {
+    let status = Command::new("DevToolsSecurity").arg("-status").output();
+    cfg!(target_os = "macos")
+        && status.is_ok_and(|s| String::from_utf8_lossy(&s.stdout).contains("enabled"))
+        && Command::new("lldb").arg("--version").output().is_ok()
+}
+
+/// A debugger stops at lines of the program `d` and shows variables. Says whether there is one.
+/// `AHOM_GDB` insists on `gdb`.
+fn debug(dir: &Path) -> bool {
+    let must = std::env::var_os("AHOM_GDB").is_some();
+    let gdb = must || Command::new("gdb").arg("--version").output().is_ok();
+    let (mut c, commands, wanted): (_, &[&str], _) = if gdb {
+        let mut c = Command::new("gdb");
+        c.args(["-batch", "-nx", "d"]);
+        let commands = &[
+            "break d.ah:5",
+            "run",
+            "print twice",
+            "print p->x",
+            "print p->name.len",
+            "up",
+            "print xs.len",
+        ];
+        (c, commands, ["d.ah:5", "$1 = 2\n", "$2 = 40\n", "$3 = 6\n", "$4 = 2\n"])
+    } else if may_debug() {
+        let mut c = Command::new("lldb");
+        c.args(["-b", "-x", "d"]);
+        let commands = &[
+            "breakpoint set -f d.ah -l 5",
+            "run",
+            "frame variable twice p->x p->name.len",
+            "up",
+            "frame variable xs.len",
+        ];
+        (c, commands, ["d.ah:5", "twice = 2\n", "p->x = 40\n", "p->name.len = 6\n", "xs.len = 2\n"])
+    } else {
+        return false;
+    };
+    for one in commands {
+        c.args([if gdb { "-ex" } else { "-o" }, one]);
+    }
+    let text = within_a_minute(c.current_dir(dir));
+    for line in wanted {
+        assert!(text.contains(line), "`{line}` in {text}");
+    }
+    true
+}
+
 #[test]
 fn a_debugger_understands_programs() {
     if cfg!(windows) {
         return;
     }
-    let must = std::env::var_os("AHOM_GDB").is_some();
-    if !must && Command::new("gdb").arg("--version").output().is_err() {
-        return;
-    }
     let f = Folder::new("debug");
-    let source = "struct Point { x: i32, name: String }\n\nfn sum(p: &Point, more: i32) -> i32 {\n    \
-                  let twice = more * 2;\n    p.x + twice\n}\n\nfn main() {\n    \
-                  let p = Point { x: 40, name: \"corner\".to_string() };\n    \
-                  let xs = Vec::from([5, 6]);\n    println(\"{sum(&p, 1)} {xs.len()}\");\n}\n";
-    f.write("d.ah", source);
+    f.write("d.ah", DEBUGGED);
     let (status, _, err) = f.ahom(&["build", "--debug", "d.ah", "-o", "d"]);
     assert_eq!(status, 0, "{err}");
-    let mut gdb = Command::new("gdb");
-    gdb.current_dir(&f.0).args(["-batch", "-nx", "d"]);
-    for c in [
-        "break d.ah:5",
-        "run",
-        "print twice",
-        "print p->x",
-        "print p->name.len",
-        "up",
-        "print xs.len",
-    ] {
-        gdb.args(["-ex", c]);
+    if !debug(&f.0) {
+        println!("there is no debugger here");
     }
-    let out = gdb.output().unwrap();
-    let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
-    for line in ["d.ah:5", "$1 = 2\n", "$2 = 40\n", "$3 = 6\n", "$4 = 2\n"] {
-        assert!(text.contains(line), "`{line}` in {text}");
+}
+
+/// The compiler in Ahom tells debuggers the same.
+#[test]
+fn a_debugger_understands_programs_without_rust() {
+    if cfg!(windows) {
+        return;
     }
+    let f = Folder::new("debug-own");
+    f.write("d.ah", DEBUGGED);
+    let (processor, system) = (std::env::consts::ARCH, std::env::consts::OS);
+    let target = format!("{}-{system}", processor.replace("aarch64", "arm64"));
+    std::fs::write(f.0.join("rt.o"), own_runtime(false, &target)).unwrap();
+    let ran = Command::new(ahomc())
+        .args(["build", "--debug", "d.ah", "-o", "d"])
+        .env("AHOM_STD", root().canonicalize().unwrap().join("crates/ahom_check/src"))
+        .env("AHOM_RT", f.0.join("rt.o"))
+        .current_dir(&f.0)
+        .output()
+        .unwrap();
+    assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+    let ran = Command::new(f.0.join("d")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "42 2\n");
+    if !debug(&f.0) {
+        println!("there is no debugger here");
+    }
+    let has_tool = Command::new("xcrun").args(["--find", "dwarfdump"]).output();
+    if !has_tool.is_ok_and(|t| t.status.success()) {
+        return;
+    }
+    let dump = |args: &[&str]| {
+        let ran = Command::new("xcrun").arg("dwarfdump").args(args).current_dir(&f.0).output();
+        let ran = ran.unwrap();
+        let text = String::from_utf8_lossy(&ran.stdout).into_owned();
+        assert!(ran.status.success(), "{text}");
+        text
+    };
+    assert!(dump(&["--verify", "d.dSYM"]).contains("No errors."));
+    // Both compilers know the same functions, variables and types, in some order.
+    let (status, _, err) = f.ahom(&["build", "--debug", "d.ah", "-o", "theirs"]);
+    assert_eq!(status, 0, "{err}");
+    let known = |program: &str| {
+        let text = dump(&["--debug-info", program]);
+        // The runtime in Rust comes after the program.
+        let mut entries: Vec<String> = (text.split("Compile Unit:").nth(1).unwrap())
+            .split("\n\n")
+            .skip(2)
+            .map(|entry| {
+                let kept = |l: &&str| {
+                    ["TAG", "name", "byte_size", "encoding", "decl_line", "member", "AT_type"]
+                        .iter()
+                        .any(|w| l.contains(w))
+                };
+                // Places in the file differ.
+                let words = entry.lines().filter(kept).flat_map(|l| l.split_whitespace());
+                words.filter(|w| !w.contains("0x")).collect::<Vec<_>>().join(" ")
+            })
+            .collect();
+        entries.sort();
+        entries
+    };
+    let ours = known("d.dSYM");
+    assert!(ours.len() > 20, "{ours:?}");
+    assert_eq!(ours, known("theirs.dSYM"));
+    let lines = |program: &str| {
+        let text = dump(&["--debug-line", program]);
+        let table = text.split("debug_line[").nth(1).unwrap().to_string();
+        let rows = table.lines().filter(|l| l.ends_with("is_stmt") || l.contains("is_stmt "));
+        rows.filter_map(|l| l.split_whitespace().nth(1)).map(String::from).collect::<BTreeSet<_>>()
+    };
+    assert_eq!(lines("d.dSYM"), lines("theirs.dSYM"));
 }
 
 /// So do programs that were changed, as long as they still make sense.

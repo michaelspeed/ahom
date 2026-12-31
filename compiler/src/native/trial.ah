@@ -68,7 +68,7 @@ pub fn run(
     let mut cx = data::Cx::new(program, map, target, scan);
     cx.program("ahom_start", &tests)?;
     let bytes = cx.finish();
-    link(&bytes, program, exe, target)?;
+    link(&bytes, program, exe, target, false)?;
     let ran = run_all(exe, &orders, bench);
     Files::remove(exe) catch {
         _ => {}

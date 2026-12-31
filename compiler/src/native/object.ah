@@ -2,6 +2,7 @@
 //! filled in.
 
 use crate::native::layout::up;
+use crate::native::alloc::Home;
 use crate::native::code::{DataId, FuncId, Signature};
 
 /// What an address is of.
@@ -46,6 +47,43 @@ pub enum Where {
     Const(u64),
     /// Memory that is all zeros at the start.
     Room(u64),
+}
+
+/// What the parts for a processor make of a function.
+pub struct Written {
+    pub bytes: Vec<u8>,
+    pub relocs: Vec<Reloc>,
+    // The rest is for debuggers.
+    /// Where code starts that belongs to another place in the source, and the number of that. This
+    /// is empty if nobody asked for it.
+    pub lines: Vec<(u64, u32)>,
+    /// Where the registers are saved that have to stay as they are, and where that is done.
+    pub kept: Vec<Home>,
+    pub saved: u64,
+    pub start: u64,
+    /// The size of the memory below the frame pointer, and where each piece is, from its other end.
+    pub frame: u64,
+    pub slots: Vec<u64>,
+    /// The instructions that leave the function.
+    pub ends: Vec<u64>,
+}
+
+/// What an address in a section for debuggers is of.
+#[derive(Copy, Clone, Eq, Debug)]
+pub enum Point {
+    /// So many bytes into a function.
+    Func(FuncId, u64),
+    /// So many bytes into another one of these sections, in four bytes.
+    Extra(usize, u64),
+}
+
+/// A section that only debuggers read.
+pub struct Extra {
+    /// As ELF writes it.
+    pub name: String,
+    pub bytes: Vec<u8>,
+    /// The addresses in it, which are zeros in `bytes`.
+    pub points: Vec<(u64, Point)>,
 }
 
 pub struct Func {
@@ -128,6 +166,7 @@ pub struct Module {
     pub consts: Vec<u8>,
     pub const_relocs: Vec<Reloc>,
     pub room: u64,
+    pub extras: Vec<Extra>,
 }
 
 impl Module {
@@ -140,6 +179,7 @@ impl Module {
             consts: Vec::new(),
             const_relocs: Vec::new(),
             room: 0,
+            extras: Vec::new(),
         }
     }
 
