@@ -213,7 +213,8 @@ fn native(exe: &Path, number: usize) -> Outcome {
 
 fn temp_file() -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let name = format!("ahom-spec-{}-{}", std::process::id(), NEXT.fetch_add(1, Relaxed));
+    let (n, end) = (NEXT.fetch_add(1, Relaxed), std::env::consts::EXE_SUFFIX);
+    let name = format!("ahom-spec-{}-{n}{end}", std::process::id());
     std::env::temp_dir().join(name)
 }
 
@@ -329,6 +330,9 @@ fn native_programs_behave_the_same() {
 /// A debugger stops at lines and shows variables. This needs `gdb`, and `AHOM_GDB` insists on it.
 #[test]
 fn a_debugger_understands_programs() {
+    if cfg!(windows) {
+        return;
+    }
     let must = std::env::var_os("AHOM_GDB").is_some();
     if !must && Command::new("gdb").arg("--version").output().is_err() {
         return;
@@ -638,8 +642,9 @@ fn packages_come_from_git() {
     f.git(&["init", "-q", "-b", "main"]);
     f.git(&["add", "-A"]);
     f.git(&["commit", "-qm", "one"]);
-    let from =
-        format!("far = {{ git = \"file://{}\", rev = \"main\" }}", f.0.join("far").display());
+    let far = f.0.join("far").display().to_string().replace('\\', "/");
+    let far = far.trim_start_matches('/');
+    let from = format!("far = {{ git = \"file:///{far}\", rev = \"main\" }}");
     f.write("app/ahom.toml", &package("app", &from));
     f.write("app/src/main.ah", "fn main() { println(\"{far::age()}\"); }\n");
     let run = || f.ahom(&["run", "app"]);

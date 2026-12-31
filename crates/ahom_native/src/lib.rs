@@ -345,7 +345,15 @@ fn run_linker(
     let mut c = tool("link.exe")?;
     c.args(["/OPT:REF", "/DEFAULTLIB:msvcrt", "/SUBSYSTEM:CONSOLE"]);
     c.arg(format!("/OUT:{}", out.display())).args(objects).args(more);
-    c.args(["kernel32.lib", "ntdll.lib", "userenv.lib", "ws2_32.lib", "dbghelp.lib", "bcrypt.lib"]);
+    c.args([
+        "kernel32.lib",
+        "ntdll.lib",
+        "synchronization.lib",
+        "userenv.lib",
+        "ws2_32.lib",
+        "dbghelp.lib",
+        "bcrypt.lib",
+    ]);
     for l in libraries {
         if l.framework {
             return Err(format!("`{}` is a framework, which only macOS has", l.name));
