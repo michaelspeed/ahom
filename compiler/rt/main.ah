@@ -15,6 +15,9 @@ mod contract;
 mod crypto_linux;
 mod crypto_macos;
 mod crypto_windows;
+mod events_linux;
+mod events_macos;
+mod events_windows;
 mod files_unix;
 mod files_windows;
 mod float;
@@ -32,14 +35,18 @@ mod powers;
 mod programs_unix;
 mod programs_windows;
 mod socket;
+mod stack_unix;
+mod stack_windows;
 mod start;
 mod system_unix;
 mod system_windows;
 mod task;
 mod text;
+mod timers;
 mod types;
 mod unicode;
 mod values;
+mod workers;
 mod world;
 
 /// `start::main` is what the system calls.

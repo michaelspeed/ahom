@@ -9,15 +9,15 @@ extern "C" {
     fn pthread_mutex_lock(m: *mut Mutex) -> i32;
     fn pthread_mutex_trylock(m: *mut Mutex) -> i32;
     fn pthread_mutex_unlock(m: *mut Mutex) -> i32;
-    fn pthread_cond_destroy(c: *mut Cond) -> i32;
+    fn pthread_mutex_destroy(m: *mut Mutex) -> i32;
     fn pthread_cond_wait(c: *mut Cond, m: *mut Mutex) -> i32;
     fn pthread_cond_signal(c: *mut Cond) -> i32;
-    fn pthread_cond_broadcast(c: *mut Cond) -> i32;
     fn pthread_attr_init(a: P) -> i32;
     fn pthread_attr_setstacksize(a: P, n: usize) -> i32;
     fn pthread_attr_destroy(a: P) -> i32;
     fn pthread_create(id: *mut usize, how: P, code: fn(P) -> P, data: P) -> i32;
     fn pthread_join(id: usize, out: usize) -> i32;
+    fn pthread_detach(id: usize) -> i32;
     fn pthread_key_create(key: *mut usize, end: usize) -> i32;
     fn pthread_getspecific(key: usize) -> usize;
     fn pthread_setspecific(key: usize, value: P) -> i32;
@@ -59,6 +59,10 @@ impl Mutex {
         unsafe { pthread_mutex_init(self, 0) };
     }
 
+    pub fn end(&mut self) {
+        unsafe { pthread_mutex_destroy(self) };
+    }
+
     pub fn lock(&mut self) {
         unsafe { pthread_mutex_lock(self) };
     }
@@ -77,10 +81,6 @@ impl Cond {
         own::start_condition(self as *mut Cond as P);
     }
 
-    pub fn end(&mut self) {
-        unsafe { pthread_cond_destroy(self) };
-    }
-
     pub fn wait(&mut self, m: &mut Mutex) {
         unsafe { pthread_cond_wait(self, m) };
     }
@@ -95,10 +95,6 @@ impl Cond {
 
     pub fn wake_one(&mut self) {
         unsafe { pthread_cond_signal(self) };
-    }
-
-    pub fn wake_all(&mut self) {
-        unsafe { pthread_cond_broadcast(self) };
     }
 }
 
@@ -118,6 +114,11 @@ pub fn start_thread(code: fn(P) -> P, data: P, stack: usize) -> usize {
 
 pub fn join_thread(id: usize) {
     unsafe { pthread_join(id, 0) };
+}
+
+/// Says that nobody will wait for the end of a thread.
+pub fn let_thread_go(id: usize) {
+    unsafe { pthread_detach(id) };
 }
 
 pub fn random(to: P, n: usize) {

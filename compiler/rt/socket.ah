@@ -1,16 +1,19 @@
 //! Connections with other computers.
 
+use crate::events;
 use crate::net;
 use crate::net::{File, READ, WRITE};
 use crate::os::{failed, numbers, other};
 use crate::start::stop;
 use crate::system::{now, retry};
-use crate::task::stopped;
+use crate::task::{has_stopped, stopped, wait_outside, wake};
 use crate::types::*;
-use crate::world::{me, world};
+use crate::workers::{blocking, forever};
+use crate::world::{load, me, store, swap, world};
 
 pub struct Socket {
     file: File,
+    waits: *mut Waits,
     listens: bool,
     /// The program on the other side, which ends together with this, or 0.
     program: usize,
@@ -21,36 +24,113 @@ pub struct Socket {
     closed: bool,
 }
 
-/// Waits until something can be read or written, or this task has to stop.
-fn ready(file: File, wanted: i16, ms: u64) -> Result<(), i64> {
-    let start = now();
-    loop {
-        if stopped() {
-            return Err(-6);
+/// What a task has to know to wait for a socket. These are never given back, since the system may
+/// still talk about one when its socket is closed.
+pub struct Waits {
+    /// Whether it may be possible to read or to write, as far as the system said. A task sets it to 0
+    /// before it tries.
+    reads: usize,
+    writes: usize,
+    /// Whether the system knows about it already.
+    pub known: bool,
+    /// For systems that have to be asked about each wait: its place in the list of them.
+    pub place: usize,
+    next: *mut Waits,
+}
+
+impl Waits {
+    fn new() -> *mut Waits {
+        let w = world();
+        w.sockets_lock.lock();
+        let mut out = w.spare_waits;
+        if out.is_null() {
+            out = forever(size_of::<Waits>()) as *mut Waits;
+        } else {
+            w.spare_waits = unsafe { (*out).next };
         }
-        if crate::order::on() {
-            stop("a test that runs in every order cannot wait for the system", nowhere());
-        }
-        let n = net::look(file, wanted, 50);
-        if n > 0 {
-            return Ok(());
-        }
-        if n == 0 {
-            if ms > 0 && (now() - start) / 1_000_000 >= ms {
-                return Err(-8);
+        w.sockets_lock.unlock();
+        unsafe { (*out).known = false };
+        out
+    }
+
+    /// The lock of the sockets has to be held.
+    fn end(&mut self) {
+        self.next = world().spare_waits;
+        world().spare_waits = self;
+    }
+
+    fn side(&mut self, wanted: i16) -> *mut usize {
+        if wanted == READ { &mut self.reads } else { &mut self.writes }
+    }
+
+    fn try_again(&mut self, wanted: i16) {
+        store(self.side(wanted), 0);
+    }
+
+    /// The system calls this.
+    pub fn happens(&mut self, reads: bool, writes: bool) {
+        for (is, wanted) in [(reads, READ), (writes, WRITE)] {
+            if is {
+                let side = self.side(wanted);
+                swap(unsafe { &mut *side }, 1);
+                wake(side as usize);
             }
-        } else if !retry() {
-            return Err(failed());
         }
     }
 }
 
-fn keep(file: File, listens: bool, program: usize) -> i64 {
+/// Says that a call is about to wait, which it must not do in some cases.
+fn may_wait() -> Result<(), i64> {
+    if stopped() {
+        return Err(-6);
+    }
+    if crate::order::on() {
+        stop("a test that runs in every order cannot wait for the system", nowhere());
+    }
+    Ok(())
+}
+
+/// Waits until something can be read or written, or this task has to stop. The task must have tried
+/// it since `try_again`.
+fn ready(file: File, waits: *mut Waits, wanted: i16, ms: u64) -> Result<(), i64> {
+    let waits = unsafe { &mut *waits };
+    let first = me().worker.is_null();
+    if !first {
+        let side = waits.side(wanted);
+        let group = me().group;
+        if events::want(file, waits, wanted) {
+            waits.known = true;
+            let limit = if ms > 0 { Some(ms.saturating_mul(1_000_000)) } else { None };
+            let start = now();
+            wait_outside(side as usize, limit, &|| load(side) != 0 || has_stopped(group));
+            may_wait()?;
+            if ms > 0 && load(side) == 0 && (now() - start) / 1_000_000 >= ms {
+                return Err(-8);
+            }
+            return Ok(());
+        }
+    }
+    // The first task has a thread of its own. Nobody stops it.
+    let ms = if ms == 0 {
+        -1
+    } else if ms > 1 << 30 {
+        1 << 30
+    } else {
+        ms as i32
+    };
+    let n = blocking(&|| net::look(file, wanted, ms));
+    if n == 0 {
+        return Err(-8);
+    }
+    if n < 0 && !retry() { Err(failed()) } else { Ok(()) }
+}
+
+fn keep(file: File, waits: *mut Waits, listens: bool, program: usize) -> i64 {
     let w = world();
     w.sockets_lock.lock();
     let all = &mut w.sockets;
     let at = all.iter().position(|s| !s.used).unwrap_or(all.len());
-    let new = Socket { file, listens, program, users: 0, used: true, closed: false };
+    let new = Socket { file, waits, listens, program, users: 0, used: true, closed: false };
     if at == all.len() {
         all.push(new);
     } else {
@@ -64,6 +144,7 @@ fn keep(file: File, listens: bool, program: usize) -> i64 {
 struct Use {
     at: usize,
     file: File,
+    waits: *mut Waits,
 }
 
 impl Drop for Use {
@@ -72,19 +153,24 @@ impl Drop for Use {
         w.sockets_lock.lock();
         w.sockets[self.at].users -= 1;
         end_unused(self.at);
-        w.sockets_lock.unlock();
     }
 }
 
+/// Closes a socket that nobody needs anymore. The lock has to be held, and is given back.
 fn end_unused(at: usize) {
-    let s = &mut world().sockets[at];
+    let w = world();
+    let s = &mut w.sockets[at];
+    let mut program = 0;
     if s.closed && s.users == 0 {
         net::close(s.file);
-        if s.program != 0 {
-            crate::programs::stop_program(s.program);
-        }
+        program = s.program;
+        unsafe { (*s.waits).end() };
         s.used = false;
         s.closed = false;
+    }
+    w.sockets_lock.unlock();
+    if program != 0 {
+        blocking(&|| crate::programs::stop_program(program));
     }
 }
 
@@ -96,7 +182,7 @@ fn take(at: i64, listens: bool) -> Result<Use, i64> {
         let s = &mut w.sockets[at as usize];
         if s.used && !s.closed && s.listens == listens {
             s.users += 1;
-            out = Ok(Use { at: at as usize, file: s.file });
+            out = Ok(Use { at: at as usize, file: s.file, waits: s.waits });
         }
     }
     w.sockets_lock.unlock();
@@ -109,24 +195,25 @@ pub fn close(at: i64) -> i64 {
     if at >= 0 && at < w.sockets.len() as i64 && w.sockets[at as usize].used {
         w.sockets[at as usize].closed = true;
         end_unused(at as usize);
+    } else {
+        w.sockets_lock.unlock();
     }
-    w.sockets_lock.unlock();
     0
 }
 
 pub fn keep_program(file: File, id: usize) -> i64 {
-    keep(file, false, id)
+    keep(file, Waits::new(), false, id)
 }
 
-fn started(file: File) -> i64 {
+fn started(file: File, waits: *mut Waits) -> i64 {
     net::calm(file);
     // Answers are written at once, so waiting for more of them only costs time.
     net::hurry(file);
-    keep(file, false, 0)
+    keep(file, waits, false, 0)
 }
 
 /// Tries every address that a name such as `localhost:80` stands for.
-fn each(name: &str, listens: bool) -> Result<File, i64> {
+fn each(name: &str, listens: bool, waits: *mut Waits) -> Result<File, i64> {
     let all: &[u8] = bytes(name.as_ptr(), name.len());
     let mut colon = all.len();
     while colon > 0 && all[colon - 1] != 58 {
@@ -152,17 +239,54 @@ fn each(name: &str, listens: bool) -> Result<File, i64> {
     }
     let host = "{&name[first..last]}\0";
     let port = "{n}\0";
-    net::each(&host, &port, &|a| net::attempt(a, listens))
+    net::each(
+        &host,
+        &port,
+        &|a| {
+            let out = net::attempt(a, listens, &|file| connected(file, waits));
+            if out.is_err() {
+                // The next address gets another socket.
+                forget(waits);
+            }
+            out
+        },
+    )
+}
+
+fn forget(waits: *mut Waits) {
+    unsafe { (*waits).known = false };
+}
+
+/// Waits until a new socket is connected.
+fn connected(file: File, waits: *mut Waits) -> Result<(), i64> {
+    let out = ready(file, waits, WRITE, 0);
+    unsafe { (*waits).try_again(WRITE) };
+    out
+}
+
+fn open(name: &str, listens: bool) -> Result<(File, *mut Waits), i64> {
+    let waits = Waits::new();
+    match each(name, listens, waits) {
+        Ok(file) => Ok((file, waits)),
+        Err(e) => {
+            let w = world();
+            w.sockets_lock.lock();
+            unsafe { (*waits).end() };
+            w.sockets_lock.unlock();
+            Err(e)
+        }
+    }
 }
 
 pub fn connect(name: &str) -> Result<i64, i64> {
-    Ok(started(each(name, false)?))
+    let (file, waits) = open(name, false)?;
+    Ok(started(file, waits))
 }
 
 pub fn listen(name: &str) -> Result<i64, i64> {
-    let s = each(name, true)?;
-    net::set_waits(s, false);
-    Ok(keep(s, true, 0))
+    let (file, waits) = open(name, true)?;
+    net::set_waits(file, false);
+    Ok(keep(file, waits, true, 0))
 }
 
 pub fn port(at: i64) -> Result<i64, i64> {
@@ -173,12 +297,15 @@ pub fn port(at: i64) -> Result<i64, i64> {
 pub fn accept(at: i64) -> Result<i64, i64> {
     let s = take(at, true)?;
     loop {
-        ready(s.file, READ, 0)?;
+        may_wait()?;
+        unsafe { (*s.waits).try_again(READ) };
         if let Some(new) = net::accept(s.file) {
-            return Ok(started(new));
+            return Ok(started(new, Waits::new()));
         }
         // Another task was faster, or whoever connected is gone again.
-        if !retry() && !net::gone() {
+        if net::later() {
+            ready(s.file, s.waits, READ, 0)?;
+        } else if !retry() && !net::gone() {
             return Err(failed());
         }
     }
@@ -188,18 +315,23 @@ pub fn read(at: i64, how: &str) -> Result<i64, i64> {
     let s = take(at, false)?;
     let (most, ms) = numbers(how);
     let most = if most > 1 << 20 { 1 << 20 } else { most as usize };
-    let left = &mut me().left;
-    left.clear();
-    let l = left as *mut Vec<u8> as *mut List;
-    crate::memory::grow(l, most, 1, 1);
     loop {
-        ready(s.file, READ, ms)?;
+        may_wait()?;
+        unsafe { (*s.waits).try_again(READ) };
+        let left = &mut me().left;
+        left.clear();
+        let l = left as *mut Vec<u8> as *mut List;
+        crate::memory::grow(l, most, 1, 1);
         let n = net::read(s.file, unsafe { (*l).ptr }, most);
         if n >= 0 {
             unsafe { (*l).len = n as usize };
             return Ok(n as i64);
         }
-        if !retry() {
+        if net::later() {
+            // Many tasks may wait for a long time, and need no room until then.
+            me().left = Vec::new();
+            ready(s.file, s.waits, READ, ms)?;
+        } else if !retry() {
             return Err(failed());
         }
     }
@@ -210,12 +342,14 @@ pub fn write(at: i64, how: &str, all: &[u8]) -> Result<i64, i64> {
     let ms = numbers(how).1;
     let mut done = 0;
     while done < all.len() {
+        unsafe { (*s.waits).try_again(WRITE) };
         let n = net::write(s.file, unsafe { all.as_ptr().add(done) }, all.len() - done);
         if n >= 0 {
             done += n as usize;
-        } else if retry() {
-            ready(s.file, WRITE, ms)?;
-        } else {
+        } else if net::later() {
+            may_wait()?;
+            ready(s.file, s.waits, WRITE, ms)?;
+        } else if !retry() {
             return Err(failed());
         }
     }

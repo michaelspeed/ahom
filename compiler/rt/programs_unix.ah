@@ -9,6 +9,7 @@ use crate::socket;
 use crate::start::flush;
 use crate::system::{c_text, retry, wrong};
 use crate::types::*;
+use crate::workers::blocking;
 use crate::world::world;
 
 extern "C" {
@@ -152,7 +153,7 @@ pub fn talk_to(c: &Command, input: &[u8]) -> Result<i64, i64> {
     let (here, there) = net::pair()?;
     // 1 opens it for writing instead of reading.
     let hidden = open("/dev/null\0", own::READS | 1)?;
-    let started = start(c, there, there, hidden);
+    let started = blocking(&|| start(c, there, there, hidden));
     unsafe {
         close(there);
         close(hidden);

@@ -1,0 +1,196 @@
+//! What the system says about sockets, by way of `WSAPoll`.
+//!
+//! It has to be told about all of them each time. So there is a list of the waits that go on, and
+//! whoever adds one lets the worker start again that asks the system. This is slow if there are many
+//! thousands.
+
+use crate::net::{File, Poll, WSAPoll, WSAStartup};
+use crate::socket::Waits;
+use crate::system::{Mutex, now};
+use crate::timers::NEVER;
+use crate::types::*;
+use crate::workers::forever;
+use crate::world::world;
+
+extern "C" {
+    fn WSASocketW(family: i32, kind: i32, protocol: i32, info: usize, group: u32, how: u32) -> File;
+    fn connect(s: File, to: P, len: i32) -> i32;
+    fn bind(s: File, to: P, len: i32) -> i32;
+    fn getsockname(s: File, out: P, len: *mut i32) -> i32;
+    fn recv(s: File, to: P, n: i32, how: i32) -> i32;
+    fn send(s: File, from: *const u8, n: i32, how: i32) -> i32;
+    fn malloc(n: usize) -> P;
+    fn free(p: P);
+}
+
+/// A wait for a socket. `Waits::place` is where it stands in the list, from one.
+#[derive(Copy, Clone)]
+struct One {
+    file: File,
+    wanted: i16,
+    who: *mut Waits,
+}
+
+pub struct Asked {
+    lock: Mutex,
+    all: *mut One,
+    count: usize,
+    room: usize,
+    /// How many workers ask the system now.
+    asking: usize,
+}
+
+fn list() -> &mut Asked {
+    unsafe { &mut *(world().events as *mut Asked) }
+}
+
+/// Gives `false` if the system cannot do this.
+pub fn begin() -> bool {
+    let mut about = [0 as u64; 64];
+    let mut room = [0 as u64; 2];
+    let at = room.as_mut_ptr() as P;
+    unsafe {
+        if WSAStartup(0x202, about.as_mut_ptr() as P) != 0 {
+            return false;
+        }
+        let new = &mut *(forever(size_of::<Asked>()) as *mut Asked);
+        new.lock.start();
+        world().events = new as *mut Asked as usize;
+        // A socket for single messages, which this program sends to itself.
+        let own = WSASocketW(2, 2, 0, 0, 0, 0x81);
+        world().poked = own;
+        // 127.0.0.1, and any port
+        *(at as *mut u16) = 2;
+        *(at.add(4) as *mut u32) = 0x100_007f;
+        let mut len: i32 = 16;
+        let fine = bind(own, at, 16) == 0
+            && getsockname(own, at, &mut len) == 0
+            && connect(own, at, 16) == 0;
+        crate::net::set_waits(own, false);
+        fine
+    }
+}
+
+/// Makes `look` come back.
+pub fn poke() {
+    let one: u8 = 1;
+    unsafe { send(world().poked, &one, 1, 0) };
+}
+
+/// Lets `look` tell a socket when it can be read or written.
+pub fn want(file: File, w: &mut Waits, wanted: i16) -> bool {
+    let l = list();
+    l.lock.lock();
+    unsafe {
+        let old = w.place;
+        if old > 0
+                && old <= l.count
+                && l.one(old).who as usize == &mut *w as *mut Waits as usize
+                && l.one(old).file == file {
+            l.one(old).wanted |= wanted;
+        } else {
+            if l.count == l.room {
+                let room = if l.room == 0 { 64 } else { l.room * 2 };
+                let new = forever(room * size_of::<One>());
+                if l.count > 0 {
+                    crate::memory::copy(l.all as *const u8, new, l.count * size_of::<One>());
+                    free(l.all as P);
+                }
+                l.all = new as *mut One;
+                l.room = room;
+            }
+            *l.all.add(l.count) = One { file, wanted, who: &mut *w };
+            l.count += 1;
+            w.place = l.count;
+        }
+    }
+    let asks = l.asking > 0;
+    l.lock.unlock();
+    if asks {
+        poke();
+    }
+    true
+}
+
+impl Asked {
+    fn one(&mut self, place: usize) -> &mut One {
+        unsafe { &mut *self.all.add(place - 1) }
+    }
+
+    /// Something happened to a socket that was at this place when the system was asked.
+    fn found(&mut self, place: usize, p: &Poll) {
+        let mut at = place;
+        // Others may have been taken out since then.
+        while at > 0 && (at > self.count || self.one(at).file != p.file) {
+            at -= 1;
+        }
+        if at == 0 {
+            return;
+        }
+        // `POLLERR`, `POLLHUP` and `POLLNVAL`
+        let ends = p.found & 7 != 0;
+        let one = self.one(at);
+        let who = one.who;
+        one.wanted = if ends { 0 } else { one.wanted & !p.found };
+        if one.wanted & 0x100 == 0 {
+            one.wanted &= !crate::net::READ;
+        }
+        if one.wanted == 0 {
+            let last = *self.one(self.count);
+            self.count -= 1;
+            if at <= self.count {
+                *self.one(at) = last;
+                unsafe { (*last.who).place = at };
+            }
+        }
+        unsafe {
+            (*who).happens(ends || p.found & crate::net::READ != 0, ends || p.found & 0x10 != 0)
+        };
+    }
+}
+
+/// Waits for the system until a time, and says who can go on.
+pub fn look(until: usize) {
+    let l = list();
+    let mut ms: i32 = if until == NEVER { -1 } else { 0 };
+    if until > 0 && until != NEVER {
+        // It must not come back too early.
+        let left = ((until as u64).saturating_sub(now()) + 999_999) / 1_000_000;
+        ms = if left > 1_000_000_000 { 1_000_000_000 } else { left as i32 };
+    }
+    l.lock.lock();
+    let n = l.count;
+    let all = unsafe { malloc((n + 1) * size_of::<Poll>()) } as *mut Poll;
+    if all.is_null() {
+        crate::start::out_of_memory();
+    }
+    unsafe {
+        *all = Poll { file: world().poked, wanted: 0x100, found: 0 };
+        for i in 1..n + 1 {
+            let one = l.one(i);
+            *all.add(i) = Poll { file: one.file, wanted: one.wanted, found: 0 };
+        }
+    }
+    l.asking += 1;
+    l.lock.unlock();
+    let found = unsafe { WSAPoll(all, n as u32 + 1, ms) };
+    l.lock.lock();
+    l.asking -= 1;
+    if found > 0 {
+        unsafe {
+            let mut some = [0 as u8; 8];
+            if (*all).found != 0 {
+                while recv(world().poked, some.as_mut_ptr(), 8, 0) > 0 {}
+            }
+            // From the last one, because others take the place of those that are done.
+            for i in 0..n {
+                let p = &*all.add(n - i);
+                if p.found != 0 {
+                    l.found(n - i, p);
+                }
+            }
+        }
+    }
+    l.lock.unlock();
+    unsafe { free(all as P) };
+}

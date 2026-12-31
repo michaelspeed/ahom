@@ -21,15 +21,12 @@ fn first(count: i32, arguments: usize, variables: usize) -> i32 {
     start_word();
     w.out_lock.start();
     w.ending.start();
-    w.waiting_lock.start();
-    w.maker_lock.start();
     w.order_lock.start();
     w.sockets_lock.start();
     w.typed_lock.start();
     w.starting.start();
-    w.made.start();
-    w.turn.start();
-    w.first.wake.start();
+    w.first_lock.start();
+    w.first_wake.start();
     w.running = 1;
     w.since = now();
     // The compiler's tests compare what programs show.
@@ -74,7 +71,6 @@ fn watch() -> i64 {
     me.left = Vec::new();
     flush();
     w.out = Vec::new();
-    w.waiting = Vec::new();
     w.sockets = Vec::new();
     w.typed = Vec::new();
     let left = w.live.wrapping_sub(before).wrapping_sub(w.kept);

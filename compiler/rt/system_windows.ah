@@ -36,7 +36,6 @@ extern "C" {
     fn ReleaseSRWLockExclusive(m: *mut Mutex);
     fn SleepConditionVariableSRW(c: *mut Cond, m: *mut Mutex, ms: u32, how: u32) -> i32;
     fn WakeConditionVariable(c: *mut Cond);
-    fn WakeAllConditionVariable(c: *mut Cond);
     fn CreateThread(
         safety: usize,
         stack: usize,
@@ -109,6 +108,8 @@ impl Mutex {
         self.word = 0;
     }
 
+    pub fn end(&mut self) {}
+
     pub fn lock(&mut self) {
         unsafe { AcquireSRWLockExclusive(self) };
     }
@@ -127,8 +128,6 @@ impl Cond {
         self.word = 0;
     }
 
-    pub fn end(&mut self) {}
-
     pub fn wait(&mut self, m: &mut Mutex) {
         unsafe { SleepConditionVariableSRW(self, m, FOREVER, 0) };
     }
@@ -143,10 +142,6 @@ impl Cond {
     pub fn wake_one(&mut self) {
         unsafe { WakeConditionVariable(self) };
     }
-
-    pub fn wake_all(&mut self) {
-        unsafe { WakeAllConditionVariable(self) };
-    }
 }
 
 /// Runs `code(data)` in a new thread. Gives a number for `join_thread`, or 0.
@@ -160,6 +155,11 @@ pub fn join_thread(id: usize) {
         WaitForSingleObject(id, FOREVER);
         CloseHandle(id);
     }
+}
+
+/// Says that nobody will wait for the end of a thread.
+pub fn let_thread_go(id: usize) {
+    unsafe { CloseHandle(id) };
 }
 
 pub fn random(to: P, n: usize) {

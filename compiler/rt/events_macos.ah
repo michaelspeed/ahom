@@ -1,0 +1,95 @@
+//! What the system says about sockets, by way of `kqueue`.
+//!
+//! Each socket is added once, when a task first waits for it. From then on the system says each time
+//! when there is something new. So a task has to try again before it waits, see `socket::Waits`.
+
+use crate::net::File;
+use crate::socket::Waits;
+use crate::system::{Time, now, wrong};
+use crate::timers::NEVER;
+use crate::types::*;
+use crate::world::world;
+
+extern "C" {
+    fn kqueue() -> i32;
+    fn kevent(q: i32, new: *const Event, n: i32, out: *mut Event, most: i32, t: *const Time) -> i32;
+    fn ahom_raw_fcntl(s: usize, what: usize, value: usize) -> usize;
+}
+
+/// `struct kevent` of C.
+#[derive(Copy, Clone)]
+struct Event {
+    file: usize,
+    kind: i16,
+    how: u16,
+    more: u32,
+    data: i64,
+    who: usize,
+}
+
+const READS: i16 = -1;
+const WRITES: i16 = -2;
+/// `EVFILT_USER`: something that this program says itself.
+const OWN: i16 = -10;
+/// `EV_ADD` and `EV_CLEAR`
+const ADD: u16 = 0x21;
+
+const MOST: usize = 64;
+
+/// Gives `false` if the system cannot do this.
+pub fn begin() -> bool {
+    unsafe {
+        let q = kqueue();
+        if q < 0 {
+            return false;
+        }
+        // `F_SETFD` and `FD_CLOEXEC`
+        ahom_raw_fcntl(q as usize, 2, 1);
+        world().events = q as usize;
+        let own = Event { file: 1, kind: OWN, how: ADD, more: 0, data: 0, who: 0 };
+        kevent(q, &own, 1, 0 as *mut Event, 0, 0 as *const Time) == 0
+    }
+}
+
+/// Makes `look` come back.
+pub fn poke() {
+    // `NOTE_TRIGGER`
+    let own = Event { file: 1, kind: OWN, how: 0, more: 0x100_0000, data: 0, who: 0 };
+    let none = 0 as *const Time;
+    unsafe { kevent(world().events as i32, &own, 1, 0 as *mut Event, 0, none) };
+}
+
+/// Lets `look` tell a socket when it can be read or written. Gives `false` if that does not work.
+pub fn want(file: File, w: &mut Waits, _: i16) -> bool {
+    let who = &mut *w as *mut Waits as usize;
+    let one = |kind| Event { file: file as usize, kind, how: ADD, more: 0, data: 0, who };
+    let both = [one(READS), one(WRITES)];
+    let (q, none) = (world().events as i32, 0 as *const Time);
+    w.known || unsafe { kevent(q, both.as_ptr(), 2, 0 as *mut Event, 0, none) } == 0
+}
+
+/// Waits for the system until a time, and says who can go on.
+pub fn look(until: usize) {
+    let mut all = [Event { file: 0, kind: 0, how: 0, more: 0, data: 0, who: 0 }; 64];
+    let mut t = Time { seconds: 0, nanos: 0 };
+    if until > 0 && until != NEVER {
+        let left = (until as u64).saturating_sub(now());
+        t.seconds = (left / 1_000_000_000) as i64;
+        t.nanos = (left % 1_000_000_000) as i64;
+    }
+    let limit = if until == NEVER { 0 as *const Time } else { &t as *const Time };
+    let q = world().events as i32;
+    let n = unsafe { kevent(q, 0 as *const Event, 0, all.as_mut_ptr(), MOST as i32, limit) };
+    if n < 0 {
+        if wrong() != 4 {
+            crate::start::stop("the system cannot say what happens to sockets", nowhere());
+        }
+        return;
+    }
+    for i in 0..n as usize {
+        let e = &all[i];
+        if e.who != 0 {
+            unsafe { (*(e.who as *mut Waits)).happens(e.kind == READS, e.kind == WRITES) };
+        }
+    }
+}

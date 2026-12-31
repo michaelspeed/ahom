@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/event.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -130,8 +131,19 @@ static ssize_t l_readlink(const char *path, char *to, size_t n) {
 }
 
 static void *l_mmap(void *at, size_t n, int may, int how, int file, off_t from) {
+    // MAP_PRIVATE, MAP_ANONYMOUS and MAP_NORESERVE
+    if (how == 0x4022) return mmap(at, n, may, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, file, from);
     if (how != 0x21) die("mmap with an unknown flag");
     return mmap(at, n, may, MAP_SHARED | MAP_ANON, file, from);
+}
+
+static int l_madvise(void *at, size_t n, int what) {
+    // MADV_NOHUGEPAGE, and MADV_DONTNEED, after which the memory is all zeros.
+    if (what == 15) return 0;
+    if (what != 4) die("madvise with an unknown number");
+    size_t guard = 65536;
+    void *p = mmap((char *)at + guard, n - guard, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+    return p == MAP_FAILED ? -1 : 0;
 }
 
 static long l_sysconf(int name) {
@@ -320,6 +332,68 @@ static int l_setsockopt(int s, int level, int name, const void *value, socklen_t
     return -1;
 }
 
+static int l_getsockopt(int s, int level, int name, int *value, socklen_t *n) {
+    if (level != 1 || name != 4) die("getsockopt with an unknown number");
+    int e = getsockopt(s, SOL_SOCKET, SO_ERROR, value, n);
+    if (!e) *value = to_linux(*value);
+    return e;
+}
+
+static int l_getpeername(int s, void *out, socklen_t *len) {
+    int e = getpeername(s, out, len);
+    if (!e) *(uint16_t *)out = family_to(((struct sockaddr *)out)->sa_family);
+    return e;
+}
+
+// Events. An `eventfd` is the end of a pipe here, whose other end has the number after it.
+
+static int l_epoll_create1(int how) {
+    if (how != 0x80000) die("epoll_create1 with an unknown flag");
+    int q = kqueue();
+    hide(q);
+    return q;
+}
+
+static int own_event[2];
+
+static int l_eventfd(unsigned start, int how) {
+    if (start || how != 0x80800) die("eventfd with unknown arguments");
+    if (pipe(own_event)) return -1;
+    hide(own_event[0]);
+    hide(own_event[1]);
+    fcntl(own_event[0], F_SETFL, O_NONBLOCK);
+    fcntl(own_event[1], F_SETFL, O_NONBLOCK);
+    return own_event[1];
+}
+
+#ifdef __aarch64__
+struct event { uint32_t what; uint64_t who; };
+#else
+struct __attribute__((packed)) event { uint32_t what; uint64_t who; };
+#endif
+
+static int l_epoll_ctl(int q, int what, int file, struct event *e) {
+    struct kevent both[2];
+    if (what != 1 || !(e->what & 0x80000000u) || e->what & ~0x80002005u & ~0x18u)
+        die("epoll_ctl with unknown arguments");
+    if (file == own_event[1]) file = own_event[0];
+    EV_SET(&both[0], file, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, (void *)e->who);
+    EV_SET(&both[1], file, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, (void *)e->who);
+    return kevent(q, both, e->what & 4 ? 2 : 1, 0, 0, 0);
+}
+
+static int l_epoll_wait(int q, struct event *out, int most, int ms) {
+    struct kevent all[64];
+    struct timespec t = {ms / 1000, ms % 1000 * 1000000};
+    int n = kevent(q, 0, 0, all, most < 64 ? most : 64, ms < 0 ? 0 : &t);
+    for (int i = 0; i < n; i++) {
+        int reads = all[i].filter == EVFILT_READ;
+        out[i].who = (uint64_t)all[i].udata;
+        out[i].what = (reads ? 1 : 4) | (all[i].flags & EV_EOF ? reads ? 0x2000 : 0x10 : 0);
+    }
+    return n;
+}
+
 static ssize_t l_send(int s, const void *from, size_t n, int how) {
     if (how != 0x4000) die("send with an unknown flag");
     return write(s, from, n);
@@ -407,7 +481,7 @@ static const struct { const char *name; void *at; } names[] = {
     SAME(_exit), SAME(access), SAME(atoi), SAME(close), SAME(closedir), SAME(creat), SAME(dup2),
     SAME(exit), SAME(fmax), SAME(fmin), SAME(fmod), SAME(fork), SAME(free), SAME(getenv), SAME(kill),
     SAME(listen), SAME(malloc), SAME(memcmp), SAME(memmem), SAME(memmove), SAME(memset), SAME(mkdir),
-    SAME(poll), SAME(read), SAME(realloc), SAME(realpath), SAME(rename), SAME(rmdir), SAME(round),
+    SAME(poll), SAME(mprotect), SAME(pthread_detach), SAME(pthread_mutex_destroy), SAME(read), SAME(realloc), SAME(realpath), SAME(rename), SAME(rmdir), SAME(round),
     SAME(signal), SAME(strlen), SAME(strtod), SAME(unlink), SAME(usleep), SAME(waitpid), SAME(write),
     SAME(pthread_attr_destroy), SAME(pthread_attr_init), SAME(pthread_attr_setstacksize),
     SAME(pthread_cond_broadcast), SAME(pthread_cond_destroy), SAME(pthread_cond_signal),
@@ -418,7 +492,10 @@ static const struct { const char *name; void *at; } names[] = {
     // What is not.
     {"__errno_location", l_errno}, {"accept4", l_accept4}, {"bind", l_bind},
     {"clock_gettime", l_clock_gettime}, {"connect", l_connect}, {"dlopen", l_dlopen},
-    {"dlsym", l_dlsym}, {"fcntl", l_fcntl}, {"freeaddrinfo", l_freeaddrinfo},
+    {"dlsym", l_dlsym}, {"fcntl", l_fcntl}, {"epoll_create1", l_epoll_create1},
+    {"epoll_ctl", l_epoll_ctl}, {"epoll_wait", l_epoll_wait}, {"eventfd", l_eventfd},
+    {"getpeername", l_getpeername}, {"getsockopt", l_getsockopt}, {"madvise", l_madvise},
+    {"freeaddrinfo", l_freeaddrinfo},
     {"gai_strerror", l_gai_strerror}, {"getaddrinfo", l_getaddrinfo}, {"getrandom", l_getrandom},
     {"getsockname", l_getsockname}, {"mmap", l_mmap}, {"open", l_open}, {"opendir", opendir},
     {"pipe2", l_pipe2}, {"posix_spawn_file_actions_init", l_actions_init},

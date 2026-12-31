@@ -9,8 +9,9 @@ use crate::socket;
 use crate::start::flush;
 use crate::system;
 use crate::system::{now, variable, wrong};
-use crate::task::stopped;
+use crate::task::sleep;
 use crate::types::*;
+use crate::workers::blocking;
 use crate::world::{me, world};
 
 extern "C" {
@@ -295,10 +296,9 @@ fn act(what: u32, a: &str, b: &[u8], n: i64) -> Result<i64, i64> {
         30 => {
             system::when_asked();
             while crate::world::add(&mut world().asked, 0) == 0 {
-                if stopped() {
+                if !sleep(20) {
                     return Err(-6);
                 }
-                system::pause(20);
             }
             Ok(0)
         }
@@ -333,7 +333,13 @@ fn act(what: u32, a: &str, b: &[u8], n: i64) -> Result<i64, i64> {
 
 #[export_name = "ahom_os_call"]
 fn call(what: u32, a: *const u8, a_len: usize, b: *const u8, b_len: usize, n: i64) -> i64 {
-    match act(what, text(a, a_len), bytes(b, b_len), n) {
+    let act = || act(what, text(a, a_len), bytes(b, b_len), n);
+    // Files, input and other programs keep the thread until they are done.
+    let blocks = match what {
+        1..=3 | 5..=8 | 14 | 16..=18 | 28 => true,
+        _ => false,
+    };
+    match if blocks { blocking(&act) } else { act() } {
         Ok(v) => v,
         Err(e) => e,
     }

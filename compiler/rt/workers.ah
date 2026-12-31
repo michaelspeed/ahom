@@ -1,0 +1,782 @@
+//! The threads that run tasks.
+//!
+//! There is one for each processor. Each of these workers has a queue of tasks that are ready, and
+//! takes some from others when it is empty. A worker without any work looks around for a moment, and
+//! then rests. One of those that rest waits for the system and for the time, see `events`.
+//!
+//! A worker whose task does not come back for a while, or says that it waits for the system, is
+//! `away`. It does not count then, so that another one can take its place.
+
+use crate::events;
+use crate::stack;
+use crate::start::{out_of_memory, stop};
+use crate::system::{Cond, Mutex, now, pause, processors, set_word, start_thread, variable};
+use crate::timers;
+use crate::types::*;
+use crate::world::{Local, add, change, load, me, store, swap, world};
+
+extern "C" {
+    fn malloc(n: usize) -> P;
+    fn memset(p: P, byte: i32, n: usize) -> P;
+}
+
+/// What stands in a queue: a task, or a `Note` about one that has not started.
+pub struct Link {
+    next: *mut Link,
+    /// Null for a note.
+    task: *mut Local,
+}
+
+impl Link {
+    pub fn new() -> Link {
+        Link { next: 0 as *mut Link, task: 0 as *mut Local }
+    }
+}
+
+/// What a new task starts with. It gets a stack when it runs for the first time.
+pub struct Note {
+    pub link: Link,
+    pub code: fn(P),
+    pub data: P,
+    pub group: *mut crate::task::Group,
+    pub number: usize,
+}
+
+struct Queue {
+    lock: Mutex,
+    first: *mut Link,
+    last: *mut Link,
+    count: usize,
+}
+
+pub struct Worker {
+    queue: Queue,
+    /// Stacks for the next tasks. The lock of the queue protects them, too.
+    spare: *mut Local,
+    spare_count: usize,
+    /// Where its own stack ends while it runs a task.
+    pub sp: usize,
+    /// What code between tasks knows about itself.
+    host: *mut Local,
+    /// What to do with a task that comes back.
+    then: usize,
+    /// Whether it runs a task, and does not count while it does.
+    place: usize,
+    /// How many tasks it went on with, and what others saw of that.
+    turns: usize,
+    watched: usize,
+    looked: usize,
+    looked_at: u64,
+    wake: Cond,
+    called: bool,
+    next_idle: *mut Worker,
+    used: bool,
+}
+
+/// A task that comes back is over, waits, or only lets others go first.
+const OVER: usize = 0;
+const WAITS: usize = 1;
+const YIELDS: usize = 2;
+
+const BETWEEN: usize = 0;
+const INSIDE: usize = 1;
+const AWAY: usize = 2;
+
+/// Most threads, for programs that wait in many calls of the system at once.
+const MOST: usize = 1024;
+/// How long a worker looks around before it rests, in nanoseconds.
+const SEARCH: u64 = 50_000;
+/// How long one task alone in a queue is left to the worker that has it. Often this one is about to
+/// wait, and then it is the fastest to go on with the other one.
+const FRESH: u64 = 10_000;
+/// How many stacks a worker keeps for itself.
+const KEEPS: usize = 8;
+/// How long a stack of a worker itself is.
+const STACK: usize = 1 << 20;
+
+pub struct Pool {
+    /// How many workers should run at the same time.
+    limit: usize,
+    /// How many are neither resting nor away, and how many of those look for work.
+    busy: usize,
+    searching: usize,
+    /// How many threads there are, and how many are away.
+    threads: usize,
+    aways: usize,
+    /// Tasks that became ready while no worker was at hand.
+    outside: Queue,
+
+    /// Protects what follows.
+    lock: Mutex,
+    idle: *mut Worker,
+    idle_count: usize,
+    /// The one that waits for the system and the time, whether somebody called it, and when it
+    /// comes back by itself.
+    poller: usize,
+    poked: bool,
+    until: usize,
+    /// The first ones of `workers` were in use at some time.
+    seen: usize,
+    workers: [*mut Worker; 1024],
+
+    spare_lock: Mutex,
+    spare: *mut Local,
+
+    watcher_lock: Mutex,
+    watcher_wake: Cond,
+    watcher_rests: usize,
+}
+
+/// Memory that is all zeros, is never given back, and does not count.
+pub fn forever(n: usize) -> P {
+    unsafe {
+        let p = malloc(n);
+        if p.is_null() {
+            out_of_memory();
+        }
+        memset(p, 0, n);
+        p
+    }
+}
+
+fn pool() -> &mut Pool {
+    unsafe { &mut *world().pool }
+}
+
+/// Makes the pool with the first task, which only the first task can start.
+fn begin() {
+    let p = unsafe { &mut *(forever(size_of::<Pool>()) as *mut Pool) };
+    p.lock.start();
+    p.outside.lock.start();
+    p.spare_lock.start();
+    p.watcher_lock.start();
+    p.watcher_wake.start();
+    let count = processors();
+    p.limit = if count < 1 { 1 } else { count as usize };
+    if let Some(n) = variable("AHOM_WORKERS\0") {
+        let mut limit: usize = 0;
+        for b in &n {
+            if *b >= 48 && *b <= 57 && limit < MOST {
+                limit = limit * 10 + (*b - 48) as usize;
+            }
+        }
+        if limit > 0 {
+            p.limit = limit;
+        }
+    }
+    if p.limit > MOST / 2 {
+        p.limit = MOST / 2;
+    }
+    if crate::order::on() {
+        p.limit = 1;
+    }
+    crate::task::begin();
+    timers::begin();
+    world().pool = &mut *p;
+    if !events::begin() || start_thread(watch, none(), STACK) == 0 {
+        stop("the system cannot start another task", nowhere());
+    }
+}
+
+// Queues
+
+impl Queue {
+    fn push(&mut self, l: *mut Link) {
+        unsafe { (*l).next = 0 as *mut Link };
+        self.lock.lock();
+        if self.first.is_null() {
+            self.first = l;
+        } else {
+            unsafe { (*self.last).next = l };
+        }
+        self.last = l;
+        store(&mut self.count, self.count + 1);
+        self.lock.unlock();
+    }
+
+    /// The lock has to be held.
+    fn take(&mut self) -> *mut Link {
+        let l = self.first;
+        if !l.is_null() {
+            self.first = unsafe { (*l).next };
+            store(&mut self.count, self.count - 1);
+        }
+        l
+    }
+
+    fn pop(&mut self) -> *mut Link {
+        if load(&self.count) == 0 {
+            return 0 as *mut Link;
+        }
+        self.lock.lock();
+        let l = self.take();
+        self.lock.unlock();
+        l
+    }
+}
+
+/// Moves up to `most` tasks to the queue of a worker, and gives one more.
+fn grab(from: &mut Queue, w: &mut Worker, most: usize) -> *mut Link {
+    from.lock.lock();
+    let one = from.take();
+    let first = from.first;
+    let mut last = 0 as *mut Link;
+    let mut n = 0;
+    while n < most && !from.first.is_null() {
+        last = from.take();
+        n += 1;
+    }
+    from.lock.unlock();
+    if n > 0 {
+        unsafe { (*last).next = 0 as *mut Link };
+        let to = &mut w.queue;
+        to.lock.lock();
+        if to.first.is_null() {
+            to.first = first;
+        } else {
+            unsafe { (*to.last).next = first };
+        }
+        to.last = last;
+        store(&mut to.count, to.count + n);
+        to.lock.unlock();
+    }
+    one
+}
+
+/// Lets a worker go on with something, which must not be in a queue already.
+fn ready(l: *mut Link) {
+    let w = me().worker;
+    if w.is_null() {
+        pool().outside.push(l);
+    } else {
+        unsafe { (*w).queue.push(l) };
+    }
+    more();
+}
+
+pub fn ready_task(t: *mut Local) {
+    unsafe {
+        (*t).link.task = t;
+        ready(&mut (*t).link);
+    }
+}
+
+/// Starts a task, which runs soon.
+pub fn ready_note(n: *mut Note) {
+    if world().pool.is_null() {
+        begin();
+    }
+    unsafe {
+        (*n).link.task = 0 as *mut Local;
+        ready(&mut (*n).link);
+    }
+}
+
+// Workers
+
+/// Lets one more worker look for work, if there can be one and none does yet.
+fn more() {
+    let p = pool();
+    if load(&p.searching) != 0 || load(&p.busy) >= p.limit {
+        return;
+    }
+    p.lock.lock();
+    if load(&p.searching) == 0 && load(&p.busy) < p.limit {
+        call();
+    }
+    p.lock.unlock();
+}
+
+/// Wakes a worker, or starts one. The lock has to be held.
+fn call() {
+    let p = pool();
+    if !p.idle.is_null() {
+        let w = unsafe { &mut *p.idle };
+        p.idle = w.next_idle;
+        p.idle_count -= 1;
+        count_in(p);
+        w.called = true;
+        w.wake.wake_one();
+    } else if p.poller != 0 && !p.poked {
+        p.poked = true;
+        count_in(p);
+        events::poke();
+    } else if load(&p.threads) - load(&p.aways) < p.limit && load(&p.threads) < MOST {
+        count_in(p);
+        if !hire(p) {
+            count_out(p);
+            if load(&p.threads) == 0 {
+                stop("the system cannot start another task", nowhere());
+            }
+        }
+    }
+}
+
+fn count_in(p: &mut Pool) {
+    add(&mut p.busy, 1);
+    add(&mut p.searching, 1);
+    if load(&p.watcher_rests) != 0 {
+        p.watcher_lock.lock();
+        store(&mut p.watcher_rests, 0);
+        p.watcher_wake.wake_one();
+        p.watcher_lock.unlock();
+    }
+}
+
+fn count_out(p: &mut Pool) {
+    add(&mut p.searching, usize::MAX);
+    add(&mut p.busy, usize::MAX);
+}
+
+fn hire(p: &mut Pool) -> bool {
+    let mut i = 0;
+    while i < p.seen && unsafe { (*p.workers[i]).used } {
+        i += 1;
+    }
+    if i == p.seen {
+        let w = unsafe { &mut *(forever(size_of::<Worker>()) as *mut Worker) };
+        w.queue.lock.start();
+        w.wake.start();
+        w.host = forever(size_of::<Local>()) as *mut Local;
+        unsafe { (*w.host).worker = &mut *w };
+        p.workers[i] = &mut *w;
+        store(&mut p.seen, i + 1);
+    }
+    let w = unsafe { &mut *p.workers[i] };
+    w.used = true;
+    w.called = false;
+    add(&mut p.threads, 1);
+    let id = start_thread(work, &mut *w as *mut Worker as P, STACK);
+    if id == 0 {
+        w.used = false;
+        add(&mut p.threads, usize::MAX);
+        return false;
+    }
+    crate::system::let_thread_go(id);
+    true
+}
+
+/// A worker itself. It starts as one that looks for work.
+fn work(data: P) -> P {
+    let w = unsafe { &mut *(data as *mut Worker) };
+    set_word(w.host as P);
+    stack::begin_worker(w);
+    let mut l = search(w);
+    while !l.is_null() {
+        go_on(w, l);
+        l = next(w);
+    }
+    stack::end_worker();
+    none()
+}
+
+/// Goes on with a task until it comes back.
+fn go_on(w: &mut Worker, l: *mut Link) {
+    let p = pool();
+    let mut t = unsafe { (*l).task };
+    if t.is_null() {
+        t = fresh(w);
+        unsafe { (*t).note = l as *mut Note };
+    }
+    store(&mut w.turns, w.turns + 1);
+    let host = w.host;
+    store(&mut w.place, INSIDE);
+    unsafe {
+        (*t).worker = &mut *w;
+        set_word(t as P);
+        stack::switch(&mut w.sp, (*t).sp);
+    }
+    set_word(host as P);
+    if swap(&mut w.place, BETWEEN) == AWAY {
+        add(&mut p.busy, 1);
+        add(&mut p.aways, usize::MAX);
+    }
+    match w.then {
+        WAITS => {
+            // It may have been woken before it was here.
+            if !crate::task::rests(t) {
+                unsafe {
+                    (*t).link.task = t;
+                    w.queue.push(&mut (*t).link);
+                }
+            }
+        }
+        YIELDS => unsafe {
+            (*t).link.task = t;
+            w.queue.push(&mut (*t).link);
+        },
+        _ => put_away(w, t),
+    }
+}
+
+/// The next task, or null if this thread should end.
+fn next(w: &mut Worker) -> *mut Link {
+    let p = pool();
+    if w.turns % 64 == 0 {
+        // The others should get their turn, too.
+        if load(&p.poller) == 0 {
+            look_around();
+        }
+        let l = p.outside.pop();
+        if !l.is_null() {
+            return l;
+        }
+    }
+    let l = w.queue.pop();
+    if !l.is_null() {
+        return l;
+    }
+    add(&mut p.searching, 1);
+    // If there are too many, one came back that had been away.
+    if load(&p.busy) > p.limit && !rest(w) {
+        return 0 as *mut Link;
+    }
+    search(w)
+}
+
+/// Finds a task. This worker counts as one that searches until then.
+fn search(w: &mut Worker) -> *mut Link {
+    let p = pool();
+    loop {
+        let start = now();
+        loop {
+            let l = find(w);
+            if !l.is_null() {
+                if add(&mut p.searching, usize::MAX) == 1 {
+                    // There may be more, and somebody should wait for the system.
+                    if load(&p.poller) == 0 || is_work(1) {
+                        more();
+                    }
+                }
+                return l;
+            }
+            if load(&p.poller) == 0 && !is_work(1) || now() - start > SEARCH {
+                break;
+            }
+            for _ in 0..64 {
+                load(&p.busy);
+            }
+        }
+        if !rest(w) {
+            return 0 as *mut Link;
+        }
+    }
+}
+
+/// Takes something from any of the queues.
+fn find(w: &mut Worker) -> *mut Link {
+    let p = pool();
+    let l = w.queue.pop();
+    if !l.is_null() {
+        return l;
+    }
+    let count = load(&p.outside.count);
+    if count > 0 {
+        let share = count / p.limit;
+        let l = grab(&mut p.outside, w, if share > 64 { 64 } else { share });
+        if !l.is_null() {
+            return l;
+        }
+    }
+    let seen = load(&p.seen);
+    let own = &mut *w as *mut Worker as usize;
+    for i in 0..seen {
+        // Not all of them start with the same one.
+        let at = p.workers[(i + (own >> 8)) % seen];
+        let other = unsafe { &mut *at };
+        let count = load(&other.queue.count);
+        if count == 0 || at as usize == own || count == 1 && is_fresh(other) {
+            continue;
+        }
+        let half = count / 2;
+        let l = grab(&mut other.queue, w, if half > 64 { 64 } else { half });
+        if !l.is_null() {
+            return l;
+        }
+    }
+    0 as *mut Link
+}
+
+/// Whether a worker went on with another task a moment ago.
+fn is_fresh(w: &mut Worker) -> bool {
+    let turns = load(&w.turns);
+    let at = now();
+    if w.looked != turns {
+        w.looked = turns;
+        w.looked_at = at;
+        return true;
+    }
+    at.saturating_sub(w.looked_at) < FRESH
+}
+
+/// Whether there is something in a queue. The only one in the queue of a worker does not count if at
+/// least two have to be there.
+fn is_work(least: usize) -> bool {
+    let p = pool();
+    if load(&p.outside.count) > 0 {
+        return true;
+    }
+    for i in 0..load(&p.seen) {
+        if load(unsafe { &(*p.workers[i]).queue.count }) >= least {
+            return true;
+        }
+    }
+    false
+}
+
+/// Waits until there may be work. Gives `false` if this thread should end.
+fn rest(w: &mut Worker) -> bool {
+    let p = pool();
+    let mine = &mut *w as *mut Worker as usize;
+    p.lock.lock();
+    count_out(p);
+    if p.poller == 0 {
+        p.poked = false;
+        store(&mut p.poller, mine);
+        p.lock.unlock();
+        let mut due = timers::next_due();
+        loop {
+            // Whoever sets an earlier time looks at `until` after that.
+            store(&mut p.until, due);
+            let again = timers::next_due();
+            if again >= due {
+                break;
+            }
+            due = again;
+        }
+        events::look(if is_work(2) { 0 } else { due });
+        p.lock.lock();
+        store(&mut p.poller, 0);
+        store(&mut p.until, 0);
+        if !p.poked {
+            count_in(p);
+        }
+        p.lock.unlock();
+        timers::ring();
+        return true;
+    }
+    if p.idle_count >= p.limit {
+        w.used = false;
+        add(&mut p.threads, usize::MAX);
+        p.lock.unlock();
+        return false;
+    }
+    w.called = false;
+    w.next_idle = p.idle;
+    p.idle = &mut *w;
+    p.idle_count += 1;
+    // Something may have come since this one looked, when it still counted.
+    if is_work(2) && load(&p.searching) == 0 && load(&p.busy) < p.limit {
+        call();
+    }
+    while !w.called {
+        w.wake.wait(&mut p.lock);
+    }
+    p.lock.unlock();
+    true
+}
+
+/// Sees what the system has to say, without waiting for it.
+fn look_around() {
+    events::look(0);
+    timers::ring();
+}
+
+/// Some task waits for a time that is earlier than those before.
+pub fn sooner(due: usize) {
+    let p = pool();
+    if load(&p.poller) != 0 && load(&p.until) > due {
+        p.lock.lock();
+        if p.poller != 0 && !p.poked && p.until > due {
+            p.poked = true;
+            count_in(p);
+            events::poke();
+        }
+        p.lock.unlock();
+    }
+}
+
+// Tasks and their workers
+
+/// Leaves this task, until something goes on with it.
+fn leave(then: usize) {
+    let t = me();
+    unsafe {
+        let w = &mut *t.worker;
+        w.then = then;
+        stack::switch(&mut t.sp, w.sp);
+    }
+}
+
+/// Waits until `task::rouse` wakes this task. It must have a worker.
+pub fn park() {
+    leave(WAITS);
+}
+
+/// Lets others go first, if there are any.
+pub fn give_way() {
+    let w = me().worker;
+    if !w.is_null() && (load(unsafe { &(*w).queue.count }) > 0 || load(&pool().outside.count) > 0) {
+        leave(YIELDS);
+    }
+}
+
+/// Where each task runs, on a stack of its own. It takes one after the other.
+pub fn live() {
+    loop {
+        crate::task::run(me());
+        leave(OVER);
+    }
+}
+
+/// Calls something that waits for the system by itself. Another worker takes the place of this one.
+/// It must not wait for other tasks.
+pub fn blocking<R>(f: &dyn Fn() -> R) -> R {
+    let w = me().worker;
+    if w.is_null() {
+        return f();
+    }
+    let w = unsafe { &mut *w };
+    let left = go_away(w);
+    // Somebody should wait for the system, too.
+    if left && (load(&pool().poller) == 0 || is_work(1)) {
+        more();
+    }
+    let out = f();
+    if left && change(&mut w.place, AWAY, INSIDE) == AWAY {
+        add(&mut pool().busy, 1);
+        add(&mut pool().aways, usize::MAX);
+    }
+    out
+}
+
+/// Lets a worker not count until its task comes back. Gives `false` if it runs none.
+fn go_away(w: &mut Worker) -> bool {
+    let p = pool();
+    if change(&mut w.place, INSIDE, AWAY) != INSIDE {
+        return false;
+    }
+    add(&mut p.aways, 1);
+    add(&mut p.busy, usize::MAX);
+    true
+}
+
+// Stacks
+
+fn fresh(w: &mut Worker) -> *mut Local {
+    let mut t = 0 as *mut Local;
+    if w.spare_count > 0 {
+        w.queue.lock.lock();
+        t = w.spare;
+        if !t.is_null() {
+            w.spare = unsafe { (*t).after };
+            w.spare_count -= 1;
+        }
+        w.queue.lock.unlock();
+    }
+    if t.is_null() {
+        let p = pool();
+        p.spare_lock.lock();
+        t = p.spare;
+        if !t.is_null() {
+            p.spare = unsafe { (*t).after };
+        }
+        p.spare_lock.unlock();
+    }
+    if t.is_null() {
+        t = forever(size_of::<Local>()) as *mut Local;
+    }
+    if unsafe { (*t).sp } == 0 && !stack::make(unsafe { &mut *t }) {
+        stop("the system cannot start another task", nowhere());
+    }
+    t
+}
+
+fn put_away(w: &mut Worker, t: *mut Local) {
+    if w.spare_count < KEEPS {
+        w.queue.lock.lock();
+        unsafe { (*t).after = w.spare };
+        w.spare = t;
+        w.spare_count += 1;
+        w.queue.lock.unlock();
+    } else {
+        let p = pool();
+        p.spare_lock.lock();
+        unsafe { (*t).after = p.spare };
+        p.spare = t;
+        p.spare_lock.unlock();
+    }
+}
+
+/// Gives the memory of stacks back that no task uses.
+fn tidy(from: *mut Local) {
+    let mut t = from;
+    while !t.is_null() {
+        unsafe {
+            if (*t).sp == 0 {
+                // Those behind it were there the last time.
+                return;
+            }
+            stack::empty(&mut *t);
+            t = (*t).after;
+        }
+    }
+}
+
+// The watcher
+
+/// Looks every now and then whether some task keeps others from running.
+fn watch(_: P) -> P {
+    let p = pool();
+    let host = unsafe { &mut *(forever(size_of::<Local>()) as *mut Local) };
+    set_word(host as *mut Local as P);
+    let mut quiet = 0;
+    loop {
+        pause(10);
+        if load(&p.busy) > 0 {
+            quiet = 0;
+            tick(p);
+            continue;
+        }
+        quiet += 1;
+        if quiet < 5 {
+            continue;
+        }
+        p.spare_lock.lock();
+        tidy(p.spare);
+        p.spare_lock.unlock();
+        for i in 0..load(&p.seen) {
+            let w = unsafe { &mut *p.workers[i] };
+            w.queue.lock.lock();
+            tidy(w.spare);
+            w.queue.lock.unlock();
+        }
+        p.watcher_lock.lock();
+        store(&mut p.watcher_rests, 1);
+        // This order counts as one with that in `count_in`.
+        while add(&mut p.busy, 0) == 0 && load(&p.watcher_rests) != 0 {
+            p.watcher_wake.wait(&mut p.watcher_lock);
+        }
+        store(&mut p.watcher_rests, 0);
+        p.watcher_lock.unlock();
+        quiet = 0;
+    }
+}
+
+fn tick(p: &mut Pool) {
+    if load(&p.poller) == 0 {
+        look_around();
+    }
+    let waits = is_work(1);
+    for i in 0..load(&p.seen) {
+        let w = unsafe { &mut *p.workers[i] };
+        let turns = load(&w.turns);
+        if waits && w.watched == turns {
+            go_away(w);
+        }
+        w.watched = turns;
+    }
+    if waits {
+        more();
+    }
+}

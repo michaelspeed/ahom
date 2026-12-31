@@ -16,6 +16,7 @@ extern "C" {
     fn sigemptyset(set: P) -> i32;
     fn sigaddset(set: P, signal: i32) -> i32;
     fn sigtimedwait(set: P, info: usize, t: *const Time) -> i32;
+    fn madvise(at: usize, n: usize, what: i32) -> i32;
     fn readlink(path: *const u8, to: P, n: usize) -> isize;
     fn statx(folder: i32, path: *const u8, flags: i32, what: u32, out: P) -> i32;
     fn pipe2(out: *mut i32, how: i32) -> i32;
@@ -32,6 +33,11 @@ pub const FORWARD: i32 = 1;
 pub const PROCESSORS: i32 = 84;
 /// `MAP_SHARED` and `MAP_ANONYMOUS`
 pub const SHARED: i32 = 0x21;
+/// `MAP_PRIVATE`, `MAP_ANONYMOUS` and `MAP_NORESERVE`, for stacks
+pub const STACK: i32 = 0x4022;
+/// How many stacks get a page that nobody can touch. Each of them splits an area of memory, and a
+/// program can have 65530 of those.
+pub const GUARDS: usize = 8192;
 /// How to open a file for reading, to write it anew, and to write at its end. Other programs do not
 /// get it.
 pub const READS: usize = 0x8_0000;
@@ -44,11 +50,13 @@ pub const ALONE: i32 = 0x8_0000;
 /// `SOL_SOCKET` and `SO_REUSEADDR`
 pub const SOCKET: i32 = 1;
 pub const REUSE: i32 = 2;
+/// `SO_ERROR`
+pub const ERROR: i32 = 4;
 /// `AI_NUMERICSERV`
 pub const NUMBER: i32 = 0x400;
-/// `EAGAIN`, `EISCONN` and `ECONNABORTED`
+/// `EAGAIN`, `EINPROGRESS` and `ECONNABORTED`
 pub const AGAIN: i32 = 11;
-pub const CONNECTED: i32 = 106;
+pub const CONNECTS: i32 = 115;
 pub const GONE: i32 = 103;
 
 /// `addrinfo` of C.
@@ -66,6 +74,10 @@ pub struct Address {
 /// The number of the last error.
 pub fn wrong() -> i32 {
     unsafe { *__errno_location() }
+}
+
+pub fn wrong_place() -> *mut i32 {
+    unsafe { __errno_location() as *mut i32 }
 }
 
 /// The errors that have a number for programs, or 0.
@@ -109,11 +121,11 @@ pub fn wait_for(c: P, m: P, limit: Time) {
 }
 
 /// The stack of the program itself. Only the pages that it touches take memory.
-const STACK: usize = 1 << 30;
+const FIRST_STACK: usize = 1 << 30;
 
 fn with_stack(code: P) -> P {
     unsafe {
-        crate::world::world().first.floor = ahom_raw_stack() - STACK + (1 << 20);
+        crate::world::world().first.floor = ahom_raw_stack() - FIRST_STACK + (1 << 20);
         (*(&code as *const P as *const fn(P) -> P))(none())
     }
 }
@@ -121,11 +133,23 @@ fn with_stack(code: P) -> P {
 /// Runs the program itself. The first thread has a small stack, so another one does it.
 pub fn begin(code: fn(P) -> P) {
     let code = unsafe { *(&code as *const fn(P) -> P as *const P) };
-    let id = crate::system::start_thread(with_stack, code, STACK);
+    let id = crate::system::start_thread(with_stack, code, FIRST_STACK);
     if id == 0 {
         crate::start::stop("the system cannot start another task", nowhere());
     }
     crate::system::join_thread(id);
+}
+
+/// Large pages would take 2 MB for each stack.
+pub fn prepare_stack(at: usize, size: usize) {
+    // `MADV_NOHUGEPAGE`
+    unsafe { madvise(at, size, 15) };
+}
+
+/// Lets the system have the memory of a stack.
+pub fn empty_stack(at: usize, size: usize) {
+    // `MADV_DONTNEED`
+    unsafe { madvise(at, size, 4) };
 }
 
 /// The path of the program, with a zero at its end.
