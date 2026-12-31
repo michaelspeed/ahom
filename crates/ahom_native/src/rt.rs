@@ -925,12 +925,16 @@ pub unsafe extern "C" fn ahom_push(out: &mut List, c: u32) {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ahom_print(ptr: *const u8, len: usize, line: u8, loc: *const Loc) {
-    let mut out = lock(&OUT);
-    out.extend_from_slice(unsafe { text(ptr, len) }.as_bytes());
-    if line != 0 {
-        out.push(b'\n');
+pub unsafe extern "C" fn ahom_print(ptr: *const u8, len: usize, errors: u8, loc: *const Loc) {
+    let text = unsafe { text(ptr, len) }.as_bytes();
+    if errors != 0 {
+        // What was printed before should be seen before.
+        flush();
+        let _ = std::io::stderr().write_all(text);
+        return;
     }
+    let mut out = lock(&OUT);
+    out.extend_from_slice(text);
     if out.len() > 8192 && !put_out(&mut out) {
         drop(out);
         stop("cannot write to standard output", loc, None);

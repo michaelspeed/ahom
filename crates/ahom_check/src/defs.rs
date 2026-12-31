@@ -6,7 +6,7 @@ use crate::choices::marked;
 use crate::consteval::Val;
 use crate::contract;
 use crate::derive::{self, Arena};
-use crate::service::{LayerDef, STDIO, ServiceDef};
+use crate::service::{LayerDef, ServiceDef};
 use crate::tir::{self, Builtin, ConstId, FnId, Shape};
 use crate::traits::{Answer, Source, TraitDef, header_span};
 use crate::ty::{AdtId, Cap, IntTy, Pred, TraitId, TraitRef, Ty};
@@ -351,12 +351,7 @@ impl<'a> Checker<'a> {
             notes: None,
             arena,
             derives: Vec::new(),
-            services: vec![ServiceDef {
-                name: "Stdio".into(),
-                span: Span::default(),
-                of: None,
-                layers: Vec::new(),
-            }],
+            services: Vec::new(),
             layers: Vec::new(),
             tasks: Vec::new(),
             new_layers: Vec::new(),
@@ -1096,8 +1091,8 @@ impl<'a> Checker<'a> {
     pub fn builtin(name: &str, ns: Ns) -> Option<Def> {
         if ns == Ns::Value {
             return Some(Def::Builtin(match name {
-                "print" => Builtin::Print,
-                "println" => Builtin::Println,
+                "host_print" => Builtin::Print,
+                "host_eprint" => Builtin::Eprint,
                 "panic" => Builtin::Panic,
                 "assert" => Builtin::Assert,
                 "forall" => Builtin::ForAll,
@@ -1119,7 +1114,6 @@ impl<'a> Checker<'a> {
             "String" => Def::String,
             "Vec" => Def::Vec,
             "Box" => Def::Box,
-            "Stdio" => Def::Service(STDIO),
             _ => return None,
         })
     }
@@ -1793,7 +1787,7 @@ impl<'a> Checker<'a> {
         let is_main = module == ROOT && ast.name.name == "main" && self_ty.is_none();
         let ret = if fails.is_empty() || is_main { ret } else { crate::fail::tried(ret, &fails) };
         let needs = self.needs(&ast.clauses, module);
-        if is_main && needs.iter().any(|n| *n != STDIO) {
+        if is_main && needs.iter().any(|n| self.host_layer(*n).is_none()) {
             let d = Diagnostic::error("E0501", ast.name.span, "nobody can provide this to `main`")
                 .help("`provide { .. } { .. }` inside of it does");
             self.diags.push(d);
@@ -1801,7 +1795,7 @@ impl<'a> Checker<'a> {
         if ast.is_const && !needs.is_empty() {
             self.error("E0411", ast.name.span, "a `const fn` cannot use services");
         }
-        for n in needs.iter().filter(|n| **n != STDIO && !is_main) {
+        for n in needs.iter().filter(|_| !is_main) {
             params.push(self.service_ty(*n));
         }
         let f = &mut self.fns[id];

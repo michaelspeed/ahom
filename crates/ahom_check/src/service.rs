@@ -13,14 +13,11 @@ use crate::ty::{AdtId, IntTy, TraitId, TraitRef, Ty};
 use ahom_syntax::ast::*;
 use ahom_syntax::{Diagnostic, Span, ast};
 
-/// `Stdio`, which the compiler knows.
-pub const STDIO: usize = 0;
-
 pub struct ServiceDef<'a> {
     pub name: String,
     pub span: Span,
-    /// The one that stands for it. `Stdio` has none.
-    pub of: Option<TraitId>,
+    /// The one that stands for it.
+    pub of: TraitId,
     /// The layers whose names start with the service.
     pub layers: Vec<(&'a str, usize)>,
 }
@@ -46,7 +43,7 @@ fn with_self(item: &Item) -> Item {
 
 impl<'a> Checker<'a> {
     pub fn service_ty(&self, service: usize) -> Ty {
-        let id = self.services[service].of.expect("only `Stdio` has no trait");
+        let id = self.services[service].of;
         Ty::Dyn(TraitRef { id, args: Vec::new() }, Vec::new()).shared()
     }
 
@@ -102,7 +99,7 @@ impl<'a> Checker<'a> {
         let id = self.add_trait(module, ast);
         self.dyn_checks.push((id, Vec::new(), s.name.span));
         let (name, span) = (s.name.name.clone(), s.name.span);
-        self.services.push(ServiceDef { name, span, of: Some(id), layers: Vec::new() });
+        self.services.push(ServiceDef { name, span, of: id, layers: Vec::new() });
         self.add(module, Ns::Type, &s.name, item.vis, Def::Service(self.services.len() - 1));
     }
 
@@ -144,10 +141,7 @@ impl<'a> Checker<'a> {
                 }
             };
             let Some(service) = service else { continue };
-            let Some(of) = self.services[service].of else {
-                self.later(l.path.span, "layers for `Stdio` are", 3);
-                continue;
-            };
+            let of = self.services[service].of;
             if l.service.is_none() {
                 let name = &l.path.segments.last().unwrap().ident;
                 if self.services[service].layers.iter().any(|x| x.0 == name.name) {
@@ -240,7 +234,7 @@ impl<'a> Checker<'a> {
             name_span: span,
         };
         let mut fields = vec![field("state", Ty::Adt(OPTION, vec![Ty::Tuple(state)]))];
-        for n in needs.iter().filter(|n| **n != STDIO) {
+        for n in needs.iter() {
             fields.push(field(&self.services[*n].name, self.service_ty(*n)));
         }
         fields.push(field("lock", Ty::array(Ty::Int(IntTy::Usize), 2)));
@@ -249,17 +243,23 @@ impl<'a> Checker<'a> {
         self.layers[id].needs = needs;
     }
 
+    /// What stands behind a service in `main` and in tests, if the system has something.
+    pub fn host_layer(&self, service: usize) -> Option<usize> {
+        let s = &self.services[service];
+        let found = s.layers.iter().find(|l| l.0 == "host")?.1;
+        self.is_std(self.layers[found].module).then_some(found)
+    }
+
     /// Whether the function belongs to a service, or to a layer.
     pub fn of_service(&self, id: FnId) -> bool {
         let f = &self.fns[id];
-        f.layer.is_some()
-            || f.in_trait.is_some_and(|t| self.services.iter().any(|s| s.of == Some(t)))
+        f.layer.is_some() || f.in_trait.is_some_and(|t| self.services.iter().any(|s| s.of == t))
     }
 
     /// The function of a service, or a layer that belongs to it.
     fn in_service(&self, service: usize, name: &str) -> Option<Def> {
         let s = &self.services[service];
-        let of = s.of.and_then(|t| self.traits[t].fns.get(name));
+        let of = self.traits[s.of].fns.get(name);
         let layer = s.layers.iter().find(|l| l.0 == name);
         of.map(|f| Def::Fn(*f)).or(layer.map(|l| Def::Layer(l.1)))
     }
@@ -286,18 +286,47 @@ impl<'a> Body<'_, 'a> {
         found
     }
 
-    pub fn has_service(&self, service: usize) -> bool {
-        self.services.iter().any(|s| s.0 == service)
+    /// Whether a service can be used here. What the host has is made the first time that a test
+    /// or `main` asks for it.
+    pub fn has_service(&mut self, service: usize) -> bool {
+        if self.service_at(service).is_some() {
+            return true;
+        }
+        let Some(layer) = self.ck.host_layer(service).filter(|_| self.needs.is_none()) else {
+            return false;
+        };
+        let mut stmts = Vec::new();
+        let (before, first) = (self.services.len(), self.locals.len());
+        self.make_layer(layer, "host", Vec::new(), Vec::new(), Span::default(), &mut stmts);
+        self.host_services.extend(self.services.split_off(before));
+        self.host_locals.extend(first..self.locals.len());
+        self.host.extend(stmts);
+        true
+    }
+
+    /// Makes what the body uses of the system first.
+    pub fn with_host(&mut self, e: Expr) -> Expr {
+        if self.host.is_empty() {
+            return e;
+        }
+        let (ty, span) = (e.ty.clone(), e.span);
+        mk(ExprKind::Block(std::mem::take(&mut self.host), Some(Box::new(e))), ty, span)
+    }
+
+    /// The variable that holds a service.
+    fn service_at(&self, service: usize) -> Option<usize> {
+        let mut all = self.services.iter().rev().chain(&self.host_services);
+        all.find(|s| s.0 == service).map(|s| s.1)
     }
 
     /// The additional arguments of a call that needs these services.
     pub fn given(&mut self, needs: &[usize], span: Span) -> Vec<Expr> {
         let mut out = Vec::new();
-        for n in needs.iter().filter(|n| **n != STDIO) {
-            out.push(match self.services.iter().rev().find(|s| s.0 == *n) {
-                Some((_, local)) => {
-                    let ty = self.locals[*local].ty.clone();
-                    mk(ExprKind::Local(*local), ty, span)
+        for n in needs.iter() {
+            out.push(match self.service_at(*n) {
+                Some(local) => {
+                    let ty = self.locals[local].ty.clone();
+                    mk(ExprKind::Local(local), ty, span)
                 }
                 // Already refused.
                 None => self.err(span),
@@ -349,7 +378,7 @@ impl<'a> Body<'_, 'a> {
     /// The parameters that a function has for the services it needs.
     pub fn offered(&mut self, needs: &[usize], span: Span) -> Vec<Pat> {
         let mut out = Vec::new();
-        for n in needs.iter().filter(|n| **n != STDIO) {
+        for n in needs.iter() {
             let (name, ty) = (self.ck.services[*n].name.clone(), self.ck.service_ty(*n));
             let id = self.local(&name, ty.clone(), false, span);
             self.locals[id].service = true;
@@ -376,7 +405,7 @@ impl<'a> Body<'_, 'a> {
         let whole = mk(ExprKind::Deref(Box::new(this)), Ty::Adt(adt, Vec::new()), span);
         let field =
             |i: usize| mk(ExprKind::Field(Box::new(whole.clone()), i), fields[i].clone(), span);
-        for (i, n) in needs.iter().filter(|n| **n != STDIO).enumerate() {
+        for (i, n) in needs.iter().enumerate() {
             self.offer(*n, field(i + 1), stmts);
         }
         let Ty::Adt(_, args) = &fields[0] else { unreachable!() };
@@ -487,8 +516,10 @@ impl<'a> Body<'_, 'a> {
             _ => return self.error("E0501", path.span, "this is not a layer"),
         };
         let l = &self.ck.layers[id];
-        let (adt, needs, visible, service) = (l.adt, l.needs.clone(), l.visible, l.service);
-        let Some(service) = service else { return };
+        let (adt, needs, visible) = (l.adt, l.needs.clone(), l.visible);
+        if l.service.is_none() {
+            return;
+        }
         self.seen(visible, &path.segments.last().unwrap().ident);
         let name = path_text(path);
         self.check_needs(&needs, &name, e.span);
@@ -497,20 +528,39 @@ impl<'a> Body<'_, 'a> {
         let Ty::Adt(_, state) = &fields[0] else { unreachable!() };
         let Ty::Tuple(tys) = &state[0] else { unreachable!() };
         let args = self.arguments(args, tys, e.span);
-        let args = mk(ExprKind::Tuple(args), state[0].clone(), e.span);
+        let given = self.given(&needs, e.span);
+        self.make_layer(id, &name, args, given, e.span, stmts);
+    }
+
+    /// Makes a layer, and offers its service.
+    fn make_layer(
+        &mut self,
+        id: usize,
+        name: &str,
+        args: Vec<Expr>,
+        given: Vec<Expr>,
+        span: Span,
+        stmts: &mut Vec<Stmt>,
+    ) {
+        let l = &self.ck.layers[id];
+        let (adt, Some(service)) = (l.adt, l.service) else { return };
+        let fields: Vec<Ty> =
+            self.ck.adts[adt].variants[0].fields.iter().map(|f| f.ty.clone()).collect();
+        let Ty::Adt(_, state) = &fields[0] else { unreachable!() };
+        let args = mk(ExprKind::Tuple(args), state[0].clone(), span);
         let some = ExprKind::Adt { adt: OPTION, variant: 1, fields: vec![(0, args)], base: None };
-        let mut parts = vec![mk(some, fields[0].clone(), e.span)];
-        parts.extend(self.given(&needs, e.span));
-        let word = mk(ExprKind::Int(0), Ty::Int(IntTy::Usize), e.span);
+        let mut parts = vec![mk(some, fields[0].clone(), span)];
+        parts.extend(given);
+        let word = mk(ExprKind::Int(0), Ty::Int(IntTy::Usize), span);
         let words = ExprKind::Array(vec![word.clone(), word]);
-        parts.push(mk(words, Ty::array(Ty::Int(IntTy::Usize), 2), e.span));
+        parts.push(mk(words, Ty::array(Ty::Int(IntTy::Usize), 2), span));
         let ty = Ty::Adt(adt, Vec::new());
         let parts = parts.into_iter().enumerate().collect();
         let made = ExprKind::Adt { adt, variant: 0, fields: parts, base: None };
-        let made = mk(made, ty.clone(), e.span);
-        let local = self.keep(&name, ty.clone(), made, stmts);
-        let layer = mk(ExprKind::Local(local), ty.clone(), e.span);
-        let layer = mk(ExprKind::Ref(false, Box::new(layer)), ty.clone().shared(), e.span);
+        let made = mk(made, ty.clone(), span);
+        let local = self.keep(name, ty.clone(), made, stmts);
+        let layer = mk(ExprKind::Local(local), ty.clone(), span);
+        let layer = mk(ExprKind::Ref(false, Box::new(layer)), ty.clone().shared(), span);
         let to = self.ck.service_ty(service);
         let value = self.to_dyn(layer, &ty, to);
         self.offer(service, value, stmts);

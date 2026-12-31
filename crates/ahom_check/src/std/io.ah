@@ -1,0 +1,53 @@
+//! Standard output, standard errors and standard input.
+
+/// What a program shows. `main` and tests have it; everyone else asks for it with
+/// `needs { Stdio }`.
+pub service Stdio {
+    /// Writes text to the standard output.
+    fn write(text: &str);
+
+    /// Writes text to the standard error.
+    fn write_error(text: &str);
+}
+
+/// The streams of the process.
+pub layer Stdio::host {
+    fn write(text: &str) {
+        host_print(text);
+    }
+
+    fn write_error(text: &str) {
+        host_eprint(text);
+    }
+}
+
+/// Collects the output in `out`, such as in a test. Errors are added as well.
+pub layer Stdio::into(out: &mut String) {
+    fn write(text: &str) {
+        out.push_str(text);
+    }
+
+    fn write_error(text: &str) {
+        out.push_str(text);
+    }
+}
+
+/// Writes text to the standard output.
+pub fn print(text: &str) needs { Stdio } {
+    Stdio::write(text);
+}
+
+/// Writes text to the standard output, and ends the line.
+pub fn println(text: &str) needs { Stdio } {
+    Stdio::write("{text}\n");
+}
+
+/// Writes text to the standard error.
+pub fn eprint(text: &str) needs { Stdio } {
+    Stdio::write_error(text);
+}
+
+/// Writes text to the standard error, and ends the line.
+pub fn eprintln(text: &str) needs { Stdio } {
+    Stdio::write_error("{text}\n");
+}

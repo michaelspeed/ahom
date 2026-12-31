@@ -9,7 +9,7 @@ use std::ops::Range;
 pub struct Uses {
     pub found: BTreeMap<LocalId, (FnKind, Span)>,
     inside: Range<LocalId>,
-    /// Variables for `old(..)`. They have numbers inside, but belong to the function.
+    /// Variables for `old(..)` and for the services of the system. They have numbers inside, but belong to the function.
     olds: Vec<LocalId>,
 }
 

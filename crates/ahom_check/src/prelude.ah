@@ -559,9 +559,12 @@ impl<I: Iterator, F: FnMut(&I::Item) -> bool> Iterator for TakeWhile<I, F> {
 
 // The compiler knows some types by their position, so this comes last.
 pub mod std {
+    pub mod io;
+
     pub mod sync;
 
     pub mod time;
 }
 
+pub use std::io::{Stdio, eprint, eprintln, print, println};
 pub use std::sync::spawn;

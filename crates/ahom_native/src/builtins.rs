@@ -30,11 +30,11 @@ impl Gen<'_, '_, '_> {
         let word = |g: &mut Self, v: i64| g.b.ins().iconst(types::I32, v);
         let v = match b {
             B::Assert => unreachable!("an expression of its own"),
-            B::Print | B::Println => {
+            B::Print | B::Eprint => {
                 let v = self.operand(&es[0])?;
                 let (p, n) = self.words(v);
-                let (line, loc) = (byte(self, b == B::Println), self.loc(span));
-                self.rt("print", &[p, n, line, loc]);
+                let (errors, loc) = (byte(self, b == B::Eprint), self.loc(span));
+                self.rt("print", &[p, n, errors, loc]);
                 return Ok(self.unit(want));
             }
             B::Panic => {

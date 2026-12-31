@@ -903,10 +903,15 @@ impl<'p, 'o> Vm<'p, 'o> {
 
     fn builtin(&mut self, b: Builtin, mut args: Vec<Value>, ty: &Ty, span: Span) -> Res {
         match b {
-            Builtin::Print | Builtin::Println => {
-                let end = if b == Builtin::Println { "\n" } else { "" };
+            Builtin::Eprint => {
+                // Nobody is left to hear about it if this fails.
+                let _ = self.out.flush();
+                let _ = write!(std::io::stderr(), "{}", args[0].str());
+                Ok(Value::unit())
+            }
+            Builtin::Print => {
                 // Like a closed pipe in other languages, a failed write ends the program.
-                if write!(self.out, "{}{end}", args[0].str()).is_err() {
+                if write!(self.out, "{}", args[0].str()).is_err() {
                     return panic("cannot write to standard output", span);
                 }
                 Ok(Value::unit())

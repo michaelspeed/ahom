@@ -62,7 +62,7 @@ pub fn call(b: B, mut args: Vec<Value>, ty: &Ty) -> Res {
             return Err(crate::NATIVE.into());
         }
         B::Print
-        | B::Println
+        | B::Eprint
         | B::Panic
         | B::Assert
         | B::ForAll

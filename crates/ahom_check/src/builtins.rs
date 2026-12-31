@@ -67,7 +67,7 @@ impl<'a> Body<'_, 'a> {
         let (params, ret) = match (b, ty) {
             // Only reached with the wrong number of arguments.
             (Builtin::ForAll | Builtin::Exists, _) => (vec![Ty::Error, Ty::Error], Ty::Bool),
-            (Builtin::Print | Builtin::Println, _) => (vec![Ty::str_ref()], Ty::unit()),
+            (Builtin::Print | Builtin::Eprint, _) => (vec![Ty::str_ref()], Ty::unit()),
             (Builtin::Panic, _) => (vec![Ty::str_ref()], Ty::Never),
             (Builtin::Assert, _) => (vec![Ty::Bool], Ty::unit()),
             (Builtin::Replace, _) => {

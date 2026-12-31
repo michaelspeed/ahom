@@ -293,6 +293,7 @@ pub fn check_test<'a>(
     b.handlers.push(Handler::Panic { what: "the test", row: None });
     let e = b.block(&test.body, Some(&unit));
     let expr = b.coerce(e, &unit);
+    let expr = b.with_host(expr);
     let mut body = tir::Body { locals: 0, ty: unit.clone(), expr };
     b.finish(&mut params, &mut body);
     let name = match &test.name.kind {

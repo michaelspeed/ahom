@@ -159,7 +159,7 @@ impl Checker<'_> {
             }
             Def::Service(id) => {
                 let s = &self.services[id];
-                let fns = s.of.iter().flat_map(|t| self.traits[*t].fns.values());
+                let fns = self.traits[s.of].fns.values();
                 out.extend(fns.map(|f| self.fn_choice(*f, Kind::Function)));
                 for (name, l) in &s.layers {
                     out.extend(self.def_choice(name, Def::Layer(*l)));
@@ -196,7 +196,7 @@ impl Checker<'_> {
 const BUILTIN: &[&str] = &[
     "print", "println", "panic", "assert", "forall", "exists", "replace", "size_of", "i8", "i16",
     "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64",
-    "bool", "char", "str", "String", "Vec", "Box", "Stdio",
+    "bool", "char", "str", "String", "Vec", "Box",
 ];
 
 /// The methods that `builtin_method` knows for a type.

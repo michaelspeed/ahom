@@ -394,7 +394,8 @@ impl Body<'_, '_> {
                     self.irrefutable(p, "a parameter");
                 }
                 self.value(&mut code.body);
-                let olds: Vec<_> = self.olds.iter().map(|o| o.id).collect();
+                let mut olds: Vec<_> = self.olds.iter().map(|o| o.id).collect();
+                olds.extend(&self.host_locals);
                 let mut uses = Uses::new(code.locals.clone(), &olds);
                 uses.walk(&mut code.body);
                 for (local, (used, at)) in uses.found {

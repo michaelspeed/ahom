@@ -7,7 +7,6 @@ use crate::defs::{
     Checker, ClosureDef, Def, Dep, Generic, ModId, Ns, PathError, SelfKind, TyScope,
 };
 use crate::fail::Handler;
-use crate::service::STDIO;
 use crate::tir::{self, Builtin, Expr, ExprKind, FnId, FnKind, LocalId, LoopId, Shape};
 use crate::traits::{Answer, Source};
 use crate::ty::{
@@ -87,9 +86,14 @@ pub struct Body<'c, 'a> {
     pub next_defer: usize,
     pub later: Vec<Later>,
     /// `None` allows every service.
-    needs: Option<Vec<usize>>,
+    pub needs: Option<Vec<usize>>,
     /// The variables that hold services of the program. The last one counts.
     pub services: Vec<(usize, LocalId)>,
+    /// Those of the system that this body uses, and what makes them when it starts.
+    pub host_services: Vec<(usize, LocalId)>,
+    pub host: Vec<tir::Stmt>,
+    /// Their variables, which belong to the whole body even if a closure asked first.
+    pub host_locals: Vec<LocalId>,
     uses: Vec<Dep>,
     /// Whether this is the value of a constant, or a `const fn`, which one may call.
     fixed: bool,
@@ -241,6 +245,7 @@ pub fn check_fn<'a>(ck: &mut Checker<'a>, id: FnId) -> tir::Fn {
         // A trait's function without a default, or one that was refused.
         None => mk(ExprKind::Error, Ty::Error, ast.name.span),
     };
+    let expr = b.with_host(expr);
     let mut body = tir::Body { locals: 0, ty: whole, expr };
     b.finish(&mut pats, &mut body);
     let olds = b.fin_olds();
@@ -328,6 +333,9 @@ impl<'c, 'a> Body<'c, 'a> {
             later: Vec::new(),
             needs,
             services: Vec::new(),
+            host_services: Vec::new(),
+            host: Vec::new(),
+            host_locals: Vec::new(),
             uses: Vec::new(),
             fixed: false,
             assoc: HashMap::new(),
@@ -2358,7 +2366,7 @@ impl<'c, 'a> Body<'c, 'a> {
                         .help("write a function or closure that calls it in an `unsafe` block");
                     self.ck.diags.push(d);
                 }
-                if needs.iter().any(|n| *n != STDIO) {
+                if !needs.is_empty() {
                     let message = format!("`{name}` needs services, so it cannot be a value");
                     let d = Diagnostic::error("E0501", span, message)
                         .help(format!("a closure keeps them, as in `|x| {name}(x)`"));
@@ -2668,19 +2676,15 @@ impl<'c, 'a> Body<'c, 'a> {
     }
 
     pub fn check_needs(&mut self, needs: &[usize], name: &str, span: Span) {
-        for n in needs {
+        // A constant cannot call such a function anyway.
+        for n in if self.fixed { &[] } else { needs } {
             let service = self.ck.services[*n].name.clone();
-            let known = match &self.needs {
-                _ if *n != STDIO => self.has_service(*n),
-                Some(allowed) => allowed.contains(n),
-                None => true,
-            };
-            if self.pure && !(known && *n == STDIO) {
+            if self.pure {
                 let message = format!("`{name}` needs `{service}`, and a contract has no services");
                 self.error("E0501", span, message);
                 continue;
             }
-            if known {
+            if self.has_service(*n) {
                 continue;
             }
             let (message, help) = match &self.needs {
@@ -2754,16 +2758,7 @@ impl<'c, 'a> Body<'c, 'a> {
                 mk(ExprKind::Call(id, targs, args), ret, span)
             }
             Value::Service(s, id) => self.service_call(s, id, args, span),
-            Value::Builtin(b, ty) => {
-                if matches!(b, Builtin::Print | Builtin::Println) {
-                    self.check_needs(
-                        &[0],
-                        if b == Builtin::Print { "print" } else { "println" },
-                        span,
-                    );
-                }
-                self.builtin_call(b, &ty, args, wanted, span)
-            }
+            Value::Builtin(b, ty) => self.builtin_call(b, &ty, args, wanted, span),
             Value::Error => {
                 for a in args {
                     self.expr(a, None);

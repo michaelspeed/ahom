@@ -1,0 +1,79 @@
+//# captured: run
+fn report(items: &[i32]) needs { Stdio } {
+    for x in items {
+        println("item {x}");
+    }
+    print("end");
+}
+
+fn main() {
+    let mut out = String::new();
+    provide { Stdio::into(&mut out) } {
+        report(&[1, 2]);
+    }
+    println("{out:?}");
+}
+
+//= "item 1\nitem 2\nend"
+
+//# own_layer: run
+layer Stdio::loud needs { Stdio } {
+    fn write(text: &str) {
+        Stdio::write("> {text}");
+    }
+
+    fn write_error(text: &str) {
+        Stdio::write("! {text}");
+    }
+}
+
+fn main() {
+    println("before");
+    provide { Stdio::loud } {
+        println("a");
+        eprintln("b");
+        let later = |x: i32| println("{x}");
+        later(3);
+        provide { Stdio::loud } {
+            print("c\n");
+        }
+    }
+    println("after");
+}
+
+//= before
+//= > a
+//= ! b
+//= > 3
+//= > > c
+//= after
+
+//# host_by_name: run
+fn main() needs { Stdio } {
+    provide { Stdio::host } {
+        println("a");
+    }
+}
+
+//= a
+
+//# test_reads_output: passes
+fn hello(name: &str) needs { Stdio } {
+    println("hello {name}");
+}
+
+fn main() {}
+
+test "says hello" {
+    let mut out = String::new();
+    provide { Stdio::into(&mut out) } {
+        hello("Ada");
+    }
+    assert(out == "hello Ada\n");
+}
+
+//# as_value: error E0501
+fn main() {
+    let f = println;
+    f("a");
+}

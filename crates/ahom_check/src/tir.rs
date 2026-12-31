@@ -390,7 +390,7 @@ pub enum PatKind {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Builtin {
     Print,
-    Println,
+    Eprint,
     Panic,
     /// Turned into its own expression as soon as it is called.
     Assert,

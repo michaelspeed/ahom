@@ -50,8 +50,11 @@ pub fn inspect(map: &mut SourceMap, root: &File) -> Checked {
 }
 
 /// The modules of `std`. The prelude names them.
-const STD: &[(&str, &str)] =
-    &[("sync", include_str!("std/sync.ah")), ("time", include_str!("std/time.ah"))];
+const STD: &[(&str, &str)] = &[
+    ("io", include_str!("std/io.ah")),
+    ("sync", include_str!("std/sync.ah")),
+    ("time", include_str!("std/time.ah")),
+];
 
 fn standard(map: &mut SourceMap, items: &mut [Item]) {
     for item in items {

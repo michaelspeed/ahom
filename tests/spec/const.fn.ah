@@ -73,7 +73,7 @@ const fn f() -> i32 {
 
 fn main() {}
 
-//# prints: error E0501
+//# prints: error E0411
 const fn f() {
     println("x");
 }
