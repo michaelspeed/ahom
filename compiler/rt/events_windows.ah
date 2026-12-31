@@ -9,7 +9,7 @@ use crate::socket::Waits;
 use crate::system::{Mutex, now};
 use crate::timers::NEVER;
 use crate::types::*;
-use crate::workers::{forever, pass_on};
+use crate::workers::{came_back, forever, pass_on};
 use crate::world::world;
 
 extern "C" {
@@ -177,6 +177,9 @@ pub fn look(until: usize, waits: bool) {
     let found = unsafe { WSAPoll(all, n as u32 + 1, ms) };
     l.lock.lock();
     l.asking -= 1;
+    if waits {
+        came_back();
+    }
     let mut poked = false;
     if found > 0 {
         unsafe {

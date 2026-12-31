@@ -443,8 +443,9 @@ fn search(w: &mut Worker) -> *mut Link {
             let l = find(w);
             if !l.is_null() {
                 if add(&mut p.searching, usize::MAX) == 1 {
-                    // There may be more, and somebody should wait for the system.
-                    if load(&p.poller) == 0 || is_work(1) {
+                    // There may be more. If not, nobody waits for the system until this task does,
+                    // which is soon for most. The watcher looks after the others.
+                    if is_work(1) {
                         more();
                     }
                 }
@@ -545,13 +546,6 @@ fn rest(w: &mut Worker) -> bool {
             due = again;
         }
         events::look(if is_work(2) { 0 } else { due }, true);
-        p.lock.lock();
-        store(&mut p.poller, 0);
-        store(&mut p.until, 0);
-        if !p.poked {
-            count_in(p);
-        }
-        p.lock.unlock();
         timers::ring();
         return true;
     }
@@ -572,6 +566,19 @@ fn rest(w: &mut Worker) -> bool {
     }
     p.lock.unlock();
     true
+}
+
+/// The worker that waited for the system counts again. This comes before it tells the tasks, so that
+/// those do not call another worker for what this one can do.
+pub fn came_back() {
+    let p = pool();
+    p.lock.lock();
+    store(&mut p.poller, 0);
+    store(&mut p.until, 0);
+    if !p.poked {
+        count_in(p);
+    }
+    p.lock.unlock();
 }
 
 /// Something may have come since a worker looked for the last time, when it still counted. The lock
@@ -745,7 +752,13 @@ fn watch(_: P) -> P {
     set_word(host as *mut Local as P);
     let mut quiet = 0;
     loop {
-        pause(10);
+        for _ in 0..10 {
+            pause(1);
+            // The tasks that run take longer, so another worker has to wait for the system.
+            if load(&p.poller) == 0 && load(&p.busy) > 0 {
+                more();
+            }
+        }
         if load(&p.busy) > 0 || is_work(1) {
             quiet = 0;
             tick(p);

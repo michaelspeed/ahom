@@ -8,7 +8,7 @@ use crate::socket::Waits;
 use crate::system::{Time, now, wrong};
 use crate::timers::NEVER;
 use crate::types::*;
-use crate::workers::pass_on;
+use crate::workers::{came_back, pass_on};
 use crate::world::world;
 
 extern "C" {
@@ -82,8 +82,12 @@ pub fn look(until: usize, waits: bool) {
     let limit = if until == NEVER { 0 as *const Time } else { &t as *const Time };
     let q = world().events as i32;
     let n = unsafe { kevent(q, 0 as *const Event, 0, all.as_mut_ptr(), MOST as i32, limit) };
+    let why = if n < 0 { wrong() } else { 0 };
+    if waits {
+        came_back();
+    }
     if n < 0 {
-        if wrong() != 4 {
+        if why != 4 {
             crate::start::stop("the system cannot say what happens to sockets", nowhere());
         }
         return;

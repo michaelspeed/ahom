@@ -8,7 +8,7 @@ use crate::socket::Waits;
 use crate::system::{now, wrong};
 use crate::timers::NEVER;
 use crate::types::*;
-use crate::workers::pass_on;
+use crate::workers::{came_back, pass_on};
 use crate::world::world;
 
 extern "C" {
@@ -83,8 +83,12 @@ pub fn look(until: usize, waits: bool) {
         ms = if left > 1_000_000_000 { 1_000_000_000 } else { left as i32 };
     }
     let n = unsafe { epoll_wait(world().events as i32, p, MOST as i32, ms) };
+    let why = if n < 0 { wrong() } else { 0 };
+    if waits {
+        came_back();
+    }
     if n < 0 {
-        if wrong() != 4 {
+        if why != 4 {
             crate::start::stop("the system cannot say what happens to sockets", nowhere());
         }
         return;
