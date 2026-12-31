@@ -63,7 +63,63 @@ pub fn kind_of(def: Def) -> Kind {
     }
 }
 
+/// The one that someone most likely meant by a name that does not exist.
+pub fn similar<'n>(name: &str, all: impl IntoIterator<Item = &'n str>) -> Option<&'n str> {
+    let most = (name.chars().count() / 3).max(1);
+    let near = all.into_iter().filter(|n| *n != name && !marked(n)).map(|n| (distance(name, n), n));
+    near.filter(|(d, n)| *d <= most && *d < n.chars().count()).min().map(|(_, n)| n)
+}
+
+/// How many letters have to be added, removed, changed or swapped with the next one.
+fn distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut rows = vec![(0..=b.len()).collect::<Vec<usize>>()];
+    for i in 1..=a.len() {
+        let mut row = vec![i];
+        for j in 1..=b.len() {
+            let same = usize::from(a[i - 1] != b[j - 1]);
+            let mut d = (rows[i - 1][j - 1] + same).min(rows[i - 1][j] + 1).min(row[j - 1] + 1);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d = d.min(rows[i - 2][j - 2] + 1);
+            }
+            row.push(d);
+        }
+        rows.push(row);
+    }
+    rows[a.len()][b.len()]
+}
+
+/// The modules of `std` that have something public with this name.
+fn in_std(name: &str) -> impl Iterator<Item = &'static str> {
+    let has = move |text: &str| {
+        text.lines().filter_map(|l| l.strip_prefix("pub ")).any(|l| {
+            let mut words = l.split(|c: char| !c.is_alphanumeric() && c != '_');
+            let kinds = ["fn", "struct", "enum", "trait", "type", "const", "service"];
+            words.by_ref().take(3).any(|w| kinds.contains(&w)) && words.next() == Some(name)
+        })
+    };
+    crate::STD.iter().filter(move |(_, text)| has(text)).map(|s| s.0)
+}
+
 impl Checker<'_> {
+    /// What to write to get at a name that is not in scope, or the name that was meant.
+    pub fn suggest(&self, name: &str, more: &[&str]) -> Option<String> {
+        if marked(name) {
+            return None;
+        }
+        let mut found: Vec<String> = in_std(name).map(|m| format!("std::{m}::{name}")).collect();
+        found.extend(self.own_paths(name).into_iter().map(|p| format!("crate::{p}")));
+        if !found.is_empty() {
+            let all: Vec<String> = found.iter().map(|f| format!("`use {f};`")).collect();
+            return Some(format!("write {}", all.join(" or ")));
+        }
+        let own = self.names_in(crate::defs::ROOT, crate::defs::ROOT);
+        let known = self.names_in(PRELUDE, PRELUDE);
+        let names = own.iter().chain(&known).map(|n| n.0.as_str());
+        let names = names.chain(BUILTIN.iter().copied()).chain(more.iter().copied());
+        similar(name, names).map(|n| format!("did you mean `{n}`?"))
+    }
+
     /// Only the first place that finds something counts: a name can be looked up in several ways.
     fn found(&self, new: Vec<Choice>) {
         let Some(n) = &self.notes else { return };
@@ -295,6 +351,11 @@ impl Body<'_, '_> {
 
     /// Lists the fields and methods that a value has.
     pub fn choose_member(&mut self, base: &Expr) {
+        let out = self.members(base);
+        self.ck.found(out);
+    }
+
+    pub fn members(&mut self, base: &Expr) -> Vec<Choice> {
         let mut out = Vec::new();
         let mut ty = self.full(&base.ty);
         loop {
@@ -347,7 +408,7 @@ impl Body<'_, '_> {
                 _ => break,
             };
         }
-        self.ck.found(out);
+        out
     }
 
     pub fn choose_field(&mut self, adt: AdtId, variant: usize) {

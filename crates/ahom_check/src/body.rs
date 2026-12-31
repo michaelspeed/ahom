@@ -1,7 +1,7 @@
 //! Checks one body: infers types, and makes borrows, dereferences and conversions explicit.
 
 use crate::builtins::TRIED;
-use crate::choices::{Kind, marked};
+use crate::choices::{Kind, marked, similar};
 use crate::contract::Outside;
 use crate::defs::{
     Checker, ClosureDef, Def, Dep, Generic, ModId, Ns, PathError, Right, SelfKind, TyScope,
@@ -1276,6 +1276,15 @@ impl<'c, 'a> Body<'c, 'a> {
                     return Value::Error;
                 }
                 self.ck.path_error(&e, &names(p));
+                let known = self.scopes.iter().flatten().map(|s| s.0.as_str());
+                let name = names(p)[0].name.as_str();
+                if let (PathError::Missing(0), Some(near)) = (e, similar(name, known))
+                    && !marked(name)
+                    && let Some(d) = self.ck.diags.last_mut()
+                    && d.notes.iter().all(|n| !n.1.starts_with("write "))
+                {
+                    d.notes = vec![(None, format!("did you mean `{near}`?"))];
+                }
                 Value::Error
             }
         }
@@ -2617,7 +2626,11 @@ impl<'c, 'a> Body<'c, 'a> {
             let mut d = Diagnostic::error("E0207", name.span, message);
             if !v.fields.is_empty() {
                 let names: Vec<String> = v.fields.iter().map(|f| format!("`{}`", f.name)).collect();
-                d = d.help(format!("it has {}", names.join(", ")));
+                let near = similar(&name.name, v.fields.iter().map(|f| f.name.as_str()));
+                d = d.help(match near {
+                    Some(near) => format!("did you mean `{near}`?"),
+                    None => format!("it has {}", names.join(", ")),
+                });
             }
             self.ck.diags.push(d);
             return None;
@@ -3162,6 +3175,17 @@ impl<'c, 'a> Body<'c, 'a> {
                 .any(|v| v.fields.iter().any(|f| f.name == name.name))
         {
             d = d.help("a field has that name; leave out the parentheses");
+        } else if !marked(&name.name) {
+            let all = self.members(&place);
+            let mut names: Vec<&str> =
+                all.iter().filter(|c| c.kind != Kind::Field).map(|c| c.name.as_str()).collect();
+            names.sort();
+            names.dedup();
+            if let Some(near) = similar(&name.name, names.iter().copied()) {
+                d = d.help(format!("did you mean `{near}`?"));
+            } else if (1..=16).contains(&names.len()) {
+                d = d.help(format!("it has `{}`", names.join("`, `")));
+            }
         }
         self.ck.diags.push(d);
         self.err(span)

@@ -1129,7 +1129,36 @@ impl<'a> Checker<'a> {
         if let PathError::Private(_) = error {
             d = d.help("mark it `pub` to use it from here");
         }
+        // Whoever knows more names adds what they suggest.
+        if let PathError::Missing(0) = error
+            && let Some(text) = self.suggest(&name.name, &[])
+        {
+            d = d.help(text);
+        }
         self.diags.push(d);
+    }
+
+    /// The paths of the program's own items with this name.
+    pub fn own_paths(&self, name: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut todo = vec![(ROOT, String::new())];
+        while let Some((m, path)) = todo.pop() {
+            for ((ns, n), (def, visible, _)) in &self.mods[m].items {
+                if !self.can_see(*visible, ROOT) {
+                    continue;
+                }
+                if n == name && m != ROOT && !out.contains(&format!("{path}{n}")) {
+                    out.push(format!("{path}{n}"));
+                }
+                if let (Ns::Type, Def::Mod(inner)) = (ns, def)
+                    && self.mods[*inner].parent == Some(m)
+                {
+                    todo.push((*inner, format!("{path}{n}::")));
+                }
+            }
+        }
+        out.sort();
+        out
     }
 
     fn follow(

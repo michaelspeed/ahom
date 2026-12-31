@@ -79,7 +79,10 @@ fn judge(case: &Case) -> Result<(), String> {
     if kind == "error" {
         let (code, text) = rest.split_once(' ').unwrap_or((rest, ""));
         let errors: Vec<_> = diags.iter().filter(|d| d.is_error()).collect();
-        let hit = errors.iter().any(|d| d.code == code && d.message.contains(text));
+        let hit = errors.iter().any(|d| {
+            let helps = || d.notes.iter().any(|n| n.1.contains(text));
+            d.code == code && (d.message.contains(text) || helps())
+        });
         expect(hit, format!("expected {rest}, got:\n{shown}"))?;
         // One mistake gives one message.
         return expect(errors.len() == 1, format!("more than one error:\n{shown}"));

@@ -3,6 +3,7 @@
 //! Every change checks the whole program again, which takes milliseconds.
 
 mod edit;
+mod fix;
 pub mod json;
 
 use ahom_check::Notes;
@@ -137,6 +138,12 @@ impl<W: Write> Server<W> {
             }),
             "textDocument/completion" => self.near(path, params, Self::completion),
             "textDocument/signatureHelp" => self.near(path, params, Self::signature),
+            "textDocument/codeAction" => {
+                path.and_then(|p| self.fixes(&p, params)).unwrap_or(Json::List(Vec::new()))
+            }
+            "textDocument/inlayHint" => {
+                path.and_then(|p| self.hints(&p)).unwrap_or(Json::List(Vec::new()))
+            }
             "textDocument/semanticTokens/full" => {
                 path.and_then(|p| self.colours(&p)).unwrap_or(Json::Null)
             }
@@ -376,6 +383,8 @@ fn capabilities() -> Json {
         ("completionProvider", map([("triggerCharacters", texts(&[".", ":"]))])),
         ("signatureHelpProvider", map([("triggerCharacters", texts(&["(", ","]))])),
         ("semanticTokensProvider", colours),
+        ("codeActionProvider", yes()),
+        ("inlayHintProvider", yes()),
     ]);
     let version = env!("CARGO_PKG_VERSION").into();
     map([
@@ -529,16 +538,17 @@ fn symbol(
 
 /// Lines count from 0, and columns in units of UTF-16.
 fn range(f: &SourceFile, s: Span) -> Json {
-    let at = |offset: u32| {
-        let mut offset = (offset as usize).min(f.text.len());
-        while !f.text.is_char_boundary(offset) {
-            offset -= 1;
-        }
-        let (line, start) = f.line(offset);
-        let column = f.text[start..offset].encode_utf16().count();
-        map([("line", line.into()), ("character", column.into())])
-    };
-    map([("start", at(s.lo)), ("end", at(s.hi))])
+    map([("start", position(f, s.lo as usize)), ("end", position(f, s.hi as usize))])
+}
+
+fn position(f: &SourceFile, offset: usize) -> Json {
+    let mut offset = offset.min(f.text.len());
+    while !f.text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    let (line, start) = f.line(offset);
+    let column = f.text[start..offset].encode_utf16().count();
+    map([("line", line.into()), ("character", column.into())])
 }
 
 fn offset(text: &str, line: usize, column: usize) -> Option<u32> {

@@ -45,3 +45,41 @@ fn main() {
     }
     println("{a}");
 }
+
+//# suggests_an_import: error E0101 write `use std::ui::Color;`
+fn main() {
+    Color::hex(1);
+}
+
+//# suggests_an_own_item: error E0101 write `use crate::a::b::deep;`
+mod a {
+    pub mod b {
+        pub fn deep() {}
+    }
+}
+
+fn main() {
+    deep();
+}
+
+//# suggests_a_variable: error E0101 did you mean `total`?
+fn main() {
+    let total = 1;
+    println("{totla}");
+}
+
+//# suggests_a_method: error E0207 did you mean `push`?
+fn main() {
+    let mut v = Vec::from([1]);
+    v.puhs(2);
+}
+
+//# suggests_a_field: error E0207 did you mean `count`?
+struct A {
+    count: i32,
+}
+
+fn main() {
+    let a = A { count: 1 };
+    println("{a.cuont}");
+}

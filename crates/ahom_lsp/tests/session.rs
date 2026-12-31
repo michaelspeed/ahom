@@ -469,3 +469,47 @@ fn failed_proofs_are_shown() {
     let errors = a.errors("a.ah");
     assert!(errors[0][0].contains("may overflow"), "{errors:?}");
 }
+
+/// Errors come with changes that mend them, and names with their types.
+#[test]
+fn errors_can_be_fixed() {
+    let text = "//! About.\n\n/// The start.\nfn main() {\n    let total = 1;\n    \
+                let c = Color::hex(totla);\n    for x in [1u8] {}\n    let y: i32 = 2;\n}\n";
+    let mut s = Session::new("fixes", &[("a.ah", text)]);
+    s.open("a.ah", text);
+    let end = |line: usize| map([("line", line.into()), ("character", 0.into())]);
+    let ask = |s: &mut Session, line: usize| {
+        let range = map([("start", end(line)), ("end", end(line))]);
+        let params = map([("textDocument", s.document("a.ah", "")), ("range", range)]);
+        s.ask("textDocument/codeAction", params)
+    };
+    let (fixes, none) = (ask(&mut s, 5), ask(&mut s, 4));
+    let hints = s.ask("textDocument/inlayHint", map([("textDocument", s.document("a.ah", ""))]));
+    let uri = to_uri(&s.dir.join("a.ah"));
+    let a = s.end();
+    assert!(a.to(none).list().is_empty());
+    let mut found: Vec<(String, String, usize, usize)> = Vec::new();
+    for f in a.to(fixes).list() {
+        let Json::Map(files) = f.get("edit.changes") else { panic!("no changes") };
+        let edit = &files.iter().find(|(k, _)| **k == uri).unwrap().1.list()[0];
+        found.push((
+            f.get("title").str().unwrap().into(),
+            edit.get("newText").str().unwrap().into(),
+            edit.get("range.start.line").num().unwrap(),
+            edit.get("range.start.character").num().unwrap(),
+        ));
+    }
+    let wanted = [
+        ("Add `use std::ui::Color;`", "use std::ui::Color;\n\n", 2, 0),
+        ("Change it to `total`", "total", 5, 23),
+    ];
+    let wanted = wanted.map(|(a, b, c, d)| (a.to_string(), b.to_string(), c, d));
+    assert_eq!(found, wanted);
+    let hints: Vec<(usize, &str)> = a
+        .to(hints)
+        .list()
+        .iter()
+        .map(|h| (h.get("position.line").num().unwrap(), h.get("label").str().unwrap()))
+        .collect();
+    assert_eq!(hints, [(4, ": i32"), (6, ": u8")]);
+}

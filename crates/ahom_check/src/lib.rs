@@ -78,7 +78,7 @@ pub fn offers(map: &mut SourceMap, root: &File, std: bool) -> Checked {
 }
 
 /// The modules of `std`. The prelude names them.
-const STD: &[(&str, &str)] = &[
+pub(crate) const STD: &[(&str, &str)] = &[
     ("app", include_str!("std/app.ah")),
     ("collections", include_str!("std/collections.ah")),
     ("crypto", include_str!("std/crypto.ah")),
