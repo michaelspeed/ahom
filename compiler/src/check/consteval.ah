@@ -617,6 +617,13 @@ impl Eval {
                     return Err(Stop::Failed(Some(Box::new(d))));
                 }
             }
+            let mut edges = Vec::new();
+            for c in &ast.clauses {
+                if let ClauseKind::Edge(name, when, end) = &c.kind && s.bool(when)? {
+                    let EdgeEnd::Holds(e) = end else { return unsupported(c.span) };
+                    edges.push((name, e, c.span));
+                }
+            }
             let depth = s.vars.len();
             let v = match s.block(body) {
                 Err(Stop::Return(v)) => v,
@@ -629,6 +636,13 @@ impl Eval {
                 if let ClauseKind::Ensures(r) = &c.kind && !s.bool(r)? {
                     let message = "this call breaks an `ensures` of `{name}`";
                     let d = Diagnostic::error("E0411", span, message).see(c.span, "written here");
+                    return Err(Stop::Failed(Some(Box::new(d))));
+                }
+            }
+            for (edge, e, at) in edges {
+                if !s.bool(e)? {
+                    let message = "this call breaks the edge `{edge.name}` of `{name}`";
+                    let d = Diagnostic::error("E0411", span, message).see(at, "written here");
                     return Err(Stop::Failed(Some(Box::new(d))));
                 }
             }

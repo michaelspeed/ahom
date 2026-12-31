@@ -172,6 +172,9 @@ pub struct Exec<Z> {
     pub tried: HashSet<FnId>,
     /// How often an equation needed something that has no place in it.
     pub outside: usize,
+    /// Set while edges are looked for: the place of each one that a call was asked about, and
+    /// whether the call may belong to it.
+    pub edges: Option<Vec<(Span, bool)>>,
 }
 
 impl<Z: Fn() -> Started> Exec<Z> {
@@ -212,6 +215,7 @@ impl<Z: Fn() -> Started> Exec<Z> {
             site: None,
             tried: HashSet::new(),
             outside: 0,
+            edges: None,
         }
     }
 

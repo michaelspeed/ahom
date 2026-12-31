@@ -13,7 +13,7 @@ use crate::native;
 use crate::native::target::{System, Target};
 use crate::package;
 use crate::parser;
-use crate::source::SourceMap;
+use crate::source::{SourceMap, Span};
 use crate::tools;
 use crate::verify;
 use std::env::{Env, system};
@@ -334,10 +334,79 @@ fn build(args: &[String]) -> u8 needs { Env, Files, Programs, Random, Stdio } {
     if Files::is_folder(&out) {
         return failed(&"{out} is a folder; choose another name with `-o`");
     }
+    let edges = try_edges(&program, &map, "", 0);
+    let n = edges.open.len();
+    if n > 0 {
+        let what = if n == 1 { "edge was" } else { "edges were" };
+        eprintln("note: {n} {what} not reached; `ahom test` lists them");
+    }
+    if !edges.broken.is_empty() {
+        edges.broken.iter().for_each(|b| eprint("error: {b}"));
+        return 1;
+    }
     match native::build(&mut program, &map, &out, target, g.debug) {
         Ok(_) => 0,
         Err(message) => failed(&message),
     }
+}
+
+/// What came out for the edges of a program.
+#[derive(Default)]
+struct Edges {
+    held: usize,
+    broken: Vec<String>,
+    /// Edges that were not reached.
+    open: Vec<String>,
+}
+
+fn try_edges(
+    program: &Program,
+    map: &SourceMap,
+    only: &str,
+    seed: u64,
+) -> Edges needs { Env, Files, Programs, Stdio } {
+    let mut out = Edges::default();
+    if program.edges.is_empty() {
+        return out;
+    }
+    let solver = verify::find();
+    let cache = verify::Cache::open(verify::Cache::usual());
+    let mut errors = |text: &str| eprint(text);
+    for x in program.edges.iter().filter(|x| x.name.contains(only)) {
+        let t = interp::try_edges(program, x, seed, &mut errors, STACK);
+        if let Some(f) = &t.failure {
+            out.broken.push(broken_edge(f, map));
+            continue;
+        }
+        let missed = x.edges.iter().zip(&t.reached).filter(|e| *e.1 == 0).map(|e| e.0.2);
+        let missed: Vec<Span> = missed.collect();
+        out.held += x.edges.len() - missed.len();
+        if missed.is_empty() {
+            continue;
+        }
+        let never = verify::impossible(program, x, &missed, solver.as_deref(), &cache);
+        for (of, edge, at) in x.edges.iter().filter(|e| missed.contains(&e.2)) {
+            let own = *of == x.name;
+            if never.contains(at) {
+                if own {
+                    let p = map.position(at.file, at.lo);
+                    let place = "{p.file}:{p.line}:{p.column}";
+                    out.broken.push("edge `{edge}` of `{of}` fits no input\n  at {place}\n");
+                }
+                continue;
+            }
+            let from = if own { String::new() } else { " from `{x.name}`" };
+            let why = t.skipped.as_ref().map_or(String::new(), |w| ", because {w}");
+            out.open.push("edge `{edge}` of `{of}` was not reached{from}{why}");
+        }
+    }
+    out
+}
+
+fn broken_edge(f: &interp::EdgeFailure, map: &SourceMap) -> String {
+    let with = if f.args.is_empty() { String::new() } else { " with {f.args}" };
+    let path = f.path.iter().map(|p| p.as_str()).collect().join(" > ");
+    "edge `{f.edge}` breaks in {path}{with}\n{describe(&f.panic, map)}"
 }
 
 /// What a program wrote, even if it is not quite text.
@@ -416,6 +485,9 @@ fn test(args: &[String]) -> u8 needs { Env, Files, Programs, Random, Stdio } {
             tried("contract of `{name}`", trial);
         }
     }
+    let edges = try_edges(&program, &map, &g.only, g.seed);
+    edges.broken.iter().for_each(|b| print("FAILED {b}"));
+    edges.open.iter().for_each(|o| println("note: {o}"));
     for x in program.examples.iter().filter(|x| !x.params.is_empty()) {
         let trial = interp::try_test(&program, x, g.seed, &mut errors, STACK);
         tried("test `{x.name}`", trial);
@@ -456,6 +528,8 @@ fn test(args: &[String]) -> u8 needs { Env, Files, Programs, Random, Stdio } {
             _ => {}
         }
     }
+    passed += edges.held;
+    lost += edges.broken.len();
     println("{passed} passed, {lost} failed");
     if lost == 0 { 0 } else { 1 }
 }

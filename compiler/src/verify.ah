@@ -16,7 +16,8 @@ mod value;
 pub use exec::Problem;
 pub use smt::{Cache, find};
 use crate::check::least;
-use crate::check::tir::{Program, Proof};
+use crate::check::tir::{EdgeCheck, FnId, Marks, Program, Proof};
+use crate::source::Span;
 use crate::diag::Diagnostic;
 use exec::{Exec, Stop};
 use std::env::Env;
@@ -151,6 +152,66 @@ pub fn prove(
     Ok(out)
 }
 
+/// Those of the edges in `open` that no call of the function can lead to, for sure.
+pub fn impossible(
+    program: &Program,
+    x: &EdgeCheck,
+    open: &[Span],
+    z3: Option<&str>,
+    cache: &Cache,
+) -> Vec<Span> needs { Files, Programs } {
+    let (Ok(id), true) = (&x.id, z3.is_some()) else { return Vec::new() };
+    let proof = Proof {
+        id: Some(*id),
+        name: x.name.clone(),
+        span: program.fns[*id].body.expr.span,
+        marks: Marks::default(),
+        names: x.names.clone(),
+        args: String::new(),
+    };
+    let graph = graph::Graph::new(program);
+    let a = attempt(program, &graph, &proof, *id, z3, cache, true);
+    cache.save();
+    // What was not looked at could lead anywhere.
+    let whole = a.ended.is_ok() && a.broken.is_none();
+    let seen = a.edges;
+    if !whole {
+        return Vec::new();
+    }
+    let never = |s: &Span| seen.iter().any(|x| x.0 == *s) && !seen.iter().any(|x| x.0 == *s && x.1);
+    open.iter().filter(|s| never(s)).map(|s| *s).collect()
+}
+
+struct Attempt {
+    ended: Result<(), Stop>,
+    /// Why the solver does not work.
+    broken: Option<String>,
+    problems: Vec<Problem>,
+    edges: Vec<(Span, bool)>,
+}
+
+/// Follows all ways through a function. With `edges`, it notes which ones calls may belong to.
+fn attempt(
+    program: &Program,
+    graph: &graph::Graph,
+    proof: &Proof,
+    id: FnId,
+    z3: Option<&str>,
+    cache: &Cache,
+    edges: bool,
+) -> Attempt needs { Programs } {
+    let solver = smt::Solver::new(|| smt::launch(z3), cache);
+    let mut x = Exec::new(program, graph, solver, id);
+    x.edges = edges.then(|| Vec::new());
+    let ended = x.prove(proof);
+    Attempt {
+        ended,
+        broken: x.solver.broken.take(),
+        problems: take(&mut x.problems),
+        edges: x.edges.take().unwrap_or(Vec::new()),
+    }
+}
+
 fn one(
     program: &Program,
     graph: &graph::Graph,
@@ -162,13 +223,11 @@ fn one(
         let message = "`{proof.name}` was not used with any types that it could be proved for";
         return Ok(Outcome::Skipped(Problem::new(proof.span, message)));
     };
-    let solver = smt::Solver::new(|| smt::launch(z3), cache);
-    let mut x = Exec::new(program, graph, solver, id);
-    let r = x.prove(proof);
-    if let Some(message) = x.solver.broken.take() {
+    let a = attempt(program, graph, proof, id, z3, cache, false);
+    if let Some(message) = a.broken {
         return Err(message);
     }
-    let mut problems = take(&mut x.problems);
+    let mut problems = a.problems;
     if proof.marks.total {
         let endless = graph::endless(program, graph, id);
         problems.extend(endless.into_iter().map(|(span, what)| Problem::new(span, what)));
@@ -176,7 +235,7 @@ fn one(
     if !problems.is_empty() {
         return Ok(Outcome::Failed(problems));
     }
-    Ok(match r {
+    Ok(match a.ended {
         Ok(_) => Outcome::Proved,
         Err(
             Stop { span, what },

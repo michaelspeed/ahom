@@ -8,7 +8,7 @@ pub mod glue;
 pub mod ops;
 pub mod value;
 
-pub use generate::{Trial, try_function, try_test};
+pub use generate::{EdgeFailure, EdgeTrial, Trial, try_edges, try_function, try_test};
 
 use crate::check::tir::{
     Arm,
@@ -205,12 +205,19 @@ impl Vm {
         }
         let outer = replace(&mut self.watch.own, def.own);
         let watched = !def.contracts.is_empty() || def.own.is_some();
+        let traced = self.watch.quiet == 0 && !def.std && self.watch.trace.is_some();
+        if traced && let Some(t) = &mut self.watch.trace {
+            t.path.push(f);
+        }
         let result = if watched && self.watch.quiet == 0 {
             self.call_watched(f, args, outer, span)
         } else {
             self.call_plain(def, args)
         };
         self.watch.own = outer;
+        if traced && let Some(t) = &mut self.watch.trace {
+            t.path.pop();
+        }
         result
     }
 

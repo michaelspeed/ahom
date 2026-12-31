@@ -20,6 +20,7 @@ pub struct Program {
     pub tables: Vec<Vec<FnId>>,
     pub examples: Vec<Example>,
     pub subjects: Vec<Subject>,
+    pub edges: Vec<EdgeCheck>,
     /// What `ahom_verify` has to prove.
     pub proofs: Vec<Proof>,
     /// What a native program is linked with.
@@ -283,8 +284,30 @@ pub struct Contract {
     pub olds: Vec<(LocalId, Expr)>,
     pub result: Option<LocalId>,
     pub ensures: Vec<Clause>,
+    /// Their conditions are among `olds`, and their outcomes among `ensures`.
+    pub edges: Vec<Edge>,
     pub modifies: Option<Modifies>,
     pub decreases: Option<Clause>,
+}
+
+/// An `edge` clause. Its name stands at `span`, which tells it from all others.
+#[derive(Clone, Debug)]
+pub struct Edge {
+    pub name: String,
+    pub span: Span,
+    /// Whether the arguments belong to it.
+    pub taken: LocalId,
+}
+
+/// A function that is tried with its own edges and with those of the functions that it calls.
+#[derive(Clone, Debug)]
+pub struct EdgeCheck {
+    pub name: String,
+    pub names: Vec<String>,
+    /// The function, or why it cannot be tried.
+    pub id: Result<FnId, String>,
+    /// The function that each edge belongs to, its name and its place.
+    pub edges: Vec<(String, String, Span)>,
 }
 
 #[derive(Clone, Debug)]

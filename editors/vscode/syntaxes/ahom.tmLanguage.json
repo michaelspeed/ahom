@@ -40,7 +40,7 @@
         },
         {
           "name": "keyword.other.ahom",
-          "match": "\\b(requires|ensures|modifies|invariant|decreases|example|needs|fails|service|layer|test|linear|derive)\\b(?!\\s*[(:.,=)])"
+          "match": "\\b(requires|ensures|modifies|invariant|decreases|example|edge|needs|fails|service|layer|test|linear|derive)\\b(?!\\s*[(:.,=)])"
         },
         {
           "name": "support.type.ahom",

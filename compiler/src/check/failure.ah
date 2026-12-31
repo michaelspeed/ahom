@@ -508,6 +508,41 @@ impl Body {
         mk(ExprKind::Match(Box::new(e), out), ty, span)
     }
 
+    /// Whether what a function gave, which is in `whole`, is a failure that fits the arm.
+    pub fn fails_as(&mut self, arm: &ast::Arm, whole: usize) -> Expr {
+        let (span, ty) = (arm.span, self.at(&self.locals[whole].ty.clone()));
+        let row = match &ty {
+            Ty::Adt(RESULT, args) => Vec::from([args[1].clone()]),
+            _ => parts(&ty).map_or(Vec::new(), |p| p.1),
+        };
+        let Ty::Adt(adt, _) = ty else {
+            self.error("E0502", span, "this function cannot fail");
+            return self.err(span);
+        };
+        if row.is_empty() {
+            self.error("E0502", span, "this function cannot fail");
+            return self.err(span);
+        }
+        let Some(at) = self.caught(arm, &row) else { return self.err(span) };
+        // `_` stands for every failure.
+        let slots: Vec<usize> = at.map_or((0..row.len()).collect(), |i| Vec::from([i]));
+        let mut arms = Vec::new();
+        for i in slots {
+            let wrap = |pat: Pat| {
+                Pat { kind: PatKind::Variant(adt, i + 1, Vec::from([pat])), ty: ty.clone(), span }
+            };
+            let of = row[i].clone();
+            arms.push(self.arm(arm, &of, &mut Some(Ty::Bool), wrap));
+        }
+        arms.push(tir::Arm {
+            pat: Pat { kind: PatKind::Wild, ty: ty.clone(), span },
+            guard: None,
+            body: mk(ExprKind::Bool(false), Ty::Bool, span),
+        });
+        let whole = mk(ExprKind::Local(whole), ty, span);
+        mk(ExprKind::Match(Box::new(whole), arms), Ty::Bool, span)
+    }
+
     /// Which failure an arm is about. `Some(None)` means every one.
     fn caught(&mut self, arm: &ast::Arm, row: &[Ty]) -> Option<Option<usize>> {
         let ty = match &arm.ty {

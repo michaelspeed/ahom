@@ -38,6 +38,7 @@ pub fn build(ck: &Checker, main: FnId) -> Result<(Program, Vec<FnId>), Diagnosti
     for (i, imp) in ck.trait_impls.iter().enumerate() {
         m.implements.extend(imp.fns.values().map(|f| (*f, i)));
     }
+    let first = main;
     let main = m.function(main, Vec::new());
     for id in ck.exported() {
         m.function(id, Vec::new());
@@ -50,6 +51,7 @@ pub fn build(ck: &Checker, main: FnId) -> Result<(Program, Vec<FnId>), Diagnosti
         x.params.iter_mut().for_each(|p| m.pat(p, &[]));
     }
     let subjects = m.subjects();
+    let edges = m.edge_checks(first);
     let mut proofs = m.proofs();
     let mut missing = Vec::new();
     while let Some(t) = m.todo.pop() {
@@ -97,12 +99,23 @@ pub fn build(ck: &Checker, main: FnId) -> Result<(Program, Vec<FnId>), Diagnosti
         tables: m.tables,
         examples,
         subjects,
+        edges,
         proofs,
         libraries: ck.libraries.clone(),
         native: m.native,
         main,
     };
     Ok((program, missing))
+}
+
+/// The functions that some code calls by their names.
+pub fn calls(e: &mut Expr, out: &mut Vec<FnId>) {
+    if let ExprKind::Call(id, ..) | ExprKind::FnValue(id, _) = &e.kind && !out.contains(id) {
+        out.push(*id);
+    }
+    for c in e.children() {
+        calls(c, out);
+    }
 }
 
 fn no_fn() -> Fn {
@@ -381,6 +394,65 @@ impl Mono {
             let Some(args) = self.stand_in(id) else { continue };
             let names = self.param_names(id);
             out.push(Subject { id: self.function(id, args), names });
+        }
+        out
+    }
+
+    /// The edges that a call of the function can belong to.
+    fn edges_of(&self, id: FnId, out: &mut Vec<(String, String, Span)>) {
+        let ck = self.ck;
+        let f = &ck.fns[id];
+        let of_trait = self.implements.get(&id).and_then(|&i| {
+            let tr = ck.trait_impls[i].of_trait.as_ref().unwrap();
+            ck.traits[tr.id].fns.get(&f.name).and_then(|w| ck.fns[*w].contract.as_ref())
+        });
+        for c in of_trait.into_iter().chain(&f.contract) {
+            for e in &c.edges {
+                if !out.iter().any(|o| o.2 == e.span) {
+                    out.push((f.name.clone(), e.name.clone(), e.span));
+                }
+            }
+        }
+    }
+
+    /// The functions that have edges, or call one that has.
+    fn edge_checks(&mut self, main: FnId) -> Vec<EdgeCheck> {
+        let ck = self.ck;
+        let some = |c: &Option<Contract>| c.as_ref().is_some_and(|c| !c.edges.is_empty());
+        if !ck.fns.iter().any(|f| some(&f.contract)) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (id, f) in ck.fns.iter().enumerate() {
+            if !ck.is_own(f.module) || f.in_trait.is_some() || id == main {
+                continue;
+            }
+            let mut edges = Vec::new();
+            self.edges_of(id, &mut edges);
+            if let Some(code) = &f.out {
+                let mut called = Vec::new();
+                calls(&mut code.body.expr.clone(), &mut called);
+                for c in called {
+                    self.edges_of(c, &mut edges);
+                }
+            }
+            if edges.is_empty() {
+                continue;
+            }
+            let at = if !f.needs.is_empty() {
+                Err("it uses services".to_string())
+            } else {
+                match self.stand_in(id) {
+                    Some(args) => Ok(self.function(id, args)),
+                    None => Err("no types are known that it works with".to_string()),
+                }
+            };
+            out.push(EdgeCheck {
+                name: f.name.clone(),
+                names: self.param_names(id),
+                id: at,
+                edges,
+            });
         }
         out
     }

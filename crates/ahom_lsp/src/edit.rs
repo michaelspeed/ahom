@@ -223,6 +223,7 @@ const WORDS: &[&str] = &[
     "invariant",
     "decreases",
     "example",
+    "edge",
     "needs",
     "fails",
     "service",

@@ -548,6 +548,18 @@ impl Formatter {
                 }
                 ClauseKind::Decreases(e) => ("decreases ", self.expr(e), true),
                 ClauseKind::Example(e) => ("example ", self.expr(e), true),
+                ClauseKind::Edge(name, when, end) => {
+                    let mut d = Vec::from([self.name(name), text(": "), self.expr(when)]);
+                    d.push(text(" => "));
+                    match end {
+                        EdgeEnd::Holds(e) => d.push(self.expr(e)),
+                        EdgeEnd::Fails(arm) => {
+                            d.push(text("fails "));
+                            d.push(self.pat(&arm.pat));
+                        }
+                    }
+                    ("edge ", cat(d), true)
+                }
             };
             rows.push(if own_line { Doc::Hard } else { text(" ") });
             rows.push(text(word));

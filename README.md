@@ -99,6 +99,7 @@ fn withdraw(&mut self, amount: i64) -> i64
 | `invariant e` | holds for every value of a struct, or on every turn of a loop |
 | `type Percent = u8 where self <= 100` | a type with a condition, checked where a value arrives |
 | `example f(2) == 4` | a call and its result, checked by `ahom test` |
+| `edge empty: xs.is_empty() => result == 0` | a kind of input that needs care, and what comes out for it |
 
 Conditions can use `a ==> b`, `forall(items, |x| ..)` and `exists(items, |x| ..)`. The contract of a trait's function binds every `impl`.
 
@@ -117,6 +118,29 @@ panic at mid.ah:5:6: `+` overflows `i32`
 ```
 
 This gives a programmer or an AI a precise answer after each change, without tests written by hand. It is a search, not a proof.
+
+### Edges
+
+An `edge` lists a case that is easy to forget. Ahom checks it in the function itself, and in every function that calls it, without tests written by hand:
+
+```rust
+fn average(xs: &[i32]) -> i32
+    edge empty: xs.is_empty() => result == 0
+{ .. }
+
+fn share(xs: &[i32], of: i32) -> i32 {
+    of / average(xs)
+}
+```
+
+`ahom build` refuses this program, because `share` forgot the edge of `average`:
+
+```text
+error: edge `empty` breaks in share > average with xs = [], of = 0
+panic at shop.ah:8:5: division by zero
+```
+
+An edge can also say how the function fails: `edge empty: s.is_empty() => fails ParseError::Empty`. `ahom test` lists the edges that it did not reach. With the solver Z3, it knows when a caller cannot reach one at all. Edges that nobody lists stay unknown. Only the compiler in Ahom has edges so far, not the one in `crates`.
 
 ### Proofs
 

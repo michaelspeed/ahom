@@ -939,8 +939,79 @@ fn failure(trial: Option<ahom_interp::Trial>) -> Option<String> {
 }
 
 fn all_cases() -> Vec<Case> {
+    cases_in("tests/spec")
+}
+
+/// Programs for rules that only the compiler in Ahom knows. `proves TEXT` is what `ahom test` says
+/// when it has the solver.
+fn own_cases() -> Vec<Case> {
+    cases_in("tests/own")
+}
+
+fn judge_own(case: &Case, f: &Folder, runtime: &Path) -> Result<(), String> {
+    let file = format!("{}.ah", case.name.replace('/', "-"));
+    f.write(&file, &format!("{}\n", case.source.trim_end()));
+    let (kind, text) = case.kind.split_once(' ').unwrap_or((&case.kind, ""));
+    let z3 = ahom_verify::find();
+    if kind == "proves" && z3.is_none() {
+        return Ok(());
+    }
+    let ran = |args: &[&str]| {
+        let mut c = Command::new(ahomc());
+        c.args(args).current_dir(&f.0).env("AHOM_RT", runtime).env("AHOM_CACHE", &f.0);
+        c.env("AHOM_STD", root().canonicalize().unwrap().join("library"));
+        let out = c.output().unwrap();
+        let text = [out.stdout, out.stderr].concat();
+        (out.status.code().unwrap_or(-1), String::from_utf8(text).unwrap())
+    };
+    let (status, out) = ran(&["fmt", "--check", &file]);
+    expect(status == 0, format!("this is not in the standard layout: {out}"))?;
+    let exe = f.0.join(format!("{file}.exe"));
+    let build = ["build", &file, "-o", exe.to_str().unwrap()];
+    let (status, out) = match kind {
+        "panic" => ran(&["run", &file]),
+        "error" => ran(&["check", &file]),
+        _ => ran(&["test", &file]),
+    };
+    let wanted = match kind {
+        "passes" => 0,
+        "panic" => 101,
+        "proves" => i32::from(out.contains("FAILED")),
+        _ => 1,
+    };
+    let (code, text) = if kind == "error" { text.split_once(' ').unwrap() } else { ("", text) };
+    let fits = status == wanted && out.contains(text) && out.contains(code);
+    expect(fits, format!("wanted {} but got {status}:\n{out}", case.kind))?;
+    if ["passes", "fails"].contains(&kind) {
+        let (status, out) = ran(&build);
+        expect(status == wanted && exe.exists() == (wanted == 0), format!("build: {out}"))?;
+        expect(out.contains(text), format!("build: {out}"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn rules_of_the_compiler_in_ahom_hold() {
+    if !OWN_CODE {
+        return;
+    }
+    let f = Folder::new("own-rules");
+    let runtime = f.0.join("rt.o");
+    std::fs::write(&runtime, own_runtime(false, OWN)).unwrap();
+    let all = own_cases();
+    assert!(!all.is_empty());
+    let results = each(all.len(), |i| judge_own(&all[i], &f, &runtime));
+    let failed: Vec<String> = all
+        .iter()
+        .zip(results)
+        .filter_map(|(c, r)| r.err().map(|e| format!("--- {}\n{e}", c.name)))
+        .collect();
+    assert!(failed.is_empty(), "{} of {} failed\n{}", failed.len(), all.len(), failed.join("\n"));
+}
+
+fn cases_in(folder: &str) -> Vec<Case> {
     let mut files: Vec<PathBuf> =
-        std::fs::read_dir(root().join("tests/spec")).unwrap().map(|e| e.unwrap().path()).collect();
+        std::fs::read_dir(root().join(folder)).unwrap().map(|e| e.unwrap().path()).collect();
     files.sort();
     files
         .iter()
@@ -982,6 +1053,7 @@ fn every_rule_has_a_test() {
     let tested: BTreeSet<String> = all_cases()
         .iter()
         .map(|c| c.name.split('/').next().unwrap().to_string())
+        .chain(own_cases().iter().map(|c| c.name.split('/').next().unwrap().to_string()))
         .chain(["mod.file", "mod.package", "mod.rights", "mod.api"].map(String::from))
         .filter(|n| n != "later")
         .collect();
@@ -1487,11 +1559,10 @@ fn both_checkers_agree() {
         while let Some(part) = jobs.get(next.fetch_add(1, Relaxed)) {
             let run = |files: &[PathBuf]| {
                 let mut c = Command::new(&exe);
-                c.args(["dev", "found"])
-                    .args(files)
-                    .env("AHOM_STD", root().join("library"));
+                c.args(["dev", "found"]).args(files).env("AHOM_STD", root().join("library"));
                 let out = c.output().unwrap();
-                String::from_utf8_lossy(&out.stdout).into_owned()
+                // Only the compiler in Ahom knows edges, and these programs have none.
+                String::from_utf8_lossy(&out.stdout).replace("edges: [], ", "")
             };
             let theirs = run(part);
             assert!(
@@ -1732,14 +1803,8 @@ fn both_servers_agree_about_all_programs() {
 fn both_compilers_agree() {
     let exe = ahomc();
     let mut files = Vec::new();
-    let places = [
-        "compiler/src/format",
-        "compiler/src",
-        "examples",
-        "tests/spec",
-        "library",
-        "library/std",
-    ];
+    let places =
+        ["compiler/src/format", "compiler/src", "examples", "tests/spec", "library", "library/std"];
     for place in places {
         let all = std::fs::read_dir(root().join(place)).unwrap().map(|e| e.unwrap().path());
         files.extend(all.filter(|p| p.extension().is_some_and(|e| e == "ah")));

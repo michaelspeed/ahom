@@ -10,7 +10,7 @@ use crate::check::defs::Checker;
 use crate::check::failure::Handler;
 use crate::check::tir::{self, Clause, Contract, Expr, ExprKind, FnId, FnKind, LocalId, Modifies};
 use crate::check::ty::{AdtId, Pred, Ty};
-use crate::ast::{self, ClauseKind, ParamKind, StmtKind};
+use crate::ast::{self, BinOp, ClauseKind, EdgeEnd, ParamKind, StmtKind};
 use crate::diag::Diagnostic;
 use crate::source::Span;
 
@@ -75,6 +75,7 @@ pub fn check_contract(ck: &mut Checker, id: FnId) -> Option<Contract> {
         olds: Vec::new(),
         result: None,
         ensures: Vec::new(),
+        edges: Vec::new(),
         modifies: None,
         decreases: None,
     };
@@ -112,13 +113,20 @@ pub fn check_contract(ck: &mut Checker, id: FnId) -> Option<Contract> {
                     b.error("E0002", c.span, "a second `modifies`; list all places in one");
                 }
             }
+            ClauseKind::Edge(name, when, _) => {
+                if out.edges.iter().any(|e| e.name == name.name) {
+                    b.error("E0102", name.span, "a second edge with the name `{name.name}`");
+                }
+                let edge = b.edge(name, when);
+                out.edges.push(edge);
+            }
             _ => {}
         }
     }
     b.can_old = true;
     let promises = ast.clauses.iter().any(
         |c| (match c.kind {
-            ClauseKind::Ensures(_) => true,
+            ClauseKind::Ensures(_) | ClauseKind::Edge(..) => true,
             _ => false,
         }),
     );
@@ -147,16 +155,25 @@ pub fn check_contract(ck: &mut Checker, id: FnId) -> Option<Contract> {
     }
     if let Some(whole) = out.result && let ty @ Ty::Adt(TRIED, _) = b.locals[whole].ty.clone() {
         for c in &mut out.ensures {
-            unless_failed(c, whole, &ty);
+            unless_failed(c, whole, &ty, true);
         }
+    }
+    let ends = ast.clauses.iter().filter_map(|c| match &c.kind {
+        ClauseKind::Edge(_, _, end) => Some(end),
+        _ => None,
+    });
+    for (i, end) in ends.enumerate() {
+        let whole = out.result.expect("it has an edge");
+        let c = b.edge_end(&out.edges[i], end, whole);
+        out.ensures.push(c);
     }
     b.fin_contract(&mut out, pats);
     drop_repeats(ck, before);
     Some(out)
 }
 
-/// A function that fails gives no value, so it does not have to ensure anything about one.
-fn unless_failed(c: &mut Clause, whole: LocalId, ty: &Ty) {
+/// A function that fails gives no value. Then a condition about one is as `failed` says.
+fn unless_failed(c: &mut Clause, whole: LocalId, ty: &Ty, failed: bool) {
     let Ty::Adt(_, args) = ty else { panic("unreachable") };
     let span = c.expr.span;
     let pat = |kind, ty: &Ty| tir::Pat { kind, ty: ty.clone(), span };
@@ -168,7 +185,7 @@ fn unless_failed(c: &mut Clause, whole: LocalId, ty: &Ty) {
         tir::Arm {
             pat: pat(tir::PatKind::Wild, ty),
             guard: None,
-            body: mk(ExprKind::Bool(true), Ty::Bool, span),
+            body: mk(ExprKind::Bool(failed), Ty::Bool, span),
         },
     ]);
     let whole = Box::new(mk(ExprKind::Local(whole), ty.clone(), span));
@@ -213,6 +230,7 @@ pub fn check_invariants(ck: &mut Checker, id: AdtId) -> Option<Contract> {
         olds: Vec::new(),
         result: None,
         ensures: Vec::new(),
+        edges: Vec::new(),
         modifies: None,
         decreases: None,
     };
@@ -467,6 +485,46 @@ impl Body {
         mk(ExprKind::Local(id), ty, span)
     }
 
+    /// Finds out at the start of a call whether it belongs to an edge.
+    fn edge(&mut self, name: &ast::Ident, when: &ast::Expr) -> tir::Edge {
+        let inside = self.locals.len();
+        let c = self.clause(when, Some(&Ty::Bool));
+        let taken = self.local("edge", Ty::Bool, false, name.span);
+        self.olds.push(Old { id: taken, expr: c.expr, inside: inside..taken });
+        tir::Edge { name: name.name.clone(), span: name.span, taken }
+    }
+
+    /// What has to hold at the end of a call that belongs to an edge.
+    fn edge_end(&mut self, edge: &tir::Edge, end: &EdgeEnd, whole: LocalId) -> Clause {
+        let mut c = match end {
+            EdgeEnd::Holds(e) => {
+                let mut c = self.clause(e, Some(&Ty::Bool));
+                if let ty @ Ty::Adt(TRIED, _) = self.locals[whole].ty.clone() {
+                    unless_failed(&mut c, whole, &ty, false);
+                }
+                c
+            }
+            EdgeEnd::Fails(arm) => {
+                let first = self.locals.len();
+                let expr = self.fails_as(arm, whole);
+                Clause {
+                    expr,
+                    text: "fails {self.text(arm.span)}",
+                    locals: first..self.locals.len(),
+                    pure: true,
+                    refined: None,
+                    shown: Vec::new(),
+                }
+            }
+        };
+        c.text = "{c.text}` in its edge `{edge.name}";
+        let span = c.expr.span;
+        let taken = Box::new(mk(ExprKind::Local(edge.taken), Ty::Bool, span));
+        let holds = Box::new(replace(&mut c.expr, mk(ExprKind::Error, Ty::Error, span)));
+        c.expr = mk(ExprKind::Binary(BinOp::Implies, taken, holds), Ty::Bool, span);
+        c
+    }
+
     /// Reads the contract at the start of a loop's body.
     pub fn loop_check(&mut self, body: &ast::Block) -> Option<tir::LoopCheck> {
         let mut invariants = Vec::new();
@@ -496,8 +554,14 @@ impl Body {
         self.settle_all();
         self.fin_params(&mut pats);
         c.params = pats;
+        let taken: Vec<LocalId> = c.edges.iter().map(|e| e.taken).collect();
         for clause in c.requires.iter_mut().chain(&mut c.ensures) {
             self.fin_clause(clause);
+            // Whether the call belongs to an edge is not something that the program wrote.
+            clause.shown.retain(|s| match s.1.kind {
+                ExprKind::Local(id) => !taken.contains(&id),
+                _ => true,
+            });
         }
         if let Some(d) = &mut c.decreases {
             self.fin_measure(d);
@@ -560,7 +624,11 @@ impl Body {
             self.place(&mut o.expr);
             let mut uses = Uses::new(o.inside, &[]);
             uses.walk(&mut o.expr);
-            for (local, (_, span)) in uses.found {
+            for (local, (used, span)) in uses.found {
+                if used == FnKind::Mut {
+                    let name = &self.locals[local].name;
+                    self.error("E0403", span, "a contract cannot change `{name}`");
+                }
                 if local >= self.entry {
                     let name = &self.locals[local].name;
                     let message = "`{name}` did not exist when the function started";

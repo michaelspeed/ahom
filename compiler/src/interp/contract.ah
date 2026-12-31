@@ -24,6 +24,17 @@ pub struct Watch {
     measures: Vec<(FnId, Vec<(i128, IntTy)>)>,
     /// The items that made a `forall` false, the innermost first.
     witnesses: Vec<String>,
+    /// Set while edges are looked for.
+    pub trace: Option<Trace>,
+}
+
+/// Which edges a run came to.
+#[derive(Default)]
+pub struct Trace {
+    /// The functions of the program that are running, without those of `std`.
+    pub path: Vec<FnId>,
+    /// The place of each edge, and how the run got there.
+    pub hits: Vec<(Span, String, Vec<FnId>)>,
 }
 
 fn refuse<T>(message: String, span: Span, note: &str, at: Span) -> Res<T> {
@@ -96,6 +107,17 @@ impl Vm {
                 measured += 1;
             }
             self.fill_olds(&c.olds, &mut frame)?;
+            if let Some(trace) = &mut self.watch.trace {
+                for e in &c.edges {
+                    let taken = frame[e.taken].as_ref().is_some_and(|s| match s.get().get() {
+                        Value::Bool(b) => b,
+                        _ => false,
+                    });
+                    if taken {
+                        trace.hits.push((e.span, e.name.clone(), trace.path.clone()));
+                    }
+                }
+            }
             let (mut before, mut allowed) = (Vec::new(), Vec::new());
             if let Some(m) = &c.modifies {
                 for (i, name) in &m.params {

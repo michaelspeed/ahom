@@ -1,0 +1,267 @@
+//# holds: passes
+fn average(xs: &[i32]) -> i32
+    edge empty: xs.is_empty() => result == 0
+    edge single: xs.len() == 1 => result == xs[0]
+{
+    if xs.is_empty() {
+        return 0;
+    }
+    let mut sum: i64 = 0;
+    for x in xs {
+        sum += *x as i64;
+    }
+    (sum / xs.len() as i64) as i32
+}
+
+struct Order {
+    price: i32,
+    paid: bool,
+}
+
+fn report(orders: &[Order]) -> String
+    ensures !result.is_empty()
+{
+    let totals: Vec<i32> = orders.iter().filter(|o| o.paid).map(|o| o.price).collect();
+    "average {average(&totals)}"
+}
+
+fn main() {
+    println(&report(&[]));
+}
+
+//# breaks_its_own: fails edge `above` breaks in port with s = "65536"
+fn port(s: &str) -> u16 fails { PortError }
+    edge empty: s.is_empty() => fails PortError::Empty
+    edge most: s == "65535" => result == 65535
+    edge above: s == "65536" => fails PortError::TooBig
+{
+    if s.is_empty() {
+        fail PortError::Empty;
+    }
+    let n: u32 = s.parse().unwrap_or(0);
+    if n > 65536 {
+        fail PortError::TooBig;
+    }
+    n as u16
+}
+
+enum PortError {
+    Empty,
+    TooBig,
+}
+
+fn main() {}
+
+//# breaks_a_caller: fails edge `empty` breaks in share > average with xs = [], of = 0
+fn average(xs: &[i32]) -> i32
+    edge empty: xs.is_empty() => result == 0
+{
+    if xs.is_empty() { 0 } else { xs[0] }
+}
+
+fn share(xs: &[i32], of: i32) -> i32 {
+    of / average(xs)
+}
+
+fn main() {
+    println("{share(&[2], 4)}");
+}
+
+//# breaks_a_caller_of_a_method: fails edge `none` breaks in total > cheapest with
+struct Cart {
+    prices: Vec<i32>,
+}
+
+impl Cart {
+    fn cheapest(&self) -> Option<i32>
+        edge none: self.prices.is_empty() => result.is_none()
+    {
+        self.prices.iter().map(|p| *p).min()
+    }
+
+    fn total(&self) -> i32 {
+        self.cheapest().unwrap()
+    }
+}
+
+fn main() {}
+
+//# breaks_through_a_closure: fails edge `odd` breaks in halves > half with
+fn half(n: i32) -> i32
+    edge odd: n % 2 == 1 => result == -1
+{
+    if n % 2 == 1 { -1 } else { n / 2 }
+}
+
+fn halves(ns: &[u8]) -> Vec<u8> {
+    ns.iter().map(|n| half(*n as i32) as u8).collect()
+}
+
+fn main() {}
+
+//# failures: passes
+enum A {
+    Bad(i32),
+    Worse { code: i32 },
+}
+
+enum B {
+    Other,
+}
+
+trait Reader {
+    fn read(&self, n: i32) -> i32 fails { A, B }
+        edge bad: n == 7 => fails A::Bad(_)
+        edge other: n == 8 => fails B::Other
+        edge any: n == 9 => fails _
+        edge good: n == 1 => result == 1;
+}
+
+struct R;
+
+impl Reader for R {
+    fn read(&self, n: i32) -> i32 fails { A, B } {
+        match n {
+            7 => fail A::Bad(1),
+            8 => fail B::Other,
+            9 => fail A::Worse { code: 9 },
+            _ => n,
+        }
+    }
+}
+
+fn first(n: i32) -> Result<i32, B>
+    edge none: n < 0 => fails B::Other
+{
+    if n < 0 { Err(B::Other) } else { Ok(n) }
+}
+
+fn main() {}
+
+//# fails_instead: fails edge `zero` breaks in f with n = 0
+struct Bad;
+
+fn f(n: i32) -> i32 fails { Bad }
+    edge zero: n == 0 => result == 0
+{
+    if n == 0 {
+        fail Bad;
+    }
+    n
+}
+
+fn main() {}
+
+//# sees_the_start: passes
+fn drain_full(v: &mut Vec<i32>)
+    edge full: v.len() == 3 => v.is_empty()
+{
+    if v.len() == 3 {
+        v.clear();
+    }
+}
+
+fn main() {}
+
+//# checked_while_running: panic `f` did not ensure `result == 0` in its edge `big`; result = 123456789
+fn f(n: i32) -> i32
+    edge big: n == 123456789 => result == 0
+{
+    n
+}
+
+fn main() {
+    println("{f(123456789)}");
+}
+
+//# impossible_for_a_caller: proves 2 passed, 0 failed
+fn average(xs: &[i32]) -> i32
+    edge empty: xs.is_empty() => result == 0
+{
+    if xs.is_empty() { 0 } else { xs[0] }
+}
+
+fn share(xs: &[i32]) -> i32 {
+    if xs.is_empty() {
+        return 1;
+    }
+    average(xs)
+}
+
+fn main() {}
+
+//# fits_no_input: proves edge `zero` of `f` fits no input
+fn f(n: i32) -> i32
+    requires n > 0
+    edge zero: n == 0 => result == 0
+{
+    n
+}
+
+fn main() {}
+
+//# is_said_if_not_reached: proves note: edge `deep` of `g` was not reached from `h`
+fn g(n: u64) -> u64
+    edge deep: n == 987654321987 => result == 0
+{
+    if n == 987654321987 { 0 } else { n }
+}
+
+fn h(a: u64, b: u64) -> u64
+    requires a < 1000000 && b < 1000000 && a > 900000 && b > 900000
+{
+    g(a * b)
+}
+
+fn main() {}
+
+//# in_a_constant: error E0411 this call breaks the edge `one` of `c`
+const fn c(n: i32) -> i32
+    edge one: n == 1 => result == 2
+{
+    n
+}
+
+const X: i32 = c(1);
+
+fn main() {
+    let xs = [0; X as usize];
+    println("{xs:?}");
+}
+
+//# needs_a_condition: error E0201 expected `bool`
+fn a(n: i32) -> i32
+    edge x: n => result == 0
+{
+    n
+}
+
+fn main() {}
+
+//# comes_before_the_result: error E0101 `result` is not found
+fn a(n: i32) -> i32
+    edge x: result == 0 => true
+{
+    n
+}
+
+fn main() {}
+
+//# nothing_fails: error E0502 this function cannot fail
+fn a(n: i32) -> i32
+    edge x: n == 1 => fails _
+{
+    n
+}
+
+fn main() {}
+
+//# same_name: error E0102 a second edge with the name `z`
+fn a(n: i32) -> i32
+    edge z: n == 1 => result == 1
+    edge z: n == 2 => result == 2
+{
+    n
+}
+
+fn main() {}

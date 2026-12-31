@@ -3,12 +3,13 @@
 //! The arguments only depend on the name of what is tested and on a seed, so a failure comes back
 //! on every run.
 
-use super::contract::snapshot;
+use super::contract::{Trace, snapshot};
 use super::value::{Place, Value};
 use super::{Panic, Res, Vm, Writer, ended, ops};
 use crate::check::{repeat, without_sign, with_sign};
 use std::sync::Shared;
-use crate::check::tir::{Example, Program, Subject};
+use crate::check::tir::{EdgeCheck, Example, Expr, ExprKind, FnId, Program, Subject};
+use crate::source::Span;
 use crate::check::ty::{IntTy, Ty};
 
 pub const TOO_LONG: &str = "this run takes too long";
@@ -82,6 +83,160 @@ pub fn try_test(
     )
 }
 
+/// How often each edge has to be reached, and how many inputs are made to get there.
+const OFTEN: usize = 20;
+const EDGE_ATTEMPTS: usize = 2000;
+
+pub struct EdgeTrial {
+    /// How many runs that ended well came to each edge.
+    pub reached: Vec<usize>,
+    /// Why the function cannot be tried.
+    pub skipped: Option<String>,
+    pub failure: Option<EdgeFailure>,
+}
+
+pub struct EdgeFailure {
+    pub edge: String,
+    /// The functions from the one that was called to the one with the edge.
+    pub path: Vec<String>,
+    pub args: String,
+    pub panic: Panic,
+}
+
+/// Calls a function with inputs that lead to its own edges and to those of what it calls.
+pub fn try_edges(
+    program: &Program,
+    x: &EdgeCheck,
+    seed: u64,
+    errors: Writer,
+    stack: usize,
+) -> EdgeTrial {
+    let mut out = EdgeTrial { reached: repeat(&0, x.edges.len()), skipped: None, failure: None };
+    let id = match &x.id {
+        Ok(id) => *id,
+        Err(why) => {
+            out.skipped = Some(why.clone());
+            return out;
+        }
+    };
+    let f = &program.fns[id];
+    let seed = x.name.bytes().fold(0xcbf2_9ce4_8422_2325
+        ^ seed, |h, b| { (h ^ b as u64).wrapping_mul(0x100_0000_01b3) });
+    let mut maker = Maker { program, state: seed, known: known(program, id) };
+    let mut fuel = ALL_FUEL;
+    for _ in 0..EDGE_ATTEMPTS {
+        if fuel == 0 || out.reached.iter().all(|n| *n >= OFTEN) {
+            break;
+        }
+        let Some(args) = every(f.params.iter().map(|p| maker.value(&p.ty, 0))) else {
+            out.skipped = Some("no values can be made for its parameters".to_string());
+            return out;
+        };
+        let Some((result, hits)) = edge_attempt(program, id, &args, errors, stack, &mut fuel) else {
+            continue;
+        };
+        let Err(p) = result else {
+            for (e, n) in x.edges.iter().zip(&mut out.reached) {
+                if hits.iter().any(|h| h.0 == e.2) {
+                    *n += 1;
+                }
+            }
+            continue;
+        };
+        if p.message == super::NATIVE {
+            out.skipped = Some("made-up values only work without native code".to_string());
+            return out;
+        }
+        // Other failures are for `ahom test` to find.
+        let Some(last) = hits.last() else { continue };
+        if p.message == TOO_LONG {
+            continue;
+        }
+        let place = last.0;
+        let again = &mut |args: &[Value]| {
+            let mut fuel = FUEL;
+            match edge_attempt(program, id, args, errors, stack, &mut fuel) {
+                Some((r, hits)) if hits.last().is_some_and(|h| h.0 == place) => r.err(),
+                _ => None,
+            }
+        };
+        let (args, panic) = shrink(program, args, p, &x.names, again);
+        let path = last.2.iter().map(|f| program.fns[*f].name.clone()).collect();
+        out.failure = Some(EdgeFailure { edge: last.1.clone(), path, args, panic });
+        return out;
+    }
+    out
+}
+
+type Hits = Vec<(Span, String, Vec<FnId>)>;
+
+/// `None` if the input is not allowed.
+fn edge_attempt(
+    program: &Program,
+    id: FnId,
+    args: &[Value],
+    errors: Writer,
+    stack: usize,
+    fuel: &mut u64,
+) -> Option<(Result<(), Panic>, Hits)> {
+    let mut sink = |_: &str| {};
+    let mut errors = |text: &str| errors(text);
+    let mut vm = Vm::new(program, &mut sink, &mut errors, stack);
+    let start = FUEL.min(*fuel);
+    vm.fuel = Some(start);
+    let args: Vec<Value> = args.iter().map(snapshot).collect();
+    let allowed = args.iter().all(|v| vm.sound(v)) && vm.admits(id, &args);
+    vm.watch.trace = Some(Trace::default());
+    let span = program.fns[id].body.expr.span;
+    let result = allowed.then(|| ended(vm.call(id, args, span).map(drop)));
+    *fuel -= start - vm.fuel.unwrap();
+    let hits = vm.watch.trace.take().map_or(Vec::new(), |t| t.hits);
+    result.map(|r| (r, hits))
+}
+
+/// Values that some code mentions. Chance alone would hardly find them.
+#[derive(Default)]
+struct Known {
+    ints: Vec<i128>,
+    texts: Vec<String>,
+}
+
+impl Known {
+    fn read(&mut self, e: &mut Expr) {
+        match &e.kind {
+            ExprKind::Int(v) => {
+                for v in [*v, v.wrapping_neg(), v.wrapping_add(1), v.wrapping_sub(1)] {
+                    if !self.ints.contains(&v) {
+                        self.ints.push(v);
+                    }
+                }
+            }
+            ExprKind::Str(s) if !self.texts.contains(s) => self.texts.push(s.clone()),
+            _ => {}
+        }
+        for c in e.children() {
+            self.read(c);
+        }
+    }
+}
+
+/// What a function, its contracts and those of the functions that it calls mention.
+fn known(program: &Program, id: FnId) -> Known {
+    let mut out = Known::default();
+    let mut body = program.fns[id].body.expr.clone();
+    out.read(&mut body);
+    let mut all = Vec::from([id]);
+    crate::check::mono::calls(&mut body, &mut all);
+    for f in all {
+        for c in &program.fns[f].contracts {
+            for e in c.clone().exprs() {
+                out.read(e);
+            }
+        }
+    }
+    out
+}
+
 type Admits = &dyn Fn(&mut Vm, &[Value]) -> bool;
 type Run = &dyn Fn(&mut Vm, Vec<Value>) -> Res<()>;
 
@@ -98,7 +253,7 @@ fn trial(
 ) -> Option<Trial> {
     let seed = name.bytes().fold(0xcbf2_9ce4_8422_2325
         ^ seed, |h, b| { (h ^ b as u64).wrapping_mul(0x100_0000_01b3) });
-    let mut maker = Maker { program, state: seed };
+    let mut maker = Maker { program, state: seed, known: Known::default() };
     let mut out = Trial { ran: 0, cut: 0, failure: None };
     let mut fuel = ALL_FUEL;
     for _ in 0..ATTEMPTS {
@@ -310,6 +465,7 @@ fn shorter(s: &str) -> Vec<String> {
 struct Maker {
     program: &Program,
     state: u64,
+    known: Known,
 }
 
 impl Maker {
@@ -327,6 +483,10 @@ impl Maker {
     }
 
     fn int(&mut self, t: IntTy) -> i128 {
+        if !self.known.ints.is_empty() && self.below(3) == 0 {
+            let i = self.below(self.known.ints.len());
+            return ops::wrap(self.known.ints[i], t);
+        }
         let small = self.below(12) as i128;
         match self.below(10) {
             // Small numbers fit together, as an index and a length do.
@@ -354,12 +514,22 @@ impl Maker {
     }
 
     fn text(&mut self) -> String {
+        if !self.known.texts.is_empty() && self.below(3) == 0 {
+            let i = self.below(self.known.texts.len());
+            return self.known.texts[i].clone();
+        }
         let n = self.below(6);
         String::from_chars((0..n).map(|_| self.char()))
     }
 
     fn list(&mut self, t: &Ty, depth: usize) -> Option<Vec<Value>> {
-        let n = if depth >= DEEPEST { 0 } else { self.below(7) };
+        let mut n = if depth >= DEEPEST { 0 } else { self.below(7) };
+        if n > 0 && !self.known.ints.is_empty() && self.below(4) == 0 {
+            let i = self.below(self.known.ints.len());
+            if (0..=64).contains(&self.known.ints[i]) {
+                n = self.known.ints[i] as usize;
+            }
+        }
         let repeats = self.below(3) == 0;
         let mut vs: Vec<Value> = Vec::new();
         for _ in 0..n {

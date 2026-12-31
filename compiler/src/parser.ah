@@ -36,6 +36,8 @@ struct Parser {
     diags: Vec<Diagnostic>,
     /// Set where `Name {` starts a block rather than a struct literal.
     no_struct: bool,
+    /// Set where `Name {` ends a pattern.
+    no_fields: bool,
     depth: usize,
 }
 
@@ -116,7 +118,7 @@ fn describe(tok: &Tok) -> String {
 
 impl Parser {
     fn new(toks: Vec<Token>) -> Parser {
-        Parser { toks, pos: 0, diags: Vec::new(), no_struct: false, depth: 0 }
+        Parser { toks, pos: 0, diags: Vec::new(), no_struct: false, no_fields: false, depth: 0 }
     }
 
     // Tokens
@@ -603,11 +605,32 @@ impl Parser {
                 ClauseKind::Decreases(self.head_expr()?)
             } else if self.eat_word("example") {
                 ClauseKind::Example(self.head_expr()?)
+            } else if self.eat_word("edge") {
+                let name = self.ident()?;
+                self.expect(":")?;
+                let when = self.head_expr()?;
+                self.expect("=>")?;
+                ClauseKind::Edge(name, when, self.edge_end()?)
             } else {
                 return Ok(out);
             };
             out.push(Clause { kind, span: self.from(lo) });
         }
+    }
+
+    fn edge_end(&mut self) -> Res<EdgeEnd> {
+        if !self.eat_word("fails") {
+            return Ok(EdgeEnd::Holds(self.head_expr()?));
+        }
+        // The body of the function can come next.
+        let old = replace(&mut self.no_fields, true);
+        let pat = self.pat();
+        self.no_fields = old;
+        let pat = pat?;
+        let span = pat.span;
+        let yes = Lit { kind: LitKind::Bool(true), span };
+        let body = Expr { kind: ExprKind::Lit(yes), span };
+        Ok(EdgeEnd::Fails(Arm { pat, ty: None, guard: None, body, span }))
     }
 
     fn generics(&mut self) -> Res<Generics> {
@@ -1008,7 +1031,7 @@ impl Parser {
             let path = self.path(false)?;
             if self.eat("(") {
                 PatKind::TupleStruct(path, self.list(")", Self::pat)?)
-            } else if self.eat("{{") {
+            } else if !self.no_fields && self.eat("{{") {
                 let mut fields = Vec::new();
                 let mut rest = false;
                 while !self.at("}}") {

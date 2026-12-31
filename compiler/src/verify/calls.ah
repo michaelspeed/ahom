@@ -198,6 +198,37 @@ impl<Z: Fn() -> Started> Exec<Z> {
         Ok(())
     }
 
+    /// Asks whether the call that starts here may belong to each edge.
+    fn note_edges(&mut self, c: &Contract, st: &mut State, fr: &mut Frame) -> Res<()> {
+        if self.edges.is_none() || self.mute > 0 || self.dry || self.defs.is_some() {
+            return Ok(());
+        }
+        for e in &c.edges {
+            let mut may = false;
+            if !st.dead {
+                let taken = Expr {
+                    kind: crate::check::tir::ExprKind::Local(e.taken),
+                    ty: Ty::Bool,
+                    span: e.span,
+                    moves: false,
+                };
+                let p = self.place(&taken, st, fr)?;
+                let v = self.read(st, &p, e.span)?;
+                let goal = implies(&st.path, &implies(&self.term(&v, e.span)?, &no()));
+                let before = self.problems.len();
+                if goal != "true" {
+                    self.ask(&goal, Problem::new(e.span, "this may be reached"), &[]);
+                }
+                may = self.problems.len() > before;
+                self.problems.truncate(before);
+            }
+            if let Some(all) = &mut self.edges {
+                all.push((e.span, may));
+            }
+        }
+        Ok(())
+    }
+
     /// The value with what is behind its references now.
     fn snapshot(&mut self, st: &State, v: &Val, span: Span) -> Res<Val> {
         Ok(match v {
@@ -576,6 +607,7 @@ impl<Z: Fn() -> Started> Exec<Z> {
                 self.prove_clause(r, st, &fr, problem)?;
             }
             self.fill_olds(&c.olds, st, &mut fr)?;
+            self.note_edges(c, st, &mut fr)?;
             if let Some(m) = &c.modifies {
                 let places = self.modified(m, st, &fr)?;
                 allowed = allowed.or(Some(places));
@@ -863,6 +895,7 @@ impl<Z: Fn() -> Started> Exec<Z> {
                 self.assume_clause(r, &st, &fr)?;
             }
             self.fill_olds(&c.olds, &mut st, &mut fr)?;
+            self.note_edges(c, &mut st, &mut fr)?;
             if let Some(m) = &c.modifies {
                 let allowed = self.modified(m, &mut st, &fr)?;
                 for (i, name) in &m.params {

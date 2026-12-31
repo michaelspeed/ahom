@@ -163,6 +163,15 @@ pub enum ClauseKind {
     Decreases(Expr),
     /// Holds for a certain call. `ahom test` runs it.
     Example(Expr),
+    /// A kind of input that needs care, and what comes out for it.
+    Edge(Ident, Expr, EdgeEnd),
+}
+
+#[derive(Clone, Debug)]
+pub enum EdgeEnd {
+    Holds(Expr),
+    /// The function fails with something that fits the pattern of the arm.
+    Fails(Arm),
 }
 
 #[derive(Clone, Debug)]
