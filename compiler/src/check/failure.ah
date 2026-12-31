@@ -282,7 +282,7 @@ impl Body {
                 {
                     return self.unlisted(&ty, span);
                 }
-                self.stop_with(what, value, span)
+                self.stop_with(&what, value, span)
             }
             Some(Handler::Try { id, row, single: Some(one), value: whole, defers }) => {
                 if !self.unify(&one, &ty) {
