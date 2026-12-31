@@ -285,6 +285,8 @@ pub struct Checker {
     pub impls: HashMap<AdtId, Vec<ImplDef>>,
     pub traits: Vec<TraitDef>,
     pub trait_impls: Vec<ImplDef>,
+    /// Which of them belong to each trait.
+    pub impls_by_trait: Vec<Vec<usize>>,
     pub closures: Vec<ClosureDef>,
     /// Whether a refined type can stand where the next type is read, and the ones that did.
     allow: bool,
@@ -400,6 +402,7 @@ impl Checker {
             impls: HashMap::new(),
             traits: Vec::new(),
             trait_impls: Vec::new(),
+            impls_by_trait: Vec::new(),
             closures: Vec::new(),
             allow: false,
             met: Vec::new(),
@@ -2439,6 +2442,11 @@ impl Checker {
             }
         }
         if def.of_trait.is_some() {
+            let id = def.of_trait.as_ref().map_or(0, |t| t.id);
+            while self.impls_by_trait.len() <= id {
+                self.impls_by_trait.push(Vec::new());
+            }
+            self.impls_by_trait[id].push(self.trait_impls.len());
             self.trait_impls.push(def);
         } else {
             self.impls.get_or_insert_with(adt, || Vec::new()).push(def);

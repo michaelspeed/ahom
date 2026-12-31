@@ -36,6 +36,8 @@ pub struct Shared {
     shapes: Lock<HashMap<AdtId, Shape>>,
     /// The trait function behind each function of a trait's `impl`.
     pub wanted: HashMap<FnId, FnId>,
+    /// Whether the program has linear types at all.
+    pub has_linear: bool,
 }
 
 /// What a type of the program has besides its type arguments.
@@ -231,6 +233,7 @@ fn find_refs(ck: &Checker, ty: &Ty, deep: bool, s: &mut Shape, seen: &mut Vec<(A
 impl Shared {
     pub fn new(ck: &Checker) -> Shared {
         let mut out = Shared::default();
+        out.has_linear = ck.adts.iter().any(|a| a.linear);
         for i in &ck.trait_impls {
             let Some(tr) = &i.of_trait else { continue };
             for (name, id) in &i.fns {

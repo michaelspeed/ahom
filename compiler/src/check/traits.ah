@@ -260,10 +260,9 @@ impl Checker {
 
     fn impls_at(&self, ty: &Ty, tr: &TraitRef, depth: usize) -> Answer {
         let mut maybe = Vec::new();
-        for (i, def) in self.trait_impls.iter().enumerate() {
-            if def.of_trait.as_ref().is_none_or(|t| t.id != tr.id) {
-                continue;
-            }
+        let Some(all) = self.impls_by_trait.get(tr.id) else { return Answer::No };
+        for i in all {
+            let (i, def) = (*i, &self.trait_impls[*i]);
             match self.try_impl(def, ty, tr, depth) {
                 (Fit::Yes, args) => return Answer::Yes(Source::Impl(i, args)),
                 (Fit::Maybe, args) => maybe.push(Source::Impl(i, args)),
@@ -280,13 +279,19 @@ impl Checker {
         for (a, b) in of.args.iter().zip(&tr.args) {
             best = least(best, fit(a, b, &mut binds));
         }
+        if best == Fit::No {
+            return (best, Vec::new());
+        }
         let open = binds.iter().any(Option::is_none);
         let args: Vec<Ty> = binds.into_iter().map(|b| b.unwrap_or(Ty::Error)).collect();
-        if best == Fit::No || open {
+        if open {
             return (best, args);
         }
         for p in &def.preds {
-            let p = self.normalize_pred(&p.subst(&args));
+            let mut p = p.subst(&args);
+            if p.has_assoc() {
+                p = self.normalize_pred(&p);
+            }
             match self.solve_at(&p.ty, &p.tr, depth + 1) {
                 Answer::Yes(_) => {}
                 Answer::Maybe(_) => best = Fit::Maybe,
@@ -440,6 +445,9 @@ impl Checker {
 
     /// Replaces associated types by what they stand for.
     pub fn normalize(&self, ty: &Ty) -> Ty {
+        if !ty.has_assoc() {
+            return ty.clone();
+        }
         ty.map(
             &mut |t| match t {
                 Ty::Assoc(on, tr, name) => {

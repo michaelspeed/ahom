@@ -97,6 +97,12 @@ pub struct Pred {
 }
 
 impl Pred {
+    pub fn has_assoc(&self) -> bool {
+        self.ty.has_assoc()
+            || self.tr.args.iter().any(|t| t.has_assoc())
+            || self.assoc.iter().any(|a| a.1.has_assoc())
+    }
+
     pub fn subst(&self, args: &[Ty]) -> Pred {
         Pred {
             ty: self.ty.subst(args),
@@ -239,14 +245,34 @@ impl Ty {
 
     /// Whether `f` holds for some part.
     pub fn any(&self, f: impl Fn(&Ty) -> bool) -> bool {
-        let mut found = false;
-        self.map(
-            &mut |t| {
-                found |= f(t);
-                None
-            },
-        );
-        found
+        self.has_part(&f)
+    }
+
+    fn has_part(&self, f: &impl Fn(&Ty) -> bool) -> bool {
+        if f(self) {
+            return true;
+        }
+        let some = |ts: &[Ty]| ts.iter().any(|t| t.has_part(f));
+        match self {
+            Ty::Slice(t) | Ty::Vec(t) | Ty::Box(t) | Ty::Range(t) | Ty::Iter(t) => t.has_part(f),
+            Ty::Ref(_, t) | Ty::Ptr(_, t) => t.has_part(f),
+            Ty::Array(t, n) => t.has_part(f) || n.has_part(f),
+            Ty::Tuple(ts) | Ty::Adt(_, ts) | Ty::Closure(_, ts) | Ty::Opaque(_, ts) => some(ts),
+            Ty::Fn(ps, r) => some(ps) || r.has_part(f),
+            Ty::Dyn(tr, assoc) => some(&tr.args) || assoc.iter().any(|a| a.1.has_part(f)),
+            Ty::Assoc(t, tr, _) => t.has_part(f) || some(&tr.args),
+            _ => false,
+        }
+    }
+
+    /// Whether what it stands for depends on an `impl`.
+    pub fn has_assoc(&self) -> bool {
+        self.any(
+            |t| (match t {
+                Ty::Assoc(..) => true,
+                _ => false,
+            }),
+        )
     }
 
     pub fn is_open(&self) -> bool {

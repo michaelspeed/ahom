@@ -34,6 +34,7 @@ pub fn improve(code: &mut Code) {
     share(code);
     simplify(code);
     sweep(code);
+    code.tidy();
 }
 
 /// What only makes sense for code that no other code takes in any more, and that is not improved
@@ -831,15 +832,33 @@ fn find_limits(code: &mut Code, s: &mut Step, seen: &mut Seen, lasting: &[bool])
     r
 }
 
+/// A question in the form that others about the same have too, and whether that is its opposite.
+fn plainly(cc: IntCC, a: Value, b: Value) -> (IntCC, Value, Value, bool) {
+    match cc {
+        IntCC::NotEqual => (IntCC::Equal, a, b, true),
+        IntCC::SignedGreaterThan => (IntCC::SignedLessThan, b, a, false),
+        IntCC::SignedGreaterThanOrEqual => (IntCC::SignedLessThan, a, b, true),
+        IntCC::SignedLessThanOrEqual => (IntCC::SignedLessThan, b, a, true),
+        IntCC::UnsignedGreaterThan => (IntCC::UnsignedLessThan, b, a, false),
+        IntCC::UnsignedGreaterThanOrEqual => (IntCC::UnsignedLessThan, a, b, true),
+        IntCC::UnsignedLessThanOrEqual => (IntCC::UnsignedLessThan, b, a, true),
+        cc => (cc, a, b, false),
+    }
+}
+
 /// Shares the steps of one block.
 fn look(code: &mut Code, steps: &mut [Step], seen: &mut Seen, lasting: &[bool]) {
     for s in steps.iter_mut() {
         s.rename(|v| seen.same.get(v.0 as usize).copied().flatten().unwrap_or(v));
         let reach = find_limits(code, s, seen, lasting);
-        // A value for a key: known ones by their bits, and others only if they last.
+        // A value for a key: known ones by their bits, and variables with their version.
         let part = |v: Value| match code.known(v) {
             Some(n) => Some((n, 1 as u64)),
-            None => if lasting[v.0 as usize] { Some((v.0 as u64, 0 as u64)) } else { None },
+            None if lasting[v.0 as usize] => Some((v.0 as u64, 0 as u64)),
+            None if code.changes[v.0 as usize] => {
+                Some((v.0 as u64 | (seen.version(code, v) + 1) << 32, 0 as u64))
+            }
+            None => None,
         };
         let both = |kind: u64, a: Value, b: Value| -> Option<Key> {
             let ((x, p), (y, q)) = (part(a)?, part(b)?);
@@ -851,7 +870,8 @@ fn look(code: &mut Code, steps: &mut [Step], seen: &mut Seen, lasting: &[bool]) 
             Op::Two(op, a, b) => both(TWO + *op as u64, *a, *b),
             Op::Int(cc, a, b) => {
                 question = true;
-                both(INT + *cc as u64, *a, *b)
+                let (cc, a, b, _) = plainly(*cc, *a, *b);
+                both(INT + cc as u64, a, b)
             }
             Op::Float(cc, a, b) => {
                 question = true;
@@ -922,7 +942,14 @@ fn look(code: &mut Code, steps: &mut [Step], seen: &mut Seen, lasting: &[bool]) 
             Some(v) if question => {
                 // The same question is only worth it if the answer is known.
                 if let Some(Value(n)) = seen.find(key(HOLDS, v.0 as u64, 0, 0)) {
-                    s.op = Op::One(One::Copy, code.iconst(Type::I8, n as i64));
+                    let negated = |op: &Op| match op {
+                        Op::Int(cc, a, b) => plainly(*cc, *a, *b).3,
+                        _ => false,
+                    };
+                    let before = seen.asked[v.0 as usize].as_ref();
+                    let turned = before.is_some_and(|q| negated(&q.op)) != negated(&s.op);
+                    let holds = (n == 1) != turned;
+                    s.op = Op::One(One::Copy, code.iconst(Type::I8, holds as i64));
                 }
             }
             Some(v) => {

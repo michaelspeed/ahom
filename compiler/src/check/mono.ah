@@ -32,6 +32,8 @@ pub fn build(ck: &Checker, main: FnId) -> Result<(Program, Vec<FnId>), Diagnosti
         error: None,
         implements: HashMap::new(),
         native: false,
+        known: HashMap::new(),
+        known_for: Vec::new(),
     };
     for (i, imp) in ck.trait_impls.iter().enumerate() {
         m.implements.extend(imp.fns.values().map(|f| (*f, i)));
@@ -144,6 +146,9 @@ struct Mono {
     /// The `impl` of a trait that a function belongs to.
     implements: HashMap<FnId, usize>,
     native: bool,
+    /// What `ty` gave before, for these arguments.
+    known: HashMap<Ty, Ty>,
+    known_for: Vec<Ty>,
 }
 
 /// Where a call of a trait's function ends up.
@@ -438,8 +443,23 @@ impl Mono {
     }
 
     fn ty(&mut self, ty: &Ty, args: &[Ty]) -> Ty {
-        let ty = self.concrete(ty, args);
-        self.lower(&ty)
+        match ty {
+            Ty::Int(_) | Ty::Bool | Ty::Str | Ty::String | Ty::Never => return ty.clone(),
+            Ty::Tuple(ts) if ts.is_empty() => return ty.clone(),
+            _ => {}
+        }
+        if self.known_for[..] != *args {
+            self.known.clear();
+            self.known_for = args.to_vec();
+        } else if let Some(t) = self.known.get(ty) {
+            return t.clone();
+        }
+        let out = self.concrete(ty, args);
+        let out = self.lower(&out);
+        if self.known_for[..] == *args {
+            self.known.insert(ty.clone(), out.clone());
+        }
+        out
     }
 
     fn lower(&mut self, ty: &Ty) -> Ty {
