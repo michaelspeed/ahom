@@ -25,22 +25,34 @@ fn raw(out: &mut String) -> *mut List {
     out as *mut String as *mut List
 }
 
-/// Writes the lowest digits first, to the end of a buffer.
+const PAIRS: &str = "\
+    00010203040506070809101112131415161718192021222324252627282930313233343536373839\
+    40414243444546474849505152535455565758596061626364656667686970717273747576777879\
+    8081828384858687888990919293949596979899";
+
+/// Writes the lowest digits first, two at a time, to the end of a buffer.
 pub fn write_u64(v: u64, out: &mut String) {
-    let mut all = [0 as u8; 20];
-    let mut at = 20;
+    let mut all = [0 as u64; 3];
+    let p = all.as_mut_ptr() as P;
+    let pairs = PAIRS.as_ptr();
+    let mut at: usize = 20;
     let mut v = v;
-    let p = all.as_mut_ptr();
-    loop {
-        at -= 1;
-        let next = v / 10;
-        unsafe { *p.add(at) = (v - next * 10) as u8 + 48 };
-        v = next;
-        if v == 0 {
-            break;
+    unsafe {
+        while v >= 100 {
+            let next = v / 100;
+            at -= 2;
+            *(p.add(at) as *mut u16) = *(pairs.add((v - next * 100) as usize * 2) as *const u16);
+            v = next;
         }
+        if v >= 10 {
+            at -= 2;
+            *(p.add(at) as *mut u16) = *(pairs.add(v as usize * 2) as *const u16);
+        } else {
+            at -= 1;
+            *p.add(at) = v as u8 + 48;
+        }
+        push_bytes(raw(out), p.add(at), 20 - at);
     }
-    push_bytes(raw(out), unsafe { p.add(at) }, 20 - at);
 }
 
 const MANY: u64 = 10_000_000_000_000_000_000;
@@ -155,6 +167,16 @@ fn write_quoted(s: Name, out: &mut String) {
 pub fn write(d: *const Desc, p: P, n: usize, debug: bool, out: &mut String) {
     unsafe {
         match (*d).kind {
+            SIGNED if (*d).size == 8 => {
+                let v = *(p as *const u64);
+                if v >> 63 == 1 {
+                    out.push('-');
+                    write_u64(v.wrapping_neg(), out);
+                } else {
+                    write_u64(v, out);
+                }
+            }
+            UNSIGNED if (*d).size == 8 => write_u64(*(p as *const u64), out),
             SIGNED => {
                 let v = number(d, p);
                 if v.is_negative() {

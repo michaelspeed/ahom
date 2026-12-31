@@ -219,65 +219,48 @@ fn sort_part(d: *const Desc, p: P, spare: P, n: usize, size: usize) {
     }
 }
 
+/// Turns the bits of a number around, where `up` is 2 to the power of `64 - down`.
+fn turn(x: u64, up: u64, down: usize) -> u64 {
+    x.wrapping_mul(up) | x >> down
+}
+
 /// `SipHash` with one round for each word and three at the end.
-struct Sip {
-    a: u64,
-    b: u64,
-    c: u64,
-    d: u64,
-}
-
-fn turn(x: u64, n: usize) -> u64 {
-    crate::number::shifted(x, n) | x >> (64 - n)
-}
-
-impl Sip {
-    fn round(&mut self) {
-        self.a = self.a.wrapping_add(self.b);
-        self.b = turn(self.b, 13) ^ self.a;
-        self.a = turn(self.a, 32);
-        self.c = self.c.wrapping_add(self.d);
-        self.d = turn(self.d, 16) ^ self.c;
-        self.a = self.a.wrapping_add(self.d);
-        self.d = turn(self.d, 21) ^ self.a;
-        self.c = self.c.wrapping_add(self.b);
-        self.b = turn(self.b, 17) ^ self.c;
-        self.c = turn(self.c, 32);
-    }
-
-    fn word(&mut self, w: u64) {
-        self.d ^= w;
-        self.round();
-        self.a ^= w;
-    }
-}
-
 #[export_name = "ahom_hash"]
 fn hash(before: u64, ptr: *const u8, len: usize) -> u64 {
-    let mut s = Sip {
-        a: 0x736f_6d65_7073_6575,
-        b: 0x646f_7261_6e64_6f6d,
-        c: 0x6c79_6765_6e65_7261,
-        d: 0x7465_6462_7974_6573,
-    };
-    s.word(before);
-    let mut at = 0;
-    unsafe {
-        while at + 8 <= len {
-            s.word(*(ptr.add(at) as *const u64));
-            at += 8;
+    let mut a: u64 = 0x736f_6d65_7073_6575;
+    let mut b: u64 = 0x646f_7261_6e64_6f6d;
+    let mut c: u64 = 0x6c79_6765_6e65_7261;
+    let mut d: u64 = 0x7465_6462_7974_6573;
+    let whole = len / 8;
+    // What came before, the words, the rest with the length, and then nothing three times.
+    for i in 0..whole + 5 {
+        let mut w: u64 = 0;
+        if i == 0 {
+            w = before;
+        } else if i <= whole {
+            w = unsafe { *(ptr.add((i - 1) * 8) as *const u64) };
+        } else if i == whole + 1 {
+            w = ((len + 8) as u64 & 0xff) << 56;
+            for j in whole * 8..len {
+                w |= unsafe { *ptr.add(j) as u64 } << ((j & 7) * 8);
+            }
+        } else if i == whole + 2 {
+            c ^= 0xff;
         }
-        let mut last = ((len + 8) as u64 & 0xff) << 56;
-        for i in at..len {
-            last |= (*ptr.add(i) as u64) << ((i - at) * 8);
-        }
-        s.word(last);
+        d ^= w;
+        a = a.wrapping_add(b);
+        b = turn(b, 1 << 13, 51) ^ a;
+        a = turn(a, 1 << 32, 32);
+        c = c.wrapping_add(d);
+        d = turn(d, 1 << 16, 48) ^ c;
+        a = a.wrapping_add(d);
+        d = turn(d, 1 << 21, 43) ^ a;
+        c = c.wrapping_add(b);
+        b = turn(b, 1 << 17, 47) ^ c;
+        c = turn(c, 1 << 32, 32);
+        a ^= w;
     }
-    s.c ^= 0xff;
-    s.round();
-    s.round();
-    s.round();
-    s.a ^ s.b ^ s.c ^ s.d
+    a ^ b ^ c ^ d
 }
 
 #[export_name = "ahom_seed"]
