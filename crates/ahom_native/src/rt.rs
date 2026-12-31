@@ -3331,6 +3331,7 @@ mod os {
                 Ok(0)
             }
             27 => start(a, b),
+            28 => Ok(if cfg!(target_arch = "aarch64") { 2 } else { 1 }),
             30 => {
                 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
                 static ASKED: AtomicBool = AtomicBool::new(false);

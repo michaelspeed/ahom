@@ -21,7 +21,8 @@ use crate::native::code::{
     Type,
     Value,
 };
-use crate::native::object::{Fill, Module, Reloc, Target, push_u32};
+use crate::native::object::{Fill, Module, Reloc, Symbol, push_u32};
+use crate::native::target::System;
 
 const T0: u32 = 16;
 const T1: u32 = 17;
@@ -51,8 +52,9 @@ enum Arg {
     Stack(u64),
 }
 
-/// Where the arguments are, and how much stack they take. Those on the stack are packed.
-fn args_of(sig: &Signature) -> (Vec<Arg>, u64) {
+/// Where the arguments are, and how much stack they take. Those on the stack are packed on macOS,
+/// and take 8 bytes each elsewhere.
+fn args_of(system: System, sig: &Signature) -> (Vec<Arg>, u64) {
     let (mut ints, mut floats, mut stack) = (0 as u32, 0 as u32, 0 as u64);
     let mut out: Vec<Arg> = Vec::new();
     for p in &sig.params {
@@ -63,7 +65,7 @@ fn args_of(sig: &Signature) -> (Vec<Arg>, u64) {
             out.push(Arg::Int(ints));
             ints += 1;
         } else {
-            let size = p.ty.bytes();
+            let size = if system == System::MacOs { p.ty.bytes() } else { 8 };
             stack = up(stack, size);
             out.push(Arg::Stack(stack));
             stack += size;
@@ -83,6 +85,7 @@ struct Jump {
 
 struct Asm {
     m: &Module,
+    system: System,
     code: &Code,
     homes: Homes,
     words: Vec<u32>,
@@ -105,8 +108,8 @@ struct Asm {
 }
 
 /// Writes a function. Gives its bytes, and the addresses that have to be filled in.
-pub fn write(m: &Module, sig: &Signature, code: &Code) -> (Vec<u8>, Vec<Reloc>) {
-    let homes = homes(code, &registers());
+pub fn write(m: &Module, system: System, sig: &Signature, code: &Code) -> (Vec<u8>, Vec<Reloc>) {
+    let homes = homes(code, &registers(), &[]);
     // The arguments of calls are at the bottom, then values, then the pieces of the stack.
     let mut at = 0;
     let mut reads = repeat(&(0 as u32), code.types.len());
@@ -116,8 +119,8 @@ pub fn write(m: &Module, sig: &Signature, code: &Code) -> (Vec<u8>, Vec<Reloc>) 
             steps += 1;
             s.reads(|v| reads[v.0 as usize] += 1);
             let size = match &s.op {
-                Op::Call(f, _) => args_of(&m.funcs[f.0].sig).1,
-                Op::CallPtr(sig, ..) => args_of(sig).1,
+                Op::Call(f, _) => args_of(system, &m.funcs[f.0].sig).1,
+                Op::CallPtr(sig, ..) => args_of(system, sig).1,
                 _ => 0,
             };
             if size > at {
@@ -137,6 +140,7 @@ pub fn write(m: &Module, sig: &Signature, code: &Code) -> (Vec<u8>, Vec<Reloc>) 
     let frame = up(saved + homes.kept.len() as u64 * 8, 16);
     let mut a = Asm {
         m,
+        system,
         code,
         homes,
         words: Vec::new(),
@@ -148,7 +152,7 @@ pub fn write(m: &Module, sig: &Signature, code: &Code) -> (Vec<u8>, Vec<Reloc>) 
         saved,
         frame,
         reads,
-        params: args_of(sig).0,
+        params: args_of(system, sig).0,
         long: steps > 20_000,
         flags: None,
     };
@@ -318,7 +322,7 @@ impl Asm {
         self.op(0x3820_6800 | kind | load | scale, r, n, m);
     }
 
-    fn address(&mut self, d: u32, to: Target) {
+    fn address(&mut self, d: u32, to: Symbol) {
         let here = self.m.is_here(to);
         let at = self.words.len() as u64 * 4;
         let (
@@ -861,7 +865,7 @@ impl Asm {
 
     /// Puts the arguments of a call where the function looks for them.
     fn pass(&mut self, sig: &Signature, args: &[Value]) {
-        let (places, _) = args_of(sig);
+        let (places, _) = args_of(self.system, sig);
         // Those on the stack go first, because they may pass through a register.
         for (v, p) in args.iter().zip(&places) {
             if let Arg::Stack(at) = p {
@@ -962,7 +966,7 @@ impl Asm {
             Op::Call(f, args) => {
                 self.pass(&self.m.funcs[f.0].sig, args);
                 let at = self.words.len() as u64 * 4;
-                self.relocs.push(Reloc { at, fill: Fill::Call, to: Target::Func(*f) });
+                self.relocs.push(Reloc { at, fill: Fill::Call, to: Symbol::Func(*f) });
                 self.put(0x9400_0000);
                 return self.result(s.out);
             }
@@ -1032,8 +1036,8 @@ impl Asm {
                 self.op(0xc8df_fc00, d, p, 0);
             }
             Op::StackPointer => self.put(0x9100_03e0 | d),
-            Op::Data(id) => self.address(d, Target::Data(*id)),
-            Op::Func(id) => self.address(d, Target::Func(*id)),
+            Op::Data(id) => self.address(d, Symbol::Data(*id)),
+            Op::Func(id) => self.address(d, Symbol::Func(*id)),
             op => panic("{op:?} gives no value"),
         }
         self.done(out);

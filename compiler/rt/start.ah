@@ -12,6 +12,7 @@ extern "C" {
     fn exit(status: i32) -> !;
     fn arc4random_buf(to: P, n: usize);
     fn pthread_self() -> usize;
+    fn _NSGetMachExecuteHeader() -> *const u8;
     fn pthread_get_stackaddr_np(thread: usize) -> usize;
     fn pthread_get_stacksize_np(thread: usize) -> usize;
     fn pthread_key_create(key: *mut usize, end: usize) -> i32;
@@ -52,8 +53,11 @@ fn first(count: i32, arguments: *const u8) -> i32 {
 pub fn begin() -> ! {
     unsafe {
         let this = pthread_self();
-        let end = pthread_get_stackaddr_np(this) - pthread_get_stacksize_np(this);
-        world().first.floor = end + (1 << 20);
+        let mut size = main_stack();
+        if size == 0 {
+            size = pthread_get_stacksize_np(this);
+        }
+        world().first.floor = pthread_get_stackaddr_np(this) - size + (1 << 20);
         if is_set("AHOM_BENCH\0") {
             bench();
         }
@@ -61,6 +65,23 @@ pub fn begin() -> ! {
         flush();
         exit((status & 255) as i32)
     }
+}
+
+/// The size of the stack that the linker asked for, or 0. Threads do not know it if a program for x86
+/// runs on ARM.
+fn main_stack() -> usize {
+    unsafe {
+        let header = _NSGetMachExecuteHeader();
+        let mut at = header.add(32);
+        for _ in 0..*(header.add(16) as *const u32) {
+            // `LC_MAIN`
+            if *(at as *const u32) == 0x8000_0028 {
+                return *(at.add(16) as *const usize);
+            }
+            at = at.add(*(at.add(4) as *const u32) as usize);
+        }
+    }
+    0
 }
 
 /// Runs the program and reports what is left of its memory.

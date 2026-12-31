@@ -1,7 +1,8 @@
 //! Writes object files for macOS, in its format Mach-O.
 
 use crate::native::layout::up;
-use crate::native::object::{Fill, Module, Reloc, Target, Where, pad, push_u16, push_u32, push_u64};
+use crate::native::target::Processor;
+use crate::native::object::{Fill, Module, Reloc, Symbol, Where, pad, push_u16, push_u32, push_u64};
 
 /// A name that takes up 16 bytes.
 fn name16(to: &mut Vec<u8>, name: &str) {
@@ -32,9 +33,10 @@ const VERSION: u64 = 24;
 const SYMTAB: u64 = 24;
 const DYSYMTAB: u64 = 80;
 
-pub fn write(m: &Module) -> Vec<u8> {
+pub fn write(m: &Module, processor: Processor) -> Vec<u8> {
+    let arm = processor == Processor::Arm64;
     // Symbols of this file come first, then those that others see, then those of others.
-    let mut order: Vec<(Target, Option<(u8, u64)>)> = Vec::new();
+    let mut order: Vec<(Symbol, Option<(u8, u64)>)> = Vec::new();
     let text = m.text.len() as u64;
     let consts_at = up(text, 16);
     let room_at = up(consts_at + m.consts.len() as u64, 16);
@@ -61,7 +63,7 @@ pub fn write(m: &Module) -> Vec<u8> {
             };
             if own == group {
                 func_index[i] = order.len() as u32;
-                order.push((Target::Func(crate::native::code::FuncId(i)), place(f.at)));
+                order.push((Symbol::Func(crate::native::code::FuncId(i)), place(f.at)));
             }
         }
         for (i, d) in m.datas.iter().enumerate() {
@@ -71,15 +73,15 @@ pub fn write(m: &Module) -> Vec<u8> {
             };
             if own == group {
                 data_index[i] = order.len() as u32;
-                order.push((Target::Data(crate::native::code::DataId(i)), place(d.at)));
+                order.push((Symbol::Data(crate::native::code::DataId(i)), place(d.at)));
             }
         }
         counts.push(order.len() as u32);
     }
 
-    let index = |to: Target| match to {
-        Target::Func(f) => func_index[f.0],
-        Target::Data(d) => data_index[d.0],
+    let index = |to: Symbol| match to {
+        Symbol::Func(f) => func_index[f.0],
+        Symbol::Data(d) => data_index[d.0],
     };
     let mut relocs: Vec<u8> = Vec::new();
     let mut write_relocs = |all: &[Reloc]| {
@@ -87,7 +89,10 @@ pub fn write(m: &Module) -> Vec<u8> {
             // The kind, whether it is relative, and the size as a power of two.
             let (kind, relative, size) = match r.fill {
                 Fill::Whole => (0 as u32, 0 as u32, 3 as u32),
+                // This number means the same on both processors. The others do not.
                 Fill::Call => (2, 1, 2),
+                Fill::Near => (1, 1, 2),
+                Fill::GotNear => (3, 1, 2),
                 Fill::Page => (3, 1, 2),
                 Fill::PageOffset => (4, 0, 2),
                 Fill::GotPage => (5, 1, 2),
@@ -149,8 +154,8 @@ pub fn write(m: &Module) -> Vec<u8> {
     let mut symbols: Vec<u8> = Vec::new();
     for (to, at) in &order {
         let (name, public) = match to {
-            Target::Func(f) => (m.funcs[f.0].name.as_str(), m.funcs[f.0].public),
-            Target::Data(d) => (m.datas[d.0].name.as_str(), m.datas[d.0].public),
+            Symbol::Func(f) => (m.funcs[f.0].name.as_str(), m.funcs[f.0].public),
+            Symbol::Data(d) => (m.datas[d.0].name.as_str(), m.datas[d.0].public),
         };
         push_u32(&mut symbols, strings.len() as u32);
         strings.push('_' as u8);
@@ -166,8 +171,8 @@ pub fn write(m: &Module) -> Vec<u8> {
 
     let mut out: Vec<u8> = Vec::new();
     push_u32(&mut out, 0xfeed_facf);
-    push_u32(&mut out, 0x0100_000c);
-    push_u32(&mut out, 0);
+    push_u32(&mut out, if arm { 0x0100_000c } else { 0x0100_0007 });
+    push_u32(&mut out, if arm { 0 } else { 3 });
     // An object file. The linker may leave out each symbol on its own.
     push_u32(&mut out, 1);
     push_u32(&mut out, 4);

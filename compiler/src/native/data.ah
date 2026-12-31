@@ -5,6 +5,8 @@ use crate::native::layout::{Layouts, captured, is_nothing, is_unsized, reg};
 use crate::native::scan::{FrameId, Info, Scan, circles};
 use crate::check::tir::{Expr, Program, Shape};
 use crate::native::arm64;
+use crate::native::x86_64;
+use crate::native::target::{Processor, System, Target};
 use crate::native::improve::improve;
 use crate::native::code::{DataId, FuncId, Param, Signature, Type};
 use crate::native::macho;
@@ -104,6 +106,7 @@ pub struct Cx {
     pub p: &Program,
     pub map: &SourceMap,
     pub module: Module,
+    target: Target,
     pub layouts: Layouts,
     pub infos: HashMap<FrameId, Info>,
     jumps: HashSet<usize>,
@@ -165,7 +168,8 @@ pub fn dyn_call(ty: &Ty) -> Option<(Vec<Ty>, Ty)> {
 }
 
 impl Cx {
-    pub fn new(p: &Program, map: &SourceMap, mut module: Module, s: Scan) -> Cx from { p, map } {
+    pub fn new(p: &Program, map: &SourceMap, target: Target, s: Scan) -> Cx from { p, map } {
+        let mut module = Module::new();
         let globals = Globals { first: module.import("ahom_first") };
         let groups = circles(&s.calls);
         let mut sizes = HashMap::new();
@@ -178,6 +182,7 @@ impl Cx {
             p,
             map,
             module,
+            target,
             circular: circular.collect(),
             groups,
             layouts: Layouts::new(p, s.captures),
@@ -223,7 +228,7 @@ impl Cx {
         self.module.own_room(self.globals.first, 4096);
         (self.has_invariants, self.has_watched, self.has_glue) = (false, false, false);
         self.has_tasks = false;
-        self.own_symbols.extend(raw::define(&mut self.module));
+        self.own_symbols.extend(raw::define(&mut self.module, self.target));
         let id = self.module.declare("ahom_raw_data", self.getter_sig(), true);
         self.own_symbols.insert("ahom_raw_data".to_string(), id);
     }
@@ -413,11 +418,18 @@ impl Cx {
     /// Gives the object file.
     pub fn finish(&mut self) -> Vec<u8> {
         let bodies = inline(take(&mut self.bodies), &self.module);
+        let system = self.target.system;
         for b in bodies {
-            let (bytes, relocs) = arm64::write(&self.module, &b.sig, &b.code);
+            let (bytes, relocs) = match self.target.processor {
+                Processor::Arm64 => arm64::write(&self.module, system, &b.sig, &b.code),
+                Processor::X86_64 => x86_64::write(&self.module, system, &b.sig, &b.code),
+            };
             self.module.define(b.id, &bytes, &relocs);
         }
-        macho::write(&self.module)
+        match system {
+            System::MacOs => macho::write(&self.module, self.target.processor),
+            _ => panic("there are no object files for {system:?} yet"),
+        }
     }
 
     fn put(&mut self, id: DataId, b: Blob) {
@@ -471,7 +483,7 @@ impl Cx {
         if let Some(id) = self.foreign.get(&symbol.to_string()) {
             return *id;
         }
-        let id = self.module.import(symbol);
+        let id = self.module.import(&self.target.symbol(symbol));
         self.foreign.insert(symbol.to_string(), id);
         id
     }

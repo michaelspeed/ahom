@@ -18,28 +18,36 @@ pub mod object;
 pub mod pattern;
 pub mod raw;
 pub mod scan;
+pub mod target;
+pub mod x86_64;
 
 use crate::check::tir::{Library, Program};
 use crate::check::ty::Ty;
 use crate::source::SourceMap;
+use target::{Processor, System, Target};
 use std::env::Env;
 use std::fs::Files;
 use std::process::{Command, Programs};
 
 /// Gives the bytes of an object file, whose function `start` runs the program. The program is only
 /// marked, not changed.
-pub fn object(program: &mut Program, map: &SourceMap, start: &str) -> Result<Vec<u8>, String> {
+pub fn object(
+    program: &mut Program,
+    map: &SourceMap,
+    start: &str,
+    target: Target,
+) -> Result<Vec<u8>, String> {
     let scan = scan::scan(program);
-    let mut cx = data::Cx::new(program, map, object::Module::new(), scan);
+    let mut cx = data::Cx::new(program, map, target, scan);
     cx.program(start, &[])?;
     Ok(cx.finish())
 }
 
 /// The object file of the runtime, which is a program whose functions have names in C. It works
 /// without what other programs get from the runtime, such as checks of the stack and contracts.
-pub fn runtime(program: &mut Program, map: &SourceMap) -> Result<Vec<u8>, String> {
+pub fn runtime(program: &mut Program, map: &SourceMap, target: Target) -> Result<Vec<u8>, String> {
     let scan = scan::scan(program);
-    let mut cx = data::Cx::new(program, map, object::Module::new(), scan);
+    let mut cx = data::Cx::new(program, map, target, scan);
     cx.runtime();
     cx.program("ahom_rt_unused", &[])?;
     Ok(cx.finish())
@@ -51,45 +59,80 @@ pub fn link(
     object: &[u8],
     libraries: &[Library],
     out: &str,
+    target: Target,
 ) -> Result<(), String> needs { Env, Files, Programs } {
     let file = "{out}.o";
     Files::write(&file, object) catch {
         e => return Err("cannot write {file}: {e:?}"),
     };
-    let done = link_file(&file, libraries, out);
+    let done = link_file(&file, libraries, out, target);
     Files::remove(&file) catch {
         _ => {}
     };
     done
 }
 
+/// Runs the linker of the system, or the one that the variable `AHOM_LINKER` names, which can be
+/// one for another system.
 fn link_file(
     file: &str,
     libraries: &[Library],
     out: &str,
+    target: Target,
 ) -> Result<(), String> needs { Env, Programs } {
     let runtime = Env::var("AHOM_RT").unwrap_or("libahom_rt.a".to_string());
-    let mut args: Vec<&str> = Vec::from([file, &runtime, "-o", out]);
+    let windows = target.system == System::Windows;
+    let name = if windows { "link" } else { "cc" };
+    let linker = Env::var("AHOM_LINKER").unwrap_or(name.to_string());
+    let exe = "/OUT:{out}";
+    let mut args: Vec<&str> = Vec::from([file, &runtime]);
+    if windows {
+        args.push(&exe)
+    } else {
+        args.extend(["-o", out])
+    }
     let mut names: Vec<String> = Vec::new();
     for l in libraries {
+        if l.framework && target.system != System::MacOs {
+            return Err("`{l.name}` is a framework, which only macOS has");
+        }
         if l.framework {
             names.push("-framework".to_string());
             names.push(l.name.clone());
+        } else if windows {
+            names.push("{l.name}.lib");
         } else {
             names.push("-l{l.name}");
         }
     }
     args.extend(names.iter().map(|n| n.as_str()));
-    // The first thread gets 512 MB of stack, which is the most that macOS allows.
-    args.extend(["-Wl,-dead_strip", "-Wl,-stack_size,0x20000000", "-arch", "arm64"]);
-    let done = Programs::run(&Command::new("cc", &args)) catch {
-        e => return Err("cannot run the linker `cc`: {e:?}"),
+    match target.system {
+        System::MacOs => {
+            // The first thread gets 512 MB of stack, which is the most that macOS allows.
+            args.extend(["-Wl,-dead_strip", "-Wl,-stack_size,0x20000000", "-arch"]);
+            args.push(if target.processor == Processor::Arm64 { "arm64" } else { "x86_64" });
+        }
+        System::Linux => args.extend(["-Wl,--gc-sections", "-lpthread", "-ldl", "-lm"]),
+        System::Windows => args.extend([
+            "/NOLOGO",
+            "/OPT:REF",
+            "/SUBSYSTEM:CONSOLE",
+            "/DEFAULTLIB:msvcrt",
+            "kernel32.lib",
+            "synchronization.lib",
+            "ws2_32.lib",
+            "bcrypt.lib",
+        ]),
+    }
+    let done = Programs::run(&Command::new(&linker, &args)) catch {
+        e => return Err("cannot run the linker `{linker}`: {e:?}"),
     };
     if done.is_ok() {
-        Ok(())
-    } else {
-        Err("the linker failed:\n{String::from_utf8(&done.errors).unwrap_or("?".to_string())}")
+        return Ok(());
     }
+    // The one of Windows writes about errors to its usual output.
+    let said = if windows { &done.out } else { &done.errors };
+    Err("the linker failed:\n{String::from_utf8(said).unwrap_or("?".to_string())}")
 }
 
 /// The same bits without a sign.

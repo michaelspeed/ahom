@@ -12,6 +12,7 @@ use crate::world::{me, world};
 
 extern "C" {
     fn ahom_raw_open(path: *const u8, how: usize, mode: usize) -> usize;
+    fn ahom_raw_processor() -> i64;
     fn close(file: i32) -> i32;
     fn read(file: i32, to: P, n: usize) -> isize;
     fn access(path: *const u8, how: i32) -> i32;
@@ -550,6 +551,8 @@ fn act(what: u32, a: &str, b: &[u8], n: i64) -> Result<i64, i64> {
         25 => socket::write(n, a, b),
         26 => Ok(socket::close(n)),
         27 => talk_to(a, b),
+        // Which processor this is.
+        28 => Ok(unsafe { ahom_raw_processor() }),
         30 => {
             unsafe {
                 // SIGINT and SIGTERM

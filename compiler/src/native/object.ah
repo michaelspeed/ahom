@@ -6,7 +6,7 @@ use crate::native::code::{DataId, FuncId, Signature};
 
 /// What an address is of.
 #[derive(Copy, Clone, Eq, Debug)]
-pub enum Target {
+pub enum Symbol {
     Func(FuncId),
     Data(DataId),
 }
@@ -24,6 +24,9 @@ pub enum Fill {
     /// The same for the place where the linker keeps the address of something that is elsewhere.
     GotPage,
     GotPageOffset,
+    /// The distance to something from the end of these four bytes, and to that place.
+    Near,
+    GotNear,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -31,7 +34,7 @@ pub struct Reloc {
     /// How far from the start of the section.
     pub at: u64,
     pub fill: Fill,
-    pub to: Target,
+    pub to: Symbol,
 }
 
 #[derive(Copy, Clone, Eq, Debug)]
@@ -63,7 +66,7 @@ pub struct Data {
 /// A piece of data that is put together from bytes and addresses.
 pub struct Blob {
     pub bytes: Vec<u8>,
-    relocs: Vec<(u64, Target)>,
+    relocs: Vec<(u64, Symbol)>,
 }
 
 impl Blob {
@@ -75,21 +78,21 @@ impl Blob {
         push_u64(&mut self.bytes, v);
     }
 
-    fn address(&mut self, to: Target) {
+    fn address(&mut self, to: Symbol) {
         self.relocs.push((self.bytes.len() as u64, to));
         self.word(0);
     }
 
     pub fn data(&mut self, id: Option<DataId>) {
         match id {
-            Some(id) => self.address(Target::Data(id)),
+            Some(id) => self.address(Symbol::Data(id)),
             None => self.word(0),
         }
     }
 
     pub fn func(&mut self, id: Option<FuncId>) {
         match id {
-            Some(id) => self.address(Target::Func(id)),
+            Some(id) => self.address(Symbol::Func(id)),
             None => self.word(0),
         }
     }
@@ -195,11 +198,11 @@ impl Module {
         self.datas[id.0].public = true;
     }
 
-    pub fn is_here(&self, to: Target) -> bool {
+    pub fn is_here(&self, to: Symbol) -> bool {
         match to {
             // The code of a function may come later than its uses.
-            Target::Func(f) => { !self.funcs[f.0].public || self.funcs[f.0].at != Where::Elsewhere }
-            Target::Data(
+            Symbol::Func(f) => { !self.funcs[f.0].public || self.funcs[f.0].at != Where::Elsewhere }
+            Symbol::Data(
                 d,
             ) => { self.datas[d.0].at != Where::Elsewhere || self.datas[d.0].name.starts_with(".") }
         }

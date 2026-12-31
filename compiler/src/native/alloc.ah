@@ -132,7 +132,8 @@ struct Stretch {
 
 const NEVER: usize = usize::MAX;
 
-pub fn homes(code: &Code, regs: &Registers) -> Homes {
+/// `wishes` has the register that would be best for each value, if there is one.
+pub fn homes(code: &Code, regs: &Registers, wishes: &[Option<u8>]) -> Homes {
     let order = in_order(code);
     let count = code.types.len();
     let places: Vec<usize> = {
@@ -321,7 +322,7 @@ pub fn homes(code: &Code, regs: &Registers) -> Homes {
             free,
             kept,
         ) = if float { (&regs.floats, &regs.kept_floats) } else { (&regs.ints, &regs.kept_ints) };
-        share(code, &all, &over, &hints, (float, free, kept), &mut homes, &mut spilled);
+        share(code, &all, &over, (&hints, wishes), (float, free, kept), &mut homes, &mut spilled);
     }
 
     // Values on the stack can share their places, too.
@@ -383,12 +384,13 @@ fn share(
     code: &Code,
     all: &[Stretch],
     over_calls: &[bool],
-    hints: &[usize],
+    best: (&[usize], &[Option<u8>]),
     regs: (bool, &[u8], &[u8]),
     homes: &mut [Home],
     spilled: &mut Vec<Stretch>,
 ) {
     let (float, free, kept) = regs;
+    let (hints, wishes) = best;
     // Who has each register now.
     let mut now: Vec<Option<Stretch>> = repeat(&None, 32);
     for x in all {
@@ -414,6 +416,9 @@ fn share(
                     found = Some(r);
                 }
             }
+        }
+        if found.is_none() && !over {
+            found = wishes.get(x.value).copied().flatten().filter(|r| now[*r as usize].is_none());
         }
         if found.is_none() && !over {
             found = free.iter().copied().find(|r| now[*r as usize].is_none());
