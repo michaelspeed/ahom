@@ -77,22 +77,33 @@ impl Gen {
                 let done = self.merge(want);
                 for a in arms {
                     let next = self.b.create_block();
-                    self.test(&a.pat, p, next);
                     if let Some(g) = &a.guard {
-                        // Nothing is moved until the guard agrees.
-                        self.bind(&a.pat, p, false);
-                        let (yes, no) = (self.b.create_block(), self.b.create_block());
-                        self.cond(g, yes, no)?;
-                        self.b.switch_to_block(no);
-                        let mut owners = Vec::new();
-                        self.owners(&a.pat, &mut owners);
-                        for (at, ty) in owners {
-                            self.zero(at, self.size(&ty));
+                        let agreed = self.b.create_block();
+                        for pat in a.pat.ways() {
+                            let other = self.b.create_block();
+                            self.test(&pat, p, other);
+                            // Nothing is moved until the guard agrees.
+                            self.bind(&pat, p, false);
+                            let (yes, no) = (self.b.create_block(), self.b.create_block());
+                            self.cond(g, yes, no)?;
+                            self.b.switch_to_block(no);
+                            let mut owners = Vec::new();
+                            self.owners(&pat, &mut owners);
+                            for (at, ty) in owners {
+                                self.zero(at, self.size(&ty));
+                            }
+                            self.b.jump(other, None);
+                            self.b.switch_to_block(yes);
+                            self.bind(&pat, p, true);
+                            self.b.jump(agreed, None);
+                            self.b.switch_to_block(other);
                         }
                         self.b.jump(next, None);
-                        self.b.switch_to_block(yes);
+                        self.b.switch_to_block(agreed);
+                    } else {
+                        self.test(&a.pat, p, next);
+                        self.bind(&a.pat, p, true);
                     }
-                    self.bind(&a.pat, p, true);
                     let v = self.expr(&a.body, want)?;
                     self.jump(done, v);
                     self.b.switch_to_block(next);

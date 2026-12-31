@@ -1,0 +1,48 @@
+//# a_trait_reads_them: run
+trait Describe {
+    fn describe(&self) -> String;
+
+    derive {
+        fn describe(&self) -> String {
+            let mut out = type_mark("show.title", type_name()).to_string();
+            for f in fields(self) {
+                if f.has("show.hide") && !type_has("show.all") {
+                    out.push_str(" -");
+                } else {
+                    let width = f.mark("show.width", 3);
+                    out.push_str(" {f.name_in("show")}={f.value:>width$}");
+                }
+                if f.given("show.unit") {
+                    out.push_str(f.mark("show.unit", ""));
+                }
+            }
+            out
+        }
+    }
+}
+
+struct Secret;
+
+#[derive(Describe)]
+#[show(title = "a box", names = "kebab-case")]
+struct Crate {
+    #[show(unit = "cm", width = 5)]
+    inner_width: u32,
+    // `Secret` has no plain text form, but the code for it is left out.
+    #[show(hide)]
+    key: Secret,
+    #[show(name = "n")]
+    count: u8,
+}
+
+#[derive(Describe)]
+#[show(all)]
+struct Plain(#[show(hide)] u8, u8);
+
+fn main() {
+    println("{Crate { inner_width: 12, key: Secret, count: 4 }.describe()}");
+    println("{Plain(1, 2).describe()}");
+}
+
+//= a box inner-width=   12cm - n=  4
+//= Plain 0=  1 1=  2

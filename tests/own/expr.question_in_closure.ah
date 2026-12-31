@@ -12,3 +12,32 @@ fn main() {
 
 //= [Some(2), None, Some(4)]
 //= Some(2) None
+
+//# makes_a_result: run
+struct Bad(i32);
+
+fn half(n: i32) -> Result<i32, Bad> {
+    if n % 2 == 0 { Ok(n / 2) } else { Err(Bad(n)) }
+}
+
+fn first(s: &str) -> Option<char> {
+    s.chars().next()
+}
+
+fn twice(f: impl Fn(i32) -> Result<i32, Bad>) -> i32 {
+    f(4).unwrap_or(0) + f(5).unwrap_or(100)
+}
+
+fn main() {
+    // Nobody says what the closure gives, so `?` makes it a `Result`.
+    let quarter = |n: i32| half(half(n)?);
+    let plus = |n: i32| {
+        let h = half(n)?;
+        Ok(h + 1)
+    };
+    println("{quarter(8).is_ok()} {quarter(6).is_ok()} {plus(4).unwrap_or(0)}");
+    println("{twice(|n| Ok(half(n)? + 1))}");
+}
+
+//= true false 3
+//= 103

@@ -1,0 +1,56 @@
+//# is_asked_for_each: run
+fn f(a: Option<i32>, b: Option<i32>) -> i32 {
+    match (a, b) {
+        (Some(x), _) | (_, Some(x)) if x > 5 => x,
+        _ => 0,
+    }
+}
+
+const fn pick(n: i32) -> i32 {
+    match n {
+        a @ 1..=5 | a @ 3..=9 if a % 2 == 0 => a,
+        _ => 0,
+    }
+}
+
+const P: i32 = pick(4);
+
+fn longest(a: Option<String>, b: Option<String>, list: &[&str]) -> String {
+    match (a, b) {
+        (Some(s), _) | (_, Some(s)) if list.iter().any(|x| *x == s) => s,
+        (Some(s), Some(t)) => "{s}/{t}",
+        _ => "none".to_string(),
+    }
+}
+
+fn both(a: i32, b: i32) -> i32
+    ensures result == a || result == b || result == 0
+    ensures b <= 5 || result > 5
+{
+    match (Some(a), Some(b)) {
+        (Some(x), _) | (_, Some(x)) if x > 5 => x,
+        _ => 0,
+    }
+}
+
+fn main() {
+    println(
+        "{f(Some(1), Some(9))} {f(Some(7), None)} {f(None, Some(8))} {f(Some(1), Some(2))} {P} {both(1, 7)}",
+    );
+    let s = |x: &str| Some(x.to_string());
+    println(
+        "{longest(s("a"), s("b"), &["b"])} {longest(s("a"), s("b"), &["a"])} {longest(s("a"), s("b"), &[])} {longest(None, s("b"), &[])}",
+    );
+    let mut asked = 0;
+    match (1, 2) {
+        (x, _) | (_, x) if {
+            asked += 1;
+            x == 2
+        } => println("{x} after {asked}"),
+        _ => {}
+    }
+}
+
+//= 9 7 8 0 4 7
+//= b a a/b none
+//= 2 after 2

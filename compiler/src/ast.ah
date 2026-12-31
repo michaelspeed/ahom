@@ -205,6 +205,8 @@ pub struct Field {
     pub name: Ident,
     pub ty: Type,
     pub span: Span,
+    /// What derives are to know about it, as in `#[json(skip)]`.
+    pub attrs: Vec<Attr>,
 }
 
 #[derive(Clone, Debug)]
@@ -220,6 +222,7 @@ pub struct Variant {
     pub fields: Fields,
     pub value: Option<Expr>,
     pub span: Span,
+    pub attrs: Vec<Attr>,
 }
 
 #[derive(Clone, Debug)]

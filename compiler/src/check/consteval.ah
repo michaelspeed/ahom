@@ -244,13 +244,19 @@ impl Eval {
                 let v = self.expr(subject)?;
                 for arm in arms {
                     let depth = self.vars.len();
-                    if self.matches(&arm.pat, v)?
-                            && arm.guard.as_ref().map_or(Ok(true), |g| self.bool(g))? {
-                        let v = self.expr(&arm.body);
+                    let ways: Vec<&Pat> = match (&arm.pat.kind, &arm.guard) {
+                        (PatKind::Or(ps), Some(_)) => ps.iter().collect(),
+                        _ => Vec::from([&arm.pat]),
+                    };
+                    for pat in ways {
+                        if self.matches(pat, v)?
+                                && arm.guard.as_ref().map_or(Ok(true), |g| self.bool(g))? {
+                            let v = self.expr(&arm.body);
+                            self.vars.truncate(depth);
+                            return v;
+                        }
                         self.vars.truncate(depth);
-                        return v;
                     }
-                    self.vars.truncate(depth);
                 }
                 unsupported(e.span)
             }

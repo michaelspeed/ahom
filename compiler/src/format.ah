@@ -305,7 +305,7 @@ impl Formatter {
                 match &s.fields {
                     Fields::Unit => d.push(text(";")),
                     Fields::Tuple(fs) => {
-                        let fs = fs.iter().map(|f| self.field(f, false)).collect();
+                        let fs = fs.iter().map(|f| self.marked_field(f, false)).collect();
                         d.push(commas("(", fs, ")", false));
                         d.push(text(";"));
                     }
@@ -327,7 +327,12 @@ impl Formatter {
                             Row::Invariant(e) => e.span,
                         };
                         let rows = self.lines(&rows, end, span, |_, _| false, |s, r| match r {
-                            Row::Field(f) => cat(Vec::from([s.field(f, true), text(",")])),
+                            Row::Field(f) => {
+                                let mut d = s.marks(&f.attrs, Doc::Hard);
+                                d.push(s.field(f, true));
+                                d.push(text(","));
+                                cat(d)
+                            }
                             Row::Invariant(
                                 e,
                             ) => { cat(Vec::from([text("invariant "), s.expr(e), text(",")])) }
@@ -685,16 +690,28 @@ impl Formatter {
         cat(d)
     }
 
+    /// The attributes of a field or a variant, each with `after` behind it.
+    fn marks(&mut self, attrs: &[Attr], after: Doc) -> Vec<Doc> {
+        attrs.iter().flat_map(|a| Vec::from([self.attr(a), after.clone()])).collect()
+    }
+
+    fn marked_field(&mut self, f: &Field, named: bool) -> Doc {
+        let mut d = self.marks(&f.attrs, text(" "));
+        d.push(self.field(f, named));
+        cat(d)
+    }
+
     fn variant(&mut self, v: &Variant) -> Doc {
-        let mut d = Vec::from([self.name(&v.name)]);
+        let mut d = self.marks(&v.attrs, Doc::Hard);
+        d.push(self.name(&v.name));
         match &v.fields {
             Fields::Unit => {}
             Fields::Tuple(fs) => {
-                let fs = fs.iter().map(|f| self.field(f, false)).collect();
+                let fs = fs.iter().map(|f| self.marked_field(f, false)).collect();
                 d.push(commas("(", fs, ")", false));
             }
             Fields::Named(fs) => {
-                let fs = fs.iter().map(|f| self.field(f, true)).collect();
+                let fs = fs.iter().map(|f| self.marked_field(f, true)).collect();
                 d.push(text(" "));
                 d.push(commas("{{", fs, "}}", true));
             }

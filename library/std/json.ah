@@ -34,6 +34,17 @@ fn wrong(message: &str) -> JsonError {
 ///
 /// The derive makes an object with a member for each field. A variant without fields becomes its
 /// name, and one with fields an object that holds the fields under its name.
+///
+/// Attributes change this, for `FromJson` as well:
+/// - `#[json(name = "id")]` on a field or variant is its name in JSON.
+/// - `#[json(names = "camelCase")]` on a type gives all of them names in this style.
+/// - `#[json(skip)]` leaves a field out. Reading takes `Default::default()` for it.
+///   `skip_write` does only the first, as for a password, and `skip_read` only the second.
+/// - `#[json(omit_null)]` on a field or type leaves out members that would be `null`.
+/// - `#[json(default)]` on a field takes `Default::default()` if there is no such member, and
+///   `#[json(default = 5)]` this value.
+/// - `#[json(tag = "kind")]` on an enum writes the variant as a member with this name, next to the
+///   fields.
 pub trait ToJson {
     fn to_json(&self) -> Json;
 
@@ -49,24 +60,50 @@ pub trait ToJson {
             }
             let mut parts = Vec::new();
             for f in fields(Self) {
-                parts.push((f.variant, f.name, shape_out::<f>(all)));
+                if !(f.has("json.skip") || f.has("json.skip_write")) {
+                    let shape = shape_out::<f>(all);
+                    let free = f.has("json.omit_null") || type_has("json.omit_null");
+                    parts.push(Part {
+                        variant: f.variant_in("json"),
+                        name: f.name_in("json"),
+                        shape,
+                        free,
+                    });
+                }
             }
-            all.end(type_number(), is_generic(), type_name(), &variant_names(), parts)
+            let kind = Kind {
+                name: type_name(),
+                is_struct: variant_names().len() == 1 && variant_names()[0] == type_name(),
+                variants: &variant_names("json"),
+                tag: type_mark("json.tag", ""),
+            };
+            all.end(type_number(), is_generic(), &kind, parts)
         }
 
         fn to_json(&self) -> Json {
             let mut all: HashMap<String, Json> = HashMap::new();
-            for f in fields(self) {
-                all.insert(f.name.to_string(), f.value.to_json());
+            let is_struct = variant_names().len() == 1 && variant_names()[0] == type_name();
+            if type_has("json.tag") {
+                let name = variant_name(self, "json").to_string();
+                all.insert(type_mark("json.tag", "").to_string(), Json::Text(name));
             }
-            if variant_names().len() == 1 && variant_names()[0] == type_name() {
+            for f in fields(self) {
+                if !(f.has("json.skip") || f.has("json.skip_write")) {
+                    let value = f.value.to_json();
+                    if !(f.has("json.omit_null") || type_has("json.omit_null"))
+                            || value != Json::Null {
+                        all.insert(f.name_in("json").to_string(), value);
+                    }
+                }
+            }
+            if is_struct || type_has("json.tag") {
                 return Json::Object(all);
             }
             if all.is_empty() {
-                return Json::Text(variant_name(self).to_string());
+                return Json::Text(variant_name(self, "json").to_string());
             }
             let mut out: HashMap<String, Json> = HashMap::new();
-            out.insert(variant_name(self).to_string(), Json::Object(all));
+            out.insert(variant_name(self, "json").to_string(), Json::Object(all));
             Json::Object(out)
         }
     }
@@ -91,20 +128,72 @@ pub trait FromJson {
             }
             let mut parts = Vec::new();
             for f in fields(Self) {
-                parts.push((f.variant, f.name, shape_in::<f>(all)));
+                if !(f.has("json.skip") || f.has("json.skip_read")) {
+                    let shape = shape_in::<f>(all);
+                    let free = f.has("json.default");
+                    parts.push(Part {
+                        variant: f.variant_in("json"),
+                        name: f.name_in("json"),
+                        shape,
+                        free,
+                    });
+                }
             }
-            all.end(type_number(), is_generic(), type_name(), &variant_names(), parts)
+            let kind = Kind {
+                name: type_name(),
+                is_struct: variant_names().len() == 1 && variant_names()[0] == type_name(),
+                variants: &variant_names("json"),
+                tag: type_mark("json.tag", ""),
+            };
+            all.end(type_number(), is_generic(), &kind, parts)
         }
 
         fn from_json(json: &Json) -> Self fails { JsonError } {
             let whole = variant_names().len() == 1 && variant_names()[0] == type_name();
-            let (name, inner) = if whole { (type_name(), json) } else { json.variant()? };
-            match build(name, |f| inner.field(f.name)?) {
+            let (name, inner) = if whole {
+                (variant_names("json")[0], json)
+            } else if type_has("json.tag") {
+                (json.tagged(type_mark("json.tag", ""))?, json)
+            } else {
+                json.variant()?
+            };
+            let made = build(name, "json", |f| if f.has("json.skip") || f.has("json.skip_read") {
+                Default::default()
+            } else if f.given("json.default") {
+                inner.field_or(f.name_in("json"), &f.mark("json.default", 0).to_json())?
+            } else if f.has("json.default") {
+                if inner.has(f.name_in("json")) {
+                    inner.field(f.name_in("json"))?
+                } else {
+                    Default::default()
+                }
+            } else {
+                inner.field(f.name_in("json"))?
+            });
+            match made {
                 Some(x) => x,
-                None => fail json.not_one_of(&variant_names()),
+                None => fail json.not_one_of(&variant_names("json")),
             }
         }
     }
+}
+
+/// What a derive tells `Shapes::end` about a type.
+pub struct Kind {
+    pub name: &str,
+    pub is_struct: bool,
+    pub variants: &[&str],
+    /// The member that names the variant, or an empty text.
+    pub tag: &str,
+}
+
+/// A field for `Shapes::end`.
+pub struct Part {
+    pub variant: &str,
+    pub name: &str,
+    pub shape: Json,
+    /// Whether the member may be left out.
+    pub free: bool,
 }
 
 /// The shapes of types that have a name, which others refer to by it.
@@ -158,16 +247,9 @@ impl Shapes {
         None
     }
 
-    /// Adds a type. `parts` has the variant, the name and the shape of each field.
-    pub fn end(
-        &mut self,
-        number: usize,
-        generic: bool,
-        name: &str,
-        variants: &[&str],
-        parts: Vec<(&str, &str, Json)>,
-    ) -> Json {
-        let shape = whole(name, variants, parts);
+    /// Adds a type.
+    pub fn end(&mut self, number: usize, generic: bool, kind: &Kind, parts: Vec<Part>) -> Json {
+        let shape = whole(kind, parts);
         if generic {
             self.open.pop();
             return shape;
@@ -184,20 +266,21 @@ impl Shapes {
 }
 
 /// The shape of a type, from its fields.
-fn whole(name: &str, variants: &[&str], parts: Vec<(&str, &str, Json)>) -> Json {
-    if variants.len() == 1 && variants[0] == name {
-        return members(parts.into_iter().map(|p| (p.1, p.2)).collect());
+fn whole(kind: &Kind, parts: Vec<Part>) -> Json {
+    if kind.is_struct {
+        return members(Vec::new(), parts.iter().collect());
     }
     let mut plain = Vec::new();
     let mut all = Vec::new();
-    for v in variants {
-        let own: Vec<
-            (&str, Json),
-        > = parts.iter().filter(|p| p.0 == *v).map(|p| (p.1, p.2.clone())).collect();
-        if own.is_empty() {
-            plain.push(Json::Text(v.to_string()));
+    for v in kind.variants {
+        let own: Vec<&Part> = parts.iter().filter(|p| p.variant == *v).collect();
+        if !kind.tag.is_empty() {
+            let one = object(Vec::from([("const", text(*v))]));
+            all.push(members(Vec::from([(kind.tag, one)]), own));
+        } else if own.is_empty() {
+            plain.push(text(*v));
         } else {
-            all.push(members(Vec::from([(*v, members(own))])));
+            all.push(members(Vec::from([(*v, members(Vec::new(), own))]), Vec::new()));
         }
     }
     if !plain.is_empty() {
@@ -207,14 +290,19 @@ fn whole(name: &str, variants: &[&str], parts: Vec<(&str, &str, Json)>) -> Json 
     if all.len() == 1 { all.remove(0) } else { object(Vec::from([("oneOf", Json::List(all))])) }
 }
 
-fn members(all: Vec<(&str, Json)>) -> Json {
+/// An object with members that are always there, and fields.
+fn members(always: Vec<(&str, Json)>, fields: Vec<&Part>) -> Json {
     let mut shapes = HashMap::new();
     let mut required = Vec::new();
-    for (name, shape) in all {
-        if !may_be_null(&shape) {
-            required.push(text(name));
-        }
+    for (name, shape) in always {
+        required.push(text(name));
         shapes.insert(name.to_string(), shape);
+    }
+    for f in fields {
+        if !f.free && !may_be_null(&f.shape) {
+            required.push(text(f.name));
+        }
+        shapes.insert(f.name.to_string(), f.shape.clone());
     }
     let mut out = Vec::from([("type", text("object")), ("properties", Json::Object(shapes))]);
     if !required.is_empty() {
@@ -367,6 +455,38 @@ impl Json {
             }
         } else {
             fail self.not("an object")
+        }
+    }
+
+    /// Whether this is an object with such a member.
+    pub fn has(&self, name: &str) -> bool {
+        match self {
+            Json::Object(members) => members.contains_key(&name.to_string()),
+            _ => false,
+        }
+    }
+
+    /// The same as `field`, with `usual` for a member that is not there.
+    pub fn field_or<T: FromJson>(&self, name: &str, usual: &Json) -> T fails { JsonError } {
+        if self.has(name) {
+            return self.field(name)?;
+        }
+        match self {
+            Json::Object(_) => T::from_json(usual) catch {
+                e => fail inside(name, e),
+            },
+            _ => fail self.not("an object"),
+        }
+    }
+
+    /// The name of the variant, which stands in the member `tag`.
+    pub fn tagged(&self, tag: &str) -> &str from self fails { JsonError } {
+        match self {
+            Json::Object(_) => match self.get(tag) {
+                Json::Text(name) => name.as_str(),
+                other => fail inside(tag, other.not("the name of a variant")),
+            },
+            _ => fail self.not("an object"),
         }
     }
 

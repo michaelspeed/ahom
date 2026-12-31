@@ -143,7 +143,7 @@ It is written in Ahom, in [`library/std`](../library/std). Everyday names such a
 | `std::fs`, `std::path` | `Files`, `read_text`, `write_text`, and the parts of paths |
 | `std::process` | `Programs`, which runs others and talks to them |
 | `std::net`, `std::http` | `Net` with TCP connections, an HTTP server and client |
-| `std::json` | `#[derive(ToJson, FromJson)]`, and errors that say where they are |
+| `std::json` | `#[derive(ToJson, FromJson)]` with options such as `#[json(name = "id", default)]`, and errors that say where they are |
 | `std::db` | `Db` with a pool, transactions and migrations for PostgreSQL |
 | `std::app`, `std::log` | orderly shutdown, settings, `Log` |
 | `std::crypto` | digests, passwords, tokens; the library of the system does the work |

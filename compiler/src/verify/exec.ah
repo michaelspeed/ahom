@@ -1564,11 +1564,18 @@ impl<Z: Fn() -> Started> Exec<Z> {
     ) -> Res<Val> {
         let mut ways = Vec::new();
         let mut rest = st.clone();
+        let mut each = Vec::new();
         for a in arms {
+            match &a.guard {
+                Some(_) => each.extend(a.pat.ways().into_iter().map(|p| (p, a))),
+                None => each.push((a.pat.clone(), a)),
+            }
+        }
+        for (pat, a) in each {
             if rest.dead {
                 break;
             }
-            let hit = self.matches(&a.pat, p, &mut rest, span)?;
+            let hit = self.matches(&pat, p, &mut rest, span)?;
             let hit = self.named(hit, "Bool");
             if hit == "false" {
                 continue;
@@ -1576,7 +1583,7 @@ impl<Z: Fn() -> Started> Exec<Z> {
             let mut inside = self.when(&rest, &hit);
             let missed = self.when(&rest, &not(&hit));
             let start = inside.path.clone();
-            self.bind(&a.pat, p, &mut inside, fr)?;
+            self.bind(&pat, p, &mut inside, fr)?;
             let Some(g) = &a.guard else {
                 let v = self.eval(&a.body, &mut inside, fr)?;
                 ways.push((inside, v, start));

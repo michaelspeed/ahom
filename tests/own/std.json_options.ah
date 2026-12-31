@@ -1,0 +1,190 @@
+//# names_defaults_and_tags: run
+use std::db::{DbError, FromRow, Row, Value};
+use std::json::{self, FromJson, JsonError, Json, Shapes, ToJson};
+
+/// Is neither `ToJson` nor `FromJson`.
+#[derive(Debug, Clone, Eq)]
+struct Uncached;
+
+#[derive(Debug, Clone, Eq, ToJson, FromJson)]
+#[json(names = "camelCase")]
+struct User {
+    user_id: u32,
+    #[json(name = "mail")]
+    email_address: String,
+    #[json(omit_null)]
+    nick_name: Option<String>,
+    last_seen: Option<u64>,
+    #[json(skip_write)]
+    password: String,
+    #[json(skip_read)]
+    rank: u8,
+    #[json(skip)]
+    cache: Option<Uncached>,
+    #[json(default)]
+    roles: Vec<String>,
+    #[json(default = 25)]
+    page_size: u32,
+    #[json(default = "en")]
+    language: String,
+}
+
+#[derive(Debug, Clone, Copy, Eq, ToJson, FromJson)]
+#[json(names = "snake_case")]
+enum Level {
+    Low,
+    VeryHigh,
+    #[json(name = "???")]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Eq, ToJson, FromJson)]
+#[json(tag = "type", names = "snake_case", omit_null)]
+enum Event {
+    Started,
+    UserJoined { userName: String, level: Level, note: Option<String> },
+}
+
+#[derive(Debug, FromRow)]
+#[db(names = "camelCase")]
+struct Line {
+    line_no: u32,
+    #[db(name = "txt")]
+    text: String,
+    #[db(skip)]
+    marked: bool,
+}
+
+fn run() fails { JsonError, DbError } needs { Stdio } {
+    let u = User {
+        user_id: 1,
+        email_address: "a@b.c".into(),
+        nick_name: None,
+        last_seen: None,
+        password: "secret".into(),
+        rank: 3,
+        cache: Some(Uncached),
+        roles: Vec::new(),
+        page_size: 10,
+        language: "de".into(),
+    };
+    println("{json::write(&u)}");
+    println("{json::read::<User>(r#"{"userId": 2, "mail": "x", "password": "p", "rank": 9}"#)?:?}");
+    println(
+        "{try { json::read::<User>(r#"{"userId": 2, "mail": "x", "password": "p", "pageSize": "a"}"#)? }:?}",
+    );
+    println("{try { json::read::<User>(r#"{"user_id": 2}"#)? }:?}");
+    let levels = [Level::Low, Level::VeryHigh, Level::Unknown];
+    println("{json::write(&levels.to_vec())} {json::read::<Level>("\"very_high\"")?:?}");
+    println("{try { json::read::<Level>("\"VeryHigh\"")? }:?}");
+    let e = Event::UserJoined { userName: "ann".into(), level: Level::VeryHigh, note: None };
+    println("{json::write(&e)} {json::write(&Event::Started)}");
+    println(
+        "{json::read::<Event>(&json::write(&e))? == e} {json::read::<Event>(r#"{"type":"started"}"#)?:?}",
+    );
+    println(
+        "{try { json::read::<Event>("{{}}")? }:?} {try { json::read::<Event>(r#"{"type":"x"}"#)? }:?}",
+    );
+    let mut all = Shapes::new("#/");
+    json::shape_out::<User>(&mut all);
+    json::shape_in::<Event>(&mut all);
+    for (name, shape) in all.named() {
+        println("{name}: {shape.text()}");
+    }
+    let row = Row::new(&[("lineNo", Value::Int(3)), ("txt", Value::Text("hi".into()))]);
+    println("{Line::from_row(&row)?:?}");
+}
+
+fn main() {
+    run() catch {
+        e: JsonError => println("{e:?}"),
+        e: DbError => println("{e:?}"),
+    }
+}
+
+//= {"userId":1,"mail":"a@b.c","lastSeen":null,"rank":3,"roles":[],"pageSize":10,"language":"de"}
+//= User { user_id: 2, email_address: "x", nick_name: None, last_seen: None, password: "p", rank: 0, cache: None, roles: [], page_size: 25, language: "en" }
+//= Err(JsonError { path: "pageSize", message: "expected a whole number, found a text" })
+//= Err(JsonError { path: "userId", message: "expected a whole number, found nothing" })
+//= ["low","very_high","???"] VeryHigh
+//= Err(JsonError { path: "", message: "expected one of low, very_high, ???" })
+//= {"type":"user_joined","user_name":"ann","level":"very_high"} {"type":"started"}
+//= true Started
+//= Err(JsonError { path: "type", message: "expected the name of a variant, found nothing" }) Err(JsonError { path: "", message: "expected one of started, user_joined" })
+//= User: {"type":"object","properties":{"userId":{"type":"integer","minimum":0,"maximum":4294967295},"mail":{"type":"string"},"nickName":{"anyOf":[{"type":"string"},{"type":"null"}]},"lastSeen":{"anyOf":[{"type":"integer","minimum":0},{"type":"null"}]},"rank":{"type":"integer","minimum":0,"maximum":255},"roles":{"type":"array","items":{"type":"string"}},"pageSize":{"type":"integer","minimum":0,"maximum":4294967295},"language":{"type":"string"}},"required":["userId","mail","rank","roles","pageSize","language"]}
+//= Event: {"oneOf":[{"type":"object","properties":{"type":{"const":"started"}},"required":["type"]},{"type":"object","properties":{"type":{"const":"user_joined"},"user_name":{"type":"string"},"level":{"$ref":"#/Level"},"note":{"anyOf":[{"type":"string"},{"type":"null"}]}},"required":["type","user_name","level"]}]}
+//= Level: {"type":"string","enum":["low","very_high","???"]}
+//= Line { line_no: 3, text: "hi", marked: false }
+
+//# no_such_style: error E0002 there is no style `camel`
+use std::json::ToJson;
+
+#[derive(ToJson)]
+#[json(names = "camel")]
+struct A {
+    a: u8,
+}
+
+fn main() {}
+
+//# not_known_for_a_type: error E0101 `json` knows no `nope` for a type
+use std::json::ToJson;
+
+#[derive(ToJson)]
+#[json(nope)]
+struct A {
+    a: u8,
+}
+
+fn main() {}
+
+//# not_known_for_a_field: error E0101 `json` knows no `skp` for a field
+use std::json::ToJson;
+
+#[derive(ToJson)]
+struct A {
+    #[json(skp)]
+    a: u8,
+}
+
+fn main() {}
+
+//# takes_no_value: error E0002 `skip` takes no value
+use std::json::ToJson;
+
+#[derive(ToJson)]
+struct A {
+    #[json(skip = 1)]
+    a: u8,
+}
+
+fn main() {}
+
+//# needs_a_value: error E0002 `name` needs a value
+use std::json::ToJson;
+
+#[derive(ToJson)]
+struct A {
+    #[json(name)]
+    a: u8,
+}
+
+fn main() {}
+
+//# of_nobody: error E0101 this attribute has no meaning here
+use std::json::ToJson;
+
+#[derive(ToJson)]
+struct A {
+    #[jsn(skip)]
+    a: u8,
+}
+
+fn main() {}
+
+//# without_the_derive: error E0101 this attribute has no meaning here
+#[derive(Debug)]
+#[json(tag = "x")]
+struct A;
+
+fn main() {}

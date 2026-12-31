@@ -11,6 +11,8 @@
 //!   of the field.
 //! - `type_name()`, `variant_name(self)` and `variant_names()` give names, `type_number()` is
 //!   different for each type, and `is_generic()` says whether it has parameters.
+//! - Questions about attributes, such as `f.has("json.skip")`, are always answered as if there
+//!   were none, since only the compiler in Ahom reads attributes of fields and variants.
 
 use crate::ty::AdtId;
 use ahom_syntax::ast::*;
@@ -184,6 +186,12 @@ impl Template<'_> {
     /// Writes out one expression, if it is one of the special ones.
     fn expr(&mut self, e: &mut Expr) -> bool {
         let span = e.span;
+        if sure_if(e, None) {
+            return self.expr(e);
+        }
+        if sure_value(e, None) {
+            return true;
+        }
         match &mut e.kind {
             ExprKind::For { label, pat, iter, body } => {
                 let ExprKind::Call(f, args) = &iter.kind else { return false };
@@ -230,19 +238,24 @@ impl Template<'_> {
             ExprKind::Call(f, args) => {
                 let ExprKind::Path(p) = &f.kind else { return false };
                 let [one] = &p.segments[..] else { return false };
-                let on_self = matches!(&args[..], [one] if is_name(one, "self")) && self.has_self;
+                let on_self =
+                    matches!(&args[..], [one] | [one, _] if is_name(one, "self")) && self.has_self;
                 match (&one.ident.name[..], &mut args[..]) {
                     ("type_name", []) => e.kind = ExprKind::Lit(string(self.name, span)),
                     ("type_number", []) => e.kind = ExprKind::Lit(number(self.id, span)),
                     ("is_generic", []) => {
                         e.kind = ExprKind::Lit(Lit { kind: LitKind::Bool(self.is_generic), span });
                     }
-                    ("variant_names", []) => {
+                    ("type_mark", [_, usual]) => {
+                        *e = usual.clone();
+                        return self.expr(e);
+                    }
+                    ("variant_names", [] | [_]) => {
                         let names = self.parts.iter();
                         let names = names.map(|p| at(ExprKind::Lit(string(&p.name, span)), span));
                         e.kind = ExprKind::Array(names.collect());
                     }
-                    ("variant_name", [_]) if on_self => {
+                    ("variant_name", [_] | [_, _]) if on_self => {
                         e.kind = self.choose(span, |t, part, _| {
                             ExprKind::Lit(string(&t.parts[part].name, span))
                         });
@@ -258,7 +271,7 @@ impl Template<'_> {
                             e.kind = v.kind;
                         }
                     }
-                    ("build", [name, make]) => {
+                    ("build", [name, make] | [name, _, make]) => {
                         walk::expr(name, &mut |e| self.expr(e));
                         let (name, make) = (name.clone(), make.clone());
                         let some = |name: &str| at(ExprKind::Path(path(&[name], span)), span);
@@ -306,6 +319,13 @@ impl Template<'_> {
                     if let ExprKind::Field(on, what) = &e.kind
                         && is_name(on, var)
                         && what.name == "variant"
+                    {
+                        e.kind = ExprKind::Lit(string(&variant, span));
+                        return true;
+                    }
+                    if let ExprKind::MethodCall { recv, name, .. } = &e.kind
+                        && is_name(recv, var)
+                        && name.name == "variant_in"
                     {
                         e.kind = ExprKind::Lit(string(&variant, span));
                         return true;
@@ -395,6 +415,27 @@ impl Template<'_> {
     /// Replaces what is asked of a field.
     fn field(&mut self, e: &mut Expr, var: &str, name: &str, i: usize, v: Option<Expr>) -> bool {
         let span = e.span;
+        if sure_if(e, Some(var)) {
+            return self.field(e, var, name, i, v);
+        }
+        if sure_value(e, Some(var)) {
+            return true;
+        }
+        if let ExprKind::MethodCall { recv, name: what, args, .. } = &e.kind
+            && is_name(recv, var)
+        {
+            match (&what.name[..], &args[..]) {
+                ("mark", [_, usual]) => {
+                    *e = usual.clone();
+                    return self.field(e, var, name, i, v);
+                }
+                ("name_in", [_]) => {
+                    e.kind = ExprKind::Lit(string(name, span));
+                    return true;
+                }
+                _ => {}
+            }
+        }
         if let ExprKind::Field(on, what) = &e.kind
             && is_name(on, var)
         {
@@ -422,6 +463,51 @@ impl Template<'_> {
         }
         false
     }
+}
+
+/// Whether a condition holds, if it only asks for attributes.
+fn sure(e: &Expr, var: Option<&str>) -> Option<bool> {
+    match &e.kind {
+        ExprKind::Paren(e) => sure(e, var),
+        ExprKind::Unary(UnOp::Not, e) => sure(e, var).map(|b| !b),
+        ExprKind::Binary(op @ (BinOp::And | BinOp::Or), a, b) => {
+            let ends = *op == BinOp::Or;
+            match (sure(a, var), sure(b, var)) {
+                (Some(x), _) | (_, Some(x)) if x == ends => Some(ends),
+                (Some(_), Some(_)) => Some(!ends),
+                _ => None,
+            }
+        }
+        ExprKind::MethodCall { recv, name, args, .. } => {
+            let asks = matches!(&name.name[..], "has" | "given") && args.len() == 1;
+            (asks && is_name(recv, var?)).then_some(false)
+        }
+        ExprKind::Call(f, args) if is_name(f, "type_has") && args.len() == 1 => Some(false),
+        _ => None,
+    }
+}
+
+/// Puts the part of an `if` in its place that a question about attributes leads to.
+fn sure_if(e: &mut Expr, var: Option<&str>) -> bool {
+    let span = e.span;
+    let ExprKind::If { cond, then, els } = &e.kind else { return false };
+    let [Cond::Expr(c)] = &cond[..] else { return false };
+    let to = match sure(c, var) {
+        Some(true) => Some(at(ExprKind::Block(then.clone()), span)),
+        Some(false) => els.as_ref().map(|e| (**e).clone()),
+        None => return false,
+    };
+    let nothing = ExprKind::Block(Block { stmts: Vec::new(), tail: None, span });
+    *e = to.unwrap_or(at(nothing, span));
+    true
+}
+
+/// Writes `true` or `false` for a question about attributes.
+fn sure_value(e: &mut Expr, var: Option<&str>) -> bool {
+    let asks = matches!(&e.kind, ExprKind::MethodCall { .. } | ExprKind::Call(..));
+    let Some(holds) = sure(e, var).filter(|_| asks) else { return false };
+    e.kind = ExprKind::Lit(Lit { kind: LitKind::Bool(holds), span: e.span });
+    true
 }
 
 /// Whether `break` or `continue` belongs to the loop with this body.

@@ -9,6 +9,14 @@
 //! - `for f in fields(Self)` needs no value, and is about the fields of all variants. There,
 //!   `f.variant` is the name of the variant, and `f` as a type, as in `size_of::<f>()`, is the type
 //!   of the field.
+//! - Attributes of fields, variants and types say more, as in `#[json(name = "id", skip)]`.
+//!   `f.has("json.skip")` tells whether a field has one, `f.given("json.default")` whether it has a
+//!   value, and `f.mark("json.default", x)` is that value or `x`. `type_has` and `type_mark` are
+//!   about the type. Where such a question is the condition of an `if`, only the code that it leads
+//!   to has to make sense.
+//! - `f.name_in("json")` is the name of a field after `#[json(name = "..")]` and, for a type,
+//!   `#[json(names = "camelCase")]`. `variant_name(self, "json")`, `variant_names("json")` and
+//!   `build(name, "json", |f| x)` do the same for variants.
 //! - `type_name()`, `variant_name(self)` and `variant_names()` give names, `type_number()` is
 //!   different for each type, and `is_generic()` says whether it has parameters.
 
@@ -40,9 +48,10 @@ pub fn lasting<T>(part: *const T) -> &T {
     unsafe { &*part }
 }
 
-/// A field, or a variant with its fields.
+/// A variant with its fields, or a struct.
 struct Part {
     name: String,
+    attrs: Vec<Attr>,
     fields: Fields,
 }
 
@@ -56,17 +65,36 @@ struct Template {
     by_ref: bool,
     has_self: bool,
     diags: Vec<Diagnostic>,
+    /// The attributes of the type.
+    own: Vec<Attr>,
+}
+
+/// The field that code is written for.
+struct Of {
+    /// What the code calls it.
+    var: String,
+    name: String,
+    index: usize,
+    attrs: Vec<Attr>,
 }
 
 /// Writes out the `impl` of a trait for a struct or an enum.
 pub fn expand(item: &Item, id: AdtId, of: &TraitItem, code: &[Item], span: Span) -> Made {
     let (name, generics, is_enum, parts) = match &item.kind {
         ItemKind::Struct(s) => {
-            let part = Part { name: s.name.name.clone(), fields: s.fields.clone() };
+            let part = Part {
+                name: s.name.name.clone(),
+                attrs: Vec::new(),
+                fields: s.fields.clone(),
+            };
             (&s.name, &s.generics, false, Vec::from([part]))
         }
         ItemKind::Enum(e) => {
-            let part = |v: &Variant| Part { name: v.name.name.clone(), fields: v.fields.clone() };
+            let part = |v: &Variant| Part {
+                name: v.name.name.clone(),
+                attrs: v.attrs.clone(),
+                fields: v.fields.clone(),
+            };
             (&e.name, &e.generics, true, e.variants.iter().map(part).collect())
         }
         _ => panic("only structs and enums derive"),
@@ -80,8 +108,10 @@ pub fn expand(item: &Item, id: AdtId, of: &TraitItem, code: &[Item], span: Span)
         by_ref: false,
         has_self: false,
         diags: Vec::new(),
+        own: item.attrs.clone(),
     };
     let mut members = code.to_vec();
+    let mut asked = Vec::new();
     for m in &mut members {
         match &mut m.kind {
             ItemKind::Fn(f) => {
@@ -96,6 +126,7 @@ pub fn expand(item: &Item, id: AdtId, of: &TraitItem, code: &[Item], span: Span)
                         _ => false,
                     });
                 if let Some(b) = &mut f.body {
+                    walk::block(b, &mut |e| ask(e, &mut asked));
                     walk::block(b, &mut |e| t.expr(e));
                 }
                 for c in &mut f.clauses {
@@ -132,12 +163,175 @@ pub fn expand(item: &Item, id: AdtId, of: &TraitItem, code: &[Item], span: Span)
         ty: Type { kind: TypeKind::Known(id), span },
         members,
     };
-    Made { made, diags: t.diags }
+    Made { made, diags: t.diags, asked }
 }
 
 pub struct Made {
     pub made: ImplItem,
     pub diags: Vec<Diagnostic>,
+    /// The attributes that the code asks for.
+    pub asked: Vec<Asked>,
+}
+
+/// What an attribute can stand on.
+#[derive(Copy, Clone, Eq, Debug)]
+pub enum On {
+    Type,
+    Variant,
+    Field,
+}
+
+/// `skip` in `#[json(skip)]`, as `json.skip`.
+#[derive(Clone, Eq, Debug)]
+pub struct Asked {
+    pub on: On,
+    pub what: String,
+    /// Whether there can be a value, and has to be one.
+    pub can: bool,
+    pub must: bool,
+}
+
+fn add(out: &mut Vec<Asked>, on: On, what: String, can: bool, must: bool) {
+    match out.iter_mut().find(|a| a.on == on && a.what == what) {
+        Some(a) => {
+            a.can |= can;
+            a.must &= must;
+        }
+        None => out.push(Asked { on, what, can, must }),
+    }
+}
+
+/// `name` for a field or variant, and `names` for all of them.
+fn ask_names(out: &mut Vec<Asked>, on: On, family: &Expr) {
+    if let Some(family) = literal(family) {
+        add(out, on, "{family}.name", true, true);
+        add(out, On::Type, "{family}.names", true, true);
+    }
+}
+
+/// Notes which attributes an expression of a `derive` block asks for.
+fn ask(e: &Expr, out: &mut Vec<Asked>) -> bool {
+    match &e.kind {
+        ExprKind::MethodCall { name, args, .. } => match (&name.name[..], &args[..]) {
+            ("name_in", [family]) => ask_names(out, On::Field, family),
+            ("variant_in", [family]) => ask_names(out, On::Variant, family),
+            ("has", [what]) => {
+                if let Some(what) = literal(what) {
+                    add(out, On::Field, what, false, false);
+                }
+            }
+            ("given" | "mark", [what, ..]) => {
+                if let Some(what) = literal(what) {
+                    add(out, On::Field, what, true, true);
+                }
+            }
+            _ => {}
+        },
+        ExprKind::Call(f, args) => {
+            let ExprKind::Path(p) = &f.kind else { return false };
+            let [one] = &p.segments[..] else { return false };
+            match (&one.ident.name[..], &args[..]) {
+                ("variant_names", [family])
+                | ("variant_name", [_, family])
+                | ("build", [_, family, _]) => {
+                    ask_names(out, On::Variant, family);
+                }
+                ("type_has", [what]) => {
+                    if let Some(what) = literal(what) {
+                        add(out, On::Type, what, false, false);
+                    }
+                }
+                ("type_mark", [what, _]) => {
+                    if let Some(what) = literal(what) {
+                        add(out, On::Type, what, true, true);
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
+/// The text, if an expression is nothing else.
+fn literal(e: &Expr) -> Option<String> {
+    match &e.kind {
+        ExprKind::Lit(Lit { kind: LitKind::Str(s), .. }) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+/// What the attributes say about `json.skip`: `None` if nothing, and `Some(None)` without a value.
+fn given(attrs: &[Attr], what: &str) -> Option<Option<Lit>> {
+    let (family, key) = what.split_once('.')?;
+    let named = |p: &Path, name: &str| p.segments.len() == 1 && p.segments[0].ident.name == name;
+    for a in attrs {
+        let AttrArgs::List(args) = &a.args else { continue };
+        if !named(&a.path, family) {
+            continue;
+        }
+        for arg in args {
+            if arg.path.as_ref().is_some_and(|p| named(p, key)) {
+                return Some(arg.value.clone());
+            }
+        }
+    }
+    None
+}
+
+/// The styles that `#[json(names = "..")]` knows.
+pub const STYLES: [&str; 7] = [
+    "camelCase",
+    "PascalCase",
+    "snake_case",
+    "kebab-case",
+    "SCREAMING_SNAKE_CASE",
+    "lowercase",
+    "UPPERCASE",
+];
+
+/// A name such as `created_at` or `NotFound` in another style.
+fn in_style(name: &str, style: &str) -> Option<String> {
+    let mut words: Vec<String> = Vec::new();
+    let mut new = true;
+    for c in name.chars() {
+        if c == '_' {
+            new = true;
+            continue;
+        }
+        if new || c.is_uppercase() {
+            words.push(String::new());
+            new = false;
+        }
+        words.last_mut().unwrap().push_str(&c.to_lowercase().to_string());
+    }
+    let first = |w: &String| {
+        let mut all = w.chars();
+        match all.next() {
+            Some(c) => "{c.to_uppercase()}{&w[c.len_utf8()..]}",
+            None => String::new(),
+        }
+    };
+    Some(match style {
+        "camelCase" => {
+            let all = words.iter().enumerate();
+            let all: Vec<
+                String,
+            > = all.map(|(i, w)| if i == 0 { w.clone() } else { first(w) }).collect();
+            all.join("")
+        }
+        "PascalCase" => {
+            let all: Vec<String> = words.iter().map(first).collect();
+            all.join("")
+        }
+        "snake_case" => words.join("_"),
+        "kebab-case" => words.join("-"),
+        "SCREAMING_SNAKE_CASE" => words.join("_").to_uppercase(),
+        "lowercase" => name.to_lowercase(),
+        "UPPERCASE" => name.to_uppercase(),
+        _ => return None,
+    })
 }
 
 fn path(names: &[&str], span: Span) -> Path {
@@ -209,9 +403,88 @@ impl Template {
         self.diags.push(Diagnostic::error("E0413", span, message).help(help));
     }
 
+    /// The name of a field or variant where `family` has its own ones.
+    fn name_in(&mut self, family: &str, attrs: &[Attr], name: &str) -> String {
+        if let Some(Some(Lit { kind: LitKind::Str(s), .. })) = given(attrs, &"{family}.name") {
+            return s;
+        }
+        if let Some(Some(Lit { kind: LitKind::Str(s), .. })) = given(&self.own, &"{family}.names") {
+            return in_style(name, &s).unwrap_or(name.to_string());
+        }
+        name.to_string()
+    }
+
+    /// Whether a condition holds, if it only asks for attributes.
+    fn sure(&self, e: &Expr, of: Option<&Of>) -> Option<bool> {
+        match &e.kind {
+            ExprKind::Paren(e) => self.sure(e, of),
+            ExprKind::Unary(UnOp::Not, e) => self.sure(e, of).map(|b| !b),
+            ExprKind::Binary(op @ (BinOp::And | BinOp::Or), a, b) => {
+                let ends = *op == BinOp::Or;
+                match (self.sure(a, of), self.sure(b, of)) {
+                    (Some(x), Some(y)) => Some(if ends { x || y } else { x && y }),
+                    (Some(x), None) | (None, Some(x)) if x == ends => Some(ends),
+                    _ => None,
+                }
+            }
+            ExprKind::MethodCall { recv, name, args, .. } => {
+                let of = of?;
+                let [what] = &args[..] else { return None };
+                if !is_name(recv, &of.var) {
+                    return None;
+                }
+                let found = given(&of.attrs, &literal(what)?);
+                match &name.name[..] {
+                    "has" => Some(found.is_some()),
+                    "given" => Some(found.is_some_and(|v| v.is_some())),
+                    _ => None,
+                }
+            }
+            ExprKind::Call(
+                f,
+                args,
+            ) if is_name(f, "type_has")
+                && args.len() == 1 => { Some(given(&self.own, &literal(&args[0])?).is_some()) }
+            _ => None,
+        }
+    }
+
+    /// Puts the part of an `if` in its place that a question about attributes leads to. Gives
+    /// `false` if there is no such question.
+    fn sure_if(&self, e: &mut Expr, of: Option<&Of>) -> bool {
+        let span = e.span;
+        let ExprKind::If { cond, then, els } = &e.kind else { return false };
+        let [Cond::Expr(c)] = &cond[..] else { return false };
+        let to = match self.sure(c, of) {
+            Some(true) => Some(at(ExprKind::Block(then.clone()), span)),
+            Some(false) => els.as_ref().map(|e| (**e).clone()),
+            None => return false,
+        };
+        let nothing = ExprKind::Block(Block { stmts: Vec::new(), tail: None, span });
+        *e = to.unwrap_or(at(nothing, span));
+        true
+    }
+
+    /// Writes `true` or `false` for a question about attributes. Gives `false` if it is none.
+    fn sure_value(&self, e: &mut Expr, of: Option<&Of>) -> bool {
+        let asks = (match &e.kind {
+            ExprKind::MethodCall { .. } | ExprKind::Call(..) => true,
+            _ => false,
+        });
+        let Some(holds) = self.sure(e, of).filter(|_| asks) else { return false };
+        e.kind = ExprKind::Lit(Lit { kind: LitKind::Bool(holds), span: e.span });
+        true
+    }
+
     /// Writes out one expression, if it is one of the special ones.
     fn expr(&mut self, e: &mut Expr) -> bool {
         let span = e.span;
+        if self.sure_if(e, None) {
+            return self.expr(e);
+        }
+        if self.sure_value(e, None) {
+            return true;
+        }
         match &mut e.kind {
             ExprKind::For { label, pat, iter, body } => {
                 let ExprKind::Call(f, args) = &iter.kind else { return false };
@@ -244,8 +517,9 @@ impl Template {
                     let count = fields(of).len();
                     let stmts = (0..count).map(|i| {
                         let mut b = body.clone();
-                        let f = fields(&t.parts[part].fields)[i].name.name.clone();
-                        walk::block(&mut b, &mut |e| t.field(e, &name, &f, i, Some(place(i, &f))));
+                        let of = t.of(&name, part, i);
+                        let v = place(i, &of.name);
+                        walk::block(&mut b, &mut |e| t.field(e, &of, Some(v.clone())));
                         walk::block(&mut b, &mut |e| t.expr(e));
                         let expr = at(ExprKind::Block(b), span);
                         Stmt { kind: StmtKind::Expr { expr, semi: true }, span }
@@ -275,6 +549,31 @@ impl Template {
                         let names = names.map(|p| at(ExprKind::Lit(string(&p.name, span)), span));
                         e.kind = ExprKind::Array(names.collect());
                     }
+                    ("type_mark", [what, usual]) if literal(what).is_some() => {
+                        *e = match given(&self.own, &literal(what).unwrap()) {
+                            Some(Some(lit)) => at(ExprKind::Lit(Lit { span, ..lit }), span),
+                            _ => {
+                                *e = usual.clone();
+                                return self.expr(e);
+                            }
+                        };
+                    }
+                    ("variant_names", [family]) if literal(family).is_some() => {
+                        let family = literal(family).unwrap();
+                        let names = (0..self.parts.len()).map(|i| {
+                            at(ExprKind::Lit(string(&self.variant_in(&family, i), span)), span)
+                        });
+                        e.kind = ExprKind::Array(names.collect());
+                    }
+                    (
+                        "variant_name",
+                        [on, family],
+                    ) if is_name(on, "self") && self.has_self && literal(family).is_some() => {
+                        let family = literal(family).unwrap();
+                        e.kind = self.choose(span, |t, part, _| {
+                            ExprKind::Lit(string(&t.variant_in(&family, part), span))
+                        });
+                    }
                     ("variant_name", [_]) if on_self => {
                         e.kind = self.choose(span, |t, part, _| {
                             ExprKind::Lit(string(&t.parts[part].name, span))
@@ -290,14 +589,18 @@ impl Template {
                             e.kind = v.kind;
                         }
                     }
-                    ("build", [name, make]) => {
+                    ("build", [name, make] | [name, _, make]) => {
+                        let family = if args.len() == 3 { literal(&args[1]) } else { None };
                         let mut name = name.clone();
                         walk::expr(&mut name, &mut |e| self.expr(e));
                         let some = |name: &str| at(ExprKind::Path(path(&[name], span)), span);
                         let mut arms = Vec::new();
                         for i in 0..self.parts.len() {
                             let Some(v) = self.build(i, make, span) else { return true };
-                            let lit = string(&self.parts[i].name, span);
+                            let lit = match &family {
+                                Some(family) => string(&self.variant_in(family, i), span),
+                                None => string(&self.parts[i].name, span),
+                            };
                             let kind = PatKind::Lit(PatLit { negative: false, lit });
                             let body = ExprKind::Call(Box::new(some("Some")), Vec::from([v]));
                             let pat = Pat { kind, span };
@@ -321,15 +624,23 @@ impl Template {
         }
     }
 
+    fn variant_in(&mut self, family: &str, part: usize) -> String {
+        let (attrs, name) = (self.parts[part].attrs.clone(), self.parts[part].name.clone());
+        self.name_in(family, &attrs, &name)
+    }
+
+    fn of(&self, var: &str, part: usize, index: usize) -> Of {
+        let f = &fields(&self.parts[part].fields)[index];
+        Of { var: var.to_string(), name: f.name.name.clone(), index, attrs: f.attrs.clone() }
+    }
+
     /// Writes a body for the fields of all variants, which have no values here.
     fn every_field(&mut self, var: &str, body: &Block, span: Span) -> ExprKind {
         let mut stmts = Vec::new();
         for part in 0..self.parts.len() {
             let variant = self.parts[part].name.clone();
-            let names: Vec<
-                String,
-            > = fields(&self.parts[part].fields).iter().map(|f| f.name.name.clone()).collect();
-            for (i, f) in names.iter().enumerate() {
+            for i in 0..fields(&self.parts[part].fields).len() {
+                let of = self.of(var, part, i);
                 let ty = TypeKind::FieldOf(self.id, part, i);
                 let mut b = body.clone();
                 walk::block(
@@ -343,7 +654,15 @@ impl Template {
                             e.kind = ExprKind::Lit(string(&variant, span));
                             return true;
                         }
-                        self.field(e, var, f, i, None)
+                        if let ExprKind::MethodCall { recv, name, args, .. } = &e.kind
+                            && is_name(recv, var) && name.name == "variant_in"
+                            && let [family] = &args[..]
+                            && let Some(family) = literal(family) {
+                            let name = self.variant_in(&family, part);
+                            e.kind = ExprKind::Lit(string(&name, span));
+                            return true;
+                        }
+                        self.field(e, &of, None)
                     },
                 );
                 walk::block(&mut b, &mut |e| self.expr(e));
@@ -410,9 +729,10 @@ impl Template {
             String,
         > = fields(&self.parts[part].fields).iter().map(|f| f.name.name.clone()).collect();
         let mut values = Vec::new();
-        for (i, f) in names.iter().enumerate() {
+        for i in 0..names.len() {
             let mut e = (**body).clone();
-            walk::expr(&mut e, &mut |e| self.field(e, &name.name, f, i, None));
+            let of = self.of(&name.name, part, i);
+            walk::expr(&mut e, &mut |e| self.field(e, &of, None));
             walk::expr(&mut e, &mut |e| self.expr(e));
             values.push(e);
         }
@@ -430,8 +750,43 @@ impl Template {
     }
 
     /// Replaces what is asked of a field.
-    fn field(&mut self, e: &mut Expr, var: &str, name: &str, i: usize, v: Option<Expr>) -> bool {
+    fn field(&mut self, e: &mut Expr, of: &Of, v: Option<Expr>) -> bool {
         let span = e.span;
+        let (var, name, i) = (of.var.as_str(), of.name.as_str(), of.index);
+        if self.sure_if(e, Some(of)) {
+            // The part that is left can be such a question again.
+            return self.field(e, of, v);
+        }
+        if self.sure_value(e, Some(of)) {
+            return true;
+        }
+        if let ExprKind::MethodCall { recv, name: what, args, .. } = &e.kind && is_name(recv, var) {
+            let args = args.clone();
+            match (&what.name[..], &args[..]) {
+                ("mark", [what, usual]) if literal(what).is_some() => {
+                    match given(&of.attrs, &literal(what).unwrap()) {
+                        Some(Some(lit)) => {
+                            e.kind = ExprKind::Lit(Lit { span, ..lit });
+                            return true;
+                        }
+                        _ => {
+                            *e = usual.clone();
+                            return self.field(e, of, v);
+                        }
+                    }
+                }
+                ("name_in", [family]) if literal(family).is_some() => {
+                    let name = self.name_in(&literal(family).unwrap(), &of.attrs, name);
+                    e.kind = ExprKind::Lit(string(&name, span));
+                    return true;
+                }
+                _ => {
+                    let help = "a field has `has`, `given`, `mark` and `name_in`, with the name of an attribute such as `\"json.skip\"`";
+                    self.error(what.span, "this is not known about a field", help);
+                    return true;
+                }
+            }
+        }
         if let ExprKind::Field(on, what) = &e.kind && is_name(on, var) {
             e.kind = match (&what.name[..], v) {
                 ("name", _) => ExprKind::Lit(string(name, span)),

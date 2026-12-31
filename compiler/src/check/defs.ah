@@ -333,6 +333,8 @@ pub struct Checker {
     pub std: &Library,
     /// Types that asked for a trait of the program.
     derives: Vec<(AdtId, Path)>,
+    /// How many types `check_marks` has seen.
+    marked: usize,
 }
 
 /// Where a type is written.
@@ -427,6 +429,7 @@ impl Checker {
             notes: None,
             std,
             derives: Vec::new(),
+            marked: 0,
             groups: Vec::new(),
             new_groups: Vec::new(),
             attributes: Vec::new(),
@@ -880,6 +883,12 @@ impl Checker {
                     let ItemKind::Test(t) = &item.kind else { panic("unreachable") };
                     let list = if name == "bench" { &mut self.benches } else { &mut self.orders };
                     list.push(t.name.span);
+                }
+                (_, AttrArgs::List(_)) if (match item.kind {
+                    ItemKind::Struct(_) | ItemKind::Enum(_) => a.path.segments.len() == 1,
+                    _ => false,
+                }) => {
+                    // A derive may know it. `check_marks` sees to that.
                 }
                 _ => self.error("E0101", a.span, "this attribute has no meaning here"),
             }
@@ -1876,6 +1885,7 @@ impl Checker {
 
     /// Finds the traits that types asked for, and writes out their code.
     fn derive(&mut self) {
+        let mut asked: Vec<(AdtId, Vec<derive::Asked>)> = Vec::new();
         for (id, path) in take(&mut self.derives) {
             let names: Vec<&Ident> = path.segments.iter().map(|s| &s.ident).collect();
             let name = &names[names.len() - 1].name;
@@ -1884,13 +1894,21 @@ impl Checker {
                 Ok((Def::Error, _)) => continue,
                 _ => {
                     let message = "nothing named `{name}` can be derived";
-                    let d = Diagnostic::error(
-                        "E0101",
-                        path.span,
-                        message,
-                    ).help(
-                        "`Copy`, `Clone`, `Eq`, `Ord` and `Debug` can, and traits with a `derive` block",
-                    );
+                    let known = match name.as_str() {
+                        "PartialEq" => Some("`Eq` is all that `==` needs"),
+                        "PartialOrd" => Some("`Ord` is all that `<` needs"),
+                        _ => None,
+                    };
+                    let from = crate::check::choices::in_std(self.std, name);
+                    let help = match (known, from.first()) {
+                        (Some(text), _) => text.to_string(),
+                        (None, Some(m)) => "write `use std::{m}::{name};`",
+                        _ => {
+                            let own = "`Copy`, `Clone`, `Eq`, `Ord` and `Debug` can";
+                            "{own}, and traits with a `derive` block"
+                        }
+                    };
+                    let d = Diagnostic::error("E0101", path.span, message).help(help);
                     self.diags.push(d);
                     continue;
                 }
@@ -1907,6 +1925,7 @@ impl Checker {
                 continue;
             };
             let made = derive::expand(self.adts[id].item, id, ast, &code.members, path.span);
+            asked.push((id, made.asked));
             if !made.diags.is_empty() {
                 let span = self.adts[id].span;
                 let diags = made.diags.into_iter().map(|d| d.see(span, "derived for this type"));
@@ -1917,6 +1936,100 @@ impl Checker {
             let made = Item { attrs: Vec::new(), vis: Vis::Private, kind, span: path.span };
             let ItemKind::Impl(made) = &derive::keep(made).kind else { panic("unreachable") };
             self.headers.push(Header::Impl(made, module, None));
+        }
+        for id in self.marked..self.adts.len() {
+            self.check_marks(id, &asked);
+        }
+        self.marked = self.adts.len();
+    }
+
+    /// Looks whether the derives of a type know the attributes on it and on its parts.
+    fn check_marks(&mut self, id: AdtId, asked: &[(AdtId, Vec<derive::Asked>)]) {
+        use derive::On;
+        let item = self.adts[id].item;
+        let known: Vec<
+            &derive::Asked,
+        > = asked.iter().filter(|a| a.0 == id).flat_map(|a| &a.1).collect();
+        let own = item.attrs.iter().filter(|a| {
+            a.path.segments.len() == 1 && a.path.segments[0].ident.name != "derive"
+        });
+        let mut all: Vec<(On, &Attr)> = own.map(|a| (On::Type, a)).collect();
+        let mut add = |f: &Fields| {
+            if let Fields::Tuple(fs) | Fields::Named(fs) = f {
+                all.extend(fs.iter().flat_map(|f| &f.attrs).map(|a| (On::Field, a)));
+            }
+        };
+        match &item.kind {
+            ItemKind::Struct(s) => add(&s.fields),
+            ItemKind::Enum(e) => {
+                for v in &e.variants {
+                    add(&v.fields);
+                }
+                all.extend(e.variants.iter().flat_map(|v| &v.attrs).map(|a| (On::Variant, a)));
+            }
+            _ => {}
+        }
+        for (on, a) in all {
+            let family = &a.path.segments[a.path.segments.len() - 1].ident.name;
+            let start = "{family}.";
+            let here: Vec<
+                &&derive::Asked,
+            > = known.iter().filter(|k| k.what.starts_with(&start)).collect();
+            let args = match &a.args {
+                AttrArgs::List(args) if !here.is_empty() => args,
+                _ => {
+                    self.error("E0101", a.span, "this attribute has no meaning here");
+                    continue;
+                }
+            };
+            for arg in args {
+                let Some(p) = &arg.path else {
+                    self.error("E0002", a.span, "`{family}` takes names");
+                    continue;
+                };
+                let name = &p.segments[p.segments.len() - 1].ident.name;
+                let what = "{family}.{name}";
+                let place = match on {
+                    On::Type => "a type",
+                    On::Variant => "a variant",
+                    On::Field => "a field",
+                };
+                let Some(k) = here.iter().find(|k| k.on == on && k.what == what) else {
+                    let message = "`{family}` knows no `{name}` for {place}";
+                    let names: Vec<
+                        String,
+                    > = here
+                        .iter()
+                        .filter(|k| k.on == on)
+                        .map(|k| "`{&k.what[start.len()..]}`")
+                        .collect();
+                    let mut d = Diagnostic::error("E0101", p.span, message);
+                    if !names.is_empty() {
+                        d = d.help("there is {names.join(", ")}");
+                    }
+                    self.diags.push(d);
+                    continue;
+                };
+                match &arg.value {
+                    None if k.must => {
+                        let help = "write `{name} = ..`";
+                        let d = Diagnostic::error("E0002", p.span, "`{name}` needs a value");
+                        self.diags.push(d.help(help));
+                    }
+                    Some(v) if !k.can => self.error("E0002", v.span, "`{name}` takes no value"),
+                    Some(v) if name == "name" || name == "names" => match &v.kind {
+                        LitKind::Str(
+                            s,
+                        ) if name == "name" || derive::STYLES.contains(&s.as_str()) => {}
+                        LitKind::Str(s) => {
+                            let d = Diagnostic::error("E0002", v.span, "there is no style `{s}`");
+                            self.diags.push(d.help("there is {derive::STYLES.join(", ")}"));
+                        }
+                        _ => self.error("E0201", v.span, "this has to be a text"),
+                    },
+                    _ => {}
+                }
+            }
         }
     }
 

@@ -223,7 +223,11 @@ impl Parser {
     fn unexpected<T>(&mut self, wanted: &str) -> Res<T> {
         if let Tok::Label(name) = self.tok() {
             let message = "`'{name}` has no meaning here";
-            let help = "there are no lifetimes to write: `fn f(a: &str, b: &str) -> &str from a` says what a result refers to, where that is not clear";
+            let help = if name == "static" {
+                "there are no lifetimes to write; what may not refer to anything that ends has the bound `Owned`"
+            } else {
+                "there are no lifetimes to write: `fn f(a: &str, b: &str) -> &str from a` says what a result refers to, where that is not clear"
+            };
             self.diags.push(Diagnostic::error("E0002", self.span(), message).help(help));
             return Err(Failed);
         }
@@ -858,22 +862,24 @@ impl Parser {
 
     fn named_field(&mut self) -> Res<Field> {
         let lo = self.span();
+        let attrs = self.attrs()?;
         let vis = self.vis();
         let name = self.ident()?;
         self.expect(":")?;
         let ty = self.ty()?;
-        Ok(Field { vis, name, ty, span: self.from(lo) })
+        Ok(Field { attrs, vis, name, ty, span: self.from(lo) })
     }
 
     fn tuple_fields(&mut self) -> Res<Fields> {
         let mut n = 0;
         let fields = self.list(")", |p| {
             let lo = p.span();
+            let attrs = p.attrs()?;
             let vis = p.vis();
             let ty = p.ty()?;
             let name = Ident { name: n.to_string(), span: ty.span };
             n += 1;
-            Ok(Field { vis, name, ty, span: p.from(lo) })
+            Ok(Field { attrs, vis, name, ty, span: p.from(lo) })
         })?;
         Ok(Fields::Tuple(fields))
     }
@@ -886,6 +892,7 @@ impl Parser {
         self.expect("{{")?;
         let variants = self.list("}}", |p| {
             let lo = p.span();
+            let attrs = p.attrs()?;
             let name = p.ident()?;
             let fields = if p.eat("(") {
                 p.tuple_fields()?
@@ -895,7 +902,7 @@ impl Parser {
                 Fields::Unit
             };
             let value = if p.eat("=") { Some(p.expr()?) } else { None };
-            Ok(Variant { name, fields, value, span: p.from(lo) })
+            Ok(Variant { attrs, name, fields, value, span: p.from(lo) })
         })?;
         Ok(EnumItem { name, generics, variants })
     }
@@ -2198,6 +2205,7 @@ fn rust_attr(name: &str) -> Option<&str> {
         "allow" | "warn" | "deny" | "expect" => "leave it out",
         "deprecated" => "say it in the documentation, with `///`",
         "cfg" | "cfg_attr" => "`std::env::system()` says on which system a program runs",
+        "serde" => "options for JSON are written as `#[json(name = \"id\", default, skip)]`",
         "test" => "write `test \"what it shows\" {{ .. }}`",
         "tokio" | "async_trait" => "no function has to be `async`; tasks wait by themselves",
         _ => return None,

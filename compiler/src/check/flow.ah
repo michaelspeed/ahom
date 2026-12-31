@@ -1071,6 +1071,8 @@ impl Flow {
         self.step();
         self.scoped(end(arm.body.span), |s| {
             if let Some(g) = &mut arm.guard {
+                // Each alternative asks the guard again.
+                let head = if arm.pat.ways().len() > 1 { Some(s.step()) } else { None };
                 // Names are only borrowed until the guard has decided.
                 s.bind(&arm.pat, p, false);
                 s.linear_peek(&arm.pat);
@@ -1078,6 +1080,9 @@ impl Flow {
                 names(&arm.pat, &mut s.guarded);
                 let (yes, failed) = s.condition(g);
                 s.guarded.truncate(outer);
+                if let Some(head) = head {
+                    s.edge(failed, head);
+                }
                 no.push(failed);
                 s.at = yes;
             }

@@ -397,6 +397,11 @@ impl Body {
             self.ck.diags.push(d);
             return self.err(span);
         };
+        if let Ty::Infer(_) = self.at(&ret) {
+            // A closure whose result nobody said yet.
+            let good = self.any(span);
+            self.unify(&ret, &Ty::Adt(RESULT, Vec::from([good, value.ty.clone()])));
+        }
         match self.at(&ret) {
             Ty::Adt(RESULT, args) => {
                 if !self.unify(&args[1], &value.ty) {

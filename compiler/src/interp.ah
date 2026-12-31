@@ -1055,15 +1055,21 @@ impl Vm {
             if !self.matches(&a.pat, p, span)? {
                 continue;
             }
-            if let Some(g) = &a.guard {
-                // Nothing is moved until the guard agrees.
-                self.bind(&a.pat, p, f, false)?;
-                if !self.eval(g, f)?.bool() {
+            let Some(g) = &a.guard else {
+                self.bind(&a.pat, p, f, true)?;
+                return Ok(Some(&a.body));
+            };
+            for pat in a.pat.ways() {
+                if !self.matches(&pat, p, span)? {
                     continue;
                 }
+                // Nothing is moved until the guard agrees.
+                self.bind(&pat, p, f, false)?;
+                if self.eval(g, f)?.bool() {
+                    self.bind(&pat, p, f, true)?;
+                    return Ok(Some(&a.body));
+                }
             }
-            self.bind(&a.pat, p, f, true)?;
-            return Ok(Some(&a.body));
         }
         Ok(None)
     }

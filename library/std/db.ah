@@ -84,13 +84,19 @@ pub trait FromSql {
     fn from_sql(text: Option<&str>) -> Option<Self>;
 }
 
-/// A type that can be made out of a row. The derive takes each field from the column with its name.
+/// A type that can be made out of a row. The derive takes each field from the column with its name,
+/// or the one in `#[db(name = "..")]`. `#[db(names = "camelCase")]` on the type changes all names to
+/// another style, and a field with `#[db(skip)]` gets `Default::default()`.
 pub trait FromRow {
     fn from_row(row: &Row) -> Self fails { DbError };
 
     derive {
         fn from_row(row: &Row) -> Self fails { DbError } {
-            match build(type_name(), |f| row.get(f.name)?) {
+            match build(type_name(), |f| if f.has("db.skip") {
+                Default::default()
+            } else {
+                row.get(f.name_in("db"))?
+            }) {
                 Some(x) => x,
                 None => panic("only a struct can come out of a row"),
             }

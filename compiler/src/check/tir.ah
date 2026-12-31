@@ -445,6 +445,104 @@ pub enum PatKind {
     Or(Vec<Pat>),
 }
 
+impl Pat {
+    /// The ways in which a pattern can fit and give its names different values. A guard is asked
+    /// for each of them.
+    pub fn ways(&self) -> Vec<Pat> {
+        if !self.varies() {
+            return Vec::from([self.clone()]);
+        }
+        let again = |kind: PatKind| Pat { kind, ty: self.ty.clone(), span: self.span };
+        match &self.kind {
+            PatKind::Or(ps) => ps.iter().flat_map(|p| p.ways()).collect(),
+            PatKind::Bind(id, how, Some(sub)) => {
+                let all = sub.ways().into_iter();
+                all.map(|p| again(PatKind::Bind(*id, *how, Some(Box::new(p))))).collect()
+            }
+            PatKind::Deref(
+                sub,
+            ) => { sub.ways().into_iter().map(|p| again(PatKind::Deref(Box::new(p)))).collect() }
+            PatKind::Tuple(
+                ps,
+            ) => { lists(ps).into_iter().map(|ps| again(PatKind::Tuple(ps))).collect() }
+            PatKind::Variant(
+                adt,
+                v,
+                ps,
+            ) => { lists(ps).into_iter().map(|ps| again(PatKind::Variant(*adt, *v, ps))).collect() }
+            PatKind::Slice(front, back) => {
+                let mut out = Vec::new();
+                for f in lists(front) {
+                    match back {
+                        None => out.push(again(PatKind::Slice(f, None))),
+                        Some((middle, b)) => {
+                            for b in lists(b) {
+                                let back = Some((middle.clone(), b));
+                                out.push(again(PatKind::Slice(f.clone(), back)));
+                            }
+                        }
+                    }
+                }
+                out
+            }
+            _ => Vec::from([self.clone()]),
+        }
+    }
+
+    /// Whether alternatives in it give names.
+    fn varies(&self) -> bool {
+        match &self.kind {
+            PatKind::Or(ps) => ps.iter().any(|p| p.names()),
+            _ => self.parts().into_iter().any(|p| p.varies()),
+        }
+    }
+
+    fn names(&self) -> bool {
+        match &self.kind {
+            PatKind::Bind(..) => true,
+            _ => self.parts().into_iter().any(|p| p.names()),
+        }
+    }
+
+    fn parts(&self) -> Vec<&Pat> {
+        match &self.kind {
+            PatKind::Bind(_, _, Some(p)) | PatKind::Deref(p) => Vec::from([&**p]),
+            PatKind::Tuple(ps)
+            | PatKind::Variant(_, _, ps)
+            | PatKind::Or(ps) => { ps.iter().collect() }
+            PatKind::Slice(front, back) => {
+                let mut out: Vec<&Pat> = front.iter().collect();
+                if let Some((middle, b)) = back {
+                    if let Some(m) = middle {
+                        out.push(&**m);
+                    }
+                    out.extend(b);
+                }
+                out
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// All ways to pick one way for each pattern.
+fn lists(ps: &[Pat]) -> Vec<Vec<Pat>> {
+    let mut out: Vec<Vec<Pat>> = Vec::from([Vec::new()]);
+    for p in ps {
+        let ways = p.ways();
+        let mut next = Vec::new();
+        for start in out {
+            for w in &ways {
+                let mut one = start.clone();
+                one.push(w.clone());
+                next.push(one);
+            }
+        }
+        out = next;
+    }
+    out
+}
+
 #[derive(Clone, Copy, Eq, Debug)]
 pub enum Builtin {
     Print,
