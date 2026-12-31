@@ -222,7 +222,7 @@ fn temp_file() -> PathBuf {
     std::env::temp_dir().join(name)
 }
 
-/// Does something for each number below `n`, on all processors.
+/// Does something for each number below `n`, on all processors, or as many as `AHOM_JOBS` says.
 fn each<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let next = AtomicUsize::new(0);
     let work = || {
@@ -236,7 +236,9 @@ fn each<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
         }
     };
     let mut all: Vec<(usize, T)> = std::thread::scope(|s| {
-        let count = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let jobs = std::env::var("AHOM_JOBS").ok().and_then(|n| n.parse().ok());
+        let all = || std::thread::available_parallelism().map_or(4, |n| n.get());
+        let count = jobs.unwrap_or_else(all);
         let start = |_| {
             let thread = std::thread::Builder::new().stack_size(STACK + (16 << 20));
             thread.spawn_scoped(s, work).unwrap()
@@ -963,6 +965,107 @@ kind "
         wrong.len(),
         wrong.join("\n")
     );
+}
+
+/// As much stack as `ahom` has. Inputs for contracts end after 100000 calls, which fit into this.
+const DEEP: usize = 1 << 30;
+
+/// Runs a program and everything that `ahom test` would, and writes down how it ended, like
+/// `ahomc outcomes` does. `None` if the program has errors.
+fn outcomes(path: &Path) -> Option<String> {
+    let mut l = ahom_syntax::loader::load(path).unwrap();
+    if !l.diags.is_empty() {
+        return None;
+    }
+    let p = ahom_check::check(&mut l.map, &l.root).program?;
+    if p.native {
+        return Some("native\n".into());
+    }
+    let describe = |p: &ahom_interp::Panic| {
+        let at = |span: ahom_syntax::Span| {
+            let at = l.map.position(span.file, span.lo);
+            format!("{}:{}:{}", at.file, at.line, at.column)
+        };
+        let mut out = format!("panic at {}: {}\n", at(p.span), p.message);
+        if let Some((note, span)) = p.note.as_ref().filter(|n| n.1 != Default::default()) {
+            out += &format!("  {note}: {}\n", at(*span));
+        }
+        out
+    };
+    let (out, status, errors) = interpret(&p, &l.map, None);
+    let mut all = format!("main {status} {out:?} {errors:?}\n");
+    let tried = |name: &str, trial: Option<ahom_interp::Trial>| match trial {
+        None => format!("tried {name} never\n"),
+        Some(t) => {
+            let failure = t.failure.map(|f| (f.0, describe(&f.1)));
+            format!("tried {name} {} {} {failure:?} \"\"\n", t.ran, t.cut)
+        }
+    };
+    for x in &p.examples {
+        if !x.params.is_empty() {
+            all += &tried(&x.name, ahom_interp::try_test(&p, x, 0, DEEP));
+            continue;
+        }
+        let mut out = Vec::new();
+        let failure = ahom_interp::run_example(&p, x, &mut out, DEEP).err();
+        let out = String::from_utf8(out).unwrap();
+        let failure = failure.map(|p| describe(&p));
+        all += &format!("example {} {out:?} \"\" {failure:?}\n", x.name);
+    }
+    for s in &p.subjects {
+        let trial = ahom_interp::try_function(&p, s, 0, DEEP);
+        all += &tried(&p.fns[s.id].name, trial);
+    }
+    Some(all)
+}
+
+/// The interpreter in Ahom gives every program the output, the messages and the status that this
+/// one gives it, and finds the same values that break a contract.
+#[test]
+fn both_interpreters_agree() {
+    let f = Folder::new("interpreters");
+    let only = std::env::var("AHOM_CASE").unwrap_or_default();
+    let mut files = Vec::new();
+    for c in all_cases().iter().filter(|c| c.name.contains(&only)) {
+        let name = format!("{}.ah", c.name.replace('/', "-"));
+        f.write(&name, &c.source);
+        files.push(f.0.join(name));
+    }
+    let wanted = each(files.len(), |i| {
+        let file = files[i].clone();
+        let thread = std::thread::Builder::new().stack_size(DEEP + (16 << 20));
+        thread.spawn(move || outcomes(&file)).unwrap().join().unwrap()
+    });
+    let ready: Vec<_> = files.iter().zip(wanted).filter_map(|(f, w)| Some((f, w?))).collect();
+    let jobs: Vec<_> = ready.chunks(10).collect();
+    let wrong: Vec<String> = each(jobs.len(), |j| {
+        let mut c = Command::new(ahomc());
+        c.arg("outcomes").args(jobs[j].iter().map(|p| p.0));
+        c.env("AHOM_STD", root().join("crates/ahom_check/src"));
+        let ran = c.output().unwrap();
+        let out = String::from_utf8_lossy(&ran.stdout).into_owned();
+        let mut wrong = Vec::new();
+        for (path, wanted) in jobs[j] {
+            let start = format!("== {}\n", path.display());
+            let got = out.split_once(&start).map_or("nothing", |x| x.1);
+            let got = got.split_once("\n== ").map_or(got, |x| x.0).trim_end();
+            if got != wanted.trim_end() {
+                let name = path.file_name().unwrap().display();
+                wrong.push(format!("--- {name}\nwanted\n{wanted}\ngot\n{got}"));
+            }
+        }
+        if !ran.status.success() {
+            wrong.push(String::from_utf8_lossy(&ran.stderr).into_owned());
+        }
+        wrong
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    assert!(wrong.is_empty(), "{} of {} differ\n{}", wrong.len(), ready.len(), wrong.join("\n"));
+    let native = ready.iter().filter(|r| r.1 == "native\n").count();
+    println!("{} programs agree, and {native} only work as native ones", ready.len() - native);
+    assert!(!only.is_empty() || ready.len() - native > 300);
 }
 
 /// The compiler in Ahom has to understand every program like this one does.

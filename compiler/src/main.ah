@@ -4,6 +4,7 @@ mod ast;
 mod check;
 mod diag;
 mod format;
+mod interp;
 mod lexer;
 mod loader;
 mod native;
@@ -21,19 +22,31 @@ use std::os::IoError;
 use std::process::Programs;
 use std::random::Random;
 
-fn main() {
+/// Gives the exit status, which is only something else than 0 for `run`.
+fn main() -> u8 {
     let args = Env::args();
     if args.len() < 2 {
         eprintln(
-            "usage: ahomc tokens|tree|format|load|check|found FILE.., ahomc build FILE OUT, or ahomc objects FOLDER FILE..",
+            "usage: ahomc tokens|tree|format|load|check|found|outcomes FILE.., ahomc run FILE, ahomc build FILE OUT, or ahomc objects FOLDER FILE..",
         );
-        return;
+        return 0;
+    }
+    if args[0] == "run" {
+        return run_file(&args[1]);
+    }
+    if args[0] == "outcomes" {
+        for path in &args[1..] {
+            outcomes(path);
+        }
+        return 0;
     }
     if args[0] == "check" || args[0] == "found" {
-        return check_files(&args[1..], args[0] == "found");
+        check_files(&args[1..], args[0] == "found");
+        return 0;
     }
     if args[0] == "build" && args.len() == 3 {
-        return build_file(&args[1], &args[2]);
+        build_file(&args[1], &args[2]);
+        return 0;
     }
     if args[0] == "objects" {
         for path in args[2..].iter() {
@@ -45,10 +58,11 @@ fn main() {
                 };
             }
         }
-        return;
+        return 0;
     }
     if args[0] == "load" {
-        return load_files(&args[1..]);
+        load_files(&args[1..]);
+        return 0;
     }
     let mut map = SourceMap::new();
     for path in args[1..].iter() {
@@ -80,6 +94,7 @@ fn main() {
             print(&d.render(&map));
         }
     }
+    0
 }
 
 /// Where the source of the standard library is.
@@ -129,10 +144,111 @@ fn checked<
             }
         }
     }
-    for d in &diags {
-        eprint(&d.render(&loaded.map));
+    report(&diags, &loaded.map);
+    out
+}
+
+fn report(diags: &[Diagnostic], map: &SourceMap) needs { Stdio } {
+    for d in diags {
+        eprintln(&d.render(map));
+    }
+    let errors = diags.iter().filter(|d| d.is_error()).count();
+    if errors > 0 {
+        eprintln("{errors} error{if errors == 1 { "" } else { "s" }}");
+    }
+}
+
+/// How much stack the interpreter may use. The first thread has 512 MB.
+const STACK: usize = 500 << 20;
+
+/// Runs a program without making a native one of it, and gives its exit status.
+fn run_file(path: &str) -> u8 needs { Env, Files, Programs, Random, Stdio } {
+    let status = checked(path, |p, map| {
+        if p.native {
+            return Err(interp::NATIVE.to_string());
+        }
+        let mut out = |text: &str| print(text);
+        let mut errors = |text: &str| eprint(text);
+        Ok(match interp::run(p, &mut out, &mut errors, STACK) {
+            Ok(status) => status,
+            Err(p) => {
+                eprint(&describe(&p, map));
+                101
+            }
+        })
+    });
+    status.unwrap_or(1)
+}
+
+fn describe(p: &interp::Panic, map: &SourceMap) -> String {
+    let at = map.position(p.span.file, p.span.lo);
+    let mut out = "panic at {at.file}:{at.line}:{at.column}: {p.message}\n";
+    // `main` is called from nowhere.
+    if let Some((note, span)) = &p.note && *span != Default::default() {
+        let at = map.position(span.file, span.lo);
+        out.push_str("  {note}: {at.file}:{at.line}:{at.column}\n");
     }
     out
+}
+
+/// Runs a program and everything that `ahom test` would, and prints for each what it wrote and
+/// how it ended.
+fn outcomes(path: &str) needs { Env, Files, Programs, Random, Stdio } {
+    println("== {path}");
+    checked(path, |p, map| {
+        if p.native {
+            println("native");
+            return Ok(());
+        }
+        let mut out = String::new();
+        let mut err = String::new();
+        let ended = interp::run_for(
+            p,
+            &mut |text| out.push_str(text),
+            &mut |text| err.push_str(text),
+            STACK,
+            None,
+        );
+        let status = match ended {
+            Ok(status) => status,
+            Err(p) => {
+                err.push_str(&describe(&p, map));
+                101
+            }
+        };
+        println("main {status} {out:?} {err:?}");
+        let tried = |name: &str, trial: Option<interp::Trial>, err: &str| match trial {
+            None => println("tried {name} never"),
+            Some(t) => {
+                let failure = t.failure.map(|f| (f.0, describe(&f.1, map)));
+                println("tried {name} {t.ran} {t.cut} {failure:?} {err:?}");
+            }
+        };
+        for x in &p.examples {
+            let mut out = String::new();
+            let mut err = String::new();
+            if !x.params.is_empty() {
+                let trial = interp::try_test(p, x, 0, &mut |text| err.push_str(text), STACK);
+                tried(&x.name, trial, &err);
+                continue;
+            }
+            let ended = interp::run_example(
+                p,
+                x,
+                &mut |text| out.push_str(text),
+                &mut |text| err.push_str(text),
+                STACK,
+            );
+            let failure = ended.err().map(|p| describe(&p, map));
+            println("example {x.name} {out:?} {err:?} {failure:?}");
+        }
+        for s in &p.subjects {
+            let mut err = String::new();
+            let trial = interp::try_function(p, s, 0, &mut |text| err.push_str(text), STACK);
+            tried(&p.fns[s.id].name, trial, &err);
+        }
+        Ok(())
+    });
 }
 
 /// Makes a native program.

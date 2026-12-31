@@ -1,0 +1,150 @@
+//! Arithmetic, comparisons and conversions.
+
+use super::value::Value;
+use crate::check::{with_sign, without_sign};
+use std::sync::Shared;
+use crate::check::tir::Lit;
+use crate::check::ty::{IntTy, Ty};
+use crate::ast::BinOp;
+
+pub fn float(v: f64, ty: &Ty) -> Value {
+    // An `f32` is kept as the `f64` with the same value. Rounding twice is exact for `+ - * /`.
+    Value::Float(if *ty == Ty::Float(32) { v as f32 as f64 } else { v })
+}
+
+pub fn lit(l: &Lit, ty: &Ty) -> Value {
+    match l {
+        Lit::Int(v) => match ty {
+            Ty::Int(t) => Value::Int(*v, *t),
+            _ => panic("unreachable"),
+        },
+        Lit::Float(v) => float(*v, ty),
+        Lit::Bool(b) => Value::Bool(*b),
+        Lit::Char(c) => Value::Char(*c),
+        Lit::Str(s) => Value::Str(Shared::new(s.clone())),
+    }
+}
+
+/// Keeps the low bits that `t` has room for.
+pub fn wrap(v: i128, t: IntTy) -> i128 {
+    let unused = 128 - t.bits();
+    if unused == 0 {
+        return v;
+    }
+    let low = without_sign(v) & (u128::MAX >> unused);
+    if t.signed() && low > t.max() { low as i128 - (1 << t.bits()) } else { low as i128 }
+}
+
+fn fits(v: i128, t: IntTy) -> bool {
+    wrap(v, t) == v
+}
+
+/// The exact result, or `None` if it does not exist or does not fit.
+pub fn int(op: BinOp, a: i128, b: i128, t: IntTy) -> Option<i128> {
+    if (match op {
+            BinOp::Shl | BinOp::Shr => true,
+            _ => false,
+        }) {
+        if b < 0 || b >= t.bits() as i128 {
+            return None;
+        }
+        let n = b as u32;
+        return match (op, t) {
+            (BinOp::Shr, IntTy::U128) => Some(with_sign(without_sign(a) >> n)),
+            (BinOp::Shr, _) => Some(a >> n),
+            // Bits that leave at the top count as overflow.
+            (_, IntTy::U128) => {
+                let a = without_sign(a);
+                if a <= u128::MAX >> n { Some(with_sign(a << n)) } else { None }
+            }
+            // The smallest value is a power of two or zero, so the shift of it is exact.
+            _ => {
+                let fits = a >= t.min() >> n && a <= t.max() as i128 >> n;
+                if fits { Some(a << n) } else { None }
+            }
+        };
+    }
+    if t == IntTy::U128 {
+        let (a, b) = (without_sign(a), without_sign(b));
+        return match op {
+            BinOp::Add => a.checked_add(b),
+            BinOp::Sub => a.checked_sub(b),
+            BinOp::Mul => a.checked_mul(b),
+            BinOp::Div => a.checked_div(b),
+            BinOp::Rem => a.checked_rem(b),
+            BinOp::BitAnd => Some(a & b),
+            BinOp::BitOr => Some(a | b),
+            _ => Some(a ^ b),
+        }.map(with_sign);
+    }
+    let v = match op {
+        BinOp::Add => a.checked_add(b),
+        BinOp::Sub => a.checked_sub(b),
+        BinOp::Mul => a.checked_mul(b),
+        BinOp::Div => a.checked_div(b),
+        // `MIN % -1` overflows along with the division that it belongs to.
+        BinOp::Rem if t.signed() && b == -1 && a == t.min() => None,
+        BinOp::Rem => a.checked_rem(b),
+        BinOp::BitAnd => Some(a & b),
+        BinOp::BitOr => Some(a | b),
+        _ => Some(a ^ b),
+    }?;
+    fits(v, t).then_some(v)
+}
+
+pub fn wrapping(op: BinOp, a: i128, b: i128, t: IntTy) -> i128 {
+    // The low bits do not depend on the sign.
+    let v = match op {
+        BinOp::Add => a.wrapping_add(b),
+        BinOp::Sub => a.wrapping_sub(b),
+        _ => a.wrapping_mul(b),
+    };
+    wrap(v, t)
+}
+
+pub fn order(a: i128, b: i128, t: IntTy) -> Ordering {
+    if t == IntTy::U128 { without_sign(a).cmp(&without_sign(b)) } else { a.cmp(&b) }
+}
+
+/// `None` if the number does not fit.
+pub fn cast(v: &Value, to: &Ty) -> Option<Value> {
+    let int = |v: i128, from: IntTy, to: IntTy| {
+        // Beyond `i128`, only `u128` itself has room.
+        let huge = from == IntTy::U128 && v < 0;
+        let ok = match to {
+            IntTy::U128 => huge || v >= 0,
+            _ => !huge && fits(v, to),
+        };
+        ok.then_some(Value::Int(v, to))
+    };
+    match (v, to) {
+        (Value::Int(v, from), Ty::Int(to)) => int(*v, *from, *to),
+        (Value::Int(v, IntTy::U128), Ty::Float(b)) => {
+            let v = without_sign(*v);
+            Some(Value::Float(if *b == 32 { v as f32 as f64 } else { v as f64 }))
+        }
+        (
+            Value::Int(v, _),
+            Ty::Float(b),
+        ) => { Some(Value::Float(if *b == 32 { *v as f32 as f64 } else { *v as f64 })) }
+        (Value::Float(v), Ty::Float(_)) => Some(float(*v, to)),
+        (Value::Float(v), Ty::Int(t)) => {
+            let v = trunc(*v);
+            // One past the largest value is a power of two, so it is exact.
+            let end = (t.max() / 2 + 1) as f64 * 2.0;
+            if !(v >= t.min() as f64 && v < end) {
+                return None;
+            }
+            Some(Value::Int(if *t == IntTy::U128 { with_sign(v as u128) } else { v as i128 }, *t))
+        }
+        (Value::Bool(b), Ty::Int(t)) => Some(Value::Int(if *b { 1 } else { 0 }, *t)),
+        (Value::Char(c), Ty::Int(t)) => int(*c as u32 as i128, IntTy::U32, *t),
+        (Value::Int(v, _), Ty::Char) => Some(Value::Char(*v as u8 as char)),
+        _ => panic("checked"),
+    }
+}
+
+/// Without its fraction.
+pub fn trunc(v: f64) -> f64 {
+    if v < 0.0 { v.ceil() } else { v.floor() }
+}

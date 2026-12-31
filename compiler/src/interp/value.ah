@@ -1,0 +1,158 @@
+use crate::check::ty::IntTy;
+use std::collections::VecDeque;
+use std::sync::{Lock, Shared};
+
+type End = Option<(i128, IntTy)>;
+
+#[derive(Clone)]
+pub enum Value {
+    /// A `u128` keeps its bits.
+    Int(i128, IntTy),
+    Float(f64),
+    Bool(bool),
+    Char(char),
+    Str(Shared<String>),
+    String(String),
+    Tuple(Vec<Value>),
+    Array(Vec<Value>),
+    Vec(Vec<Value>),
+    /// The type, the variant and the fields.
+    Adt(u32, u32, Vec<Value>),
+    Box(Box<Value>),
+    Ref(Place),
+    /// Start, end, and whether the end is included.
+    Range(Shared<(End, End, bool)>),
+    Iter(VecDeque<Value>),
+    Fn(usize),
+    /// Its code, and the variables it uses, by their number there. Those that it only borrows are
+    /// shared with the place where it was made.
+    Closure(usize, Shared<Vec<(usize, Slot)>>),
+    /// A `Box<dyn Trait>`: the box and its table.
+    Dyn(Box<Value>, usize),
+    /// What is left where a value was moved away.
+    Moved,
+}
+
+pub type Slot = Shared<Lock<Value>>;
+
+pub fn slot(v: Value) -> Slot {
+    Shared::new(Lock::new(v))
+}
+
+impl Value {
+    pub fn unit() -> Value {
+        Value::Tuple(Vec::new())
+    }
+
+    pub fn bool(&self) -> bool {
+        (match self {
+            Value::Bool(true) => true,
+            _ => false,
+        })
+    }
+
+    pub fn str(&self) -> &str {
+        match self {
+            Value::Str(s) => s.get(),
+            Value::String(s) => s,
+            _ => panic("not text"),
+        }
+    }
+
+    pub fn usize(n: usize) -> Value {
+        Value::Int(n as i128, IntTy::Usize)
+    }
+}
+
+#[derive(Clone, Copy, Eq, Debug)]
+pub enum Proj {
+    Field(usize),
+    Index(usize),
+    Unbox,
+}
+
+/// A variable, and the way from it to one of its parts.
+#[derive(Clone)]
+pub struct Place {
+    pub root: Slot,
+    pub path: Vec<Proj>,
+    pub view: Option<View>,
+}
+
+#[derive(Clone, Copy)]
+pub enum View {
+    /// Part of a list: its first item and its length.
+    Part(usize, usize),
+    /// The value as a `dyn Trait`, with its table.
+    Dyn(usize),
+}
+
+impl Place {
+    pub fn new(v: Value) -> Place {
+        Place { root: slot(v), path: Vec::new(), view: None }
+    }
+
+    pub fn then(&self, p: Proj) -> Place {
+        let mut path = self.path.clone();
+        path.push(p);
+        Place { root: self.root.clone(), path, view: None }
+    }
+
+    /// `None` if the path no longer leads anywhere.
+    pub fn with<T>(&self, f: impl FnOnce(&mut Value) -> T) -> Option<T> {
+        self.root.get().with(|root| Some(f(follow(root, &self.path)?)))
+    }
+
+    pub fn set(&self, new: Value) -> Option<()> {
+        // The old value is dropped after the borrow ends.
+        let _old = self.with(|v| replace(v, new))?;
+        Some(())
+    }
+
+    /// The first position and the length of the list here.
+    pub fn items(&self) -> Option<(usize, usize)> {
+        if let Some(View::Part(start, len)) = self.view {
+            return Some((start, len));
+        }
+        self.with(|v| match v {
+            Value::Vec(vs) | Value::Array(vs) => Some((0, vs.len())),
+            _ => None,
+        }).flatten()
+    }
+
+    /// Runs `f` on the items of the list here.
+    pub fn list<T>(&self, f: impl FnOnce(&mut [Value]) -> T) -> Option<T> {
+        let (start, len) = self.items()?;
+        self.with(|v| match v {
+            Value::Vec(vs)
+            | Value::Array(
+                vs,
+            ) => if start + len <= vs.len() { Some(f(&mut vs[start..start + len])) } else { None },
+            _ => None,
+        }).flatten()
+    }
+}
+
+/// The part of a value that a path leads to.
+fn follow(root: &mut Value, path: &[Proj]) -> Option<&mut Value> from root {
+    let mut v = root;
+    for p in path {
+        v = match (p, v) {
+            (Proj::Field(i), Value::Tuple(vs) | Value::Adt(_, _, vs)) => vs.get_mut(*i)?,
+            (Proj::Index(i), Value::Vec(vs) | Value::Array(vs)) => vs.get_mut(*i)?,
+            (Proj::Unbox, Value::Box(v)) => &mut **v,
+            (Proj::Unbox, Value::Dyn(v, _)) => match &mut **v {
+                Value::Box(v) => &mut **v,
+                _ => return None,
+            },
+            _ => return None,
+        };
+    }
+    Some(v)
+}
+
+/// Whether two places have the same variable.
+pub fn same<T>(a: &Shared<T>, b: &Shared<T>) -> bool {
+    let of = |x: &Shared<T>| x.get() as *const T as usize;
+    of(a) == of(b)
+}
