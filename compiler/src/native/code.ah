@@ -241,8 +241,9 @@ pub enum Op {
     AtomicLoad(Value),
     AtomicStore(Value, Value),
     StackPointer,
-    /// Where the system keeps what belongs to this thread.
-    Thread,
+    /// The record of this task. The data is that of the first one, and has at 32 the number under
+    /// which each thread keeps the address of its own.
+    Task(DataId),
     Data(DataId),
     Func(FuncId),
     Call(FuncId, Vec<Value>),
@@ -838,9 +839,9 @@ impl Code {
         self.act(Op::AtomicStore(v, p));
     }
 
-    /// Where the system keeps what belongs to this thread, as a list of addresses.
-    pub fn thread(&mut self) -> Value {
-        self.step(Type::I64, Op::Thread)
+    /// The record of this task, when `first` is that of the first one.
+    pub fn task(&mut self, first: DataId) -> Value {
+        self.step(Type::I64, Op::Task(first))
     }
 
     /// How far the stack reaches now.

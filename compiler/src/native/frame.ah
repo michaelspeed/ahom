@@ -119,7 +119,6 @@ pub enum Known {
     Own,
     Site,
     Floor,
-    Key,
 }
 
 impl Gen {
@@ -195,14 +194,7 @@ impl Gen {
     pub fn end(mut self) -> Result<Code, String> {
         self.b.switch_to_block(self.prologue);
         if let Some(slot) = self.task {
-            // What `pthread_getspecific` does. A thread that is not a task counts as the first one.
-            let first = self.data(self.cx.globals.first);
-            let i = self.b.steady(first, Known::Key as i32 * 8);
-            let (thread, far) = (self.b.thread(), self.b.imul_imm(i, 8));
-            let own = self.b.iadd(thread, far);
-            let own = self.b.steady(own, 0);
-            let none = self.b.icmp_imm(IntCC::Equal, own, 0);
-            let p = self.b.select(none, first, own);
+            let p = self.b.task(self.cx.globals.first);
             self.b.stack_store(p, slot, 0);
         }
         for (slot, size, align) in take(&mut self.heap) {
@@ -635,7 +627,7 @@ impl Gen {
     /// The pieces of a value that each fit in a register, if there are only a few. Code reads and
     /// writes just these, so a value that is copied by them does not have to be in memory.
     fn leaves(&self, ty: &Ty, at: u64, out: &mut Vec<(u64, Type)>) -> bool {
-        if out.len() > 8 {
+        if out.len() > 16 {
             return false;
         }
         if let Some(r) = reg(ty) {
@@ -683,6 +675,17 @@ impl Gen {
                             v.fields.iter().zip(all).all(|(f, o)| self.leaves(&f.1, at + *o, out))
                         })
             }
+            Ty::Iter(
+                _,
+            ) => (0..l.size / 8).all(|i| self.leaves(&Ty::Int(IntTy::U64), at + i * 8, out)),
+            Ty::Closure(id, _) => {
+                let all = self.cx.layouts.captures.get(id).map_or(&[][..], |c| c);
+                all.iter().zip(&l.fields[0]).all(|(c, o)| self.leaves(&captured(c), at + *o, out))
+            }
+            Ty::Array(of, n) if n.len().is_some_and(|n| n <= 8) => {
+                let size = self.size(of);
+                (0..n.len().unwrap()).all(|i| self.leaves(of, at + i * size, out))
+            }
             _ => l.size == 0,
         }
     }
@@ -696,9 +699,21 @@ impl Gen {
         if !self.leaves(ty, 0, &mut parts) {
             return self.copy(from, to, self.size(ty));
         }
-        // All of it is read first, because the two may overlap.
-        let all: Vec<_> = parts.into_iter().map(|(o, r)| (o, self.load(from.add(o), r))).collect();
-        all.into_iter().for_each(|(o, v)| self.store(to.add(o), v));
+        self.copy_pieces(from, to, &parts);
+    }
+
+    /// Two values of a type are in different places or in the same one, so the pieces can go one
+    /// after the other. A few at once keep the registers free.
+    fn copy_pieces(&mut self, from: At, to: At, all: &[(u64, Type)]) {
+        for i in 0..(all.len() + 3) / 4 {
+            let got: Vec<
+                _,
+            > = all[i * 4..all.len().min(i * 4 + 4)]
+                .iter()
+                .map(|(o, r)| (*o, self.load(from.add(*o), *r)))
+                .collect();
+            got.into_iter().for_each(|(o, v)| self.store(to.add(o), v));
+        }
     }
 
     /// Lets two values change places, if they have only a few parts. Otherwise it does nothing and
@@ -727,18 +742,7 @@ impl Gen {
             return;
         }
         if size <= 160 {
-            // Two values of a type are in different places or in the same one, so the parts can go
-            // one after the other. A few at once keep the registers free.
-            let all = Gen::pieces(size);
-            for i in 0..(all.len() + 3) / 4 {
-                let got: Vec<
-                    _,
-                > = all[i * 4..all.len().min(i * 4 + 4)]
-                    .iter()
-                    .map(|(o, r)| (*o, self.load(from.add(*o), *r)))
-                    .collect();
-                got.into_iter().for_each(|(o, v)| self.store(to.add(o), v));
-            }
+            self.copy_pieces(from, to, &Gen::pieces(size));
             return;
         }
         let (to, from, n) = (self.addr(to), self.addr(from), self.int(size as i64));

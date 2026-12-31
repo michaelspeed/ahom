@@ -60,10 +60,55 @@ impl Gen {
         }
         if has_code(ty) {
             let id = self.cx.glue(Glue::End, ty);
+            let Some(any) = self.to_end(ty, p) else {
+                self.b.call(id, None, &[p]);
+                return;
+            };
+            let (there, done) = (self.b.create_block(), self.b.create_block());
+            self.b.brif(any, there, done);
+            self.b.switch_to_block(there);
             self.b.call(id, None, &[p]);
+            self.b.jump(done, None);
+            self.b.switch_to_block(done);
         } else {
             let d = self.desc(ty);
             self.rt("drop", &[d, p]);
+        }
+    }
+
+    /// Whether there is anything to end, where a few instructions tell. That saves many calls.
+    fn to_end(&mut self, ty: &Ty, p: Value) -> Option<Value> {
+        match ty {
+            Ty::Vec(of) if self.size(of) > 0 => Some(self.b.load(Type::I64, p, 8)),
+            Ty::Box(_) => Some(self.b.load(Type::I64, p, 0)),
+            Ty::Adt(id, _) => {
+                let adt = &self.cx.p.adts[*id];
+                let count = adt.variants.len();
+                if !adt.is_enum || count > 63 || adt.destructor.is_some() {
+                    return None;
+                }
+                let ends: Vec<
+                    usize,
+                > = (0..count).filter(
+                    |i| adt.variants[*i].fields.iter().any(|f| self.drops(&f.1)),
+                ).collect();
+                if ends.len() == count {
+                    return None;
+                }
+                let tag = self.b.load(Type::I32, p, 0);
+                if ends.len() == 1 {
+                    return Some(self.b.icmp_imm(IntCC::Equal, tag, ends[0] as i64));
+                }
+                let all = ends.iter().fold(0 as u64, |all, i| all | 1 << *i);
+                let (
+                    all,
+                    tag,
+                ) = (self.b.iconst(Type::I64, all as i64), self.b.uextend(Type::I64, tag));
+                let from = self.b.ushr(all, tag);
+                let one = self.int(1);
+                Some(self.b.band(from, one))
+            }
+            _ => None,
         }
     }
 
