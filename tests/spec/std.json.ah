@@ -1,0 +1,46 @@
+//# there_and_back: run
+use std::json::{self, FromJson, Json, JsonError, ToJson};
+
+#[derive(ToJson, FromJson, Debug, Eq)]
+enum Role { Admin, Guest { until: i64 } }
+
+#[derive(ToJson, FromJson, Debug, Eq)]
+struct User { name: String, age: u8, email: Option<String>, roles: Vec<Role> }
+
+fn main() fails { JsonError } {
+    let u = User { name: "Ada \"é\"\n".to_string(), age: 36, email: None, roles: Vec::from([Role::Admin, Role::Guest { until: -5 }]) };
+    let text = json::write(&u);
+    println(&text);
+    println("{json::read::<User>(&text)? == u}");
+    for t in ["[1, 2.50, -0, 1e3, 12345678901234567890]", "{{\"a\": [true, null, \"\\u00e9\\ud83e\\udd80\\n\"]}}", "[1,]", "{{\"a\" 1}}", "01", "\"abc", "[1] 2", "nul", ""] {
+        println("{try { Json::parse(t)?.text() }:?}");
+    }
+    for t in ["{{\"name\": \"a\", \"age\": 300, \"roles\": []}}", "{{\"name\": \"a\", \"age\": 3, \"roles\": [\"Admin\", \"Boss\"]}}", "{{\"name\": \"a\", \"age\": 3, \"roles\": [{{\"Guest\": {{}}}}]}}", "3"] {
+        match try { json::read::<User>(t)? } { Ok(u) => println("{u:?}"), Err(e) => println("{e}") }
+    }
+}
+
+//= {"name":"Ada \"é\"\n","age":36,"email":null,"roles":["Admin",{"Guest":{"until":-5}}]}
+//= true
+//= Ok("[1,2.5,0,1000.0,1.2345678901234567e19]")
+//= Ok("{\"a\":[true,null,\"é🦀\\n\"]}")
+//= Err(JsonError { path: "", message: "expected a value at line 1, column 4" })
+//= Err(JsonError { path: "", message: "expected `:` at line 1, column 6" })
+//= Err(JsonError { path: "", message: "this is not a number at line 1, column 3" })
+//= Err(JsonError { path: "", message: "this text has no end at line 1, column 5" })
+//= Err(JsonError { path: "", message: "something follows the value at line 1, column 5" })
+//= Err(JsonError { path: "", message: "expected a value at line 1, column 1" })
+//= Err(JsonError { path: "", message: "expected a value at line 1, column 1" })
+//= age: 300 does not fit `u8`
+//= roles[1]: expected one of Admin, Guest
+//= roles[0].until: expected a whole number, found nothing
+//= expected an object, found a number
+
+//# needs_from_json: error E0205
+use std::json;
+
+struct A {}
+
+fn main() {
+    let _ = try { json::read::<A>("{{}}")? };
+}

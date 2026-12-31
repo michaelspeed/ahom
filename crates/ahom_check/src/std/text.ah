@@ -179,6 +179,24 @@ impl Iterator for CharIndices {
 }
 
 impl char {
+    /// The character with a number, or `None` if there is none.
+    pub fn from_u32(n: u32) -> Option<char> {
+        if n < 128 {
+            return Some(n as u8 as char);
+        }
+        let part = |shift: u32| (128 + (n >> shift) % 64) as u8;
+        let bytes = if n < 0x800 {
+            Vec::from([(192 + (n >> 6)) as u8, part(0)])
+        } else if n < 0x10000 {
+            Vec::from([(224 + (n >> 12)) as u8, part(6), part(0)])
+        } else if n < 0x110000 {
+            Vec::from([(240 + (n >> 18)) as u8, part(12), part(6), part(0)])
+        } else {
+            return None;
+        };
+        host_text(&bytes)?.chars().next()
+    }
+
     /// How many bytes the character has in a text.
     pub fn len_utf8(self) -> usize {
         let n = self as u32;

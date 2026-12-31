@@ -1247,6 +1247,13 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Whether a module, or a block in it, can use a trait by its plain name.
+    pub fn has_in_scope(&self, m: ModId, id: TraitId) -> bool {
+        let name = self.traits[id].name.as_str();
+        self.resolve_from(m, &[name], false, Ns::Type, &mut Vec::new()).ok()
+            == Some((Def::Trait(id), 1))
+    }
+
     fn resolve_from(
         &self,
         m: ModId,

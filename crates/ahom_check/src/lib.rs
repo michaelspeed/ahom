@@ -51,11 +51,15 @@ pub fn inspect(map: &mut SourceMap, root: &File) -> Checked {
 
 /// The modules of `std`. The prelude names them.
 const STD: &[(&str, &str)] = &[
+    ("app", include_str!("std/app.ah")),
     ("collections", include_str!("std/collections.ah")),
     ("env", include_str!("std/env.ah")),
     ("fs", include_str!("std/fs.ah")),
+    ("http", include_str!("std/http.ah")),
     ("io", include_str!("std/io.ah")),
+    ("json", include_str!("std/json.ah")),
     ("list", include_str!("std/list.ah")),
+    ("log", include_str!("std/log.ah")),
     ("net", include_str!("std/net.ah")),
     ("os", include_str!("std/os.ah")),
     ("random", include_str!("std/random.ah")),
@@ -64,11 +68,44 @@ const STD: &[(&str, &str)] = &[
     ("time", include_str!("std/time.ah")),
 ];
 
-fn standard(map: &mut SourceMap, items: &mut [Item]) {
+/// The modules that every program needs.
+const ALWAYS: [&str; 5] = ["collections", "io", "list", "sync", "text"];
+
+/// The modules of `std` that a program can reach. To get at any other one, it would have to have
+/// its name somewhere.
+fn reached(map: &SourceMap) -> Vec<&'static str> {
+    let names = |text: &str, m: &str| {
+        let part = |c: char| c.is_alphanumeric() || c == '_';
+        text.match_indices(m)
+            .any(|(i, _)| !text[..i].ends_with(part) && !text[i + m.len()..].starts_with(part))
+    };
+    let texts: Vec<&str> = map.files().map(|f| f.1.text.as_str()).collect();
+    let used = |m: &str| ALWAYS.contains(&m) || texts.iter().any(|t| names(t, m));
+    let mut out: Vec<&str> = STD.iter().map(|s| s.0).filter(|m| used(m)).collect();
+    let mut at = 0;
+    while at < out.len() {
+        let text = STD.iter().find(|s| s.0 == out[at]).expect("it is from there").1;
+        for (m, _) in STD {
+            if !out.contains(m) && text.contains(&format!("super::{m}")) {
+                out.push(m);
+            }
+        }
+        at += 1;
+    }
+    out
+}
+
+fn standard(map: &mut SourceMap, items: &mut Vec<Item>, wanted: Option<&[&str]>) {
+    items.retain(|i| match &i.kind {
+        ItemKind::Mod(m) if m.items.is_none() => {
+            wanted.is_none_or(|w| w.contains(&m.name.name.as_str()))
+        }
+        _ => true,
+    });
     for item in items {
         let ItemKind::Mod(m) = &mut item.kind else { continue };
         if let Some(items) = &mut m.items {
-            standard(map, items);
+            standard(map, items, wanted);
             continue;
         }
         let (name, text) = STD.iter().find(|s| s.0 == m.name.name).expect("`std` has the module");
@@ -91,11 +128,12 @@ fn start(map: &mut SourceMap, root: &File, notes: bool) -> Checked {
 }
 
 fn run(map: &mut SourceMap, root: &File, notes: bool, whole: bool) -> Checked {
+    let wanted = if notes || whole { None } else { Some(reached(map)) };
     let text = include_str!("prelude.ah");
     let id = map.add("<prelude>".into(), text.into());
     let mut prelude = ahom_syntax::parser::parse(id, text);
     assert!(prelude.diags.is_empty(), "the prelude parses");
-    standard(map, &mut prelude.file.items);
+    standard(map, &mut prelude.file.items, wanted.as_deref());
     let arena = derive::Arena::default();
     let mut checker = defs::Checker::new(map, &arena);
     checker.notes = notes.then(Default::default);

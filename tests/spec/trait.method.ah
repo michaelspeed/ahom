@@ -120,3 +120,30 @@ fn main() {
     println("{Seq::big(&Vec::from([1, 2]))}");
 }
 //= false
+
+//# own_traits_before_std: run
+trait ToJson {
+    fn to_json(&self) -> String;
+}
+
+impl ToJson for i32 {
+    fn to_json(&self) -> String {
+        "mine {self}"
+    }
+}
+
+mod theirs {
+    use std::json::ToJson;
+
+    pub fn show() needs { Stdio } {
+        println(&5.to_json().text());
+    }
+}
+
+fn main() {
+    println(&5.to_json());
+    theirs::show();
+}
+
+//= mine 5
+//= 5

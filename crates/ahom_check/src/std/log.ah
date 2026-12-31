@@ -1,0 +1,94 @@
+//! What a program reports about its work.
+
+use super::json::{self, Json};
+use super::os::{IoError, call};
+use super::time::utc;
+
+#[derive(Copy, Clone, Eq, Ord, Debug)]
+pub enum Level {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+impl Display for Level {
+    fn to_string(&self) -> String {
+        match self {
+            Level::Debug => "debug",
+            Level::Info => "info",
+            Level::Warn => "warn",
+            Level::Error => "error",
+        }.to_string()
+    }
+}
+
+pub service Log {
+    /// `fields` hold what a program may want to search for later, such as `("user", "7")`.
+    fn write(level: Level, text: &str, fields: &[(&str, String)]);
+}
+
+fn now() -> i64 {
+    call(12, "", &[], 0) catch {
+        _ => 0,
+    }
+}
+
+fn line(level: Level, text: &str, fields: &[(&str, String)]) -> String {
+    let mut out = "{level} {text}";
+    for (name, value) in fields {
+        // Quotes and escapes keep a value from looking like something else.
+        out.push_str(" {name}={value:?}");
+    }
+    out.replace("\n", "\\n")
+}
+
+/// A line for each entry on the standard error, for people. Leaves out `Debug`.
+pub layer Log::host {
+    fn write(level: Level, text: &str, fields: &[(&str, String)]) {
+        if level > Level::Debug {
+            host_eprint(&"{utc(now())} {line(level, text, fields)}\n");
+        }
+    }
+}
+
+/// A JSON object for each entry on the standard error, for programs. Leaves out what is below
+/// `least`.
+pub layer Log::json(least: Level) {
+    fn write(level: Level, text: &str, fields: &[(&str, String)]) {
+        if level < least {
+            return;
+        }
+        let mut all: HashMap<String, Json> = HashMap::new();
+        all.insert("time".to_string(), Json::Text(utc(now())));
+        all.insert("level".to_string(), Json::Text("{level}"));
+        all.insert("text".to_string(), Json::Text(text.to_string()));
+        for (name, value) in fields {
+            all.insert(name.to_string(), Json::Text(value.clone()));
+        }
+        host_eprint(&"{Json::Object(all).text()}\n");
+    }
+}
+
+/// Collects the entries without their time, such as in a test.
+pub layer Log::into(out: &mut Vec<String>) {
+    fn write(level: Level, text: &str, fields: &[(&str, String)]) {
+        out.push(line(level, text, fields));
+    }
+}
+
+pub fn debug(text: &str) needs { Log } {
+    Log::write(Level::Debug, text, &[]);
+}
+
+pub fn info(text: &str) needs { Log } {
+    Log::write(Level::Info, text, &[]);
+}
+
+pub fn warn(text: &str) needs { Log } {
+    Log::write(Level::Warn, text, &[]);
+}
+
+pub fn error(text: &str) needs { Log } {
+    Log::write(Level::Error, text, &[]);
+}

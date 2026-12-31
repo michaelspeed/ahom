@@ -1,0 +1,654 @@
+//! HTTP 1.1: a server, and requests to others.
+
+use super::json::{self, FromJson, Json, JsonError, ToJson};
+use super::net::{Listener, Net, Stream};
+use super::os::{IoError, text};
+use super::sync::Lock;
+use super::time::sleep;
+
+/// What is wrong with an exchange.
+#[derive(Clone, Eq, Debug)]
+pub enum HttpError {
+    Io(IoError),
+    /// The other side does not follow the protocol.
+    Malformed(String),
+    TooLarge,
+    /// Only `http://` works so far.
+    BadAddress,
+}
+
+impl Display for HttpError {
+    fn to_string(&self) -> String {
+        match self {
+            HttpError::Io(e) => "{e}",
+            HttpError::Malformed(what) => "the other side sent {what}",
+            HttpError::TooLarge => "too much was sent".to_string(),
+            HttpError::BadAddress => "this is not an address that starts with http://".to_string(),
+        }
+    }
+}
+
+/// Names and values. Upper and lower case are the same in a name.
+#[derive(Clone, Eq, Debug)]
+pub struct Headers {
+    all: Vec<(String, String)>,
+}
+
+impl Headers {
+    pub fn new() -> Headers {
+        Headers { all: Vec::new() }
+    }
+
+    pub fn get(&self, name: &str) -> Option<&str> from self {
+        let name = name.to_ascii_lowercase();
+        for (n, v) in &self.all {
+            if n.to_ascii_lowercase() == name {
+                return Some(v.as_str());
+            }
+        }
+        None
+    }
+
+    /// Replaces what the name had.
+    pub fn set(&mut self, name: &str, value: &str) {
+        let low = name.to_ascii_lowercase();
+        self.all.retain(|h| h.0.to_ascii_lowercase() != low);
+        self.add(name, value);
+    }
+
+    /// Keeps what the name had, as `Set-Cookie` needs.
+    pub fn add(&mut self, name: &str, value: &str) {
+        self.all.push((one_line(name), one_line(value)));
+    }
+
+    pub fn iter(&self) -> HeaderIter {
+        HeaderIter { all: &self.all, at: 0 }
+    }
+
+    /// Whether a list such as `a, b` holds a word.
+    fn lists(&self, name: &str, word: &str) -> bool {
+        match self.get(name) {
+            Some(v) => v.split(",").any(|w| w.trim().to_ascii_lowercase() == word),
+            None => false,
+        }
+    }
+
+    fn count(&self, name: &str) -> usize {
+        self.all.iter().filter(|h| h.0.to_ascii_lowercase() == name).count()
+    }
+}
+
+/// A line break would let a value add headers of its own.
+fn one_line(text: &str) -> String {
+    text.replace("\r", " ").replace("\n", " ")
+}
+
+pub struct HeaderIter {
+    all: &Vec<(String, String)>,
+    at: usize,
+}
+
+impl Iterator for HeaderIter {
+    type Item = (&str, &str);
+
+    fn next(&mut self) -> Option<(&str, &str)> {
+        let all = self.all;
+        let h = all.get(self.at)?;
+        self.at += 1;
+        Some((h.0.as_str(), h.1.as_str()))
+    }
+}
+
+#[derive(Clone, Eq, Debug)]
+pub struct Request {
+    pub method: String,
+    /// The path as it was sent, without what follows `?`.
+    pub path: String,
+    /// The names and values after `?`.
+    pub query: Vec<(String, String)>,
+    pub headers: Headers,
+    pub body: Vec<u8>,
+    segments: Vec<String>,
+}
+
+impl Request {
+    /// A request for `target`, such as `/users?page=2`.
+    pub fn new(method: &str, target: &str) -> Request {
+        let (path, query) = target.split_once("?").unwrap_or((target, ""));
+        let mut pairs = Vec::new();
+        for part in query.split("&").filter(|p| !p.is_empty()) {
+            let (name, value) = part.split_once("=").unwrap_or((part, ""));
+            pairs.push((decode(&name.replace("+", " ")), decode(&value.replace("+", " "))));
+        }
+        let segments = path.split("/").filter(|s| !s.is_empty()).map(|s| decode(s)).collect();
+        Request {
+            method: method.to_string(),
+            path: path.to_string(),
+            query: pairs,
+            headers: Headers::new(),
+            body: Vec::new(),
+            segments,
+        }
+    }
+
+    pub fn get(target: &str) -> Request {
+        Request::new("GET", target)
+    }
+
+    /// The same request with a value as its body.
+    pub fn with_json<T: ToJson>(self, value: &T) -> Request {
+        let mut out = self;
+        out.body = json::write(value).bytes().collect();
+        out.headers.set("Content-Type", "application/json");
+        out
+    }
+
+    pub fn with_header(self, name: &str, value: &str) -> Request {
+        let mut out = self;
+        out.headers.set(name, value);
+        out
+    }
+
+    /// The parts of the path between each `/`, to be used in a `match`:
+    /// `match (r.method.as_str(), &r.parts()[..]) { ("GET", ["users", id]) => .., .. }`
+    pub fn parts(&self) -> Vec<&str> {
+        self.segments.iter().map(|s| s.as_str()).collect()
+    }
+
+    /// The first value with a name after `?`.
+    pub fn param(&self, name: &str) -> Option<&str> from self {
+        for (n, v) in &self.query {
+            if n == name {
+                return Some(v.as_str());
+            }
+        }
+        None
+    }
+
+    pub fn text(&self) -> Option<String> {
+        String::from_utf8(&self.body)
+    }
+
+    /// Reads the body as a `T`.
+    pub fn json<T: FromJson>(&self) -> T fails { JsonError } {
+        read_json(&self.body)?
+    }
+}
+
+fn read_json<T: FromJson>(body: &[u8]) -> T fails { JsonError } {
+    match String::from_utf8(body) {
+        Some(text) => json::read(&text)?,
+        None => {
+            fail JsonError { path: String::new(), message: "the body is not text".to_string() }
+        }
+    }
+}
+
+/// Replaces `%41` by `A`. What makes no sense stays as it is.
+pub fn decode(text: &str) -> String {
+    if !text.contains("%") {
+        return text.to_string();
+    }
+    let from: Vec<u8> = text.bytes().collect();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < from.len() {
+        if from[i] == 37 && i + 2 < from.len() {
+            if let (Some(a), Some(b)) = (hex(from[i + 1]), hex(from[i + 2])) {
+                out.push((a * 16 + b) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(from[i]);
+        i += 1;
+    }
+    String::from_utf8(&out).unwrap_or(text.to_string())
+}
+
+fn hex(b: u8) -> Option<u32> {
+    if b < 128 { (b as char).to_digit(16) } else { None }
+}
+
+/// Replaces what cannot stand in a part of an address, as `%20` for a space.
+pub fn encode(text: &str) -> String {
+    let digits = "0123456789ABCDEF";
+    let mut out = String::new();
+    for b in text.bytes() {
+        let c = if b < 128 { b as char } else { ' ' };
+        if c.is_ascii_digit() || b < 128 && c.is_alphabetic() || "-._~".contains("{c}") {
+            out.push(c);
+        } else {
+            let (high, low) = ((b / 16) as usize, (b % 16) as usize);
+            out.push('%');
+            out.push_str(&digits[high..high + 1]);
+            out.push_str(&digits[low..low + 1]);
+        }
+    }
+    out
+}
+
+#[derive(Clone, Eq, Debug)]
+pub struct Response {
+    pub status: u16,
+    pub headers: Headers,
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    pub fn new(status: u16) -> Response {
+        Response { status, headers: Headers::new(), body: Vec::new() }
+    }
+
+    pub fn text(text: &str) -> Response {
+        let mut out = Response::new(200).with_header("Content-Type", "text/plain; charset=utf-8");
+        out.body = text.bytes().collect();
+        out
+    }
+
+    pub fn html(text: &str) -> Response {
+        Response::text(text).with_header("Content-Type", "text/html; charset=utf-8")
+    }
+
+    pub fn json<T: ToJson>(value: &T) -> Response {
+        let mut out = Response::new(200).with_header("Content-Type", "application/json");
+        out.body = json::write(value).bytes().collect();
+        out
+    }
+
+    /// `{"error": message}`
+    pub fn error(status: u16, message: &str) -> Response {
+        let mut all: HashMap<String, String> = HashMap::new();
+        all.insert("error".to_string(), message.to_string());
+        Response::json(&all).with_status(status)
+    }
+
+    pub fn with_status(self, status: u16) -> Response {
+        let mut out = self;
+        out.status = status;
+        out
+    }
+
+    pub fn with_header(self, name: &str, value: &str) -> Response {
+        let mut out = self;
+        out.headers.set(name, value);
+        out
+    }
+
+    pub fn body_text(&self) -> Option<String> {
+        String::from_utf8(&self.body)
+    }
+
+    /// Reads the body as a `T`.
+    pub fn read<T: FromJson>(&self) -> T fails { JsonError } {
+        read_json(&self.body)?
+    }
+}
+
+fn reason(status: u16) -> &str {
+    match status {
+        100 => "Continue",
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        413 => "Content Too Large",
+        415 => "Unsupported Media Type",
+        422 => "Unprocessable Content",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        503 => "Service Unavailable",
+        _ => "Status",
+    }
+}
+
+/// What a server accepts.
+#[derive(Clone, Debug)]
+pub struct Limits {
+    /// Bytes in the first line and the headers together.
+    pub head: usize,
+    /// Bytes in a body.
+    pub body: usize,
+    /// Connections at the same time. Others wait.
+    pub connections: usize,
+    /// Milliseconds that a connection may be silent.
+    pub idle: u64,
+}
+
+impl Limits {
+    pub fn usual() -> Limits {
+        Limits { head: 65536, body: 10485760, connections: 1000, idle: 30000 }
+    }
+}
+
+/// Reads lines and blocks out of a stream.
+struct Reader {
+    stream: Box<dyn Stream>,
+    bytes: Vec<u8>,
+    at: usize,
+}
+
+impl Reader {
+    /// Waits for more bytes. Gives `false` at the end.
+    fn more(&mut self) -> bool fails { HttpError } {
+        let part = self.stream.read(16384) catch {
+            e => fail HttpError::Io(e),
+        };
+        if self.at == self.bytes.len() {
+            self.at = 0;
+            self.bytes = part;
+            return !self.bytes.is_empty();
+        }
+        self.bytes.extend_from_slice(&part);
+        !part.is_empty()
+    }
+
+    /// A line without its end, or `None` if nothing comes any more. `left` counts down.
+    fn line(&mut self, left: &mut usize) -> Option<String> fails { HttpError } {
+        let mut end = self.at;
+        loop {
+            while end < self.bytes.len() {
+                if self.bytes[end] == 10 {
+                    let from = self.at;
+                    self.at = end + 1;
+                    let to = if end > from && self.bytes[end - 1] == 13 { end - 1 } else { end };
+                    match String::from_utf8(&self.bytes[from..to]) {
+                        Some(s) => return Some(s),
+                        None => fail HttpError::Malformed("a line that is not text".to_string()),
+                    }
+                }
+                end += 1;
+                if *left == 0 {
+                    fail HttpError::TooLarge;
+                }
+                *left -= 1;
+            }
+            let seen = end - self.at;
+            if !self.more()? {
+                if seen > 0 {
+                    fail HttpError::Io(IoError::Closed);
+                }
+                return None;
+            }
+            end = self.at + seen;
+        }
+    }
+
+    fn exactly(&mut self, n: usize, out: &mut Vec<u8>) fails { HttpError } {
+        let mut left = n;
+        while left > 0 {
+            if self.at == self.bytes.len() && !self.more()? {
+                fail HttpError::Io(IoError::Closed);
+            }
+            let take = left.min(self.bytes.len() - self.at);
+            out.extend_from_slice(&self.bytes[self.at..self.at + take]);
+            self.at += take;
+            left -= take;
+        }
+    }
+
+    fn headers(&mut self, left: &mut usize) -> Headers fails { HttpError } {
+        let mut out = Headers::new();
+        loop {
+            let Some(line) = self.line(left)? else { fail HttpError::Io(IoError::Closed) };
+            if line.is_empty() {
+                return out;
+            }
+            match line.split_once(":") {
+                Some((name, value)) if !name.is_empty() && !name.contains(" ") => {
+                    out.add(name, value.trim());
+                }
+                _ => fail HttpError::Malformed("a bad header".to_string()),
+            }
+        }
+    }
+
+    /// The body that the headers announce. `None` if they say nothing about it.
+    fn body(&mut self, headers: &Headers, most: usize) -> Option<Vec<u8>> fails { HttpError } {
+        let mut out = Vec::new();
+        let sized = headers.count("content-length");
+        if headers.get("Transfer-Encoding").is_some() {
+            // Two answers to where the body ends would let someone hide a request in it.
+            if sized > 0 || !headers.lists("Transfer-Encoding", "chunked") {
+                fail HttpError::Malformed("a body of unclear length".to_string());
+            }
+            loop {
+                let mut left = 1000;
+                let Some(line) = self.line(&mut left)? else { fail HttpError::Io(IoError::Closed) };
+                let digits = line.split(";").next().unwrap_or("").trim();
+                let mut n: usize = 0;
+                if digits.is_empty() || digits.len() > 8 {
+                    fail HttpError::Malformed("a bad chunk".to_string());
+                }
+                for c in digits.chars() {
+                    match c.to_digit(16) {
+                        Some(d) => n = n * 16 + d as usize,
+                        None => fail HttpError::Malformed("a bad chunk".to_string()),
+                    }
+                }
+                if n == 0 {
+                    self.headers(&mut 65536)?;
+                    return Some(out);
+                }
+                if out.len() + n > most {
+                    fail HttpError::TooLarge;
+                }
+                self.exactly(n, &mut out)?;
+                if self.line(&mut left)? != Some(String::new()) {
+                    fail HttpError::Malformed("a bad chunk".to_string());
+                }
+            }
+        }
+        if sized == 0 {
+            return None;
+        }
+        let n = headers.get("Content-Length").and_then(|n| n.parse::<u64>());
+        match n {
+            Some(n) if sized == 1 => {
+                if n > most as u64 {
+                    fail HttpError::TooLarge;
+                }
+                self.exactly(n as usize, &mut out)?;
+                Some(out)
+            }
+            _ => fail HttpError::Malformed("a body of unclear length".to_string()),
+        }
+    }
+
+    fn send(&mut self, bytes: &[u8]) fails { HttpError } {
+        self.stream.write(bytes) catch {
+            e => fail HttpError::Io(e),
+        };
+    }
+
+    /// The next request, or `None` if there is no other. Also says whether to go on after it.
+    fn request(&mut self, limits: &Limits) -> Option<(Request, bool)> fails { HttpError } {
+        let mut left = limits.head;
+        let Some(first) = self.line(&mut left)? else { return None };
+        let parts: Vec<&str> = first.split(" ").collect();
+        let [
+            method,
+            target,
+            version,
+        ] = &parts[..] else { fail HttpError::Malformed("a bad first line".to_string()) };
+        if !version.starts_with("HTTP/1.") || !target.starts_with("/") && *target != "*" {
+            fail HttpError::Malformed("a bad first line".to_string());
+        }
+        let mut out = Request::new(method, target);
+        out.headers = self.headers(&mut left)?;
+        if out.headers.lists("Expect", "100-continue") {
+            self.send(&"HTTP/1.1 100 Continue\r\n\r\n".bytes().collect())?;
+        }
+        out.body = self.body(&out.headers, limits.body)?.unwrap_or(Vec::new());
+        let stays = if *version == "HTTP/1.0" {
+            out.headers.lists("Connection", "keep-alive")
+        } else {
+            !out.headers.lists("Connection", "close")
+        };
+        Some((out, stays))
+    }
+
+    /// Sends an answer. `whole` is `false` for one that goes without its body.
+    fn respond(&mut self, r: &Response, whole: bool, stays: bool) fails { HttpError } {
+        let mut head = "HTTP/1.1 {r.status} {reason(r.status)}\r\n";
+        for (name, value) in r.headers.iter() {
+            head.push_str("{name}: {value}\r\n");
+        }
+        if r.status != 204 && r.status != 304 {
+            head.push_str("Content-Length: {r.body.len()}\r\n");
+        }
+        if !stays {
+            head.push_str("Connection: close\r\n");
+        }
+        head.push_str("\r\n");
+        let mut bytes: Vec<u8> = head.bytes().collect();
+        if whole {
+            bytes.extend_from_slice(&r.body);
+        }
+        self.send(&bytes)?;
+    }
+}
+
+/// Answers the requests of one connection.
+fn converse<F: Fn(&Request) -> Response>(stream: Box<dyn Stream>, limits: &Limits, handler: &F) {
+    let mut stream = stream;
+    stream.set_patience(limits.idle);
+    let mut r = Reader { stream, bytes: Vec::new(), at: 0 };
+    let done = try {
+        while let Some((request, stays)) = r.request(limits)? {
+            let mut answer = handler(&request);
+            // Older clients only count on it if the answer says so.
+            if stays && request.headers.lists("Connection", "keep-alive") {
+                answer.headers.set("Connection", "keep-alive");
+            }
+            r.respond(&answer, request.method != "HEAD", stays)?;
+            if !stays {
+                break;
+            }
+        }
+    };
+    // Whoever sent something odd hears about it. If that fails as well, nothing is lost.
+    let status = match done {
+        Err(HttpError::Malformed(_)) => 400,
+        Err(HttpError::TooLarge) => 413,
+        _ => return,
+    };
+    let _ = try { r.respond(&Response::error(status, reason(status)), true, false)? };
+}
+
+/// Answers requests, each connection in a task of its own, until this task has to stop.
+pub fn serve<F: Fn(&Request) -> Response>(listener: &dyn Listener, limits: &Limits, handler: F) {
+    let open = Lock::new(0);
+    scope {
+        loop {
+            let free = open.when(|n| *n < limits.connections, |n| *n += 1);
+            if free.is_none() {
+                break;
+            }
+            match try { listener.accept()? } {
+                Ok(stream) => {
+                    let (open, handler) = (&open, &handler);
+                    spawn(move || {
+                        converse(stream, limits, handler);
+                        open.with(|n| *n -= 1);
+                    });
+                }
+                Err(e) => {
+                    open.with(|n| *n -= 1);
+                    // The system can run out of connections for a moment.
+                    if e == IoError::Stopped || !sleep(50) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Requests to others
+
+/// Sends a request to an address such as `http://example.com/a?b=c`, whose path counts instead of
+/// the request's own.
+pub fn send(address: &str, request: &Request) -> Response needs { Net } fails { HttpError } {
+    let Some(rest) = address.strip_prefix("http://") else { fail HttpError::BadAddress };
+    let end = rest.find("/").or_else(|| rest.find("?")).unwrap_or(rest.len());
+    let host = &rest[..end];
+    if host.is_empty()
+            || host.contains("@")
+            || address.contains(" ")
+            || address.contains("\r")
+            || address.contains("\n") {
+        fail HttpError::BadAddress;
+    }
+    let slash = if rest[end..].starts_with("/") { "" } else { "/" };
+    let port = if host.contains(":") { "" } else { ":80" };
+    let mut stream = Net::connect("{host}{port}") catch {
+        e => fail HttpError::Io(e),
+    };
+    stream.set_patience(30000);
+    let mut head = "{one_line(&request.method)} {slash}{&rest[end..]} HTTP/1.1\r\nHost: {host}\r\n";
+    for (name, value) in request.headers.iter() {
+        head.push_str("{name}: {value}\r\n");
+    }
+    head.push_str("Content-Length: {request.body.len()}\r\nConnection: close\r\n\r\n");
+    let mut bytes: Vec<u8> = head.bytes().collect();
+    bytes.extend_from_slice(&request.body);
+    let mut r = Reader { stream, bytes: Vec::new(), at: 0 };
+    r.send(&bytes)?;
+    loop {
+        let mut left = 65536;
+        let Some(first) = r.line(&mut left)? else { fail HttpError::Io(IoError::Closed) };
+        let status = if first.starts_with("HTTP/1.") {
+            first.split(" ").skip(1).next()
+        } else {
+            None
+        };
+        let Some(
+            status,
+        ) = status.and_then(
+            |s| s.parse::<u16>(),
+        ) else { fail HttpError::Malformed("a bad first line".to_string()) };
+        let mut out = Response::new(status);
+        out.headers = r.headers(&mut left)?;
+        if status >= 100 && status < 200 {
+            continue;
+        }
+        if request.method == "HEAD" || status == 204 || status == 304 {
+            return out;
+        }
+        let most = 1 << 30;
+        out.body = match r.body(&out.headers, most)? {
+            Some(body) => body,
+            None => {
+                // Without a length, the body goes on until the connection ends.
+                let mut all = Vec::new();
+                loop {
+                    all.extend_from_slice(&r.bytes[r.at..]);
+                    r.at = r.bytes.len();
+                    if !r.more()? {
+                        break;
+                    }
+                }
+                all
+            }
+        };
+        return out;
+    }
+}
+
+pub fn get(address: &str) -> Response needs { Net } fails { HttpError } {
+    send(address, &Request::get("/"))?
+}

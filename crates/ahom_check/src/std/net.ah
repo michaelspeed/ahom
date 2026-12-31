@@ -10,6 +10,9 @@ pub trait Stream {
 
     /// Sends all of the bytes.
     fn write(&mut self, bytes: &[u8]) fails { IoError };
+
+    /// How many milliseconds reading and writing wait for the other side.
+    fn set_patience(&mut self, _ms: u64) {}
 }
 
 /// Waits for others to connect.
@@ -31,7 +34,7 @@ pub service Net {
 pub layer Net::host {
     fn connect(address: &str) -> Box<dyn Stream> fails { IoError } {
         let socket = Socket { at: call(20, address, &[], 0)? };
-        Box::new(TcpStream { socket })
+        Box::new(TcpStream { socket, patience: 0 })
     }
 
     fn listen(address: &str) -> Box<dyn Listener> fails { IoError } {
@@ -54,16 +57,22 @@ impl Drop for Socket {
 
 struct TcpStream {
     socket: Socket,
+    /// 0 for any time.
+    patience: u64,
 }
 
 impl Stream for TcpStream {
     fn read(&mut self, most: usize) -> Vec<u8> fails { IoError } {
-        call(24, "{most}", &[], self.socket.at)?;
+        call(24, "{most} {self.patience}", &[], self.socket.at)?;
         taken()
     }
 
     fn write(&mut self, bytes: &[u8]) fails { IoError } {
-        call(25, "", bytes, self.socket.at)?;
+        call(25, "0 {self.patience}", bytes, self.socket.at)?;
+    }
+
+    fn set_patience(&mut self, ms: u64) {
+        self.patience = ms;
     }
 }
 
@@ -75,7 +84,7 @@ struct TcpListener {
 impl Listener for TcpListener {
     fn accept(&self) -> Box<dyn Stream> fails { IoError } {
         let socket = Socket { at: call(23, "", &[], self.socket.at)? };
-        Box::new(TcpStream { socket })
+        Box::new(TcpStream { socket, patience: 0 })
     }
 
     fn port(&self) -> u16 {

@@ -1,0 +1,81 @@
+//! What servers and desktop programs have in common: how they start, are set up, and end.
+
+use super::env::Env;
+use super::fs::{Files, read_text};
+use super::json::{FromJson, Json, JsonError};
+use super::log::{Log, info};
+use super::os::{IoError, call};
+
+/// The life of the program.
+pub service App {
+    /// Waits until someone asks the program to end, with Ctrl-C or a signal.
+    fn until_stopped();
+}
+
+pub layer App::host {
+    fn until_stopped() {
+        let _ = try { call(30, "", &[], 0)? };
+    }
+}
+
+/// A program that is asked to end after some milliseconds.
+pub layer App::ends_after(ms: u64) {
+    fn until_stopped() {
+        super::time::sleep(ms);
+    }
+}
+
+/// Runs `work` until it is done or someone asks the program to end. In that case, `work` is told
+/// to stop, and this waits until it did.
+pub fn run<F: FnOnce()>(work: F) needs { App, Log } {
+    race {
+        work(),
+        {
+            App::until_stopped();
+            info("stopping");
+        },
+    }
+}
+
+#[derive(Clone, Eq, Debug)]
+pub enum ConfigError {
+    File(IoError),
+    Content(JsonError),
+}
+
+impl Display for ConfigError {
+    fn to_string(&self) -> String {
+        match self {
+            ConfigError::File(e) => "the file cannot be read: {e}",
+            ConfigError::Content(e) => "{e}",
+        }
+    }
+}
+
+/// Reads the settings of a program from a JSON file. An environment variable such as `SHOP_PORT`
+/// replaces the member `port` of the file, if `prefix` is `SHOP`.
+pub fn config<
+    T: FromJson,
+>(path: &str, prefix: &str) -> T needs { Files, Env } fails { ConfigError } {
+    let text = read_text(path) catch {
+        e => fail ConfigError::File(e),
+    };
+    let done = try {
+        let mut json = Json::parse(&text)?;
+        if let Json::Object(members) = &mut json {
+            members.for_each_mut(|name, value| {
+                if let Some(new) = Env::var("{prefix}_{name.to_ascii_uppercase()}") {
+                    *value = match value {
+                        Json::Text(_) => Json::Text(new),
+                        _ => try { Json::parse(&new)? }.unwrap_or(Json::Text(new)),
+                    };
+                }
+            });
+        }
+        T::from_json(&json)?
+    };
+    match done {
+        Ok(x) => x,
+        Err(e) => fail ConfigError::Content(e),
+    }
+}

@@ -25,6 +25,8 @@ pub enum IoError {
     Refused,
     /// This task belongs to a `race` that is decided.
     Stopped,
+    /// Nothing happened for as long as this side was willing to wait.
+    TimedOut,
     /// The bytes are not UTF-8.
     NotText,
     Other(String),
@@ -39,6 +41,7 @@ impl Display for IoError {
             IoError::Closed => "the other side is gone".to_string(),
             IoError::Refused => "nobody listens there".to_string(),
             IoError::Stopped => "stopped".to_string(),
+            IoError::TimedOut => "nothing came in time".to_string(),
             IoError::NotText => "not text".to_string(),
             IoError::Other(text) => text.clone(),
         }
@@ -59,6 +62,7 @@ pub(super) fn call(what: u32, a: &str, b: &[u8], n: i64) -> i64 fails { IoError 
             let text = String::from_utf8(&taken()).unwrap_or(String::new());
             fail IoError::Other(text)
         }
+        -8 => fail IoError::TimedOut,
         n => n,
     }
 }

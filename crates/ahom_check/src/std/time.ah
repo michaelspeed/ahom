@@ -48,3 +48,35 @@ pub layer Clock::fixed(mut now: i64, step: u32) {
         (now - step as i64) as u64 * 1000000
     }
 }
+
+/// A moment as a text such as `2026-12-31T08:30:00.000Z`. `ms` counts from the start of 1970.
+pub fn utc(ms: i64) -> String {
+    let days = floor(ms, 86400000);
+    let rest = ms - days * 86400000;
+    let (year, month, day) = date(days);
+    let time = "{two(rest / 3600000)}:{two(rest / 60000 % 60)}:{two(rest / 1000 % 60)}";
+    let part = rest % 1000;
+    "{two(year / 100)}{two(year % 100)}-{two(month)}-{two(day)}T{time}.{part / 100}{two(part % 100)}Z"
+}
+
+fn two(n: i64) -> String {
+    if n < 10 { "0{n}" } else { "{n}" }
+}
+
+fn floor(a: i64, b: i64) -> i64 {
+    if a >= 0 { a / b } else { (a + 1) / b - 1 }
+}
+
+/// Year, month and day, `days` after the start of 1970.
+pub fn date(days: i64) -> (i64, i64, i64) {
+    // Years that start in March have their leap day at the end. 400 of them have 146097 days.
+    let z = days + 719468;
+    let era = floor(z, 146097);
+    let day = z - era * 146097;
+    let year = (day - day / 1460 + day / 36524 - day / 146096) / 365;
+    let of_year = day - (365 * year + year / 4 - year / 100);
+    let m = (5 * of_year + 2) / 153;
+    let month = if m < 10 { m + 3 } else { m - 9 };
+    let shift = if month <= 2 { 1 } else { 0 };
+    (year + era * 400 + shift, month, of_year - (153 * m + 2) / 5 + 1)
+}

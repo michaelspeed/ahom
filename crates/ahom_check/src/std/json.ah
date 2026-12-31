@@ -1,0 +1,786 @@
+//! JSON: reading, writing, and turning values of a program into it and back.
+
+/// Any JSON value. Numbers without a fraction or exponent that fit are `Int`.
+#[derive(Clone, Eq, Debug)]
+pub enum Json {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(String),
+    List(Vec<Json>),
+    Object(HashMap<String, Json>),
+}
+
+/// What is wrong with a text or a value, and where.
+#[derive(Clone, Eq, Debug)]
+pub struct JsonError {
+    /// Such as `users[2].name`. It is empty for the whole value.
+    pub path: String,
+    pub message: String,
+}
+
+impl Display for JsonError {
+    fn to_string(&self) -> String {
+        if self.path.is_empty() { self.message.clone() } else { "{self.path}: {self.message}" }
+    }
+}
+
+fn wrong(message: &str) -> JsonError {
+    JsonError { path: String::new(), message: message.to_string() }
+}
+
+/// A type whose values can be written as JSON.
+///
+/// The derive makes an object with a member for each field. A variant without fields becomes its
+/// name, and one with fields an object that holds the fields under its name.
+pub trait ToJson {
+    fn to_json(&self) -> Json;
+
+    derive {
+        fn to_json(&self) -> Json {
+            let mut all: HashMap<String, Json> = HashMap::new();
+            for f in fields(self) {
+                all.insert(f.name.to_string(), f.value.to_json());
+            }
+            if variant_names().len() == 1 && variant_names()[0] == type_name() {
+                return Json::Object(all);
+            }
+            if all.is_empty() {
+                return Json::Text(variant_name(self).to_string());
+            }
+            let mut out: HashMap<String, Json> = HashMap::new();
+            out.insert(variant_name(self).to_string(), Json::Object(all));
+            Json::Object(out)
+        }
+    }
+}
+
+/// A type whose values can be read from JSON.
+///
+/// The derive reads what the one of `ToJson` writes. Members without a field are ignored, and a
+/// field without a member counts as `null`, which an `Option` accepts.
+pub trait FromJson {
+    fn from_json(json: &Json) -> Self fails { JsonError };
+
+    derive {
+        fn from_json(json: &Json) -> Self fails { JsonError } {
+            let whole = variant_names().len() == 1 && variant_names()[0] == type_name();
+            let (name, inner) = if whole { (type_name(), json) } else { json.variant()? };
+            match build(name, |f| inner.field(f.name)?) {
+                Some(x) => x,
+                None => fail json.not_one_of(&variant_names()),
+            }
+        }
+    }
+}
+
+/// What stands for a member that is not there.
+static NOTHING: Json = Json::Null;
+
+impl Json {
+    /// Reads a text that holds one value.
+    pub fn parse(text: &str) -> Json fails { JsonError } {
+        let mut p = Parser { text, bytes: text.bytes().collect(), at: 0 };
+        let out = p.value(0)?;
+        p.space();
+        if p.at < p.bytes.len() {
+            fail p.error("something follows the value");
+        }
+        out
+    }
+
+    /// The value as a text without spaces.
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        self.write(&mut out);
+        out
+    }
+
+    fn write(&self, out: &mut String) {
+        match self {
+            Json::Null => out.push_str("null"),
+            Json::Bool(b) => out.push_str("{b}"),
+            Json::Int(n) => out.push_str("{n}"),
+            // JSON has no way to write the others.
+            Json::Float(x) => {
+                if x.is_nan() || x.abs() > 1.7976931348623157e308 {
+                    out.push_str("null");
+                } else {
+                    out.push_str("{x}");
+                }
+            }
+            Json::Text(s) => write_text(s, out),
+            Json::List(items) => {
+                out.push('[');
+                for (i, x) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    x.write(out);
+                }
+                out.push(']');
+            }
+            Json::Object(members) => {
+                out.push('{');
+                for (i, (k, v)) in members.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_text(k, out);
+                    out.push(':');
+                    v.write(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+
+    /// The member of an object, or `Null` if there is none.
+    pub fn get(&self, name: &str) -> &Json from self {
+        match self {
+            Json::Object(members) => members.get(&name.to_string()).unwrap_or(&NOTHING),
+            _ => &NOTHING,
+        }
+    }
+
+    /// Reads a member of an object as a `T`.
+    pub fn field<T: FromJson>(&self, name: &str) -> T fails { JsonError } {
+        if let Json::Object(_) = self {
+            T::from_json(self.get(name)) catch {
+                e => fail inside(name, e),
+            }
+        } else {
+            fail self.not("an object")
+        }
+    }
+
+    /// What this is instead of `wanted`.
+    pub fn not(&self, wanted: &str) -> JsonError {
+        let found = match self {
+            Json::Null => "nothing",
+            Json::Bool(_) => "`true` or `false`",
+            Json::Int(_) | Json::Float(_) => "a number",
+            Json::Text(_) => "a text",
+            Json::List(_) => "a list",
+            Json::Object(_) => "an object",
+        };
+        wrong("expected {wanted}, found {found}")
+    }
+
+    /// The name of an enum's variant, and what holds its fields.
+    pub fn variant(&self) -> (&str, &Json) fails { JsonError } {
+        match self {
+            Json::Text(name) => (name.as_str(), &NOTHING),
+            Json::Object(members) => {
+                let mut all = members.iter();
+                match (all.next(), all.next()) {
+                    (Some((name, inner)), None) => (name.as_str(), inner),
+                    _ => fail wrong("expected an object with the name of one variant"),
+                }
+            }
+            _ => fail self.not("the name of a variant"),
+        }
+    }
+
+    pub fn not_one_of(&self, names: &[&str]) -> JsonError {
+        wrong("expected one of {names.join(", ")}")
+    }
+}
+
+/// Adds a step to the path of an error.
+fn inside(step: &str, e: JsonError) -> JsonError {
+    let dot = if e.path.is_empty() || e.path.starts_with("[") { "" } else { "." };
+    JsonError { path: "{step}{dot}{e.path}", message: e.message }
+}
+
+fn write_text(s: &str, out: &mut String) {
+    out.push('"');
+    let mut from = 0;
+    for (i, b) in s.bytes().enumerate() {
+        if b >= 32 && b != 34 && b != 92 {
+            continue;
+        }
+        out.push_str(&s[from..i]);
+        from = i + 1;
+        match b {
+            34 => out.push_str("\\\""),
+            92 => out.push_str("\\\\"),
+            10 => out.push_str("\\n"),
+            13 => out.push_str("\\r"),
+            9 => out.push_str("\\t"),
+            _ => {
+                let digits = "0123456789abcdef";
+                let (high, low) = ((b / 16) as usize, (b % 16) as usize);
+                out.push_str("\\u00");
+                out.push_str(&digits[high..high + 1]);
+                out.push_str(&digits[low..low + 1]);
+            }
+        }
+    }
+    out.push_str(&s[from..]);
+    out.push('"');
+}
+
+/// How deep lists and objects can be inside each other.
+const DEEPEST: usize = 200;
+
+struct Parser {
+    text: &str,
+    bytes: Vec<u8>,
+    at: usize,
+}
+
+impl Parser {
+    fn error(&self, message: &str) -> JsonError {
+        let mut line = 1;
+        let mut column = 1;
+        for b in &self.bytes[..self.at.min(self.bytes.len())] {
+            if *b == 10 {
+                line += 1;
+                column = 1;
+            } else if *b < 128 || *b >= 192 {
+                column += 1;
+            }
+        }
+        wrong("{message} at line {line}, column {column}")
+    }
+
+    /// The next byte, or 0 at the end.
+    fn peek(&self) -> u8 {
+        if self.at < self.bytes.len() { self.bytes[self.at] } else { 0 }
+    }
+
+    fn space(&mut self) {
+        while self.at < self.bytes.len() {
+            match self.bytes[self.at] {
+                32 | 9 | 10 | 13 => self.at += 1,
+                _ => break,
+            }
+        }
+    }
+
+    fn eat(&mut self, b: u8) -> bool {
+        let found = self.peek() == b;
+        if found {
+            self.at += 1;
+        }
+        found
+    }
+
+    fn word(&mut self, word: &str, value: Json) -> Json fails { JsonError } {
+        if !self.text[self.at..].starts_with(word) {
+            fail self.error("expected a value");
+        }
+        self.at += word.len();
+        value
+    }
+
+    fn value(&mut self, depth: usize) -> Json fails { JsonError } {
+        if depth > DEEPEST {
+            fail self.error("too many lists and objects inside each other");
+        }
+        self.space();
+        match self.peek() {
+            110 => self.word("null", Json::Null)?,
+            116 => self.word("true", Json::Bool(true))?,
+            102 => self.word("false", Json::Bool(false))?,
+            34 => Json::Text(self.string()?),
+            91 => {
+                self.at += 1;
+                let mut items = Vec::new();
+                self.space();
+                if self.eat(93) {
+                    return Json::List(items);
+                }
+                loop {
+                    items.push(self.value(depth + 1)?);
+                    self.space();
+                    if self.eat(93) {
+                        return Json::List(items);
+                    }
+                    if !self.eat(44) {
+                        fail self.error("expected `,` or `]`");
+                    }
+                }
+            }
+            123 => {
+                self.at += 1;
+                let mut members = HashMap::new();
+                self.space();
+                if self.eat(125) {
+                    return Json::Object(members);
+                }
+                loop {
+                    self.space();
+                    if self.peek() != 34 {
+                        fail self.error("expected the name of a member");
+                    }
+                    let name = self.string()?;
+                    self.space();
+                    if !self.eat(58) {
+                        fail self.error("expected `:`");
+                    }
+                    members.insert(name, self.value(depth + 1)?);
+                    self.space();
+                    if self.eat(125) {
+                        return Json::Object(members);
+                    }
+                    if !self.eat(44) {
+                        fail self.error("expected `,` or `}}`");
+                    }
+                }
+            }
+            b => {
+                if b == 45 || b >= 48 && b <= 57 {
+                    self.number()?
+                } else {
+                    fail self.error("expected a value")
+                }
+            }
+        }
+    }
+
+    fn digits(&mut self) -> usize {
+        let from = self.at;
+        while self.peek() >= 48 && self.peek() <= 57 {
+            self.at += 1;
+        }
+        self.at - from
+    }
+
+    fn number(&mut self) -> Json fails { JsonError } {
+        let from = self.at;
+        self.eat(45);
+        let zero = self.peek() == 48;
+        let n = self.digits();
+        if n == 0 || zero && n > 1 {
+            fail self.error("this is not a number");
+        }
+        let mut whole = true;
+        if self.eat(46) {
+            whole = false;
+            if self.digits() == 0 {
+                fail self.error("digits have to follow the point");
+            }
+        }
+        if self.eat(101) || self.eat(69) {
+            whole = false;
+            if !self.eat(43) {
+                self.eat(45);
+            }
+            if self.digits() == 0 {
+                fail self.error("the exponent needs digits");
+            }
+        }
+        let text = &self.text[from..self.at];
+        if whole {
+            if let Some(n) = text.parse::<i64>() {
+                return Json::Int(n);
+            }
+        }
+        match text.parse::<f64>() {
+            Some(x) => Json::Float(x),
+            None => fail self.error("this is not a number"),
+        }
+    }
+
+    fn string(&mut self) -> String fails { JsonError } {
+        self.at += 1;
+        let mut out = String::new();
+        let mut from = self.at;
+        loop {
+            if self.at >= self.bytes.len() {
+                fail self.error("this text has no end");
+            }
+            match self.bytes[self.at] {
+                34 => {
+                    out.push_str(&self.text[from..self.at]);
+                    self.at += 1;
+                    return out;
+                }
+                92 => {
+                    out.push_str(&self.text[from..self.at]);
+                    self.at += 1;
+                    out.push(self.escape()?);
+                    from = self.at;
+                }
+                b => {
+                    if b < 32 {
+                        fail self.error("a text cannot hold this character as it is");
+                    }
+                    self.at += 1;
+                }
+            }
+        }
+    }
+
+    fn escape(&mut self) -> char fails { JsonError } {
+        let b = self.peek();
+        self.at += 1;
+        match b {
+            34 => '"',
+            92 => '\\',
+            47 => '/',
+            98 => '\u{8}',
+            102 => '\u{c}',
+            110 => '\n',
+            114 => '\r',
+            116 => '\t',
+            117 => {
+                let mut n = self.hex()?;
+                // Two halves can stand for one large character.
+                if n >= 0xd800 && n < 0xdc00 {
+                    if !(self.eat(92) && self.eat(117)) {
+                        fail self.error("half of a character is missing");
+                    }
+                    let low = self.hex()?;
+                    if low < 0xdc00 || low >= 0xe000 {
+                        fail self.error("half of a character is missing");
+                    }
+                    n = 0x10000 + (n - 0xd800) * 1024 + (low - 0xdc00);
+                } else if n >= 0xdc00 && n < 0xe000 {
+                    fail self.error("half of a character is missing");
+                }
+                match char::from_u32(n) {
+                    Some(c) => c,
+                    None => fail self.error("no such character"),
+                }
+            }
+            _ => fail self.error("no such escape"),
+        }
+    }
+
+    fn hex(&mut self) -> u32 fails { JsonError } {
+        let mut out = 0;
+        for _ in 0..4 {
+            let digit = if self.peek() < 128 { (self.peek() as char).to_digit(16) } else { None };
+            match digit {
+                Some(d) => out = out * 16 + d,
+                None => fail self.error("expected four hexadecimal digits"),
+            }
+            self.at += 1;
+        }
+        out
+    }
+}
+
+/// The JSON text of a value.
+pub fn write<T: ToJson>(value: &T) -> String {
+    value.to_json().text()
+}
+
+/// The value that a JSON text stands for.
+pub fn read<T: FromJson>(text: &str) -> T fails { JsonError } {
+    T::from_json(&Json::parse(text)?)?
+}
+
+impl ToJson for Json {
+    fn to_json(&self) -> Json {
+        self.clone()
+    }
+}
+
+impl FromJson for Json {
+    fn from_json(json: &Json) -> Json fails { JsonError } {
+        json.clone()
+    }
+}
+
+impl ToJson for bool {
+    fn to_json(&self) -> Json {
+        Json::Bool(*self)
+    }
+}
+
+impl FromJson for bool {
+    fn from_json(json: &Json) -> bool fails { JsonError } {
+        match json {
+            Json::Bool(b) => *b,
+            _ => fail json.not("`true` or `false`"),
+        }
+    }
+}
+
+impl ToJson for f64 {
+    fn to_json(&self) -> Json {
+        Json::Float(*self)
+    }
+}
+
+impl FromJson for f64 {
+    fn from_json(json: &Json) -> f64 fails { JsonError } {
+        match json {
+            Json::Float(x) => *x,
+            Json::Int(n) => *n as f64,
+            _ => fail json.not("a number"),
+        }
+    }
+}
+
+impl ToJson for str {
+    fn to_json(&self) -> Json {
+        Json::Text(self.to_string())
+    }
+}
+
+impl ToJson for String {
+    fn to_json(&self) -> Json {
+        Json::Text(self.clone())
+    }
+}
+
+impl FromJson for String {
+    fn from_json(json: &Json) -> String fails { JsonError } {
+        match json {
+            Json::Text(s) => s.clone(),
+            _ => fail json.not("a text"),
+        }
+    }
+}
+
+impl<T: ToJson> ToJson for &T {
+    fn to_json(&self) -> Json {
+        (**self).to_json()
+    }
+}
+
+impl<T: ToJson> ToJson for Box<T> {
+    fn to_json(&self) -> Json {
+        (**self).to_json()
+    }
+}
+
+impl<T: FromJson> FromJson for Box<T> {
+    fn from_json(json: &Json) -> Box<T> fails { JsonError } {
+        Box::new(T::from_json(json)?)
+    }
+}
+
+impl<T: ToJson> ToJson for Option<T> {
+    fn to_json(&self) -> Json {
+        match self {
+            Some(x) => x.to_json(),
+            None => Json::Null,
+        }
+    }
+}
+
+impl<T: FromJson> FromJson for Option<T> {
+    fn from_json(json: &Json) -> Option<T> fails { JsonError } {
+        match json {
+            Json::Null => None,
+            _ => Some(T::from_json(json)?),
+        }
+    }
+}
+
+impl<T: ToJson> ToJson for Vec<T> {
+    fn to_json(&self) -> Json {
+        Json::List(self.iter().map(|x| x.to_json()).collect())
+    }
+}
+
+impl<T: FromJson> FromJson for Vec<T> {
+    fn from_json(json: &Json) -> Vec<T> fails { JsonError } {
+        let Json::List(items) = json else { fail json.not("a list") };
+        let mut out = Vec::new();
+        for (i, x) in items.iter().enumerate() {
+            let x = T::from_json(x) catch {
+                e => fail inside("[{i}]", e),
+            };
+            out.push(x);
+        }
+        out
+    }
+}
+
+impl<T: ToJson> ToJson for HashMap<String, T> {
+    fn to_json(&self) -> Json {
+        let mut out = HashMap::new();
+        for (k, v) in self.iter() {
+            out.insert(k.clone(), v.to_json());
+        }
+        Json::Object(out)
+    }
+}
+
+impl<T: FromJson> FromJson for HashMap<String, T> {
+    fn from_json(json: &Json) -> HashMap<String, T> fails { JsonError } {
+        let Json::Object(members) = json else { fail json.not("an object") };
+        let mut out = HashMap::new();
+        for (k, v) in members.iter() {
+            let v = T::from_json(v) catch {
+                e => fail inside(k, e),
+            };
+            out.insert(k.clone(), v);
+        }
+        out
+    }
+}
+
+impl ToJson for i8 {
+    fn to_json(&self) -> Json {
+        Json::Int(*self as i64)
+    }
+}
+
+impl FromJson for i8 {
+    fn from_json(json: &Json) -> i8 fails { JsonError } {
+        match json {
+            Json::Int(n) if *n >= i8::MIN as i64 && *n <= i8::MAX as i64 => *n as i8,
+            Json::Int(n) => fail wrong("{n} does not fit `i8`"),
+            _ => fail json.not("a whole number"),
+        }
+    }
+}
+
+impl ToJson for i16 {
+    fn to_json(&self) -> Json {
+        Json::Int(*self as i64)
+    }
+}
+
+impl FromJson for i16 {
+    fn from_json(json: &Json) -> i16 fails { JsonError } {
+        match json {
+            Json::Int(n) if *n >= i16::MIN as i64 && *n <= i16::MAX as i64 => *n as i16,
+            Json::Int(n) => fail wrong("{n} does not fit `i16`"),
+            _ => fail json.not("a whole number"),
+        }
+    }
+}
+
+impl ToJson for i32 {
+    fn to_json(&self) -> Json {
+        Json::Int(*self as i64)
+    }
+}
+
+impl FromJson for i32 {
+    fn from_json(json: &Json) -> i32 fails { JsonError } {
+        match json {
+            Json::Int(n) if *n >= i32::MIN as i64 && *n <= i32::MAX as i64 => *n as i32,
+            Json::Int(n) => fail wrong("{n} does not fit `i32`"),
+            _ => fail json.not("a whole number"),
+        }
+    }
+}
+
+impl ToJson for i64 {
+    fn to_json(&self) -> Json {
+        Json::Int(*self as i64)
+    }
+}
+
+impl FromJson for i64 {
+    fn from_json(json: &Json) -> i64 fails { JsonError } {
+        match json {
+            Json::Int(n) => *n,
+            _ => fail json.not("a whole number"),
+        }
+    }
+}
+
+impl ToJson for isize {
+    fn to_json(&self) -> Json {
+        Json::Int(*self as i64)
+    }
+}
+
+impl FromJson for isize {
+    fn from_json(json: &Json) -> isize fails { JsonError } {
+        match json {
+            Json::Int(n) => *n as isize,
+            _ => fail json.not("a whole number"),
+        }
+    }
+}
+
+impl ToJson for u8 {
+    fn to_json(&self) -> Json {
+        Json::Int(*self as i64)
+    }
+}
+
+impl FromJson for u8 {
+    fn from_json(json: &Json) -> u8 fails { JsonError } {
+        match json {
+            Json::Int(n) if *n >= u8::MIN as i64 && *n <= u8::MAX as i64 => *n as u8,
+            Json::Int(n) => fail wrong("{n} does not fit `u8`"),
+            _ => fail json.not("a whole number"),
+        }
+    }
+}
+
+impl ToJson for u16 {
+    fn to_json(&self) -> Json {
+        Json::Int(*self as i64)
+    }
+}
+
+impl FromJson for u16 {
+    fn from_json(json: &Json) -> u16 fails { JsonError } {
+        match json {
+            Json::Int(n) if *n >= u16::MIN as i64 && *n <= u16::MAX as i64 => *n as u16,
+            Json::Int(n) => fail wrong("{n} does not fit `u16`"),
+            _ => fail json.not("a whole number"),
+        }
+    }
+}
+
+impl ToJson for u32 {
+    fn to_json(&self) -> Json {
+        Json::Int(*self as i64)
+    }
+}
+
+impl FromJson for u32 {
+    fn from_json(json: &Json) -> u32 fails { JsonError } {
+        match json {
+            Json::Int(n) if *n >= u32::MIN as i64 && *n <= u32::MAX as i64 => *n as u32,
+            Json::Int(n) => fail wrong("{n} does not fit `u32`"),
+            _ => fail json.not("a whole number"),
+        }
+    }
+}
+
+impl ToJson for u64 {
+    fn to_json(&self) -> Json {
+        if *self <= 9223372036854775807 {
+            Json::Int(*self as i64)
+        } else {
+            Json::Float(*self as f64)
+        }
+    }
+}
+
+impl FromJson for u64 {
+    fn from_json(json: &Json) -> u64 fails { JsonError } {
+        match json {
+            Json::Int(n) if *n >= 0 => *n as u64,
+            Json::Int(n) => fail wrong("{n} does not fit `u64`"),
+            _ => fail json.not("a whole number"),
+        }
+    }
+}
+
+impl ToJson for usize {
+    fn to_json(&self) -> Json {
+        if *self <= 9223372036854775807 {
+            Json::Int(*self as i64)
+        } else {
+            Json::Float(*self as f64)
+        }
+    }
+}
+
+impl FromJson for usize {
+    fn from_json(json: &Json) -> usize fails { JsonError } {
+        match json {
+            Json::Int(n) if *n >= 0 => *n as usize,
+            Json::Int(n) => fail wrong("{n} does not fit `usize`"),
+            _ => fail json.not("a whole number"),
+        }
+    }
+}

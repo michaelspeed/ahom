@@ -1,0 +1,130 @@
+//! A small service that keeps notes in a file. Run it, and then try:
+//!
+//!     curl -X POST localhost:8080/notes -d '{"text": "Buy tea"}'
+//!     curl localhost:8080/notes
+
+use std::app::{self, App};
+use std::env::Env;
+use std::fs::{Files, read_text, write_text};
+use std::http::{self, Limits, Request, Response};
+use std::json::{self, FromJson, JsonError, ToJson};
+use std::log::{Level, Log, error, info};
+use std::net::Net;
+use std::os::IoError;
+use std::sync::Lock;
+
+#[derive(ToJson, FromJson, Clone, Eq, Debug)]
+struct Note {
+    id: u32,
+    text: String,
+}
+
+#[derive(FromJson)]
+struct NewNote {
+    text: String,
+}
+
+/// Where the notes are.
+service Notes {
+    fn all() -> Vec<Note>;
+    fn add(text: &str) -> Note fails { IoError };
+    fn remove(id: u32) -> bool fails { IoError };
+}
+
+layer Notes::file(path: String, mut notes: Vec<Note>) needs { Files } {
+    fn all() -> Vec<Note> {
+        notes.clone()
+    }
+
+    fn add(text: &str) -> Note fails { IoError } {
+        let id = notes.iter().map(|n| n.id).max().unwrap_or(0) + 1;
+        let new = Note { id, text: text.to_string() };
+        let mut next = notes.clone();
+        next.push(new.clone());
+        write_text(&path, &json::write(&next))?;
+        notes = next;
+        new
+    }
+
+    fn remove(id: u32) -> bool fails { IoError } {
+        let mut next = notes.clone();
+        next.retain(|n| n.id != id);
+        let found = next.len() < notes.len();
+        if found {
+            write_text(&path, &json::write(&next))?;
+            notes = next;
+        }
+        found
+    }
+}
+
+fn answer(r: &Request) -> Response needs { Notes, Log } {
+    let out = try {
+        match (r.method.as_str(), &r.parts()[..]) {
+            ("GET", ["notes"]) => Response::json(&Notes::all()),
+            ("POST", ["notes"]) => {
+                let new: NewNote = r.json()?;
+                Response::json(&Notes::add(&new.text)?).with_status(201)
+            }
+            ("DELETE", ["notes", id]) => {
+                let found = match id.parse::<u32>() {
+                    Some(id) => Notes::remove(id)?,
+                    None => false,
+                };
+                if found { Response::new(204) } else { Response::error(404, "no such note") }
+            }
+            _ => Response::error(404, "nothing here"),
+        }
+    } catch {
+        e: JsonError => Response::error(400, &"{e}"),
+        e: IoError => {
+            error(&"the notes cannot be saved: {e}");
+            Response::error(500, "the notes cannot be saved")
+        }
+    };
+    Log::write(Level::Info, "answered", &[("path", r.path.clone()), ("status", "{out.status}")]);
+    out
+}
+
+/// The notes of an earlier run, if there are any.
+fn load(path: &str) -> Vec<Note> needs { Files } fails { IoError, JsonError } {
+    if Files::exists(path) { json::read(&read_text(path)?)? } else { Vec::new() }
+}
+
+fn main() fails { IoError, JsonError } {
+    let port = Env::var("PORT").unwrap_or("8080".to_string());
+    let path = "notes.json";
+    let listener = Net::listen(&"127.0.0.1:{port}")?;
+    provide { Notes::file(path.to_string(), load(path)?) } {
+        info(&"listening on http://localhost:{listener.port()}");
+        app::run(|| http::serve(&*listener, &Limits::usual(), |r| answer(r)));
+    }
+}
+
+test "notes can be added, listed and removed" {
+    let mut log = Vec::new();
+    provide {
+        Files::memory(HashMap::new()),
+        Log::into(&mut log),
+        Notes::file("notes.json".to_string(), Vec::new()),
+    } {
+        let mut new: HashMap<String, String> = HashMap::new();
+        new.insert("text".to_string(), "Buy tea".to_string());
+        let r = answer(&Request::new("POST", "/notes").with_json(&new));
+        assert(r.status == 201);
+        assert(
+            Notes::all()
+                == load("notes.json") catch {
+                    _ => Vec::new(),
+                },
+        );
+
+        let r = answer(&Request::get("/notes"));
+        assert(r.body_text() == Some("[{{\"id\":1,\"text\":\"Buy tea\"}}]".to_string()));
+
+        assert(answer(&Request::new("DELETE", "/notes/1")).status == 204);
+        assert(answer(&Request::new("DELETE", "/notes/1")).status == 404);
+        assert(answer(&Request::new("POST", "/notes")).status == 400);
+    }
+    assert(log[0] == "info answered path=\"/notes\" status=\"201\"");
+}

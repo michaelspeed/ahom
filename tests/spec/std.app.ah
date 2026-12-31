@@ -1,0 +1,38 @@
+//# settings_stop_and_dates: run
+use std::app::{self, App, ConfigError};
+use std::env::Env;
+use std::fs::Files;
+use std::json::FromJson;
+use std::log::Log;
+use std::time::{sleep, utc, date};
+#[derive(FromJson, Debug)]
+struct Settings { port: u16, name: String, debug: bool, note: Option<String> }
+fn main() {
+    let mut files: HashMap<String, Vec<u8>> = HashMap::new();
+    files.insert("a.json".to_string(), "{{\"port\": 80, \"name\": \"x\", \"debug\": false}}".bytes().collect());
+    let mut vars: HashMap<String, String> = HashMap::new();
+    vars.insert("SHOP_PORT".to_string(), "8080".to_string());
+    vars.insert("SHOP_NAME".to_string(), "12".to_string());
+    provide { Files::memory(files), Env::fixed(Vec::new(), vars) } {
+        println("{try { app::config::<Settings>("a.json", "SHOP")? }:?}");
+        println("{try { app::config::<Settings>("b.json", "SHOP")? }:?}");
+    }
+    let mut log = Vec::new();
+    provide { App::ends_after(20), Log::into(&mut log) } {
+        app::run(|| { while sleep(1000) {} println("told to stop"); });
+    }
+    println("{log:?}");
+    for t in [0, -1, 951782400000, 1798704000123, -62135596800000] { println("{utc(t)}"); }
+    let mut last = date(-800000); 
+    for d in -799999..800000 { let n = date(d); assert(n > last); last = n; }
+}
+
+//= Ok(Settings { port: 8080, name: "12", debug: false, note: None })
+//= Err(File(NotFound))
+//= told to stop
+//= ["info stopping"]
+//= 1970-01-01T00:00:00.000Z
+//= 1969-12-31T23:59:59.999Z
+//= 2000-02-29T00:00:00.000Z
+//= 2026-12-31T08:00:00.123Z
+//= 0001-01-01T00:00:00.000Z

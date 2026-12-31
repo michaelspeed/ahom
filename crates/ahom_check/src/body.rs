@@ -1387,6 +1387,17 @@ impl<'c, 'a> Body<'c, 'a> {
                 }
             }
         }
+        // Traits that this module knows by name go first, and `std` comes last. So a new trait
+        // there never gets in the way of a program.
+        for closer in
+            [(|s, tr| s.ck.has_in_scope(s.module, tr)) as fn(&Self, usize) -> bool, |s, tr| {
+                !s.ck.is_std(s.ck.traits[tr].module)
+            }]
+        {
+            if out.len() > 1 && out.iter().any(|t| closer(self, t.id)) {
+                out.retain(|t| closer(self, t.id));
+            }
+        }
         out
     }
 

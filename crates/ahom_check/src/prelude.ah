@@ -785,15 +785,23 @@ impl Number for f64 {
 
 // The compiler knows some types by their position, so this comes last.
 pub mod std {
+    pub mod app;
+
     pub mod collections;
 
     pub mod env;
 
     pub mod fs;
 
+    pub mod http;
+
     pub mod io;
 
+    pub mod json;
+
     pub mod list;
+
+    pub mod log;
 
     pub mod net;
 

@@ -2299,7 +2299,8 @@ mod os {
     }
 
     /// Waits until something can be read or written, or this task has to stop.
-    fn ready(on: &impl AsRawFd, write: bool) -> Result<(), i64> {
+    fn ready(on: &impl AsRawFd, write: bool, ms: u64) -> Result<(), i64> {
+        let start = Instant::now();
         // The numbers of `POLLIN` and `POLLOUT` are the same everywhere.
         let mut p = Poll { fd: on.as_raw_fd(), wanted: if write { 4 } else { 1 }, found: 0 };
         loop {
@@ -2307,6 +2308,7 @@ mod os {
                 return Err(-6);
             }
             match unsafe { poll(&mut p, 1, 50) } {
+                0 if ms > 0 && start.elapsed().as_millis() as u64 >= ms => return Err(-8),
                 0 => {}
                 n if n > 0 => return Ok(()),
                 _ => {
@@ -2366,6 +2368,12 @@ mod os {
         // Answers are written at once, so waiting for more of them only costs time.
         s.set_nodelay(true).map_err(wrong)?;
         Ok(keep(Socket::Stream(Arc::new(s))))
+    }
+
+    /// How many bytes, and how long to wait for them.
+    fn numbers(a: &str) -> (u64, u64) {
+        let mut all = a.split(' ').map(|n| n.parse().unwrap_or(0));
+        (all.next().unwrap_or(0), all.next().unwrap_or(0))
     }
 
     /// Names that end with a zero byte each.
@@ -2460,7 +2468,7 @@ mod os {
             23 => {
                 let l = listener(n)?;
                 loop {
-                    ready(&*l, false)?;
+                    ready(&*l, false, 0)?;
                     match l.accept() {
                         Ok((s, _)) => return started(s),
                         // Another task was faster, or whoever connected is gone again.
@@ -2471,10 +2479,11 @@ mod os {
             }
             24 => {
                 let s = stream(n)?;
-                let most = a.parse::<usize>().unwrap_or(0).min(1 << 20);
+                let (most, ms) = numbers(a);
+                let most = (most as usize).min(1 << 20);
                 let mut bytes = vec![0; most];
                 loop {
-                    ready(&*s, false)?;
+                    ready(&*s, false, ms)?;
                     match (&*s).read(&mut bytes) {
                         Ok(n) => {
                             bytes.truncate(n);
@@ -2492,7 +2501,7 @@ mod os {
                 while !rest.is_empty() {
                     match (&*s).write(rest) {
                         Ok(n) => rest = &rest[n..],
-                        Err(e) if again(&e) => ready(&*s, true)?,
+                        Err(e) if again(&e) => ready(&*s, true, numbers(a).1)?,
                         Err(e) => return Err(wrong(e)),
                     }
                 }
@@ -2501,6 +2510,32 @@ mod os {
             26 => {
                 let old = lock(&SOCKETS).get_mut(n as usize).and_then(|s| s.take());
                 drop(old);
+                Ok(0)
+            }
+            30 => {
+                use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+                static ASKED: AtomicBool = AtomicBool::new(false);
+                extern "C" fn ask(_: i32) {
+                    // Whoever asks twice does not want to wait.
+                    if ASKED.swap(true, SeqCst) {
+                        unsafe { _exit(130) }
+                    }
+                }
+                unsafe extern "C" {
+                    fn signal(number: i32, f: extern "C" fn(i32)) -> usize;
+                    fn _exit(status: i32) -> !;
+                }
+                // SIGINT and SIGTERM
+                unsafe {
+                    signal(2, ask);
+                    signal(15, ask);
+                }
+                while !ASKED.load(SeqCst) {
+                    if task::stopped() {
+                        return Err(-6);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
                 Ok(0)
             }
             _ => unreachable!("`std::os` knows the numbers"),
