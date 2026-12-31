@@ -135,3 +135,75 @@ fn f() -> i64 {
 }
 
 fn main() {}
+
+//# folders_and_paths: run
+use std::env::Env;
+use std::fs::{Files, write_text};
+use std::os::IoError;
+use std::path;
+use std::random::Random;
+
+fn work(dir: &str) needs { Files, Stdio } fails { IoError } {
+    let inner = path::join(dir, "a");
+    Files::make_folder(&inner)?;
+    write_text(&path::join(&inner, "b.txt"), "x")?;
+    println("{Files::is_folder(dir)} {Files::is_folder(&path::join(&inner, "b.txt"))}");
+    let real = Files::real(&inner)?;
+    println("{path::name(&real):?} {path::is_absolute(&real)}");
+    Files::remove_all(dir)?;
+    println("{Files::exists(dir)} {try { Files::real(dir)? }:?}");
+}
+
+fn main() fails { IoError } {
+    work(&"{Env::var("TMPDIR").unwrap_or("/tmp".to_string())}/ahom-{Random::next()}")?;
+    provide { Files::memory(HashMap::new()) } {
+        work("/x")?;
+    }
+    for p in ["/a/b/", "a/b", "a", "/", "", "/a", ".."] {
+        println("{path::parent(p):?} {path::name(p):?}");
+    }
+    println("{path::join("", "b")} {path::join("a", "/b")}");
+}
+
+//= true false
+//= Some("a") true
+//= false Err(NotFound)
+//= true false
+//= Some("a") true
+//= false Err(NotFound)
+//= Some("/a") Some("b")
+//= Some("a") Some("b")
+//= Some("") Some("a")
+//= None None
+//= None None
+//= Some("/") Some("a")
+//= Some("") None
+//= b /b
+
+//# programs: run
+use std::os::IoError;
+use std::process::{Command, Programs};
+
+fn text(c: &Command) -> String needs { Programs } fails { IoError } {
+    let done = Programs::run(c)?;
+    String::from_utf8(&done.out).unwrap().trim().to_string()
+}
+
+fn main() fails { IoError } {
+    // `git` runs the same way on every system.
+    let mut c = Command::new("git", &["hash-object", "--stdin"]);
+    println("{text(&c)?}");
+    c.input = "hi\n".bytes().collect();
+    println("{text(&c)?}");
+    let bad = Programs::run(&Command::new("git", &["no-such-command"]))?;
+    println("{bad.is_ok()} {bad.out.len()} {bad.errors.is_empty()}");
+    println("{try { Programs::run(&Command::new("no-such-program-here", &[]))?.status }:?}");
+    let c = Command::new("git", &["var", "GIT_EDITOR"]).var("GIT_EDITOR", "some editor");
+    println("{text(&c.within(".."))?}");
+}
+
+//= e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+//= 45b983be36b73c0788dc9cbcb76cbb80fc7bb057
+//= false 0 false
+//= Err(NotFound)
+//= some editor

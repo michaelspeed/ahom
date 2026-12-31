@@ -3081,6 +3081,39 @@ mod os {
         drop(std::io::stdin().lock());
     }
 
+    /// Runs another program to its end. `a` holds its folder, how many variables follow, their
+    /// names and values, its name and its arguments. It leaves the length of what the program
+    /// wrote, that, and its errors. Gives its status.
+    fn program(a: &str, input: &[u8]) -> Result<i64, i64> {
+        use std::process::{Command, Stdio};
+        let mut parts = a.split('\0');
+        let mut next = || parts.next().unwrap_or("");
+        let folder = next();
+        let count: usize = next().parse().unwrap_or(0);
+        let vars: Vec<(&str, &str)> = (0..count).map(|_| (next(), next())).collect();
+        let mut c = Command::new(next());
+        if !folder.is_empty() {
+            c.current_dir(folder);
+        }
+        c.envs(vars).args(parts);
+        c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        flush();
+        let mut child = c.spawn().map_err(wrong)?;
+        let mut to = child.stdin.take();
+        let out = std::thread::scope(|s| {
+            // It may write a lot before it reads everything, and need not read all of it.
+            s.spawn(move || to.take().map(|mut t| t.write_all(input)));
+            child.wait_with_output()
+        });
+        let out = out.map_err(wrong)?;
+        let mut left = (out.stdout.len() as u64).to_le_bytes().to_vec();
+        left.extend(out.stdout);
+        left.extend(out.stderr);
+        LEFT.set(left);
+        // A program that was stopped by a signal has no status of its own.
+        Ok(out.status.code().map_or(256, |c| c as u8 as i64))
+    }
+
     fn act(what: u32, a: &str, b: &[u8], n: i64) -> Result<i64, i64> {
         let done = |r: std::io::Result<()>| r.map(|_| 0).map_err(wrong);
         match what {
@@ -3157,6 +3190,27 @@ mod os {
                 LEFT.set(line);
                 Ok((n > 0) as i64)
             }
+            15 => Ok(std::path::Path::new(a).is_dir() as i64),
+            16 => {
+                let full = std::fs::canonicalize(a).map_err(wrong)?;
+                let full = full.to_string_lossy().into_owned();
+                // Windows gives a long form that few programs understand.
+                let short = full.strip_prefix(r"\\?\").filter(|p| !p.starts_with("UNC"));
+                LEFT.set(short.unwrap_or(&full).as_bytes().to_vec());
+                Ok(0)
+            }
+            17 => match std::fs::symlink_metadata(a) {
+                Ok(m) if m.is_dir() => done(std::fs::remove_dir_all(a)),
+                _ => done(std::fs::remove_file(a)),
+            },
+            18 => program(a, b),
+            19 => Ok(if cfg!(windows) {
+                1
+            } else if cfg!(target_os = "macos") {
+                2
+            } else {
+                3
+            }),
             20 => started(TcpStream::connect(a).map_err(wrong)?),
             21 => {
                 let l = TcpListener::bind(a).map_err(wrong)?;

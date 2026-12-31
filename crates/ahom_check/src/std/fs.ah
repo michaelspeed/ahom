@@ -14,8 +14,16 @@ pub service Files {
 
     fn exists(path: &str) -> bool;
 
+    fn is_folder(path: &str) -> bool;
+
+    /// The path of a file or folder from the root on, without links and detours.
+    fn real(path: &str) -> String fails { IoError };
+
     /// Removes a file, or an empty folder.
     fn remove(path: &str) fails { IoError };
+
+    /// Removes a file, or a folder with everything in it.
+    fn remove_all(path: &str) fails { IoError };
 
     /// Gives a file or folder another name. A file that has it already is replaced.
     fn rename(from: &str, to: &str) fails { IoError };
@@ -49,8 +57,24 @@ pub layer Files::host {
         found == 1
     }
 
+    fn is_folder(path: &str) -> bool {
+        let found = call(15, path, &[], 0) catch {
+            _ => 0,
+        };
+        found == 1
+    }
+
+    fn real(path: &str) -> String fails { IoError } {
+        call(16, path, &[], 0)?;
+        text(&taken())?
+    }
+
     fn remove(path: &str) fails { IoError } {
         call(5, path, &[], 0)?;
+    }
+
+    fn remove_all(path: &str) fails { IoError } {
+        call(17, path, &[], 0)?;
     }
 
     fn rename(from: &str, to: &str) fails { IoError } {
@@ -93,8 +117,30 @@ pub layer Files::memory(mut files: HashMap<String, Vec<u8>>) {
         files.keys().any(|name| name == path || name.starts_with(&folder))
     }
 
+    fn is_folder(path: &str) -> bool {
+        let folder = "{path}/";
+        files.keys().any(|name| name.starts_with(&folder))
+    }
+
+    fn real(path: &str) -> String fails { IoError } {
+        let folder = "{path}/";
+        if !files.keys().any(|name| name == path || name.starts_with(&folder)) {
+            fail IoError::NotFound;
+        }
+        path.to_string()
+    }
+
     fn remove(path: &str) fails { IoError } {
         if files.remove(&path.to_string()).is_none() {
+            fail IoError::NotFound;
+        }
+    }
+
+    fn remove_all(path: &str) fails { IoError } {
+        let folder = "{path}/";
+        let before = files.len();
+        files.retain(|name, _| name != path && !name.starts_with(&folder));
+        if files.len() == before {
             fail IoError::NotFound;
         }
     }
