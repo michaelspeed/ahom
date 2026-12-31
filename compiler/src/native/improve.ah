@@ -7,6 +7,7 @@
 use crate::check::repeat;
 use std::collections::HashMap;
 use crate::native::low;
+use crate::native::reach::{self, Reach};
 use crate::native::code::{Block, Code, IntCC, One, Op, Step, Two, Type, Value, compare};
 
 pub fn improve(code: &mut Code) {
@@ -33,9 +34,15 @@ pub fn improve(code: &mut Code) {
     share(code);
     simplify(code);
     sweep(code);
+}
+
+/// What only makes sense for code that no other code takes in any more, and that is not improved
+/// again: after this, values may be written in more than one place.
+pub fn finish(code: &mut Code) {
     hoist(code);
     addresses(code);
     sweep(code);
+    turn(code);
 }
 
 /// Puts blocks together that always follow each other.
@@ -469,6 +476,18 @@ struct Seen {
     last: u64,
     /// Variables have at least this version, because the way to here is not known.
     start: u64,
+    /// The limits of values, for one version of each.
+    limits: Vec<Option<(u64, Reach)>>,
+    /// The limits that were there before.
+    older: Vec<(usize, Option<(u64, Reach)>)>,
+    /// The questions that were asked, with the versions of what they are about.
+    asked: Vec<Option<Asked>>,
+}
+
+#[derive(Clone)]
+struct Asked {
+    op: Op,
+    versions: Vec<(Value, u64)>,
 }
 
 impl Seen {
@@ -485,6 +504,62 @@ impl Seen {
         if self.all.get(&k).is_none() {
             self.all.insert(k, v);
             self.log.push(k);
+        }
+    }
+
+    /// Which value something has now. Values that do not change have only one.
+    fn version(&self, code: &Code, v: Value) -> u64 {
+        if code.changes[v.0 as usize] { self.versions[v.0 as usize].max(self.start) } else { 0 }
+    }
+
+    fn limits(&self, code: &Code, v: Value, version: u64) -> Reach {
+        let t = code.type_of(v);
+        if let Some(n) = code.known(v) {
+            return Reach::one(n, t);
+        }
+        match self.limits[v.0 as usize] {
+            Some((own, r)) if own == version => r,
+            _ => Reach::all(t),
+        }
+    }
+
+    fn limit(&mut self, v: Value, version: u64, r: Reach) {
+        let v = v.0 as usize;
+        self.older.push((v, self.limits[v]));
+        self.limits[v] = Some((version, r));
+    }
+
+    /// Takes in what the answer to a question says.
+    fn learn(&mut self, code: &Code, question: Value, holds: bool) {
+        let Some(asked) = self.asked[question.0 as usize].clone() else { return };
+        let of = |seen: &Seen, i: usize| {
+            let (v, version) = asked.versions[i];
+            seen.limits(code, v, version)
+        };
+        match &asked.op {
+            Op::Int(cc, a, b) => {
+                let t = code.type_of(*a);
+                let (x, y) = (of(self, 0), of(self, 1));
+                if code.known(*a).is_none() {
+                    self.limit(*a, asked.versions[0].1, reach::learn(*cc, holds, x, y, t));
+                }
+                if code.known(*b).is_none() {
+                    let r = reach::learn(cc.turned(), holds, y, x, t);
+                    self.limit(*b, asked.versions[1].1, r);
+                }
+            }
+            Op::Over(op, false, a, _, v) if !holds && code.known(*v).is_none() => {
+                let r = reach::sum(*op, of(self, 0), of(self, 1), code.type_of(*a));
+                self.limit(*v, asked.versions[2].1, r);
+            }
+            _ => {}
+        }
+    }
+
+    fn undo_limits(&mut self, to: usize) {
+        while self.older.len() > to {
+            let (v, old) = self.older.pop().expect("there are more");
+            self.limits[v] = old;
         }
     }
 
@@ -652,6 +727,9 @@ fn share(code: &mut Code) {
         last: 0,
         start: 0,
         same: repeat(&None, count),
+        limits: repeat(&None, count),
+        older: Vec::new(),
+        asked: repeat(&None, count),
     };
     let mut blocks = take(&mut code.blocks);
     seen.memory = seen.new_number();
@@ -660,14 +738,23 @@ fn share(code: &mut Code) {
     struct Turn {
         b: usize,
         log: usize,
+        older: usize,
         memory: u64,
         start: u64,
         answer: Option<(Value, bool)>,
     }
     let mut work: Vec<Turn> = Vec::new();
-    work.push(Turn { b: 0, log: 0, memory: seen.memory, start: seen.memory, answer: None });
+    work.push(Turn {
+        b: 0,
+        log: 0,
+        older: 0,
+        memory: seen.memory,
+        start: seen.memory,
+        answer: None,
+    });
     while let Some(t) = work.pop() {
         seen.undo(t.log);
+        seen.undo_limits(t.older);
         if ways[t.b] == 1 || t.b == 0 && ways[0] == 0 {
             (seen.memory, seen.start) = (t.memory, t.start);
         } else {
@@ -677,6 +764,7 @@ fn share(code: &mut Code) {
         }
         if let Some((v, holds)) = t.answer {
             seen.add(key(HOLDS, v.0 as u64, 0, 0), Value(if holds { 1 } else { 0 }));
+            seen.learn(code, v, holds);
         }
         look(code, &mut blocks[t.b], &mut seen, &lasting);
         let question = match blocks[t.b].last().map(|s| &s.op) {
@@ -693,8 +781,9 @@ fn share(code: &mut Code) {
                 }
                 _ => None,
             };
-            let (log, memory, start) = (seen.log.len(), seen.memory, seen.start);
-            work.push(Turn { b: *n, log, memory, start, answer });
+            let (log, older) = (seen.log.len(), seen.older.len());
+            let (memory, start) = (seen.memory, seen.start);
+            work.push(Turn { b: *n, log, older, memory, start, answer });
         }
     }
     code.blocks = blocks;
@@ -709,10 +798,44 @@ fn after(steps: &[Step]) -> [Option<Block>; 2] {
     }
 }
 
+/// Works out the limits of what a step gives. A question whose answer they tell is replaced by it.
+fn find_limits(code: &mut Code, s: &mut Step, seen: &mut Seen, lasting: &[bool]) -> Option<Reach> {
+    let out = s.out?;
+    let t = code.type_of(out);
+    if t.is_float() {
+        return None;
+    }
+    let of = |v: Value| seen.limits(code, v, seen.version(code, v));
+    let answer = match &s.op {
+        Op::Int(cc, a, b) => reach::decide(*cc, of(*a), of(*b)),
+        Op::Over(op, signed, a, b, _) => {
+            let fits = reach::fits(*op, *signed, of(*a), of(*b), code.type_of(*a));
+            if fits { Some(false) } else { None }
+        }
+        _ => None,
+    };
+    if let Some(holds) = answer {
+        s.op = Op::One(One::Copy, code.iconst(t, holds as i64));
+        return None;
+    }
+    let r = reach::result(&s.op, t, &of);
+    let asks = match &s.op {
+        Op::Int(..) | Op::Over(..) => lasting[out.0 as usize],
+        _ => false,
+    };
+    if asks {
+        let mut versions = Vec::new();
+        s.reads(|v| versions.push((v, seen.version(code, v))));
+        seen.asked[out.0 as usize] = Some(Asked { op: s.op.clone(), versions });
+    }
+    r
+}
+
 /// Shares the steps of one block.
 fn look(code: &mut Code, steps: &mut [Step], seen: &mut Seen, lasting: &[bool]) {
     for s in steps.iter_mut() {
         s.rename(|v| seen.same.get(v.0 as usize).copied().flatten().unwrap_or(v));
+        let reach = find_limits(code, s, seen, lasting);
         // A value for a key: known ones by their bits, and others only if they last.
         let part = |v: Value| match code.known(v) {
             Some(n) => Some((n, 1 as u64)),
@@ -783,12 +906,18 @@ fn look(code: &mut Code, steps: &mut [Step], seen: &mut Seen, lasting: &[bool]) 
         let Some(out) = s.out else { continue };
         if code.changes[out.0 as usize] {
             seen.versions[out.0 as usize] = seen.new_number();
+            if let Some(r) = reach {
+                seen.limit(out, seen.versions[out.0 as usize], r);
+            }
             continue;
         }
-        let Some(own) = own else { continue };
         if !lasting[out.0 as usize] {
             continue;
         }
+        if let Some(r) = reach {
+            seen.limit(out, 0, r);
+        }
+        let Some(own) = own else { continue };
         match seen.find(own) {
             Some(v) if question => {
                 // The same question is only worth it if the answer is known.
@@ -871,7 +1000,21 @@ fn hoist(code: &mut Code) {
     }
     loops.sort_by_key(|l| l.1.len());
     let mut own = repeat(&false, code.types.len());
+    let mut reads = repeat(&(0 as u32), code.types.len());
+    for steps in &code.blocks {
+        for s in steps {
+            s.reads(|v| reads[v.0 as usize] += 1);
+        }
+    }
     for (head, all) in &loops {
+        // A copy of what stays the same is not needed, if only the loop reads it.
+        let mut inner = repeat(&(0 as u32), code.types.len());
+        for b in all {
+            for s in &code.blocks[*b] {
+                s.reads(|v| inner[v.0 as usize] += 1);
+            }
+        }
+        let mut same: HashMap<u32, Value> = HashMap::new();
         for b in all {
             for s in &code.blocks[*b] {
                 if let Some(v) = s.out {
@@ -885,6 +1028,25 @@ fn hoist(code: &mut Code) {
         for b in all {
             let mut left: Vec<Step> = Vec::new();
             for mut s in take(&mut code.blocks[*b]) {
+                if !same.is_empty() {
+                    s.rename(|v| match same.get(&v.0) {
+                        Some(from) => {
+                            reads[from.0 as usize] += 1;
+                            *from
+                        }
+                        None => v,
+                    });
+                }
+                if let (Op::One(One::Copy, from), Some(to)) = (&s.op, s.out) {
+                    let (f, t) = (from.0 as usize, to.0 as usize);
+                    let once = writes[t] == 1 && !code.changes[t] && reads[t] == inner[t];
+                    if once && code.known(*from).is_none() && !own[f] {
+                        if code.type_of(*from) == code.type_of(to) {
+                            same.insert(to.0, *from);
+                            continue;
+                        }
+                    }
+                }
                 let mut costly: Option<Value> = None;
                 s.reads(|v| {
                     if code.known(v).is_some_and(|n| is_costly(&s.op, n)) {
@@ -922,6 +1084,7 @@ fn hoist(code: &mut Code) {
                             code.changes[v.0 as usize] = false;
                             writes.push(1);
                             own.push(false);
+                            reads.push(1);
                             out.push(Step { op: Op::One(One::Copy, n), out: Some(v) });
                             numbers.push((n, v));
                             Some(v)
@@ -970,6 +1133,56 @@ fn hoist(code: &mut Code) {
         let rest = steps.split_off(at);
         steps.extend(out);
         steps.extend(rest);
+    }
+}
+
+/// Lets a loop ask its question at the end of each turn, which saves a jump.
+fn turn(code: &mut Code) {
+    let order = forwards(code);
+    let mut places = repeat(&NOBODY, code.blocks.len());
+    for (i, b) in order.iter().enumerate() {
+        places[*b] = i;
+    }
+    let mut reads = repeat(&(0 as u32), code.types.len());
+    for b in &order {
+        for s in &code.blocks[*b] {
+            s.reads(|v| reads[v.0 as usize] += 1);
+        }
+    }
+    for b in &order {
+        let Some(Op::Jump(head)) = code.blocks[*b].last().map(|s| &s.op) else { continue };
+        let head = head.0 as usize;
+        let steps = &code.blocks[head];
+        let asks = match steps.last().map(|s| &s.op) {
+            Some(Op::Branch(..)) => true,
+            _ => false,
+        };
+        if places[head] > places[*b] || head == *b || !asks || steps.len() > 6 {
+            continue;
+        }
+        if steps.iter().any(|s| s.is_call()) {
+            continue;
+        }
+        let mut steps = steps.clone();
+        // What only these steps read gets a name of its own.
+        let mut own: Vec<(Value, Value)> = Vec::new();
+        for i in 0..steps.len() {
+            steps[i].rename(|v| own.iter().find(|p| p.0 == v).map_or(v, |p| p.1));
+            let Some(out) = steps[i].out else { continue };
+            let mut here: u32 = 0;
+            for s in &code.blocks[head] {
+                s.reads(|v| if v == out { here += 1 });
+            }
+            if here == reads[out.0 as usize] && !code.changes[out.0 as usize] {
+                let new = code.declare_var(code.type_of(out)).0;
+                code.changes[new.0 as usize] = false;
+                own.push((out, new));
+                steps[i].out = Some(new);
+            }
+        }
+        let last = &mut code.blocks[*b];
+        last.pop();
+        last.extend(steps);
     }
 }
 

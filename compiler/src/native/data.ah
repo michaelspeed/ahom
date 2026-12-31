@@ -5,7 +5,7 @@ use crate::native::layout::{Layouts, captured, is_nothing, is_unsized, reg};
 use crate::native::scan::{FrameId, Info, Scan, circles};
 use crate::check::tir::{Expr, Program, Shape};
 use crate::native::arm64;
-use crate::native::improve::improve;
+use crate::native::improve::{self, improve};
 use crate::native::code::{DataId, FuncId, Param, Signature, Type};
 use crate::native::macho;
 use crate::native::glue::Glue;
@@ -416,7 +416,8 @@ impl Cx {
     /// Gives the object file.
     pub fn finish(&mut self) -> Vec<u8> {
         let bodies = inline(take(&mut self.bodies), &self.module);
-        for b in bodies {
+        for mut b in bodies {
+            improve::finish(&mut b.code);
             let (bytes, relocs) = arm64::write(&self.module, &b.sig, &b.code);
             self.module.define(b.id, &bytes, &relocs);
         }

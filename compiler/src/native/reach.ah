@@ -1,0 +1,199 @@
+//! How small and how large the value of a step can be, as far as earlier steps tell.
+
+use crate::native::code::{IntCC, One, Op, Two, Type, Value};
+
+/// The limits of a value, once as a number without a sign and once as one with a sign. The latter
+/// have their top bit changed, which puts them in the right order.
+#[derive(Copy, Clone, Eq, Debug)]
+pub struct Reach {
+    lo: u64,
+    hi: u64,
+    low: u64,
+    high: u64,
+}
+
+/// All bits of a type.
+fn mask(t: Type) -> u64 {
+    if t.bytes() == 8 { u64::MAX } else { (1u64 << (t.bytes() * 8)) - 1 }
+}
+
+fn top(t: Type) -> u64 {
+    1u64 << (t.bytes() * 8 - 1)
+}
+
+impl Reach {
+    pub fn all(t: Type) -> Reach {
+        Reach { lo: 0, hi: mask(t), low: 0, high: mask(t) }
+    }
+
+    pub fn one(n: u64, t: Type) -> Reach {
+        Reach { lo: n, hi: n, low: n ^ top(t), high: n ^ top(t) }
+    }
+
+    fn between(lo: u64, hi: u64, t: Type) -> Reach {
+        Reach { lo, hi, low: 0, high: mask(t) }.settled(t)
+    }
+
+    /// Lets the two views learn from each other, where all values have the same sign.
+    fn settled(self, t: Type) -> Reach {
+        let mut r = self;
+        let top = top(t);
+        if r.hi < top || r.lo >= top {
+            r.low = r.low.max(r.lo ^ top);
+            r.high = r.high.min(r.hi ^ top);
+        }
+        if r.low >= top || r.high < top {
+            r.lo = r.lo.max(r.low ^ top);
+            r.hi = r.hi.min(r.high ^ top);
+        }
+        r
+    }
+
+    /// What is left if both hold. Nothing is left on ways that nobody takes.
+    fn and(self, o: Reach, t: Type) -> Reach {
+        let r = Reach {
+            lo: self.lo.max(o.lo),
+            hi: self.hi.min(o.hi),
+            low: self.low.max(o.low),
+            high: self.high.min(o.high),
+        }.settled(t);
+        if r.lo > r.hi || r.low > r.high { self } else { r }
+    }
+}
+
+/// The opposite question.
+fn opposite(cc: IntCC) -> IntCC {
+    match cc {
+        IntCC::Equal => IntCC::NotEqual,
+        IntCC::NotEqual => IntCC::Equal,
+        IntCC::SignedLessThan => IntCC::SignedGreaterThanOrEqual,
+        IntCC::SignedLessThanOrEqual => IntCC::SignedGreaterThan,
+        IntCC::SignedGreaterThan => IntCC::SignedLessThanOrEqual,
+        IntCC::SignedGreaterThanOrEqual => IntCC::SignedLessThan,
+        IntCC::UnsignedLessThan => IntCC::UnsignedGreaterThanOrEqual,
+        IntCC::UnsignedLessThanOrEqual => IntCC::UnsignedGreaterThan,
+        IntCC::UnsignedGreaterThan => IntCC::UnsignedLessThanOrEqual,
+        IntCC::UnsignedGreaterThanOrEqual => IntCC::UnsignedLessThan,
+    }
+}
+
+/// The answer to a comparison, if the limits tell.
+pub fn decide(cc: IntCC, a: Reach, b: Reach) -> Option<bool> {
+    match cc {
+        IntCC::Equal => {
+            let apart = a.hi < b.lo || b.hi < a.lo || a.high < b.low || b.high < a.low;
+            if apart { Some(false) } else { None }
+        }
+        IntCC::UnsignedLessThan => {
+            if a.hi < b.lo { Some(true) } else { (a.lo >= b.hi).then_some(false) }
+        }
+        IntCC::UnsignedLessThanOrEqual => {
+            if a.hi <= b.lo { Some(true) } else { (a.lo > b.hi).then_some(false) }
+        }
+        IntCC::SignedLessThan => {
+            if a.high < b.low { Some(true) } else { (a.low >= b.high).then_some(false) }
+        }
+        IntCC::SignedLessThanOrEqual => {
+            if a.high <= b.low { Some(true) } else { (a.low > b.high).then_some(false) }
+        }
+        _ => decide(opposite(cc), a, b).map(|holds| !holds),
+    }
+}
+
+/// What the answer to a comparison says about its left side.
+pub fn learn(cc: IntCC, holds: bool, a: Reach, b: Reach, t: Type) -> Reach {
+    let mut r = Reach::all(t);
+    match if holds { cc } else { opposite(cc) } {
+        IntCC::Equal => r = b,
+        IntCC::NotEqual => {
+            if b.lo == b.hi && a.lo < a.hi {
+                if a.lo == b.lo {
+                    r.lo = a.lo + 1;
+                } else if a.hi == b.lo {
+                    r.hi = a.hi - 1;
+                }
+            }
+        }
+        IntCC::UnsignedLessThan => r.hi = b.hi.max(1) - 1,
+        IntCC::UnsignedLessThanOrEqual => r.hi = b.hi,
+        IntCC::UnsignedGreaterThan => r.lo = b.lo.min(mask(t) - 1) + 1,
+        IntCC::UnsignedGreaterThanOrEqual => r.lo = b.lo,
+        IntCC::SignedLessThan => r.high = b.high.max(1) - 1,
+        IntCC::SignedLessThanOrEqual => r.high = b.high,
+        IntCC::SignedGreaterThan => r.low = b.low.min(mask(t) - 1) + 1,
+        IntCC::SignedGreaterThanOrEqual => r.low = b.low,
+    }
+    a.and(r, t)
+}
+
+/// Whether a sum, a difference or a product always fits into its type.
+pub fn fits(op: Two, signed: bool, a: Reach, b: Reach, t: Type) -> bool {
+    let top = top(t);
+    if !signed {
+        return match op {
+            Two::Add => a.hi <= mask(t) - b.hi,
+            Two::Sub => a.lo >= b.hi,
+            _ => a.hi == 0 || b.hi <= mask(t) / a.hi,
+        };
+    }
+    // Whether the right side is never below zero, or never above.
+    let (more, less) = (b.low >= top, b.high <= top);
+    match op {
+        Two::Add | Two::Sub if more || less => {
+            // How far it can go, and whether that is up.
+            let far = if more { b.high - top } else { top - b.low };
+            if (op == Two::Add) == more { a.high <= mask(t) - far } else { a.low >= far }
+        }
+        Two::Mul if more && a.low >= top => a.hi == 0 || b.hi <= (top - 1) / a.hi,
+        _ => false,
+    }
+}
+
+/// The limits of what a step gives, if they are better than those of its type.
+pub fn result(op: &Op, t: Type, of: &dyn Fn(Value) -> Reach) -> Option<Reach> {
+    match op {
+        Op::One(One::Copy, v) => Some(of(*v)),
+        Op::One(One::UExtend, v) => {
+            let r = of(*v);
+            Some(Reach::between(r.lo, r.hi, t))
+        }
+        Op::One(One::Reduce, v) => {
+            let r = of(*v);
+            if r.hi <= mask(t) { Some(Reach::between(r.lo, r.hi, t)) } else { None }
+        }
+        Op::Two(op, a, b) => {
+            let (a, b) = (of(*a), of(*b));
+            whole(*op, a, b, t)
+        }
+        Op::Int(..) | Op::Float(..) | Op::Over(..) => Some(Reach::between(0, 1, t)),
+        _ => None,
+    }
+}
+
+fn whole(op: Two, a: Reach, b: Reach, t: Type) -> Option<Reach> {
+    match op {
+        Two::Add | Two::Sub | Two::Mul if fits(op, false, a, b, t) => Some(sum(op, a, b, t)),
+        Two::And => Some(Reach::between(0, a.hi.min(b.hi), t)),
+        Two::UShr if b.lo == b.hi
+            && b.lo < t.bytes() * 8 => { Some(Reach::between(a.lo >> b.lo, a.hi >> b.lo, t)) }
+        Two::UDiv if b.lo > 0 => Some(Reach::between(a.lo / b.hi, a.hi / b.lo, t)),
+        Two::URem if b.lo > 0 => Some(Reach::between(0, a.hi.min(b.hi - 1), t)),
+        _ => None,
+    }
+}
+
+/// The limits of a result without a sign that fits.
+pub fn sum(op: Two, a: Reach, b: Reach, t: Type) -> Reach {
+    let most = mask(t);
+    let add = |x: u64, y: u64| if x > most - y { most } else { x + y };
+    let mul = |x: u64, y: u64| if y != 0 && x > most / y { most } else { x * y };
+    match op {
+        Two::Add => Reach::between(add(a.lo, b.lo), add(a.hi, b.hi), t),
+        Two::Sub => Reach::between(
+            if a.lo > b.hi { a.lo - b.hi } else { 0 },
+            if a.hi > b.lo { a.hi - b.lo } else { 0 },
+            t,
+        ),
+        _ => Reach::between(mul(a.lo, b.lo), mul(a.hi, b.hi), t),
+    }
+}

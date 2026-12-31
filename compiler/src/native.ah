@@ -17,6 +17,7 @@ pub mod macho;
 pub mod object;
 pub mod pattern;
 pub mod raw;
+pub mod reach;
 pub mod scan;
 pub mod trial;
 
