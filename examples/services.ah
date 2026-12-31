@@ -1,0 +1,85 @@
+//! A shop that needs a store and a clock, and does not know what stands behind them.
+
+#[derive(Debug)]
+enum OrderError {
+    Unknown(String),
+    SoldOut,
+}
+
+service Stock {
+    fn left(item: &str) -> Option<u32>;
+    fn take(item: &str);
+}
+
+service Clock {
+    fn hour() -> u32
+        ensures result < 24;
+}
+
+/// Keeps everything in memory.
+layer Stock::memory(mut items: Vec<(String, u32)>) {
+    fn left(item: &str) -> Option<u32> {
+        for (name, n) in &items {
+            if name == item {
+                return Some(*n);
+            }
+        }
+        None
+    }
+
+    fn take(item: &str) {
+        for (name, n) in &mut items {
+            if name == item {
+                *n -= 1;
+            }
+        }
+    }
+}
+
+/// Says what is asked of the stock behind it.
+layer Stock::logged needs { Stock, Stdio } {
+    fn left(item: &str) -> Option<u32> {
+        Stock::left(item)
+    }
+
+    fn take(item: &str) {
+        println("  one {item} leaves the shelf");
+        Stock::take(item);
+    }
+}
+
+layer Clock::fixed(hour: u32) {
+    fn hour() -> u32 {
+        hour
+    }
+}
+
+fn order(item: &str) -> String needs { Stock, Clock } fails { OrderError } {
+    match Stock::left(item) {
+        None => fail OrderError::Unknown(item.to_string()),
+        Some(0) => fail OrderError::SoldOut,
+        Some(_) => Stock::take(item),
+    }
+    let day = if Clock::hour() < 12 { "today" } else { "tomorrow" };
+    "{item} arrives {day}"
+}
+
+fn main() {
+    let items = Vec::from([("tea".to_string(), 1), ("cup".to_string(), 5)]);
+    provide { Stock::memory(items), Stock::logged, Clock::fixed(9) } {
+        for item in ["tea", "tea", "pot"] {
+            let answer = order(item) catch {
+                OrderError::Unknown(name) => "there is no {name}",
+                OrderError::SoldOut => "{item} is sold out",
+            };
+            println(&answer);
+        }
+        provide { Clock::fixed(15) } {
+            println(
+                &(order("cup") catch {
+                    e => "{e:?}",
+                }),
+            );
+        }
+    }
+}

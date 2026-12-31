@@ -43,6 +43,8 @@ impl Checker<'_> {
             Def::Adt(id) => self.adts[id].span,
             Def::Alias(id) => self.aliases[id].ast.name.span,
             Def::Trait(id) => self.traits[id].ast.name.span,
+            Def::Service(id) => self.services[id].span,
+            Def::Layer(id) => self.layers[id].ast.path.span,
             Def::Fn(id) => self.fns[id].ast.name.span,
             Def::Const(id) => self.consts[id].ast.name.span,
             Def::Variant(id, v) => self.variant_span(id, v),

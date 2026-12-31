@@ -555,8 +555,8 @@ impl ExprKind {
             | Try(_)
             | Provide(..)
             | Scope(_)
-            | Race(_) => true,
-            Catch(inner, _) => matches!(inner.kind, Try(_)),
+            | Race(_)
+            | Catch(..) => true,
             _ => false,
         }
     }

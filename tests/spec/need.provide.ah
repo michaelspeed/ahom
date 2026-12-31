@@ -1,0 +1,505 @@
+//# memory: run
+#[derive(Debug)]
+struct Missing;
+
+service Store {
+    fn load(key: &str) -> String fails { Missing };
+    fn save(key: &str, value: &str);
+}
+
+layer Store::memory(mut items: Vec<(String, String)>) {
+    fn load(key: &str) -> String fails { Missing } {
+        for (k, v) in &items {
+            if k == key {
+                return v.clone();
+            }
+        }
+        fail Missing
+    }
+
+    fn save(key: &str, value: &str) {
+        items.push((key.to_string(), value.to_string()));
+    }
+}
+
+fn rename(from: &str, to: &str) needs { Store } fails { Missing } {
+    let value = Store::load(from)?;
+    Store::save(to, &value);
+}
+
+fn main() {
+    provide { Store::memory(Vec::new()) } {
+        Store::save("a", "1");
+        rename("a", "b") catch {
+            Missing => println("no"),
+        }
+        rename("x", "y") catch {
+            Missing => println("no x"),
+        }
+        println("{Store::load("b") catch { _ => "none".to_string() }}");
+    }
+}
+
+//= no x
+//= 1
+
+//# sees_results: run
+service Log {
+    fn write(text: &str);
+}
+
+layer ToList: Log(list: &mut Vec<String>) {
+    fn write(text: &str) {
+        list.push(text.to_string());
+    }
+}
+
+layer Loud: Log needs { Log } {
+    fn write(text: &str) {
+        Log::write("{text}!");
+    }
+}
+
+fn work(n: i32) -> i32 needs { Log } {
+    Log::write("work {n}");
+    n * 2
+}
+
+fn main() {
+    let mut list = Vec::new();
+    let n = provide { ToList(&mut list) } {
+        let a = work(1);
+        a
+            + provide { Loud } {
+                work(5)
+            }
+    };
+    println("{n} {list:?}");
+}
+
+//= 12 ["work 1", "work 5!"]
+
+//# in_order: run
+service A {
+    fn a() -> i32;
+}
+
+service B {
+    fn b() -> i32;
+}
+
+layer A::fixed(n: i32) {
+    fn a() -> i32 {
+        n
+    }
+}
+
+layer B::twice needs { A, Stdio } {
+    fn b() -> i32 {
+        println("asked");
+        A::a() * 2
+    }
+}
+
+fn both() -> i32 needs { B, A } {
+    B::b() + A::a()
+}
+
+fn main() {
+    let n = provide { A::fixed(4), B::twice } {
+        provide { A::fixed(100) } {
+            both()
+        }
+    };
+    println("{n}");
+}
+
+//= asked
+//= 108
+
+//# state: run
+service Counter {
+    fn next() -> i32;
+}
+
+layer Counter::from(mut n: i32, step: i32) {
+    fn next() -> i32 {
+        n += step;
+        if n > 100 {
+            return -1;
+        }
+        n
+    }
+}
+
+fn main() {
+    provide { Counter::from(0, 3) } {
+        for _ in 0..3 {
+            println("{Counter::next()}");
+        }
+        let more = || Counter::next();
+        println("{more()} {more()}");
+        provide { Counter::from(99, 5) } {
+            println("{Counter::next()} {more()}");
+        }
+    }
+}
+
+//= 3
+//= 6
+//= 9
+//= 12 15
+//= -1 18
+
+//# methods_and_traits: run
+service Clock {
+    fn now() -> i64;
+}
+
+layer Clock::at(time: i64) {
+    fn now() -> i64 {
+        time
+    }
+}
+
+struct Timer {
+    start: i64,
+}
+
+trait Age {
+    fn age(&self) -> i64 needs { Clock };
+
+    fn old(&self) -> bool needs { Clock } {
+        self.age() > 10
+    }
+}
+
+impl Timer {
+    fn start() -> Timer needs { Clock } {
+        Timer { start: Clock::now() }
+    }
+}
+
+impl Age for Timer {
+    fn age(&self) -> i64 needs { Clock } {
+        Clock::now() - self.start
+    }
+}
+
+impl Age for i64 {
+    fn age(&self) -> i64 {
+        *self
+    }
+}
+
+fn ages<T: Age>(x: &T, y: &dyn Age) -> i64 needs { Clock } {
+    x.age() + y.age()
+}
+
+fn main() {
+    let t = provide { Clock::at(5) } {
+        Timer::start()
+    };
+    provide { Clock::at(20) } {
+        println("{t.age()} {t.old()} {3i64.age()} {3i64.old()} {ages(&t, &t)} {ages(&7i64, &t)}");
+    }
+}
+
+//= 15 true 3 false 30 22
+
+//# closures_keep_it: run
+service Text {
+    fn text() -> String;
+}
+
+layer Text::is(s: String) {
+    fn text() -> String {
+        s.clone()
+    }
+}
+
+fn shout(items: &[i32]) -> Vec<String> needs { Text } {
+    let mut out = Vec::new();
+    for s in items.iter().map(|i| "{i}{Text::text()}") {
+        out.push(s);
+    }
+    out
+}
+
+fn main() {
+    provide { Text::is("a".to_string()) } {
+        println("{shout(&[1, 2]):?}");
+    }
+}
+
+//= ["1a", "2a"]
+
+//# contract: panic `take` requires `n > 0`
+service Bank {
+    fn take(n: i32) -> i32
+        requires n > 0
+        ensures result >= 0;
+}
+
+layer Bank::with(mut left: i32) {
+    fn take(n: i32) -> i32 {
+        left -= n;
+        left
+    }
+}
+
+fn main() {
+    provide { Bank::with(10) } {
+        println("{Bank::take(3)}");
+        Bank::take(-1);
+    }
+}
+
+//= 7
+
+//# in_tests: passes
+service Dice {
+    fn roll() -> i32;
+}
+
+layer Dice::always(n: i32) {
+    fn roll() -> i32 {
+        n
+    }
+}
+
+fn wins() -> bool needs { Dice } {
+    Dice::roll() + Dice::roll() > 7
+}
+
+test "a high roll wins" {
+    provide { Dice::always(4) } {
+        assert(wins());
+    }
+}
+
+fn main() {}
+
+//# called_inside_itself: panic `Each::list` was called while another call of it runs
+service Each {
+    fn each(f: &dyn Fn(i32));
+}
+
+layer Each::list(items: Vec<i32>) {
+    fn each(f: &dyn Fn(i32)) {
+        for i in &items {
+            f(*i);
+        }
+    }
+}
+
+fn main() {
+    provide { Each::list(Vec::from([1])) } {
+        Each::each(&|n| println("{n}"));
+        Each::each(&|_| Each::each(&|_| {}));
+    }
+}
+
+//= 1
+
+//# missing: error E0501 `Store::load` needs `Store`, which this function does not
+service Store {
+    fn load() -> i32;
+}
+
+fn f() -> i32 {
+    Store::load()
+}
+
+fn main() {}
+
+//# main_provides_nothing: error E0501 `f` needs `Store`, which nothing provides here
+service Store {
+    fn load() -> i32;
+}
+
+fn f() -> i32 needs { Store } {
+    Store::load()
+}
+
+fn main() {
+    f();
+}
+
+//# main_asks: error E0501
+service Store {
+    fn load() -> i32;
+}
+
+fn main() needs { Store } {}
+
+//# layer_needs: error E0501
+service A {
+    fn a();
+}
+
+service B {
+    fn b();
+}
+
+layer B::real needs { A } {
+    fn b() {
+        A::a();
+    }
+}
+
+fn main() {
+    provide { B::real } {
+        B::b();
+    }
+}
+
+//# layer_is_silent: error E0501
+service A {
+    fn a();
+}
+
+layer A::loud {
+    fn a() {
+        println("a");
+    }
+}
+
+fn main() {}
+
+//# escapes: error E0408
+service Text {
+    fn text() -> String;
+}
+
+layer Text::is(s: String) {
+    fn text() -> String {
+        s.clone()
+    }
+}
+
+fn main() {
+    let f = provide { Text::is("a".to_string()) } {
+        || Text::text()
+    };
+    println(&f());
+}
+
+//# gives_away_state: error E0405
+service Text {
+    fn text() -> String;
+}
+
+layer Text::is(s: String) {
+    fn text() -> String {
+        s
+    }
+}
+
+fn main() {}
+
+//# incomplete: error E0208 this layer of `Store` is missing `fn save`
+service Store {
+    fn load() -> i32;
+    fn save(n: i32);
+}
+
+layer Store::zero {
+    fn load() -> i32 {
+        0
+    }
+}
+
+fn main() {}
+
+//# other_type: error E0208 the service has `i32` here, not `bool`
+service Store {
+    fn load() -> i32;
+}
+
+layer Store::zero {
+    fn load() -> bool {
+        true
+    }
+}
+
+fn main() {}
+
+//# wrong_state: error E0201
+service Store {
+    fn load() -> i32;
+}
+
+layer Store::of(n: i32) {
+    fn load() -> i32 {
+        n
+    }
+}
+
+fn main() {
+    provide { Store::of("a") } {}
+}
+
+//# not_mutable: error E0401
+service Store {
+    fn save(n: i32);
+}
+
+layer Store::of(n: i32) {
+    fn save(m: i32) {
+        n = m;
+    }
+}
+
+fn main() {}
+
+//# no_such_layer: error E0207
+service Store {
+    fn load() -> i32;
+}
+
+fn main() {
+    provide { Store::disk } {}
+}
+
+//# not_a_layer: error E0501
+fn main() {
+    provide { 3 } {}
+}
+
+//# body_in_service: error E0002
+service Store {
+    fn load() -> i32 {
+        3
+    }
+}
+
+fn main() {}
+
+//# as_value: error E0501
+service Store {
+    fn load() -> i32;
+}
+
+fn f() -> i32 needs { Store } {
+    Store::load()
+}
+
+fn g() needs { Store } {
+    let x = f;
+}
+
+fn main() {}
+
+//# keeps_an_argument: error E0409
+service Names {
+    fn add(name: &str);
+}
+
+layer Names::list(mut all: Vec<&str>) {
+    fn add(name: &str) {
+        all.push(name);
+    }
+}
+
+fn main() {}

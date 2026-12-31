@@ -387,6 +387,10 @@ impl<'a> Checker<'a> {
     pub fn bound(&mut self, on: &Ty, b: &Type, scope: &mut TyScope) -> Option<Pred> {
         let TypeKind::Path(p) = &b.kind else {
             match b.kind {
+                TypeKind::Known(id) => {
+                    let tr = TraitRef { id, args: Vec::new() };
+                    return Some(Pred { ty: on.clone(), tr, assoc: Vec::new() });
+                }
                 TypeKind::FnTrait(ref name, ref params, ref ret) => {
                     let id = match name.name.as_str() {
                         "Fn" => FN,
@@ -779,7 +783,7 @@ impl<'a> Checker<'a> {
             self.error("E0208", span, "the trait has a different number of type parameters here");
             return;
         }
-        if f.self_kind != w.self_kind || f.params.len() != w.params.len() {
+        if f.self_kind != w.self_kind || f.ast.params.len() != w.ast.params.len() {
             let message = "the trait has other parameters here";
             let d = Diagnostic::error("E0208", span, message).see(w.span, "declared here");
             self.diags.push(d);
@@ -807,6 +811,19 @@ impl<'a> Checker<'a> {
             let good = crate::fail::parts(&f.ret).map_or(f.ret.clone(), |p| p.0);
             (self.fns[id].ret, self.fns[id].fails) = (crate::fail::tried(good, &row), row);
         }
+        let (f, w) = (&self.fns[id], &self.fns[wanted]);
+        if let Some(n) = f.needs.iter().find(|n| !w.needs.contains(n)) {
+            let service = &self.services[*n].name;
+            let message = format!("the trait's function does not need `{service}`");
+            self.diags.push(Diagnostic::error("E0501", span, message));
+            return;
+        }
+        // Callers through the trait give every service that it lists.
+        let (needs, own) = (w.needs.clone(), f.ast.params.len());
+        let given: Vec<Ty> = w.params[w.ast.params.len()..].to_vec();
+        self.fns[id].needs = needs;
+        self.fns[id].params.truncate(own);
+        self.fns[id].params.extend(given);
         let (f, w): (&FnDef, &FnDef) = (&self.fns[id], &self.fns[wanted]);
         let tys = f.params.iter().chain([&f.ret]).zip(w.params.iter().chain([&w.ret]));
         let mut diags = Vec::new();
@@ -825,11 +842,6 @@ impl<'a> Checker<'a> {
                 );
                 diags.push(Diagnostic::error("E0208", at, message));
             }
-        }
-        for n in f.needs.iter().filter(|n| !w.needs.contains(n)) {
-            let service = crate::defs::SERVICES[*n];
-            let message = format!("the trait's function does not need `{service}`");
-            diags.push(Diagnostic::error("E0501", span, message));
         }
         // Whoever calls through the trait only knows the bounds that it states.
         let given: Vec<Pred> = w.preds.iter().map(|p| p.subst(&args)).collect();

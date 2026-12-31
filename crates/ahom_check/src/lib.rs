@@ -18,6 +18,7 @@ mod moves;
 mod notes;
 mod pattern;
 mod region;
+mod service;
 pub mod tir;
 mod traits;
 pub mod ty;

@@ -6,6 +6,7 @@ use crate::defs::{
     Checker, ClosureDef, Def, Dep, Generic, ModId, Ns, PathError, SelfKind, TyScope,
 };
 use crate::fail::Handler;
+use crate::service::STDIO;
 use crate::tir::{self, Builtin, Expr, ExprKind, FnId, FnKind, LocalId, LoopId, Shape};
 use crate::traits::{Answer, Source};
 use crate::ty::{
@@ -38,6 +39,8 @@ pub struct Local {
     pub late: bool,
     /// The refined types that it was declared with.
     pub refined: Vec<usize>,
+    /// Holds a service, and has no name in the program.
+    pub service: bool,
 }
 
 pub struct LoopCx {
@@ -82,6 +85,8 @@ pub struct Body<'c, 'a> {
     pub later: Vec<Later>,
     /// `None` allows every service.
     needs: Option<Vec<usize>>,
+    /// The variables that hold services of the program. The last one counts.
+    pub services: Vec<(usize, LocalId)>,
     uses: Vec<Dep>,
     /// Whether this is the value of a constant, or a `const fn`, which one may call.
     fixed: bool,
@@ -139,7 +144,11 @@ pub fn check_fn<'a>(ck: &mut Checker<'a>, id: FnId) -> tir::Fn {
     let (ast, module, assoc) = (f.ast, f.module, f.assoc.clone());
     let preds: Vec<Pred> = f.outer_preds.iter().chain(&f.preds).cloned().collect();
     let is_main = module == crate::defs::ROOT && f.name == "main" && f.self_ty.is_none();
-    let needs = if is_main { None } else { Some(f.needs.clone()) };
+    let layer = f.layer;
+    let mut allowed = f.needs.clone();
+    allowed.extend(layer.iter().flat_map(|l| &ck.layers[*l].needs));
+    let needs = if is_main { None } else { Some(allowed) };
+    let given = if is_main { Vec::new() } else { f.needs.clone() };
     let (generics, self_ty) = (f.generics.clone(), f.self_ty.clone());
     ck.enter(&preds);
     let params: Vec<Ty> = ck.fns[id].params.iter().map(|t| ck.normalize(t)).collect();
@@ -172,6 +181,7 @@ pub fn check_fn<'a>(ck: &mut Checker<'a>, id: FnId) -> tir::Fn {
         let p = Pred { ty: open(&p.ty), tr: p.tr.clone(), assoc };
         b.goals.push(Goal::Holds(p, ast.ret.as_ref().map_or(ast.name.span, |t| t.span)));
     }
+    let id_of = id;
     let mut pats = Vec::new();
     let mut names = Vec::new();
     for (p, ty) in ast.params.iter().zip(&params) {
@@ -180,7 +190,9 @@ pub fn check_fn<'a>(ck: &mut Checker<'a>, id: FnId) -> tir::Fn {
             ast::ParamKind::Typed(pat, _) => b.pattern(pat, ty, &mut names),
             _ => {
                 let id = b.local("self", ty.clone(), mutable, p.span);
-                names.push(("self".to_string(), id));
+                if !b.ck.of_service(id_of) {
+                    names.push(("self".to_string(), id));
+                }
                 let kind = tir::PatKind::Bind(id, tir::Bind::Move, None);
                 tir::Pat { kind, ty: ty.clone(), span: p.span }
             }
@@ -193,13 +205,27 @@ pub fn check_fn<'a>(ck: &mut Checker<'a>, id: FnId) -> tir::Fn {
             b.locals[local].refined.push(alias);
         }
     }
+    let mut stmts = Vec::new();
+    if let Some(layer) = layer {
+        let this = mk(ExprKind::Local(0), params[0].clone(), ast.name.span);
+        let mut state = Vec::new();
+        b.enter_layer(layer, this, &mut state, &mut stmts);
+        b.scopes.push(state);
+    }
+    // What a caller gives comes last, and counts more than what the layer has.
+    pats.extend(b.offered(&given, ast.name.span));
     b.scopes.push(names);
     b.entry = b.locals.len();
     b.can_old = true;
     let expr = match &ast.body {
         Some(block) => {
             let e = b.block(block, Some(&ret));
-            let e = b.coerce(e, &ret);
+            let mut e = b.coerce(e, &ret);
+            if !stmts.is_empty() {
+                let e_ty = e.ty.clone();
+                let value = b.run_defers(Some(e), 0, false, &mut stmts).map(Box::new);
+                e = mk(ExprKind::Block(stmts, value), e_ty, block.span);
+            }
             match whole {
                 Ty::Adt(TRIED, _) => {
                     let (fields, span) = (vec![(0, e)], block.span);
@@ -267,6 +293,8 @@ enum Value {
     /// A constant parameter.
     Param(usize, IntTy),
     Builtin(Builtin, Ty),
+    /// A function of a service.
+    Service(usize, FnId),
     Error,
 }
 
@@ -295,6 +323,7 @@ impl<'c, 'a> Body<'c, 'a> {
             next_defer: 0,
             later: Vec::new(),
             needs,
+            services: Vec::new(),
             uses: Vec::new(),
             fixed: false,
             assoc: HashMap::new(),
@@ -328,6 +357,7 @@ impl<'c, 'a> Body<'c, 'a> {
             span,
             late: false,
             refined: Vec::new(),
+            service: false,
         });
         self.locals.len() - 1
     }
@@ -826,7 +856,7 @@ impl<'c, 'a> Body<'c, 'a> {
     }
 
     /// Turns a reference or box into one of a `dyn Trait`.
-    fn to_dyn(&mut self, e: Expr, inner: &Ty, to: Ty) -> Expr {
+    pub fn to_dyn(&mut self, e: Expr, inner: &Ty, to: Ty) -> Expr {
         let span = e.span;
         let (Ty::Ref(_, goal) | Ty::Box(goal)) = &to else { unreachable!() };
         let Ty::Dyn(tr, assoc) = self.full(goal) else { unreachable!() };
@@ -1059,6 +1089,13 @@ impl<'c, 'a> Body<'c, 'a> {
         v
     }
 
+    fn lone_layer(&mut self, span: Span) -> Value {
+        let d = Diagnostic::error("E0501", span, "a layer is not a value")
+            .help("it stands in the first braces of `provide { .. } { .. }`");
+        self.ck.diags.push(d);
+        Value::Error
+    }
+
     fn find(&mut self, p: &ast::Path) -> Value {
         if let [one] = &p.segments[..]
             && !p.global
@@ -1106,6 +1143,11 @@ impl<'c, 'a> Body<'c, 'a> {
         }
         let resolved = self.ck.resolve(self.module, p, Ns::Value);
         match resolved {
+            Ok((Def::Service(s), n)) => match self.service_path(s, &p.segments[n..], p) {
+                Some(Def::Fn(f)) => Value::Service(s, f),
+                Some(Def::Layer(_)) => self.lone_layer(p.span),
+                _ => Value::Error,
+            },
             Ok((def, n)) if n == p.segments.len() => {
                 let args = &p.segments[n - 1].args;
                 match def {
@@ -1125,6 +1167,7 @@ impl<'c, 'a> Body<'c, 'a> {
                         let args = self.fn_args(f, Vec::new(), args, p.span);
                         Value::Fn(f, args)
                     }
+                    Def::Layer(_) => self.lone_layer(p.span),
                     Def::Const(c) => Value::Const(c, Vec::new()),
                     Def::Builtin(Builtin::SizeOf) => match &args[..] {
                         [ast::GenericArg::Type(t)] => {
@@ -1367,7 +1410,7 @@ impl<'c, 'a> Body<'c, 'a> {
         }
     }
 
-    fn seen(&mut self, visible: Option<ModId>, name: &Ident) {
+    pub fn seen(&mut self, visible: Option<ModId>, name: &Ident) {
         if !self.derived && !self.ck.can_see(visible, self.module) {
             let d = Diagnostic::error("E0103", name.span, format!("`{}` is private", name.name))
                 .help("mark it `pub` to use it from here");
@@ -1668,7 +1711,7 @@ impl<'c, 'a> Body<'c, 'a> {
             A::Catch(e, arms) => self.catch(e, arms, wanted, span),
             A::Try(b) => self.try_expr(b, wanted, span),
             A::Fail(e) => self.fail(e, span),
-            A::Provide(..) => self.later(span, "`provide` is", 3),
+            A::Provide(layers, b) => self.provide(layers, b, wanted, span),
             A::Scope(_) | A::Race(_) => self.later(span, "tasks are", 3),
         }
     }
@@ -2284,6 +2327,14 @@ impl<'c, 'a> Body<'c, 'a> {
             Value::Builtin(b @ (Builtin::IntMax(t) | Builtin::IntMin(t)), _) => {
                 mk(ExprKind::Builtin(b, Vec::new()), Ty::Int(t), span)
             }
+            Value::Service(_, id) => {
+                let name = self.ck.fns[id].name.clone();
+                let message = format!("`{name}` belongs to a service, so it cannot be a value");
+                let d =
+                    Diagnostic::error("E0501", span, message).help("write a closure that calls it");
+                self.ck.diags.push(d);
+                self.err(span)
+            }
             Value::Fn(id, targs) => {
                 let (params, ret) = self.signature(id, &targs, span);
                 let f = &self.ck.fns[id];
@@ -2295,6 +2346,13 @@ impl<'c, 'a> Body<'c, 'a> {
                     let d = Diagnostic::error("E0410", span, message)
                         .help("write a function or closure that calls it in an `unsafe` block");
                     self.ck.diags.push(d);
+                }
+                if needs.iter().any(|n| *n != STDIO) {
+                    let message = format!("`{name}` needs services, so it cannot be a value");
+                    let d = Diagnostic::error("E0501", span, message)
+                        .help(format!("a closure keeps them, as in `|x| {name}(x)`"));
+                    self.ck.diags.push(d);
+                    return self.err(span);
                 }
                 if crate::fail::parts(&ret).is_some() {
                     let message = format!("`{name}` can fail, so it cannot be used as a value");
@@ -2590,22 +2648,34 @@ impl<'c, 'a> Body<'c, 'a> {
         out
     }
 
-    fn check_needs(&mut self, needs: &[usize], name: &str, span: Span) {
-        let Some(allowed) = self.needs.clone() else { return };
+    pub fn check_needs(&mut self, needs: &[usize], name: &str, span: Span) {
         for n in needs {
-            if !allowed.contains(n) {
-                let service = crate::defs::SERVICES[*n];
-                if self.pure {
-                    let message =
-                        format!("`{name}` needs `{service}`, and a contract has no services");
-                    self.error("E0501", span, message);
-                    continue;
-                }
-                let message = format!("`{name}` needs `{service}`, which this function does not");
-                let d = Diagnostic::error("E0501", span, message)
-                    .help(format!("add `needs {{ {service} }}` to the function's header"));
-                self.ck.diags.push(d);
+            let service = self.ck.services[*n].name.clone();
+            let known = match &self.needs {
+                _ if *n != STDIO => self.has_service(*n),
+                Some(allowed) => allowed.contains(n),
+                None => true,
+            };
+            if self.pure && !(known && *n == STDIO) {
+                let message = format!("`{name}` needs `{service}`, and a contract has no services");
+                self.error("E0501", span, message);
+                continue;
             }
+            if known {
+                continue;
+            }
+            let (message, help) = match &self.needs {
+                None => (
+                    format!("`{name}` needs `{service}`, which nothing provides here"),
+                    format!("put it into `provide {{ .. }} {{ .. }}` with a layer of `{service}`"),
+                ),
+                Some(_) => (
+                    format!("`{name}` needs `{service}`, which this function does not"),
+                    format!("add `needs {{ {service} }}` to the function's header"),
+                ),
+            };
+            let d = Diagnostic::error("E0501", span, message).help(help);
+            self.ck.diags.push(d);
         }
     }
 
@@ -2658,10 +2728,12 @@ impl<'c, 'a> Body<'c, 'a> {
                 let f = &self.ck.fns[id];
                 let (needs, name) = (f.needs.clone(), f.name.clone());
                 self.check_needs(&needs, &name, span);
-                let args = self.arguments(args, &params, span);
+                let mut args = self.arguments(args, &params, span);
+                args.extend(self.given(&needs, span));
                 self.progress();
                 mk(ExprKind::Call(id, targs, args), ret, span)
             }
+            Value::Service(s, id) => self.service_call(s, id, args, span),
             Value::Builtin(b, ty) => {
                 if matches!(b, Builtin::Print | Builtin::Println) {
                     self.check_needs(
@@ -2847,7 +2919,7 @@ impl<'c, 'a> Body<'c, 'a> {
     }
 
     /// The types of a call, which also has to meet the function's bounds.
-    fn signature(&mut self, id: FnId, targs: &[Ty], span: Span) -> (Vec<Ty>, Ty) {
+    pub fn signature(&mut self, id: FnId, targs: &[Ty], span: Span) -> (Vec<Ty>, Ty) {
         let f = &self.ck.fns[id];
         let (params, ret) = (f.params.clone(), f.ret.clone());
         let preds: Vec<Pred> = f.outer_preds.iter().chain(&f.preds).cloned().collect();
@@ -2855,7 +2927,9 @@ impl<'c, 'a> Body<'c, 'a> {
         // A trait's function also works on a `dyn` value, which is always behind a reference.
         let first = self.ck.fns[id].in_trait.is_some() as usize;
         self.later.extend(targs[first..].iter().map(|t| Later::Sized(t.clone(), span)));
-        let params = params.iter().map(|t| self.inst(t, targs, span)).collect();
+        // Whoever writes a call does not see the services that it passes on.
+        let own = self.ck.fns[id].ast.params.len();
+        let params = params[..own].iter().map(|t| self.inst(t, targs, span)).collect();
         (params, self.inst(&ret, targs, span))
     }
 
@@ -2992,6 +3066,7 @@ impl<'c, 'a> Body<'c, 'a> {
         };
         let mut out = vec![recv];
         out.extend(self.arguments(args, &params[1..], span));
+        out.extend(self.given(&needs, span));
         self.progress();
         mk(ExprKind::Call(id, all, out), ret, span)
     }

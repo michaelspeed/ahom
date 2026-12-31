@@ -31,7 +31,7 @@ Ahom is at an early stage, and nothing is stable yet. `ahom run` interprets a pr
 
 1. **Core (done):** the specification, parser, formatter, type checker and interpreter.
 2. **Native and safe (done):** traits, closures, iterators, move and borrow checking, destructors, linear structs, `const fn`, constant type parameters, derives, native code, `unsafe`, C calls and a language server.
-3. **Effects and tests (in progress):** typed failures, `defer`, contracts and `ahom test` work; next are services that a program provides, and tasks.
+3. **Effects and tests (in progress):** typed failures, `defer`, services with `provide`, contracts and `ahom test` work; next are tasks, and the services of the system.
 4. **Backend:** the application layer, HTTP, JSON, PostgreSQL.
 5. **UI:** one GPU-drawn interface for macOS, Windows and Linux.
 6. **Proofs:** proving contracts with the Z3 solver, so that they hold for every input.
@@ -109,7 +109,28 @@ This gives a programmer or an AI a precise answer after each change, without tes
 - **Text:** `"{name} is {age + 1}"` inserts values anywhere, not only in `println`.
 - **No macros:** `println(..)`, `panic(..)` and `assert(..)` are functions.
 - **Numbers never wrap silently:** overflow panics in every build, and so does an `as` between integers when the value does not fit. `wrapping_add` and `checked_add` say otherwise.
-- **Services are visible:** a function that prints, or calls one that does, says so with `needs { Stdio }`. Files, time and network will work the same way.
+- **Services are visible:** a function that prints, or calls one that does, says so with `needs { Stdio }`. A program can have services of its own, and decides in one place what stands behind them. Tests put something else there. Files, time and network will work the same way.
+
+```rust
+service Clock {
+    fn now() -> i64;
+}
+
+layer Clock::fixed(time: i64) {
+    fn now() -> i64 { time }
+}
+
+fn is_late(due: i64) -> bool needs { Clock } {
+    Clock::now() > due
+}
+
+test "late after the due time" {
+    provide { Clock::fixed(100) } {
+        assert(is_late(99));
+    }
+}
+```
+
 
 - **Failures have types:** a header lists them with `fails`, `?` passes one on, and `catch` has to handle each. There is no error type that hides what went wrong.
 

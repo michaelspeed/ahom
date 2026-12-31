@@ -5,6 +5,7 @@ use crate::body;
 use crate::consteval::Val;
 use crate::contract;
 use crate::derive::{self, Arena};
+use crate::service::{LayerDef, STDIO, ServiceDef};
 use crate::tir::{self, Builtin, ConstId, FnId, Shape};
 use crate::traits::{Answer, Source, TraitDef, header_span};
 use crate::ty::{AdtId, Cap, IntTy, Pred, TraitId, TraitRef, Ty};
@@ -38,6 +39,7 @@ pub enum Def {
     Box,
     /// A host service.
     Service(usize),
+    Layer(usize),
     Variant(AdtId, usize),
     Fn(FnId),
     Const(ConstId),
@@ -45,8 +47,6 @@ pub enum Def {
     /// An item that was already refused.
     Error,
 }
-
-pub const SERVICES: [&str; 1] = ["Stdio"];
 
 /// `None` is visible everywhere, and otherwise only inside that module.
 type Visible = Option<ModId>;
@@ -172,6 +172,8 @@ pub struct FnDef<'a> {
     pub span: Span,
     /// The name of the type that it was derived for.
     pub derived: Option<Span>,
+    /// The layer that it belongs to.
+    pub layer: Option<usize>,
     pub out: Option<tir::Fn>,
     pub uses: Vec<Dep>,
     pub contract: Option<tir::Contract>,
@@ -234,11 +236,12 @@ pub struct ImplDef {
     pub consts: HashMap<String, ConstId>,
 }
 
-enum Header<'a> {
+pub enum Header<'a> {
     Adt(AdtId),
     Fn(FnId),
     Const(ConstId),
-    Impl(&'a ImplItem, ModId),
+    /// With the layer that it was made for.
+    Impl(&'a ImplItem, ModId, Option<usize>),
     Trait(TraitId),
 }
 
@@ -263,9 +266,12 @@ pub struct Checker<'a> {
     pub dyn_checks: Vec<(TraitId, Vec<String>, Span)>,
     /// The bounds that are in force.
     pub env: Vec<Pred>,
-    headers: Vec<Header<'a>>,
+    pub headers: Vec<Header<'a>>,
+    pub services: Vec<ServiceDef<'a>>,
+    pub layers: Vec<LayerDef<'a>>,
+    pub new_layers: Vec<usize>,
     pub notes: crate::notes::Collector,
-    arena: &'a Arena,
+    pub arena: &'a Arena,
     /// Types that asked for a trait of the program.
     derives: Vec<(AdtId, Path)>,
 }
@@ -342,6 +348,14 @@ impl<'a> Checker<'a> {
             notes: None,
             arena,
             derives: Vec::new(),
+            services: vec![ServiceDef {
+                name: "Stdio".into(),
+                span: Span::default(),
+                of: None,
+                layers: Vec::new(),
+            }],
+            layers: Vec::new(),
+            new_layers: Vec::new(),
             headers: Vec::new(),
         }
     }
@@ -521,7 +535,7 @@ impl<'a> Checker<'a> {
 
     // Names
 
-    fn visible(&self, vis: Vis, module: ModId) -> Visible {
+    pub fn visible(&self, vis: Vis, module: ModId) -> Visible {
         match vis {
             Vis::Public => None,
             Vis::Private => Some(module),
@@ -584,7 +598,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn add(&mut self, module: ModId, ns: Ns, name: &Ident, vis: Vis, def: Def) {
+    pub fn add(&mut self, module: ModId, ns: Ns, name: &Ident, vis: Vis, def: Def) {
         let visible = self.visible(vis, module);
         let key = (ns, name.name.clone());
         if let Some((_, _, first)) = self.mods[module].items.get(&key) {
@@ -741,24 +755,10 @@ impl<'a> Checker<'a> {
                 self.add(module, Ns::Value, &f.name, vis, Def::Fn(id));
             }
             ItemKind::Struct(s) => {
-                let id = self.adts.len();
-                self.adts.push(AdtDef {
-                    name: s.name.name.clone(),
-                    is_enum: false,
-                    generics: self.names_only(&s.generics),
-                    preds: Vec::new(),
-                    caps: caps.iter().map(|c| c.0).collect(),
-                    variants: Vec::new(),
-                    values: Vec::new(),
-                    module,
-                    linear: s.linear,
-                    invariants: &s.invariants,
-                    span: s.name.span,
-                    invariant: None,
-                    refined: Vec::new(),
-                    item,
-                });
-                self.headers.push(Header::Adt(id));
+                let caps = caps.iter().map(|c| c.0).collect();
+                let id = self.add_adt(module, item, &s.name, caps);
+                self.adts[id].generics = self.names_only(&s.generics);
+                (self.adts[id].linear, self.adts[id].invariants) = (s.linear, &s.invariants);
                 self.add(module, Ns::Type, &s.name, vis, Def::Adt(id));
                 if !matches!(s.fields, Fields::Named(_)) {
                     self.add(module, Ns::Value, &s.name, vis, Def::Variant(id, 0));
@@ -826,7 +826,7 @@ impl<'a> Checker<'a> {
                 self.add_use(module, tree, &Vec::new(), tree.path.global, visible);
             }
             ItemKind::Impl(i) => {
-                self.headers.push(Header::Impl(i, module));
+                self.headers.push(Header::Impl(i, module, None));
             }
             ItemKind::Static(c) => {
                 let id = self.add_const(module, c, vis, None);
@@ -834,19 +834,7 @@ impl<'a> Checker<'a> {
                 self.add(module, Ns::Value, &c.name, vis, Def::Const(id));
             }
             ItemKind::Trait(t) => {
-                let id = self.traits.len();
-                let generics = self.generics(&t.generics, &[Generic::of_type("Self")]);
-                self.traits.push(TraitDef {
-                    name: t.name.name.clone(),
-                    module,
-                    ast: t,
-                    generics,
-                    supers: Vec::new(),
-                    assoc: Vec::new(),
-                    fns: HashMap::new(),
-                    consts: HashMap::new(),
-                });
-                self.headers.push(Header::Trait(id));
+                let id = self.add_trait(module, t);
                 self.add(module, Ns::Type, &t.name, vis, Def::Trait(id));
             }
             ItemKind::Extern(e) => {
@@ -861,13 +849,54 @@ impl<'a> Checker<'a> {
                     self.foreign_fn(module, item, f);
                 }
             }
-            ItemKind::Service(s) => {
-                self.later(s.name.span, "services are", 3);
-                self.add(module, Ns::Type, &s.name, vis, Def::Error);
-            }
-            ItemKind::Layer(l) => self.later(l.path.span, "layers are", 3),
+            ItemKind::Service(s) => self.declare_service(module, item, s),
+            ItemKind::Layer(l) => self.declare_layer(module, item, l),
             ItemKind::Test(t) => self.tests.push((module, t)),
         }
+    }
+
+    /// Adds a struct without fields. Its header fills them in.
+    pub fn add_adt(
+        &mut self,
+        module: ModId,
+        item: &'a Item,
+        name: &Ident,
+        caps: Vec<Cap>,
+    ) -> AdtId {
+        self.adts.push(AdtDef {
+            name: name.name.clone(),
+            is_enum: false,
+            generics: Vec::new(),
+            preds: Vec::new(),
+            caps,
+            variants: Vec::new(),
+            values: Vec::new(),
+            module,
+            linear: false,
+            invariants: &[],
+            span: name.span,
+            invariant: None,
+            refined: Vec::new(),
+            item,
+        });
+        self.headers.push(Header::Adt(self.adts.len() - 1));
+        self.adts.len() - 1
+    }
+
+    pub fn add_trait(&mut self, module: ModId, t: &'a TraitItem) -> TraitId {
+        let generics = self.generics(&t.generics, &[Generic::of_type("Self")]);
+        self.traits.push(TraitDef {
+            name: t.name.name.clone(),
+            module,
+            ast: t,
+            generics,
+            supers: Vec::new(),
+            assoc: Vec::new(),
+            fns: HashMap::new(),
+            consts: HashMap::new(),
+        });
+        self.headers.push(Header::Trait(self.traits.len() - 1));
+        self.traits.len() - 1
     }
 
     fn names_only(&self, g: &Generics) -> Vec<Generic> {
@@ -1058,9 +1087,6 @@ impl<'a> Checker<'a> {
         if let Some(t) = IntTy::from_name(name) {
             return Some(Def::Int(t));
         }
-        if let Some(i) = SERVICES.iter().position(|s| *s == name) {
-            return Some(Def::Service(i));
-        }
         Some(match name {
             "f32" => Def::Float(32),
             "f64" => Def::Float(64),
@@ -1070,6 +1096,7 @@ impl<'a> Checker<'a> {
             "String" => Def::String,
             "Vec" => Def::Vec,
             "Box" => Def::Box,
+            "Stdio" => Def::Service(STDIO),
             _ => return None,
         })
     }
@@ -1204,6 +1231,7 @@ impl<'a> Checker<'a> {
             visible,
             span: ast.name.span,
             derived: None,
+            layer: None,
             out: None,
             uses: Vec::new(),
             contract: None,
@@ -1271,7 +1299,10 @@ impl<'a> Checker<'a> {
                 self.diags.extend(diags);
                 continue;
             }
-            self.headers.push(Header::Impl(self.arena.add(made.made), module));
+            let kind = ItemKind::Impl(made.made);
+            let made = Item { attrs: Vec::new(), vis: Vis::Private, kind, span: path.span };
+            let ItemKind::Impl(made) = &self.arena.add(made).kind else { unreachable!() };
+            self.headers.push(Header::Impl(made, module, None));
         }
     }
 
@@ -1284,6 +1315,7 @@ impl<'a> Checker<'a> {
 
     fn headers(&mut self) {
         self.derive();
+        self.connect_layers();
         let mut adts = Vec::new();
         let first_impl = self.trait_impls.len();
         // Bounds on one trait can come from another, so all of those are read before the rest.
@@ -1318,7 +1350,7 @@ impl<'a> Checker<'a> {
                         scope.assoc = Some(&assoc);
                         self.consts[id].ty = self.ty(&ast.ty, &mut scope);
                     }
-                    Header::Impl(i, module) => self.impl_header(i, module),
+                    Header::Impl(i, module, layer) => self.impl_header(i, module, layer),
                 }
             }
             todo = std::mem::take(&mut self.headers);
@@ -1328,7 +1360,18 @@ impl<'a> Checker<'a> {
         }
         self.check_dyns();
         for i in first_impl..self.trait_impls.len() {
+            let before = self.diags.len();
             self.check_impl(i);
+            if let Ty::Adt(id, _) = self.trait_impls[i].ty
+                && self.layers.iter().any(|l| l.adt == id)
+            {
+                for d in &mut self.diags[before..] {
+                    d.message = d
+                        .message
+                        .replace("the trait", "the service")
+                        .replace("this `impl` of", "this layer of");
+                }
+            }
         }
     }
 
@@ -1362,6 +1405,9 @@ impl<'a> Checker<'a> {
 
     fn adt_header(&mut self, id: AdtId) {
         let item = self.adts[id].item;
+        if let ItemKind::Layer(_) = item.kind {
+            return self.layer_header(id);
+        }
         let module = self.adts[id].module;
         let variants: Vec<(&'a Ident, &'a Fields)> = match &item.kind {
             ItemKind::Struct(s) => {
@@ -1632,27 +1678,9 @@ impl<'a> Checker<'a> {
             }
             None => Ty::unit(),
         };
-        let (mut needs, mut fails) = (Vec::new(), Vec::new());
+        let mut fails = Vec::new();
         for c in &ast.clauses {
             match &c.kind {
-                ClauseKind::Needs(ts) => {
-                    for t in ts {
-                        let TypeKind::Path(p) = &t.kind else {
-                            self.error("E0101", t.span, "`needs` lists services");
-                            continue;
-                        };
-                        match self.resolve(module, p, Ns::Type) {
-                            Ok((Def::Service(s), _)) => needs.push(s),
-                            Ok((Def::Error, _)) => {}
-                            Ok(_) => self.error("E0101", t.span, "this is not a service"),
-                            Err(e) => {
-                                let names: Vec<&Ident> =
-                                    p.segments.iter().map(|s| &s.ident).collect();
-                                self.path_error(&e, &names);
-                            }
-                        }
-                    }
-                }
                 ClauseKind::Fails(ts) => {
                     for t in ts {
                         let ty = self.ty(t, &mut scope);
@@ -1683,6 +1711,18 @@ impl<'a> Checker<'a> {
         }
         let is_main = module == ROOT && ast.name.name == "main" && self_ty.is_none();
         let ret = if fails.is_empty() || is_main { ret } else { crate::fail::tried(ret, &fails) };
+        let needs = self.needs(&ast.clauses, module);
+        if is_main && needs.iter().any(|n| *n != STDIO) {
+            let d = Diagnostic::error("E0501", ast.name.span, "nobody can provide this to `main`")
+                .help("`provide { .. } { .. }` inside of it does");
+            self.diags.push(d);
+        }
+        if ast.is_const && !needs.is_empty() {
+            self.error("E0411", ast.name.span, "a `const fn` cannot use services");
+        }
+        for n in needs.iter().filter(|n| **n != STDIO && !is_main) {
+            params.push(self.service_ty(*n));
+        }
         let f = &mut self.fns[id];
         (f.params, f.ret, f.needs, f.self_kind) = (params, ret, needs, kind);
         f.fails = fails;
@@ -1692,7 +1732,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn impl_header(&mut self, i: &'a ImplItem, module: ModId) {
+    fn impl_header(&mut self, i: &'a ImplItem, module: ModId, layer: Option<usize>) {
         if i.is_unsafe {
             self.later(i.ty.span, "`unsafe impl` is", 3);
         }
@@ -1821,7 +1861,9 @@ impl<'a> Checker<'a> {
                     let id = self.add_fn(module, f, vis, &generics, Some(ty.clone()));
                     self.fns[id].outer_preds = preds.clone();
                     self.fns[id].assoc = assoc.clone();
-                    if let TypeKind::Known(adt) = i.ty.kind {
+                    self.fns[id].layer = layer;
+                    if let (TypeKind::Known(adt), None) = (&i.ty.kind, layer) {
+                        let adt = *adt;
                         self.fns[id].derived = Some(self.adts[adt].span);
                     }
                     def.fns.insert(name.name.clone(), id);

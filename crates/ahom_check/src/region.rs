@@ -89,6 +89,8 @@ impl Shared {
         let mut seen = vec![id];
         let mut i = 0;
         while i < seen.len() {
+            // Calls change the state of a layer, even through a shared reference.
+            s.exact |= ck.layers.iter().any(|l| l.adt == seen[i]);
             for f in ck.adts[seen[i]].variants.iter().flat_map(|v| &v.fields) {
                 f.ty.map(&mut |t| {
                     s.refs |= matches!(t, Ty::Ref(..) | Ty::Iter(_) | Ty::Dyn(..));
@@ -186,10 +188,12 @@ impl Shared {
             };
             return Source::Params(f.ast.origin.iter().filter_map(|o| at(&o.name)).collect());
         }
-        if matches!(f.self_kind, Some(SelfKind::Ref(_))) {
+        // Nobody sees the layer that a service's function belongs to.
+        let hidden = ck.of_service(id);
+        if matches!(f.self_kind, Some(SelfKind::Ref(_))) && !hidden {
             return Source::Params(vec![0]);
         }
-        let all = 0..f.params.len();
+        let all = usize::from(hidden)..f.ast.params.len();
         let own: Vec<usize> = all.clone().filter(|&i| self.has_own(ck, &f.params[i])).collect();
         match own.len() {
             0 => {

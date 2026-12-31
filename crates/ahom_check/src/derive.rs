@@ -13,12 +13,12 @@ use ahom_syntax::ast::*;
 use ahom_syntax::{Diagnostic, Span, walk};
 use std::cell::OnceCell;
 
-/// Keeps the code that derives make for as long as the checker runs.
+/// Keeps the code that the compiler makes for as long as the checker runs.
 #[derive(Default)]
-pub struct Arena(OnceCell<Box<(ImplItem, Arena)>>);
+pub struct Arena(OnceCell<Box<(Item, Arena)>>);
 
 impl Arena {
-    pub fn add(&self, i: ImplItem) -> &ImplItem {
+    pub fn add(&self, i: Item) -> &Item {
         let mut at = self;
         while let Some(next) = at.0.get() {
             at = &next.1;

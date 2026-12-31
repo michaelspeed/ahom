@@ -402,6 +402,8 @@ impl Body<'_, '_> {
                     let copy = self.pure || self.ck.has(&ty, Cap::Copy, false);
                     code.kind = code.kind.max(used);
                     let how = match used {
+                        // It keeps the service that was there when it was made.
+                        _ if self.locals[local].service => Bind::Copy,
                         _ if code.takes && copy => Bind::Copy,
                         _ if code.takes => Bind::Move,
                         FnKind::Fn => Bind::Ref(false),
