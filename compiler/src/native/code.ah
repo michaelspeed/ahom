@@ -48,7 +48,7 @@ impl Type {
 #[derive(Copy, Clone, Eq, Debug)]
 pub struct Value(pub u32);
 
-#[derive(Copy, Clone, Eq, Debug)]
+#[derive(Copy, Clone, Eq, Default, Debug)]
 pub struct Block(pub u32);
 
 #[derive(Copy, Clone, Eq, Debug)]
@@ -335,6 +335,7 @@ impl Step {
 }
 
 /// The code of one function while it is made.
+#[derive(Default)]
 pub struct Code {
     /// The type of each value.
     pub types: Vec<Type>,
@@ -407,6 +408,86 @@ impl Code {
 
     fn act(&mut self, op: Op) {
         self.add(op, None);
+    }
+
+    // Taking in others
+
+    /// How many steps there are.
+    pub fn len(&self) -> usize {
+        self.blocks.iter().map(|b| b.len()).sum()
+    }
+
+    /// Whether the program ends when it gets to a block.
+    pub fn stops(&self, b: usize) -> bool {
+        match self.blocks[b].last().map(|s| &s.op) {
+            Some(Op::Trap) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether the function ever gives control back.
+    pub fn returns(&self) -> bool {
+        self.blocks.iter().any(|b| match b.last().map(|s| &s.op) {
+            Some(Op::Return(_)) => true,
+            _ => false,
+        })
+    }
+
+    /// Puts the steps of another function in the place of its call, which is step `at` of block
+    /// `b`. Gives the block with the steps after it.
+    pub fn take_in(&mut self, b: usize, at: usize, other: &Code) -> usize {
+        let after = self.blocks[b].split_off(at + 1);
+        let call = self.blocks[b].pop().expect("the call is there");
+        let Op::Call(_, args) = call.op else { panic("this step calls a function") };
+        self.blocks.push(after);
+        self.given.push(None);
+        let rest = self.blocks.len() - 1;
+
+        let values = self.types.len() as u32;
+        self.types.extend_from_slice(&other.types);
+        self.consts.extend_from_slice(&other.consts);
+        self.changes.extend_from_slice(&other.changes);
+        let slots = self.slots.len() as u32;
+        self.slots.extend_from_slice(&other.slots);
+        let blocks = self.blocks.len() as u32;
+        self.blocks[b].push(Step { op: Op::Jump(Block(blocks)), out: None });
+        let mut ends = 0;
+        for steps in &other.blocks {
+            let mut new: Vec<Step> = Vec::new();
+            for s in steps {
+                let mut s = s.clone();
+                s.rename(|v| Value(v.0 + values));
+                let mut out = s.out.map(|v| Value(v.0 + values));
+                let op = match s.op {
+                    Op::Param(i) => Op::One(One::Copy, args[i]),
+                    Op::StackAddr(slot, n) => Op::StackAddr(StackSlot(slot.0 + slots), n),
+                    Op::StackLoad(slot, n) => Op::StackLoad(StackSlot(slot.0 + slots), n),
+                    Op::StackStore(v, slot, n) => Op::StackStore(v, StackSlot(slot.0 + slots), n),
+                    Op::Jump(to) => Op::Jump(Block(to.0 + blocks)),
+                    Op::Branch(
+                        v,
+                        x,
+                        y,
+                    ) => { Op::Branch(v, Block(x.0 + blocks), Block(y.0 + blocks)) }
+                    Op::Return(v) => {
+                        ends += 1;
+                        if let (Some(v), Some(to)) = (v, call.out) {
+                            new.push(Step { op: Op::One(One::Copy, v), out: Some(to) });
+                        }
+                        out = None;
+                        Op::Jump(Block(rest as u32))
+                    }
+                    op => op,
+                };
+                new.push(Step { op, out });
+            }
+            self.blocks.push(new);
+            self.given.push(None);
+        }
+        if let (Some(v), true) = (call.out, ends > 1) {
+            self.changes[v.0 as usize] = true;
+        }
+        rest
     }
 
     // Blocks

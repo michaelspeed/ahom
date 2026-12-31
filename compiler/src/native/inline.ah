@@ -1,0 +1,171 @@
+//! Puts small functions into those that call them, once the steps of all functions are there.
+//!
+//! What is called comes first, so a function that is put into another one is as short as it gets.
+
+use crate::check::repeat;
+use std::collections::HashMap;
+use crate::native::code::{Block, Code, FuncId, Op, Signature};
+use crate::native::improve::improve;
+use crate::native::object::{Module, Target};
+
+pub struct Body {
+    pub id: FuncId,
+    pub sig: Signature,
+    pub code: Code,
+}
+
+/// Functions with at most this many steps are put into others.
+const SMALL: usize = 30;
+/// Those that are called from a single place can be larger.
+const ONLY: usize = 200;
+/// Functions do not grow beyond this.
+const LARGE: usize = 3000;
+
+/// What is known about a function that others may take in.
+#[derive(Copy, Clone)]
+struct Shape {
+    steps: usize,
+    /// Whether it can be taken in at all.
+    fits: bool,
+}
+
+/// Gives the functions that are still needed.
+pub fn inline(bodies: Vec<Body>, module: &Module) -> Vec<Body> {
+    let mut bodies = bodies;
+    let mut places: HashMap<FuncId, usize> = HashMap::new();
+    for (i, b) in bodies.iter().enumerate() {
+        places.insert(b.id, i);
+    }
+    let calls: Vec<Vec<usize>> = bodies.iter().map(|b| called(&b.code, &places)).collect();
+    let mut callers = repeat(&(0 as u32), bodies.len());
+    for c in &calls {
+        c.iter().for_each(|i| callers[*i] += 1);
+    }
+    for i in taken(&bodies, module, &places) {
+        callers[i] += 2;
+    }
+    let mut shapes: Vec<Shape> = repeat(&Shape { steps: 0, fits: false }, bodies.len());
+    for i in callees_first(&calls) {
+        // The others only have to be looked at while this one changes.
+        let mut code = take(&mut bodies[i].code);
+        let mut changed = false;
+        let mut total = code.len();
+        let mut work: Vec<usize> = (0..code.blocks.len()).collect();
+        while let Some(b) = work.pop() {
+            if code.stops(b) {
+                continue;
+            }
+            for at in 0..code.blocks[b].len() {
+                let Op::Call(id, args) = &code.blocks[b][at].op else { continue };
+                let Some(from) = places.get(id).copied() else { continue };
+                let shape = shapes[from];
+                let most = if callers[from] == 1 { ONLY } else { SMALL + 2 * args.len() };
+                if !shape.fits || shape.steps > most || total + shape.steps > LARGE {
+                    continue;
+                }
+                let rest = code.take_in(b, at, &bodies[from].code);
+                total += shape.steps;
+                changed = true;
+                work.push(rest);
+                break;
+            }
+        }
+        if changed {
+            improve(&mut code);
+        }
+        let recursive = calls[i].contains(&i);
+        shapes[i] = Shape { steps: code.len(), fits: !recursive && code.returns() };
+        bodies[i].code = code;
+    }
+    needed(bodies, module, &places)
+}
+
+/// The functions that the code calls, each time that it does.
+fn called(code: &Code, places: &HashMap<FuncId, usize>) -> Vec<usize> {
+    let mut out = Vec::new();
+    for b in &code.blocks {
+        for s in b {
+            if let Op::Call(id, _) = &s.op {
+                if let Some(i) = places.get(id) {
+                    out.push(*i);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The functions that something else than a call needs.
+fn taken(bodies: &[Body], module: &Module, places: &HashMap<FuncId, usize>) -> Vec<usize> {
+    let mut out = Vec::new();
+    for r in &module.const_relocs {
+        if let Target::Func(id) = r.to {
+            if let Some(i) = places.get(&id) {
+                out.push(*i);
+            }
+        }
+    }
+    for (i, b) in bodies.iter().enumerate() {
+        if module.funcs[b.id.0].public {
+            out.push(i);
+        }
+    }
+    out
+}
+
+/// All functions, each after those that it calls, as far as there is such an order.
+fn callees_first(calls: &[Vec<usize>]) -> Vec<usize> {
+    let mut seen = repeat(&false, calls.len());
+    let mut out = Vec::new();
+    for first in 0..calls.len() {
+        if seen[first] {
+            continue;
+        }
+        seen[first] = true;
+        let mut work: Vec<(usize, usize)> = Vec::from([(first, 0)]);
+        while let Some((i, at)) = work.pop() {
+            if at == calls[i].len() {
+                out.push(i);
+                continue;
+            }
+            work.push((i, at + 1));
+            let next = calls[i][at];
+            if !seen[next] {
+                seen[next] = true;
+                work.push((next, 0));
+            }
+        }
+    }
+    out
+}
+
+/// Leaves out the functions that nobody can call anymore.
+fn needed(bodies: Vec<Body>, module: &Module, places: &HashMap<FuncId, usize>) -> Vec<Body> {
+    let mut keep = repeat(&false, bodies.len());
+    let mut work = taken(&bodies, module, places);
+    while let Some(i) = work.pop() {
+        if keep[i] {
+            continue;
+        }
+        keep[i] = true;
+        for b in &bodies[i].code.blocks {
+            for s in b {
+                match &s.op {
+                    Op::Call(id, _) | Op::Func(id) => {
+                        if let Some(n) = places.get(id) {
+                            work.push(*n);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (i, b) in bodies.into_iter().enumerate() {
+        if keep[i] {
+            out.push(b);
+        }
+    }
+    out
+}

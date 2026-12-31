@@ -8,6 +8,7 @@ use crate::native::arm64;
 use crate::native::improve::improve;
 use crate::native::code::{DataId, FuncId, Param, Signature, Type};
 use crate::native::macho;
+use crate::native::inline::{Body, inline};
 use crate::native::object::{Blob, Module};
 use crate::native::raw;
 use std::collections::{HashMap, HashSet};
@@ -141,6 +142,11 @@ pub struct Cx {
     new_getters: Vec<(usize, FuncId)>,
     bares: HashMap<usize, FuncId>,
     new_bares: Vec<(usize, FuncId)>,
+    /// The steps of all functions, until they become machine code together.
+    bodies: Vec<Body>,
+    /// The functions that end values of each type.
+    enders: HashMap<Ty, FuncId>,
+    new_enders: Vec<(Ty, FuncId)>,
 }
 
 pub fn refuse(e: &str) -> String {
@@ -205,6 +211,9 @@ impl Cx {
             new_getters: Vec::new(),
             bares: HashMap::new(),
             new_bares: Vec::new(),
+            bodies: Vec::new(),
+            enders: HashMap::new(),
+            new_enders: Vec::new(),
         }
     }
 
@@ -380,6 +389,8 @@ impl Cx {
             } else if let Some((i, id)) = self.new_getters.pop() {
                 let sig = self.getter_sig();
                 self.define(id, sig, |g| g.getter(i))?;
+            } else if let Some((ty, id)) = self.new_enders.pop() {
+                self.define(id, Cx::ender_sig(), |g| g.ender(&ty))?;
             } else if let Some((ty, id)) = self.new_descs.pop() {
                 self.describe(&ty, id)?;
             } else {
@@ -395,13 +406,17 @@ impl Cx {
         body(&mut g)?;
         let mut code = g.end()?;
         improve(&mut code);
-        let (bytes, relocs) = arm64::write(&self.module, &sig, &code);
-        self.module.define(id, &bytes, &relocs);
+        self.bodies.push(Body { id, sig, code });
         Ok(())
     }
 
     /// Gives the object file.
-    pub fn finish(&self) -> Vec<u8> {
+    pub fn finish(&mut self) -> Vec<u8> {
+        let bodies = inline(take(&mut self.bodies), &self.module);
+        for b in bodies {
+            let (bytes, relocs) = arm64::write(&self.module, &b.sig, &b.code);
+            self.module.define(b.id, &bytes, &relocs);
+        }
         macho::write(&self.module)
     }
 
@@ -428,6 +443,21 @@ impl Cx {
         self.getters.insert(i, id);
         self.new_getters.push((i, id));
         Ok(id)
+    }
+
+    fn ender_sig() -> Signature {
+        Signature { params: Vec::from([Param::new(Type::I64)]), returns: None }
+    }
+
+    /// The function that ends values of a type.
+    pub fn ender(&mut self, ty: &Ty) -> FuncId {
+        if let Some(id) = self.enders.get(ty) {
+            return *id;
+        }
+        let id = self.declare(&"end.{self.enders.len()}", &Cx::ender_sig());
+        self.enders.insert(ty.clone(), id);
+        self.new_enders.push((ty.clone(), id));
+        id
     }
 
     /// Memory that is all zeros at the start.

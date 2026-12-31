@@ -1,0 +1,228 @@
+//! The end of values, as code for each type. The runtime can do the same with a description of the
+//! type, but has to look at that each time.
+
+use crate::check::ty::Ty;
+use crate::native::code::{Block, IntCC, Type, Value};
+use crate::native::frame::Gen;
+use crate::native::layout::{captured, is_unsized};
+
+/// Whether there is code of its own for the end of such a value.
+pub fn has_code(ty: &Ty) -> bool {
+    match ty {
+        Ty::Box(to) => !is_unsized(to),
+        Ty::String
+        | Ty::Vec(_)
+        | Ty::Iter(_)
+        | Ty::Array(..)
+        | Ty::Tuple(_)
+        | Ty::Adt(..)
+        | Ty::Closure(..) => true,
+        _ => false,
+    }
+}
+
+impl Gen {
+    /// Ends the value at an address.
+    pub fn end_at(&mut self, ty: &Ty, p: Value) {
+        if !self.drops(ty) {
+            return;
+        }
+        if has_code(ty) {
+            let id = self.cx.ender(ty);
+            self.b.call(id, None, &[p]);
+        } else {
+            let d = self.desc(ty);
+            self.rt("drop", &[d, p]);
+        }
+    }
+
+    /// The function that ends values of a type. A value that was moved away is all zeros.
+    pub fn ender(&mut self, ty: &Ty) -> Result<(), String> {
+        self.returns(&Ty::unit());
+        let p = self.params[0];
+        match ty {
+            Ty::String => {
+                let (q, cap) = (self.b.load(Type::I64, p, 0), self.b.load(Type::I64, p, 8));
+                self.free(q, cap, 1);
+            }
+            Ty::Vec(of) => {
+                let (q, len) = (self.b.load(Type::I64, p, 0), self.b.load(Type::I64, p, 16));
+                self.end_all(of, q, len);
+                let cap = self.b.load(Type::I64, p, 8);
+                self.free_items(of, q, cap);
+            }
+            Ty::Iter(of) => {
+                // An iterator that lends its items does not own them.
+                let mode = self.b.load(Type::I64, p, 40);
+                let one = self.int(1);
+                let lends = self.b.band(mode, one);
+                let (owns, done) = (self.b.create_block(), self.b.create_block());
+                self.b.brif(lends, done, owns);
+                self.b.switch_to_block(owns);
+                let q = self.b.load(Type::I64, p, 0);
+                let (from, to) = (self.b.load(Type::I64, p, 16), self.b.load(Type::I64, p, 24));
+                let size = self.size(of) as i64;
+                let skipped = self.b.imul_imm(from, size);
+                let (first, count) = (self.b.iadd(q, skipped), self.b.isub(to, from));
+                self.end_all(of, first, count);
+                let cap = self.b.load(Type::I64, p, 8);
+                self.free_items(of, q, cap);
+                self.b.jump(done, None);
+                self.b.switch_to_block(done);
+            }
+            Ty::Array(of, n) => {
+                let n = self.int(n.len().unwrap() as i64);
+                self.end_all(of, p, n);
+            }
+            Ty::Box(of) => {
+                let q = self.b.load(Type::I64, p, 0);
+                let (there, done) = (self.b.create_block(), self.b.create_block());
+                self.b.brif(q, there, done);
+                self.b.switch_to_block(there);
+                self.end_at(of, q);
+                let one = self.int(1);
+                self.free_items(of, q, one);
+                self.b.jump(done, None);
+                self.b.switch_to_block(done);
+            }
+            Ty::Tuple(tys) => self.end_fields(ty, 0, tys, p),
+            Ty::Closure(id, _) => {
+                let all = self.cx.layouts.captures.get(id).map_or(&[][..], |c| c);
+                let tys: Vec<Ty> = all.iter().map(captured).collect();
+                self.end_fields(ty, 0, &tys, p);
+            }
+            Ty::Adt(id, _) => self.end_adt(ty, *id, p),
+            _ => {}
+        }
+        self.finish(None);
+        Ok(())
+    }
+
+    fn end_adt(&mut self, ty: &Ty, id: usize, p: Value) {
+        let adt = &self.cx.p.adts[id];
+        let done = self.b.create_block();
+        if let (Some(f), Some(at)) = (adt.destructor, self.cx.layouts.of(ty).get().alive) {
+            // 1 says that it is there, and 2 that it is a copy which a contract looks at.
+            let at = at as i32;
+            let (there, own) = (self.b.create_block(), self.b.create_block());
+            let after = self.b.create_block();
+            let alive = self.b.load(Type::I8, p, at);
+            let zero = self.b.iconst(Type::I8, 0);
+            self.b.store(zero, p, at);
+            self.b.brif(alive, there, done);
+            self.b.switch_to_block(there);
+            let is_own = self.b.icmp_imm(IntCC::Equal, alive, 1);
+            self.b.brif(is_own, own, after);
+            self.b.switch_to_block(own);
+            let f = self.cx.fns[f];
+            self.b.call(f, self.cx.returns(f), &[p]);
+            self.b.jump(after, None);
+            self.b.switch_to_block(after);
+        }
+        // Only some variants may have something to end.
+        let mut all: Vec<(usize, Vec<Ty>)> = Vec::new();
+        for (i, v) in adt.variants.iter().enumerate() {
+            let tys: Vec<Ty> = v.fields.iter().map(|f| f.1.clone()).collect();
+            if tys.iter().any(|t| self.drops(t)) {
+                all.push((i, tys));
+            }
+        }
+        if !adt.is_enum {
+            for (i, tys) in &all {
+                self.end_fields(ty, *i, tys, p);
+            }
+        } else if !all.is_empty() {
+            let tag = self.b.load(Type::I32, p, 0);
+            self.end_variant(ty, &all, tag, p, done);
+        }
+        self.b.jump(done, None);
+        self.b.switch_to_block(done);
+    }
+
+    /// Finds the variant by halves, and ends its fields.
+    fn end_variant(
+        &mut self,
+        ty: &Ty,
+        all: &[(usize, Vec<Ty>)],
+        tag: Value,
+        p: Value,
+        done: Block,
+    ) {
+        if all.len() == 1 {
+            let (i, tys) = &all[0];
+            let this = self.b.create_block();
+            let same = self.b.icmp_imm(IntCC::Equal, tag, *i as i64);
+            self.b.brif(same, this, done);
+            self.b.switch_to_block(this);
+            self.end_fields(ty, *i, tys, p);
+            return;
+        }
+        let half = all.len() / 2;
+        let (low, high) = (self.b.create_block(), self.b.create_block());
+        let below = self.b.icmp_imm(IntCC::UnsignedLessThan, tag, all[half].0 as i64);
+        self.b.brif(below, low, high);
+        self.b.switch_to_block(low);
+        self.end_variant(ty, &all[..half], tag, p, done);
+        self.b.jump(done, None);
+        self.b.switch_to_block(high);
+        self.end_variant(ty, &all[half..], tag, p, done);
+    }
+
+    fn end_fields(&mut self, ty: &Ty, variant: usize, tys: &[Ty], p: Value) {
+        let l = self.cx.layouts.of(ty);
+        for (i, t) in tys.iter().enumerate() {
+            if self.drops(t) {
+                let at = self.b.iadd_imm(p, l.get().fields[variant][i] as i64);
+                self.end_at(t, at);
+            }
+        }
+    }
+
+    /// Ends items that follow each other.
+    fn end_all(&mut self, of: &Ty, first: Value, count: Value) {
+        if !self.drops(of) {
+            return;
+        }
+        let size = self.size(of) as i64;
+        let (
+            head,
+            turn,
+            done,
+        ) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        let i = self.b.declare_var(Type::I64);
+        let zero = self.int(0);
+        self.b.def_var(i, zero);
+        self.b.jump(head, None);
+        self.b.switch_to_block(head);
+        let at = self.b.use_var(i);
+        let more = self.b.icmp(IntCC::UnsignedLessThan, at, count);
+        self.b.brif(more, turn, done);
+        self.b.switch_to_block(turn);
+        let far = self.b.imul_imm(at, size);
+        let p = self.b.iadd(first, far);
+        self.end_at(of, p);
+        let next = self.b.iadd_imm(at, 1);
+        self.b.def_var(i, next);
+        self.b.jump(head, None);
+        self.b.switch_to_block(done);
+    }
+
+    fn free_items(&mut self, of: &Ty, p: Value, count: Value) {
+        let l = self.cx.layouts.of(of);
+        if l.get().size > 0 {
+            let bytes = self.b.imul_imm(count, l.get().size as i64);
+            self.free(p, bytes, l.get().align as i64);
+        }
+    }
+
+    /// Gives memory back, if there is any.
+    fn free(&mut self, p: Value, bytes: Value, align: i64) {
+        let (some, done) = (self.b.create_block(), self.b.create_block());
+        self.b.brif(bytes, some, done);
+        self.b.switch_to_block(some);
+        let align = self.int(align);
+        self.rt("free", &[p, bytes, align]);
+        self.b.jump(done, None);
+        self.b.switch_to_block(done);
+    }
+}

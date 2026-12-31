@@ -524,8 +524,12 @@ impl Gen {
         match end {
             End::Measure => drop(self.rt("loop_start", &[a])),
             _ => {
-                let d = self.desc(ty);
-                self.rt(if end == End::Drop { "drop" } else { "release" }, &[d, a]);
+                if end == End::Drop {
+                    self.end_at(ty, a);
+                } else {
+                    let d = self.desc(ty);
+                    self.rt("release", &[d, a]);
+                }
                 if again {
                     self.zero(at, self.size(ty));
                 }
