@@ -120,7 +120,7 @@ pub fn bundle(
     let c = chooser(objects);
     let mut files: Vec<(&str, &[u8])> = vec![("choose.c", c.as_bytes())];
     files.extend(names.iter().zip(objects).map(|(n, o)| (n.as_str(), &o.1[..])));
-    // The linker does not look into the library for what it has already.
+    // This takes the place of the one in Rust.
     files.extend(runtime.map(|r| ("runtime.o", r)));
     link(&files, &[], false, out, false)
 }
@@ -290,7 +290,8 @@ fn link(
 ) -> Result<(), String> {
     let runtime = if windows { Some(window_library()?) } else { None };
     let dir = std::env::temp_dir().join(format!("ahom-{}-{}", std::process::id(), unique()));
-    let own = if windows { None } else { Some(("libahom_rt.a", RUNTIME)) };
+    let given = files.iter().any(|f| f.0 == "runtime.o");
+    let own = if windows || given { None } else { Some(("libahom_rt.a", RUNTIME)) };
     let write = || {
         std::fs::create_dir(&dir)?;
         for (name, bytes) in files.iter().chain(&own) {
@@ -302,8 +303,8 @@ fn link(
         .map_err(|e: std::io::Error| format!("cannot write to {}: {e}", dir.display()))
         .and_then(|()| {
             // The runtime comes last, because linkers look for names from left to right.
-            let runtime = runtime.unwrap_or(dir.join("libahom_rt.a"));
-            let paths = files.iter().map(|f| dir.join(f.0)).chain([runtime]);
+            let runtime = runtime.or(own.map(|own| dir.join(own.0)));
+            let paths = files.iter().map(|f| dir.join(f.0)).chain(runtime);
             let more = if windows { WINDOW_FLAGS } else { &[] };
             run_linker(paths.collect(), libraries, more, out)?;
             if debug && cfg!(target_os = "macos") {

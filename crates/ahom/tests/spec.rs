@@ -439,13 +439,14 @@ fn has_rosetta() -> bool {
 
 /// The compiler in Ahom, as the one in Rust makes it.
 fn ahomc() -> &'static Path {
-    static MADE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    MADE.get_or_init(|| {
+    // One failure is enough to know, because this takes long.
+    static MADE: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
+    let made = MADE.get_or_init(|| {
         let exe = temp_file();
         let (status, _, err) = ahom(&["build", "compiler", "-o", exe.to_str().unwrap()]);
-        assert_eq!((status, err.as_str()), (0, ""));
-        exe
-    })
+        if status == 0 && err.is_empty() { Ok(exe) } else { Err(format!("{status}: {err}")) }
+    });
+    made.as_ref().unwrap_or_else(|e| panic!("the compiler in Ahom is not there: {e}"))
 }
 
 /// The runtime in Ahom, as the compiler in Ahom makes it. It can count memory that is lost.

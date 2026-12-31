@@ -165,8 +165,8 @@ pub fn leave_ended(out: &[u8], errors: &[u8]) {
     me().left = left;
 }
 
-/// Reads a line. Gives `false` at the end of the input.
-fn line() -> Result<i64, i64> {
+/// Reads a line, or with `all` the bytes that are there. Gives `false` at the end of the input.
+fn line(all: bool) -> Result<i64, i64> {
     // Whoever types should see the question first.
     flush();
     let w = world();
@@ -195,7 +195,7 @@ fn line() -> Result<i64, i64> {
         any = true;
         let from = w.typed_at;
         let mut at = from;
-        while at < w.typed.len() && w.typed[at] != 10 {
+        while at < w.typed.len() && (all || w.typed[at] != 10) {
             at += 1;
         }
         let l = &mut *left as *mut Vec<u8> as *mut List;
@@ -208,6 +208,9 @@ fn line() -> Result<i64, i64> {
             break;
         }
         w.typed_at = at;
+        if all {
+            break;
+        }
     }
     w.typed_lock.unlock();
     Ok(if any { 1 } else { 0 })
@@ -260,7 +263,7 @@ fn act(what: u32, a: &str, b: &[u8], n: i64) -> Result<i64, i64> {
         }
         12 => Ok(system::date() as i64),
         13 => Ok((now() - world().since) as i64),
-        14 => line(),
+        14 => line(n != 0),
         15 => Ok(if !a.contains("\0") && files::is_folder(&"{a}\0", true) { 1 } else { 0 }),
         16 => {
             let mut full: Vec<u8> = Vec::new();

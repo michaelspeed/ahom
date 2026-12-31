@@ -3263,6 +3263,15 @@ mod os {
                 // Whoever types should see the question first.
                 flush();
                 let mut line = Vec::new();
+                if n != 0 {
+                    // The bytes that are there, and not a line.
+                    let mut input = std::io::stdin().lock();
+                    line.extend_from_slice(input.fill_buf().map_err(wrong)?);
+                    input.consume(line.len());
+                    let any = !line.is_empty();
+                    LEFT.set(line);
+                    return Ok(any as i64);
+                }
                 let n = std::io::stdin().lock().read_until(b'\n', &mut line).map_err(wrong)?;
                 if line.ends_with(b"\n") {
                     line.pop();

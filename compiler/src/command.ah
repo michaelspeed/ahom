@@ -18,7 +18,7 @@ use crate::tools;
 use crate::verify;
 use std::env::{Env, system};
 use std::fs::{Files, read_text, write_text};
-use std::io::Stdio;
+use std::io::{Stdin, Stdio};
 use std::os::IoError;
 use std::path;
 use std::process::{Command, Programs};
@@ -57,7 +57,7 @@ PATH is a source file, or a folder that holds `src/main.ah`, `main.ah` or `src/l
 It defaults to the current folder. `fmt` also takes folders, and formats every `.ah` file inside.
 ";
 
-pub fn command(args: &[String]) -> u8 needs { Env, Files, Programs, Random, Stdio } {
+pub fn command(args: &[String]) -> u8 needs { Env, Files, Programs, Random, Stdin, Stdio } {
     let rest = if args.is_empty() { args } else { &args[1..] };
     let Some(name) = args.first() else { return usage("a command is missing") };
     match name.as_str() {
@@ -350,32 +350,16 @@ fn last_line(text: &str) -> &str {
     text.rsplit_once("\n").map_or(text, |p| p.1)
 }
 
-extern "C" {
-    fn read(file: i32, to: *mut u8, size: usize) -> isize;
-    fn write(file: i32, from: *const u8, size: usize) -> isize;
-}
-
 /// Talks to an editor over standard input and output.
-fn serve_editor() -> u8 needs { Env, Files, Programs, Random, Stdio } {
+fn serve_editor() -> u8 needs { Env, Files, Programs, Random, Stdin, Stdio } {
     let std = match tools::library() {
         Ok(std) => std,
         Err(message) => return failed(&message),
     };
-    let mut input = || {
-        let mut bytes = repeat(&0u8, 1 << 16);
-        let size = unsafe { read(0, bytes.as_mut_ptr(), bytes.len()) };
-        bytes.truncate(size.max(0) as usize);
-        bytes
-    };
+    // What is printed is sent before the next message is read.
+    let mut input = || Stdin::read_bytes();
     let mut output = |text: &str| {
-        let mut sent = 0;
-        while sent < text.len() {
-            let size = unsafe { write(1, text.as_ptr().add(sent), text.len() - sent) };
-            if size <= 0 {
-                return false;
-            }
-            sent += size as usize;
-        }
+        print(text);
         true
     };
     lsp::serve(std, &mut input, &mut output)

@@ -58,6 +58,9 @@ pub fn eprintln(text: &str) needs { Stdio } {
 pub service Stdin {
     /// The next line without its end, or `None` if there is no more.
     fn read_line() -> Option<String>;
+
+    /// The next bytes, as many as there are. It waits for the first one, and gives none at the end.
+    fn read_bytes() -> Vec<u8>;
 }
 
 pub layer Stdin::host {
@@ -70,6 +73,14 @@ pub layer Stdin::host {
         };
         line.ok()
     }
+
+    fn read_bytes() -> Vec<u8> {
+        let bytes = try {
+            call(14, "", &[], 1)?;
+            taken()
+        };
+        bytes.unwrap_or(Vec::new())
+    }
 }
 
 /// The lines of a text.
@@ -81,5 +92,11 @@ pub layer Stdin::text(mut rest: &str) {
         let (line, more) = rest.split_once("\n").unwrap_or((rest, ""));
         rest = more;
         Some(line.to_string())
+    }
+
+    fn read_bytes() -> Vec<u8> {
+        let all = rest.bytes().collect();
+        rest = "";
+        all
     }
 }

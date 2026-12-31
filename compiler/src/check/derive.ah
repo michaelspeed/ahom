@@ -15,13 +15,13 @@ use crate::source::Span;
 use crate::walk;
 
 extern "C" {
-    fn malloc(size: usize) -> *mut u8;
+    // The runtime has this on every system.
+    fn ahom_sync_new(size: usize) -> *mut u8;
 }
 
 /// Keeps code that the compiler makes, and never ends it: everything can refer to it.
 pub fn keep(made: Item) -> &Item {
-    let place = unsafe { malloc(size_of::<Item>()) } as *mut Item;
-    assert(place as usize != 0);
+    let place = unsafe { ahom_sync_new(size_of::<Item>()) } as *mut Item;
     unsafe {
         place.write(made);
         &*place
