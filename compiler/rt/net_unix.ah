@@ -1,0 +1,187 @@
+//! The calls of the system that `socket` is made of.
+
+use crate::os::{failed, other};
+use crate::own;
+use crate::own::Address;
+use crate::pieces::lossy;
+use crate::system::{c_text, wrong};
+use crate::types::*;
+
+extern "C" {
+    fn poll(all: *mut Poll, count: usize, ms: i32) -> i32;
+    fn getaddrinfo(host: *const u8, port: *const u8, how: *const Address, out: *mut usize) -> i32;
+    fn freeaddrinfo(all: usize);
+    fn gai_strerror(n: i32) -> *const u8;
+    fn socketpair(family: i32, kind: i32, protocol: i32, out: *mut i32) -> i32;
+    fn socket(family: i32, kind: i32, protocol: i32) -> i32;
+    #[link_name = "connect"]
+    fn c_connect(s: i32, to: usize, len: u32) -> i32;
+    fn bind(s: i32, to: usize, len: u32) -> i32;
+    #[link_name = "listen"]
+    fn c_listen(s: i32, most: i32) -> i32;
+    fn setsockopt(s: i32, level: i32, name: i32, value: *const i32, len: u32) -> i32;
+    fn getsockname(s: i32, out: P, len: *mut u32) -> i32;
+    #[link_name = "read"]
+    fn c_read(s: i32, to: P, n: usize) -> isize;
+    #[link_name = "close"]
+    fn c_close(s: i32) -> i32;
+    fn ahom_raw_fcntl(s: usize, what: usize, value: usize) -> usize;
+}
+
+pub type File = i32;
+
+pub struct Poll {
+    pub file: i32,
+    pub wanted: i16,
+    pub found: i16,
+}
+
+pub const READ: i16 = 1;
+pub const WRITE: i16 = 4;
+
+/// Waits until something can be read or written. Gives 0 when the time is over, and less than that
+/// for an error.
+pub fn look(file: File, wanted: i16, ms: i32) -> i32 {
+    let mut p = Poll { file, wanted, found: 0 };
+    unsafe { poll(&mut p, 1, ms) }
+}
+
+/// Makes calls give an error where they would wait, or not.
+pub fn set_waits(file: File, waits: bool) {
+    // 4 is `F_SETFL`.
+    unsafe { ahom_raw_fcntl(file as usize, 4, if waits { 0 } else { own::HURRIES }) };
+}
+
+pub fn close(file: File) {
+    unsafe { c_close(file) };
+}
+
+pub fn read(file: File, to: P, n: usize) -> isize {
+    unsafe { c_read(file, to, n) }
+}
+
+pub fn write(file: File, from: *const u8, n: usize) -> isize {
+    own::send(file, from, n)
+}
+
+/// Makes calls neither wait nor stop the program.
+pub fn calm(file: File) {
+    set_waits(file, false);
+    own::calm(file);
+}
+
+/// Writes at once instead of waiting for more.
+pub fn hurry(file: File) {
+    let yes: i32 = 1;
+    // `IPPROTO_TCP` and `TCP_NODELAY`
+    unsafe { setsockopt(file, 6, 1, &yes, 4) };
+}
+
+/// `F_SETFD` and `FD_CLOEXEC`: other programs do not get it.
+fn hide(file: File) {
+    unsafe { ahom_raw_fcntl(file as usize, 2, 1) };
+}
+
+/// Two ends of one connection. The second one is for another program.
+pub fn pair() -> Result<(File, File), i64> {
+    let mut both = [0 as i32; 2];
+    if unsafe { socketpair(1, 1 | own::ALONE, 0, both.as_mut_ptr()) } != 0 {
+        return Err(failed());
+    }
+    for s in both {
+        hide(s);
+    }
+    calm(both[0]);
+    Ok((both[0], both[1]))
+}
+
+/// Tries `f` with every address that a name and a port stand for, until it works.
+pub fn each(
+    host: &str,
+    port: &str,
+    f: &dyn Fn(&Address) -> Result<File, i64>,
+) -> Result<File, i64> {
+    // A stream of bytes, and a port that is a number.
+    let how = Address {
+        flags: own::NUMBER,
+        family: 0,
+        kind: 1,
+        protocol: 0,
+        len: 0,
+        name: 0,
+        at: 0,
+        next: 0 as *const Address,
+    };
+    let mut found: usize = 0;
+    let status = unsafe { getaddrinfo(host.as_ptr(), port.as_ptr(), &how, &mut found) };
+    if status != 0 {
+        let mut why: Vec<u8> = Vec::new();
+        lossy(c_text(unsafe { gai_strerror(status) }), &mut why);
+        let why = text(why.as_ptr(), why.len());
+        return Err(other(&"failed to lookup address information: {why}"));
+    }
+    if found == 0 {
+        return Err(other("could not resolve to any addresses"));
+    }
+    let mut out = Err(-1);
+    let mut a = found as *const Address;
+    while !a.is_null() {
+        out = unsafe { f(&*a) };
+        if out.is_ok() {
+            break;
+        }
+        a = unsafe { (*a).next };
+    }
+    unsafe { freeaddrinfo(found) };
+    out
+}
+
+/// A socket that connects to an address, or listens there.
+pub fn attempt(a: &Address, listens: bool) -> Result<File, i64> {
+    unsafe {
+        let s = socket(a.family, 1 | own::ALONE, 0);
+        if s < 0 {
+            return Err(failed());
+        }
+        hide(s);
+        let mut fine = false;
+        if listens {
+            let yes: i32 = 1;
+            setsockopt(s, own::SOCKET, own::REUSE, &yes, 4);
+            fine = bind(s, a.at, a.len) == 0 && c_listen(s, 128) == 0;
+        } else {
+            fine = c_connect(s, a.at, a.len) == 0;
+            while !fine && wrong() == 4 {
+                // The system goes on by itself after a signal.
+                look(s, WRITE, -1);
+                fine = c_connect(s, a.at, a.len) == 0 || wrong() == own::CONNECTED;
+            }
+        }
+        if fine {
+            return Ok(s);
+        }
+        let e = failed();
+        close(s);
+        Err(e)
+    }
+}
+
+/// Takes the next connection, or gives `None` for an error.
+pub fn accept(s: File) -> Option<File> {
+    let new = own::take_in(s);
+    if new < 0 { None } else { Some(new) }
+}
+
+/// Whether the last error only says that whoever connected is gone again.
+pub fn gone() -> bool {
+    wrong() == own::GONE
+}
+
+pub fn port(s: File) -> Result<i64, i64> {
+    let mut room = [0 as u8; 128];
+    let mut len: u32 = 128;
+    if unsafe { getsockname(s, room.as_mut_ptr(), &mut len) } != 0 {
+        return Err(failed());
+    }
+    Ok(room[2] as i64 * 256 + room[3] as i64)
+}

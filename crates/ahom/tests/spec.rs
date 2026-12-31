@@ -130,7 +130,7 @@ fn judge(case: &Case) -> Result<(), String> {
     let (out, status, message) = if program.native {
         let exe = temp_file();
         ahom_native::build(&mut program, &map, &exe, false)?;
-        let out = native(&exe, 0);
+        let out = native(&[&exe], 0);
         let _ = std::fs::remove_file(&exe);
         out
     } else {
@@ -172,13 +172,13 @@ fn interpret(program: &ahom_check::tir::Program, map: &SourceMap, fuel: Option<u
     (out, 101, message)
 }
 
-fn native(exe: &Path, number: usize) -> Outcome {
+fn native(exe: &[&Path], number: usize) -> Outcome {
     // A wrong program may never end.
     let mut child = if cfg!(windows) {
-        Command::new(exe)
+        Command::new(exe[0])
     } else {
         let mut sh = Command::new("sh");
-        sh.args(["-c", "ulimit -t 10; exec \"$0\""]).arg(exe);
+        sh.args(["-c", "ulimit -t 10; exec \"$0\" \"$@\""]).args(exe);
         sh
     };
     let mut child = child
@@ -322,28 +322,57 @@ const OWN: &str = "arm64-macos";
 fn run_all(objects: &[(usize, Vec<u8>)], runtime: Option<&[u8]>) -> Vec<Outcome> {
     let exe = temp_file();
     ahom_native::bundle(objects, runtime, &exe).unwrap();
-    let got = each(objects.len(), |n| native(&exe, objects[n].0));
+    let got = each(objects.len(), |n| native(&[&exe], objects[n].0));
     let _ = std::fs::remove_file(&exe);
     got
 }
 
-/// The same for macOS on x86, which also runs on ARM with Rosetta.
-fn run_all_x86(objects: &[(usize, Vec<u8>)], runtime: &[u8]) -> Vec<Outcome> {
-    let f = Folder::new("x86");
+/// The same for another system or processor, as far as this machine can run such programs. For Linux,
+/// `linux.c` takes the place of the system.
+fn run_all_for(target: &str, objects: &[(usize, Vec<u8>)], runtime: &[u8]) -> Vec<Outcome> {
+    let f = Folder::new(target);
     f.write("choose.c", &ahom_native::chooser(objects));
     std::fs::write(f.0.join("rt.o"), runtime).unwrap();
     for (i, o) in objects {
         std::fs::write(f.0.join(format!("{i}.o")), o).unwrap();
     }
-    let ran = Command::new("cc")
-        .args(["-arch", "x86_64", "choose.c", "rt.o", "-o", "all", "-Wl,-dead_strip"])
-        .arg("-Wl,-stack_size,0x20000000")
-        .args(objects.iter().map(|o| format!("{}.o", o.0)))
-        .current_dir(&f.0)
-        .output()
-        .unwrap();
-    assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
-    each(objects.len(), |n| native(&f.0.join("all"), objects[n].0))
+    let run = |tool: &Path, args: &[&str]| {
+        let ran = Command::new(tool).args(args).current_dir(&f.0).output().unwrap();
+        assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+        ran.stdout
+    };
+    let cc = Path::new("cc");
+    let names: Vec<String> = objects.iter().map(|o| format!("{}.o", o.0)).collect();
+    let names = names.iter().map(|n| n.as_str());
+    let (processor, system) = target.split_once('-').unwrap();
+    if system == "macos" {
+        let mut args = vec!["-arch", processor, "choose.c", "rt.o", "-o", "all"];
+        args.extend(["-Wl,-dead_strip", "-Wl,-stack_size,0x20000000"]);
+        run(cc, &args.into_iter().chain(names).collect::<Vec<_>>());
+        return each(objects.len(), |n| native(&[f.0.join("all").as_path()], objects[n].0));
+    }
+    let source = root().canonicalize().unwrap().join("crates/ahom/tests/linux.c");
+    run(cc, &["-O1", "-w", "-arch", processor, source.to_str().unwrap(), "-o", "linux"]);
+    std::fs::write(f.0.join("libc.c"), run(&f.0.join("linux"), &[])).unwrap();
+    let kind = if processor == "arm64" { "aarch64" } else { processor };
+    let kind = format!("--target={kind}-linux-gnu");
+    run(cc, &[&kind, "-fPIC", "-fno-builtin", "-w", "-c", "libc.c", "choose.c"]);
+    let lld = linker().unwrap();
+    run(&lld, &["-flavor", "gnu", "-shared", "libc.o", "-o", "libc.so"]);
+    let mut args = vec!["-flavor", "gnu", "-pie", "--gc-sections", "-e", "main", "-o", "all"];
+    // This system has larger pages.
+    args.extend(["-z", "max-page-size=0x4000", "-z", "separate-loadable-segments"]);
+    args.extend(["choose.o", "rt.o", "libc.so"]);
+    run(&lld, &args.into_iter().chain(names).collect::<Vec<_>>());
+    each(objects.len(), |n| native(&[f.0.join("linux").as_path(), &f.0.join("all")], objects[n].0))
+}
+
+/// The linker that comes with Rust, which knows every format.
+fn linker() -> Option<PathBuf> {
+    let ran = Command::new("rustc").args(["--print", "target-libdir"]).output().ok()?;
+    let lib = PathBuf::from(String::from_utf8(ran.stdout).ok()?.trim());
+    let path = lib.parent()?.join("bin/rust-lld");
+    path.exists().then_some(path)
 }
 
 fn has_rosetta() -> bool {
@@ -435,10 +464,15 @@ fn both_compilers_make_the_same_programs() {
     };
     let own = own_objects(&sources, OWN);
     compare(OWN, run_all(&own, Some(&own_runtime(true, OWN))));
-    if has_rosetta() {
-        let x86 = "x86_64-macos";
-        let own = own_objects(&sources, x86);
-        compare(x86, run_all_x86(&own, &own_runtime(true, x86)));
+    for target in ["x86_64-macos", "arm64-linux", "x86_64-linux"] {
+        if target.starts_with("x86") && !has_rosetta()
+            || target.contains("linux") && linker().is_none()
+        {
+            println!("{target} was left out, because something for it is missing here");
+            continue;
+        }
+        let own = own_objects(&sources, target);
+        compare(target, run_all_for(target, &own, &own_runtime(true, target)));
     }
 }
 

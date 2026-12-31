@@ -1,0 +1,239 @@
+//! Other programs.
+
+use crate::files::open;
+use crate::net;
+use crate::net::Poll;
+use crate::os::{Command, failed, failed_with, leave_ended};
+use crate::own;
+use crate::socket;
+use crate::start::flush;
+use crate::system::{c_text, retry, wrong};
+use crate::types::*;
+use crate::world::world;
+
+extern "C" {
+    fn close(file: i32) -> i32;
+    fn poll(all: *mut Poll, count: usize, ms: i32) -> i32;
+    fn kill(id: i32, signal: i32) -> i32;
+    fn waitpid(id: i32, status: *mut i32, options: i32) -> i32;
+    fn posix_spawnp(
+        id: *mut i32,
+        path: *const u8,
+        files: P,
+        how: P,
+        arguments: *const *const u8,
+        variables: *const *const u8,
+    ) -> i32;
+    fn posix_spawnattr_init(a: P) -> i32;
+    fn posix_spawnattr_destroy(a: P) -> i32;
+    fn posix_spawn_file_actions_init(a: P) -> i32;
+    fn posix_spawn_file_actions_adddup2(a: P, from: i32, to: i32) -> i32;
+    fn posix_spawn_file_actions_addchdir_np(a: P, path: *const u8) -> i32;
+    fn posix_spawn_file_actions_destroy(a: P) -> i32;
+}
+
+/// The addresses of texts that end with a zero, and a zero after the last one.
+fn addresses(all: &Vec<String>) -> Vec<*const u8> {
+    let mut out: Vec<*const u8> = Vec::new();
+    for s in all {
+        out.push(s.as_ptr());
+    }
+    out.push(0 as *const u8);
+    out
+}
+
+/// Starts another program with its input, output and errors. Gives its number.
+fn start(c: &Command, input: i32, output: i32, errors: i32) -> Result<i32, i64> {
+    let mut variables: Vec<String> = Vec::new();
+    for (name, value) in &c.variables {
+        variables.push("{name}={value}\0");
+    }
+    let mut all: Vec<*const u8> = Vec::new();
+    unsafe {
+        let mut at = world().variables as *const *const u8;
+        while !(*at).is_null() {
+            let one = c_text(*at);
+            let one = text(one.as_ptr(), one.len());
+            if !c.variables.iter().any(|v| one.starts_with("{v.0}=".as_str())) {
+                all.push(*at);
+            }
+            at = at.add(1);
+        }
+    }
+    for v in addresses(&variables) {
+        all.push(v);
+    }
+    let mut arguments: Vec<String> = Vec::new();
+    for a in &c.arguments {
+        arguments.push("{a}\0");
+    }
+    let given = addresses(&arguments);
+    let folder = "{c.folder}\0";
+    flush();
+    let mut id: i32 = 0;
+    // On Linux, these are large.
+    let (mut how, mut files) = ([0 as u64; 64], [0 as u64; 64]);
+    let (how, files) = (how.as_mut_ptr() as P, files.as_mut_ptr() as P);
+    unsafe {
+        posix_spawnattr_init(how);
+        own::hide_files(how);
+        posix_spawn_file_actions_init(files);
+        posix_spawn_file_actions_adddup2(files, input, 0);
+        posix_spawn_file_actions_adddup2(files, output, 1);
+        posix_spawn_file_actions_adddup2(files, errors, 2);
+        if folder.len() > 1 {
+            posix_spawn_file_actions_addchdir_np(files, folder.as_ptr());
+        }
+        let name = arguments[0].as_ptr();
+        let status = posix_spawnp(&mut id, name, files, how, given.as_ptr(), all.as_ptr());
+        posix_spawn_file_actions_destroy(files);
+        posix_spawnattr_destroy(how);
+        if status != 0 {
+            return Err(failed_with(status));
+        }
+    }
+    Ok(id)
+}
+
+/// Waits for the end of a program.
+fn end_of(id: i32) -> i32 {
+    let mut status: i32 = 0;
+    while unsafe { waitpid(id, &mut status, 0) } != id && wrong() == 4 {}
+    status
+}
+
+/// Ends a program that still runs.
+pub fn stop_program(id: usize) {
+    unsafe { kill(id as i32, 9) };
+    end_of(id as i32);
+}
+
+/// Runs a program that reads and writes what this one does.
+pub fn join(c: &Command) -> Result<i64, i64> {
+    let status = end_of(start(c, 0, 1, 2)?);
+    let signal = status & 127;
+    Ok(if signal != 0 { 256 + signal as i64 } else { (status >> 8 & 255) as i64 })
+}
+
+/// Runs another program to its end, and leaves what it wrote. Gives its status.
+pub fn run(c: &Command, input: &[u8]) -> Result<i64, i64> {
+    let mut ends = [0 as i32; 6];
+    unsafe {
+        let p = ends.as_mut_ptr();
+        for i in 0..3 {
+            if !own::make_pipe(p.add(i * 2)) {
+                let e = failed();
+                for j in 0..i * 2 {
+                    close(ends[j]);
+                }
+                return Err(e);
+            }
+        }
+        let started = start(c, ends[0], ends[3], ends[5]);
+        close(ends[0]);
+        close(ends[3]);
+        close(ends[5]);
+        if started.is_err() {
+            close(ends[1]);
+            close(ends[2]);
+            close(ends[4]);
+        }
+        let id = started?;
+        let (out, errors) = talk(ends[1], input, ends[2], ends[4]);
+        let status = end_of(id);
+        leave_ended(&out, &errors);
+        // A program that was stopped by a signal has no status of its own.
+        Ok(if status & 127 != 0 { 256 } else { (status >> 8 & 255) as i64 })
+    }
+}
+
+/// Starts another program. What it reads and writes goes through one connection.
+pub fn talk_to(c: &Command, input: &[u8]) -> Result<i64, i64> {
+    let (here, there) = net::pair()?;
+    // 1 opens it for writing instead of reading.
+    let hidden = open("/dev/null\0", own::READS | 1)?;
+    let started = start(c, there, there, hidden);
+    unsafe {
+        close(there);
+        close(hidden);
+        if started.is_err() {
+            close(here);
+        }
+    }
+    let at = socket::keep_program(here, started? as usize);
+    match socket::write(at, "0 0", input) {
+        Ok(_) => Ok(at),
+        Err(e) => {
+            socket::close(at);
+            Err(e)
+        }
+    }
+}
+
+/// Feeds a program that was just started, and collects what it writes to its two outputs.
+fn talk(to: i32, input: &[u8], from: i32, errors: i32) -> (Vec<u8>, Vec<u8>) {
+    let mut out: (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
+    net::set_waits(to, false);
+    let mut all = [
+        Poll { file: to, wanted: net::WRITE, found: 0 },
+        Poll { file: from, wanted: net::READ, found: 0 },
+        Poll { file: errors, wanted: net::READ, found: 0 },
+    ];
+    let mut done = 0;
+    loop {
+        if all[0].file >= 0 && done == input.len() {
+            net::close(to);
+            // The system leaves such ones out.
+            all[0].file = -1;
+        }
+        if all[1].file < 0 && all[2].file < 0 {
+            break;
+        }
+        if unsafe { poll(all.as_mut_ptr(), 3, -1) } < 0 {
+            if wrong() == 4 {
+                continue;
+            }
+            break;
+        }
+        if all[0].file >= 0 && all[0].found != 0 {
+            // It need not read all of it.
+            let n = own::feed(to, unsafe { input.as_ptr().add(done) }, input.len() - done);
+            if n >= 0 {
+                done += n as usize;
+            } else if !retry() {
+                done = input.len();
+            }
+        }
+        for i in 1..3 {
+            if all[i].file >= 0 && all[i].found != 0 {
+                let list = if i == 1 { &mut out.0 } else { &mut out.1 };
+                if !fill(all[i].file, list) {
+                    net::close(all[i].file);
+                    all[i].file = -1;
+                }
+            }
+        }
+    }
+    for p in &all {
+        if p.file >= 0 {
+            net::close(p.file);
+        }
+    }
+    out
+}
+
+/// Reads once and adds that to a list. Gives `false` at the end.
+fn fill(file: i32, list: &mut Vec<u8>) -> bool {
+    let l = list as *mut Vec<u8> as *mut List;
+    crate::memory::grow(l, 65536, 1, 1);
+    loop {
+        let n = net::read(file, unsafe { (*l).ptr.add((*l).len) }, 65536);
+        if n >= 0 {
+            unsafe { (*l).len += n as usize };
+            return n > 0;
+        }
+        if !retry() {
+            return false;
+        }
+    }
+}

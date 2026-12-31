@@ -10,20 +10,15 @@ use crate::world::{COUNT, Local, World, me, world};
 extern "C" {
     fn ahom_start() -> i64;
     fn exit(status: i32) -> !;
-    fn arc4random_buf(to: P, n: usize);
-    fn pthread_self() -> usize;
-    fn _NSGetMachExecuteHeader() -> *const u8;
-    fn pthread_get_stackaddr_np(thread: usize) -> usize;
-    fn pthread_get_stacksize_np(thread: usize) -> usize;
-    fn pthread_key_create(key: *mut usize, end: usize) -> i32;
 }
 
 #[export_name = "main"]
-fn first(count: i32, arguments: *const u8) -> i32 {
+fn first(count: i32, arguments: usize, variables: usize) -> i32 {
     let w = world();
     w.argument_count = count as usize;
-    w.arguments = arguments as usize;
-    unsafe { pthread_key_create(&mut w.key, 0) };
+    w.arguments = arguments;
+    w.variables = variables;
+    start_word();
     w.out_lock.start();
     w.ending.start();
     w.waiting_lock.start();
@@ -31,6 +26,7 @@ fn first(count: i32, arguments: *const u8) -> i32 {
     w.order_lock.start();
     w.sockets_lock.start();
     w.typed_lock.start();
+    w.starting.start();
     w.made.start();
     w.turn.start();
     w.first.wake.start();
@@ -40,7 +36,7 @@ fn first(count: i32, arguments: *const u8) -> i32 {
     if COUNT {
         w.seed = 1;
     } else {
-        unsafe { arc4random_buf(&mut w.seed as *mut u64 as P, 8) };
+        random(&mut w.seed as *mut u64 as P, 8);
     }
     if is_set("AHOM_ORDERS\0") {
         order::explore();
@@ -48,40 +44,19 @@ fn first(count: i32, arguments: *const u8) -> i32 {
     begin()
 }
 
-/// Starts the program itself. Only the first thread of a program may open windows on macOS. The
-/// linker made its stack large.
+/// Starts the program itself, where there is a large stack.
 pub fn begin() -> ! {
-    unsafe {
-        let this = pthread_self();
-        let mut size = main_stack();
-        if size == 0 {
-            size = pthread_get_stacksize_np(this);
-        }
-        world().first.floor = pthread_get_stackaddr_np(this) - size + (1 << 20);
-        if is_set("AHOM_BENCH\0") {
-            bench();
-        }
-        let status = if COUNT { watch() } else { ahom_start() };
-        flush();
-        exit((status & 255) as i32)
-    }
+    begin_with(run);
+    unsafe { exit(70) }
 }
 
-/// The size of the stack that the linker asked for, or 0. Threads do not know it if a program for x86
-/// runs on ARM.
-fn main_stack() -> usize {
-    unsafe {
-        let header = _NSGetMachExecuteHeader();
-        let mut at = header.add(32);
-        for _ in 0..*(header.add(16) as *const u32) {
-            // `LC_MAIN`
-            if *(at as *const u32) == 0x8000_0028 {
-                return *(at.add(16) as *const usize);
-            }
-            at = at.add(*(at.add(4) as *const u32) as usize);
-        }
+fn run(_: P) -> P {
+    if is_set("AHOM_BENCH\0") {
+        bench();
     }
-    0
+    let status = if COUNT { watch() } else { unsafe { ahom_start() } };
+    flush();
+    unsafe { exit((status & 255) as i32) }
 }
 
 /// Runs the program and reports what is left of its memory.
@@ -149,7 +124,7 @@ fn bench() -> ! {
 fn picked() -> usize {
     let Some(all) = variable("AHOM_TEST\0") else { return usize::MAX };
     let mut n: usize = 0;
-    for b in all {
+    for b in &all {
         if *b < 48 || *b > 57 {
             return usize::MAX;
         }

@@ -9,6 +9,8 @@ use crate::native::x86_64;
 use crate::native::target::{Processor, System, Target};
 use crate::native::improve::improve;
 use crate::native::code::{DataId, FuncId, Param, Signature, Type};
+use crate::native::coff;
+use crate::native::elf;
 use crate::native::macho;
 use crate::native::inline::{Body, inline};
 use crate::native::object::{Blob, Module};
@@ -428,7 +430,8 @@ impl Cx {
         }
         match system {
             System::MacOs => macho::write(&self.module, self.target.processor),
-            _ => panic("there are no object files for {system:?} yet"),
+            System::Linux => elf::write(&self.module, self.target.processor),
+            System::Windows => coff::write(&self.module),
         }
     }
 

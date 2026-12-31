@@ -1,62 +1,19 @@
 //! Connections with other computers.
 
-use crate::os::{failed, numbers, other, retry};
-use crate::pieces::lossy;
+use crate::net;
+use crate::net::{File, READ, WRITE};
+use crate::os::{failed, numbers, other};
 use crate::start::stop;
-use crate::system::{c_text, now, wrong};
+use crate::system::{now, retry};
 use crate::task::stopped;
 use crate::types::*;
 use crate::world::{me, world};
 
-extern "C" {
-    fn poll(all: *mut Poll, count: u32, ms: i32) -> i32;
-    fn getaddrinfo(host: *const u8, port: *const u8, how: *const Address, out: *mut usize) -> i32;
-    fn freeaddrinfo(all: usize);
-    fn gai_strerror(n: i32) -> *const u8;
-    fn socketpair(family: i32, kind: i32, protocol: i32, out: *mut i32) -> i32;
-    fn socket(family: i32, kind: i32, protocol: i32) -> i32;
-    #[link_name = "connect"]
-    fn c_connect(s: i32, to: usize, len: u32) -> i32;
-    #[link_name = "bind"]
-    fn c_bind(s: i32, to: usize, len: u32) -> i32;
-    #[link_name = "listen"]
-    fn c_listen(s: i32, most: i32) -> i32;
-    #[link_name = "accept"]
-    fn c_accept(s: i32, from: usize, len: usize) -> i32;
-    fn setsockopt(s: i32, level: i32, name: i32, value: *const i32, len: u32) -> i32;
-    fn getsockname(s: i32, out: P, len: *mut u32) -> i32;
-    #[link_name = "read"]
-    fn c_read(s: i32, to: P, n: usize) -> isize;
-    #[link_name = "write"]
-    fn c_write(s: i32, from: *const u8, n: usize) -> isize;
-    #[link_name = "close"]
-    fn c_close(s: i32) -> i32;
-    fn ahom_raw_fcntl(s: usize, what: usize, value: usize) -> usize;
-}
-
-struct Poll {
-    file: i32,
-    wanted: i16,
-    found: i16,
-}
-
-/// `addrinfo` of C.
-struct Address {
-    flags: i32,
-    family: i32,
-    kind: i32,
-    protocol: i32,
-    len: u32,
-    name: usize,
-    at: usize,
-    next: *const Address,
-}
-
 pub struct Socket {
-    file: i32,
+    file: File,
     listens: bool,
     /// The program on the other side, which ends together with this, or 0.
-    program: i32,
+    program: usize,
     /// How many calls use it. It is only closed when there are none.
     users: usize,
     /// Whether this place is taken, and whether the program closed it.
@@ -64,13 +21,9 @@ pub struct Socket {
     closed: bool,
 }
 
-const READ: i16 = 1;
-const WRITE: i16 = 4;
-
 /// Waits until something can be read or written, or this task has to stop.
-fn ready(file: i32, wanted: i16, ms: u64) -> Result<(), i64> {
+fn ready(file: File, wanted: i16, ms: u64) -> Result<(), i64> {
     let start = now();
-    let mut p = Poll { file, wanted, found: 0 };
     loop {
         if stopped() {
             return Err(-6);
@@ -78,7 +31,7 @@ fn ready(file: i32, wanted: i16, ms: u64) -> Result<(), i64> {
         if crate::order::on() {
             stop("a test that runs in every order cannot wait for the system", nowhere());
         }
-        let n = unsafe { poll(&mut p, 1, 50) };
+        let n = net::look(file, wanted, 50);
         if n > 0 {
             return Ok(());
         }
@@ -86,23 +39,13 @@ fn ready(file: i32, wanted: i16, ms: u64) -> Result<(), i64> {
             if ms > 0 && (now() - start) / 1_000_000 >= ms {
                 return Err(-8);
             }
-        } else if wrong() != 4 {
+        } else if !retry() {
             return Err(failed());
         }
     }
 }
 
-/// Makes calls give an error where they would wait, or not.
-pub fn set_waits(file: i32, waits: bool) {
-    // 4 is `F_SETFL` and `O_NONBLOCK`.
-    unsafe { ahom_raw_fcntl(file as usize, 4, if waits { 0 } else { 4 }) };
-}
-
-fn close_file(file: i32) {
-    unsafe { c_close(file) };
-}
-
-fn keep(file: i32, listens: bool, program: i32) -> i64 {
+fn keep(file: File, listens: bool, program: usize) -> i64 {
     let w = world();
     w.sockets_lock.lock();
     let all = &mut w.sockets;
@@ -120,7 +63,7 @@ fn keep(file: i32, listens: bool, program: i32) -> i64 {
 /// A socket while a call uses it.
 struct Use {
     at: usize,
-    file: i32,
+    file: File,
 }
 
 impl Drop for Use {
@@ -136,9 +79,9 @@ impl Drop for Use {
 fn end_unused(at: usize) {
     let s = &mut world().sockets[at];
     if s.closed && s.users == 0 {
-        close_file(s.file);
+        net::close(s.file);
         if s.program != 0 {
-            crate::os::stop_program(s.program);
+            crate::programs::stop_program(s.program);
         }
         s.used = false;
         s.closed = false;
@@ -171,43 +114,19 @@ pub fn close(at: i64) -> i64 {
     0
 }
 
-/// Makes calls neither wait nor stop the program.
-fn calm(file: i32) {
-    set_waits(file, false);
-    let yes: i32 = 1;
-    // 0x1022 is `SO_NOSIGPIPE`: an error is enough if the other side is gone.
-    unsafe { setsockopt(file, 0xffff, 0x1022, &yes, 4) };
-}
-
-/// Two ends of one connection. The second one is for another program.
-pub fn pair() -> Result<(i32, i32), i64> {
-    let mut both = [0 as i32; 2];
-    if unsafe { socketpair(1, 1, 0, both.as_mut_ptr()) } != 0 {
-        return Err(failed());
-    }
-    for s in both {
-        unsafe { ahom_raw_fcntl(s as usize, 2, 1) };
-    }
-    calm(both[0]);
-    Ok((both[0], both[1]))
-}
-
-pub fn keep_program(file: i32, id: i32) -> i64 {
+pub fn keep_program(file: File, id: usize) -> i64 {
     keep(file, false, id)
 }
 
-fn started(file: i32) -> i64 {
-    calm(file);
-    let yes: i32 = 1;
-    unsafe {
-        // Answers are written at once, so waiting for more of them only costs time.
-        setsockopt(file, 6, 1, &yes, 4);
-    }
+fn started(file: File) -> i64 {
+    net::calm(file);
+    // Answers are written at once, so waiting for more of them only costs time.
+    net::hurry(file);
     keep(file, false, 0)
 }
 
 /// Tries every address that a name such as `localhost:80` stands for.
-fn each(name: &str, listens: bool) -> Result<i32, i64> {
+fn each(name: &str, listens: bool) -> Result<File, i64> {
     let all: &[u8] = bytes(name.as_ptr(), name.len());
     let mut colon = all.len();
     while colon > 0 && all[colon - 1] != 58 {
@@ -233,71 +152,7 @@ fn each(name: &str, listens: bool) -> Result<i32, i64> {
     }
     let host = "{&name[first..last]}\0";
     let port = "{n}\0";
-    // A stream of bytes, and a port that is a number.
-    let how = Address {
-        flags: 0x1000,
-        family: 0,
-        kind: 1,
-        protocol: 0,
-        len: 0,
-        name: 0,
-        at: 0,
-        next: 0 as *const Address,
-    };
-    let mut found: usize = 0;
-    let status = unsafe { getaddrinfo(host.as_ptr(), port.as_ptr(), &how, &mut found) };
-    if status != 0 {
-        let mut why: Vec<u8> = Vec::new();
-        lossy(c_text(unsafe { gai_strerror(status) }), &mut why);
-        let why = text(why.as_ptr(), why.len());
-        return Err(other(&"failed to lookup address information: {why}"));
-    }
-    if found == 0 {
-        return Err(other("could not resolve to any addresses"));
-    }
-    let mut out = Err(-1);
-    let mut a = found as *const Address;
-    while !a.is_null() {
-        out = unsafe { attempt(&*a, listens) };
-        if out.is_ok() {
-            break;
-        }
-        a = unsafe { (*a).next };
-    }
-    unsafe { freeaddrinfo(found) };
-    out
-}
-
-fn attempt(a: &Address, listens: bool) -> Result<i32, i64> {
-    unsafe {
-        let s = socket(a.family, 1, 0);
-        if s < 0 {
-            return Err(failed());
-        }
-        // `F_SETFD` and `FD_CLOEXEC`: other programs do not get it.
-        ahom_raw_fcntl(s as usize, 2, 1);
-        let mut fine = false;
-        if listens {
-            let yes: i32 = 1;
-            // `SO_REUSEADDR`
-            setsockopt(s, 0xffff, 4, &yes, 4);
-            fine = c_bind(s, a.at, a.len) == 0 && c_listen(s, 128) == 0;
-        } else {
-            fine = c_connect(s, a.at, a.len) == 0;
-            while !fine && wrong() == 4 {
-                // The system goes on by itself after a signal.
-                let mut p = Poll { file: s, wanted: WRITE, found: 0 };
-                poll(&mut p, 1, -1);
-                fine = c_connect(s, a.at, a.len) == 0 || wrong() == 56;
-            }
-        }
-        if fine {
-            return Ok(s);
-        }
-        let e = failed();
-        close_file(s);
-        Err(e)
-    }
+    net::each(&host, &port, &|a| net::attempt(a, listens))
 }
 
 pub fn connect(name: &str) -> Result<i64, i64> {
@@ -306,31 +161,24 @@ pub fn connect(name: &str) -> Result<i64, i64> {
 
 pub fn listen(name: &str) -> Result<i64, i64> {
     let s = each(name, true)?;
-    set_waits(s, false);
+    net::set_waits(s, false);
     Ok(keep(s, true, 0))
 }
 
 pub fn port(at: i64) -> Result<i64, i64> {
     let s = take(at, true)?;
-    let mut room = [0 as u8; 128];
-    let mut len: u32 = 128;
-    if unsafe { getsockname(s.file, room.as_mut_ptr(), &mut len) } != 0 {
-        return Err(failed());
-    }
-    Ok(room[2] as i64 * 256 + room[3] as i64)
+    net::port(s.file)
 }
 
 pub fn accept(at: i64) -> Result<i64, i64> {
     let s = take(at, true)?;
     loop {
         ready(s.file, READ, 0)?;
-        let new = unsafe { c_accept(s.file, 0, 0) };
-        if new >= 0 {
-            unsafe { ahom_raw_fcntl(new as usize, 2, 1) };
+        if let Some(new) = net::accept(s.file) {
             return Ok(started(new));
         }
         // Another task was faster, or whoever connected is gone again.
-        if !retry() && wrong() != 53 {
+        if !retry() && !net::gone() {
             return Err(failed());
         }
     }
@@ -346,7 +194,7 @@ pub fn read(at: i64, how: &str) -> Result<i64, i64> {
     crate::memory::grow(l, most, 1, 1);
     loop {
         ready(s.file, READ, ms)?;
-        let n = unsafe { c_read(s.file, (*l).ptr, most) };
+        let n = net::read(s.file, unsafe { (*l).ptr }, most);
         if n >= 0 {
             unsafe { (*l).len = n as usize };
             return Ok(n as i64);
@@ -362,7 +210,7 @@ pub fn write(at: i64, how: &str, all: &[u8]) -> Result<i64, i64> {
     let ms = numbers(how).1;
     let mut done = 0;
     while done < all.len() {
-        let n = unsafe { c_write(s.file, all.as_ptr().add(done), all.len() - done) };
+        let n = net::write(s.file, unsafe { all.as_ptr().add(done) }, all.len() - done);
         if n >= 0 {
             done += n as usize;
         } else if retry() {
@@ -372,73 +220,4 @@ pub fn write(at: i64, how: &str, all: &[u8]) -> Result<i64, i64> {
         }
     }
     Ok(0)
-}
-
-/// Feeds a program that was just started, and collects what it writes to its two outputs.
-pub fn talk(to: i32, input: &[u8], from: i32, errors: i32) -> (Vec<u8>, Vec<u8>) {
-    let mut out: (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
-    // 73 is `F_SETNOSIGPIPE`: it need not read all of it.
-    unsafe { ahom_raw_fcntl(to as usize, 73, 1) };
-    set_waits(to, false);
-    let mut all = [
-        Poll { file: to, wanted: WRITE, found: 0 },
-        Poll { file: from, wanted: READ, found: 0 },
-        Poll { file: errors, wanted: READ, found: 0 },
-    ];
-    let mut done = 0;
-    loop {
-        if all[0].file >= 0 && done == input.len() {
-            close_file(to);
-            // The system leaves such ones out.
-            all[0].file = -1;
-        }
-        if all[1].file < 0 && all[2].file < 0 {
-            break;
-        }
-        if unsafe { poll(all.as_mut_ptr(), 3, -1) } < 0 {
-            if wrong() == 4 {
-                continue;
-            }
-            break;
-        }
-        if all[0].file >= 0 && all[0].found != 0 {
-            let n = unsafe { c_write(to, input.as_ptr().add(done), input.len() - done) };
-            if n >= 0 {
-                done += n as usize;
-            } else if !retry() {
-                done = input.len();
-            }
-        }
-        for i in 1..3 {
-            if all[i].file >= 0 && all[i].found != 0 {
-                let list = if i == 1 { &mut out.0 } else { &mut out.1 };
-                if !fill(all[i].file, list) {
-                    close_file(all[i].file);
-                    all[i].file = -1;
-                }
-            }
-        }
-    }
-    for p in &all {
-        if p.file >= 0 {
-            close_file(p.file);
-        }
-    }
-    out
-}
-
-/// Reads once and adds that to a list. Gives `false` at the end.
-pub fn fill(file: i32, list: &mut Vec<u8>) -> bool {
-    let l = list as *mut Vec<u8> as *mut List;
-    crate::memory::grow(l, 65536, 1, 1);
-    loop {
-        let n = unsafe { c_read(file, (*l).ptr.add((*l).len), 65536) };
-        if n >= 0 {
-            unsafe { (*l).len += n as usize };
-            return n > 0;
-        }
-        if !retry() {
-            return false;
-        }
-    }
 }

@@ -198,6 +198,20 @@ impl Module {
         self.datas[id.0].public = true;
     }
 
+    /// Which functions and data are here or used here. The code of a function may be gone, because it
+    /// was put into each of those that call it.
+    pub fn needed(&self) -> (Vec<bool>, Vec<bool>) {
+        let mut funcs: Vec<bool> = self.funcs.iter().map(|f| f.at != Where::Elsewhere).collect();
+        let mut datas: Vec<bool> = self.datas.iter().map(|d| d.at != Where::Elsewhere).collect();
+        for r in self.text_relocs.iter().chain(&self.const_relocs) {
+            match r.to {
+                Symbol::Func(f) => funcs[f.0] = true,
+                Symbol::Data(d) => datas[d.0] = true,
+            }
+        }
+        (funcs, datas)
+    }
+
     pub fn is_here(&self, to: Symbol) -> bool {
         match to {
             // The code of a function may come later than its uses.

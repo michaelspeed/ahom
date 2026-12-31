@@ -4,23 +4,32 @@
 //! Generated code describes each type with a `Desc`. Text, comparisons, copies and the end of
 //! values work from these. A value that was moved away is all zeros, and dropping it does nothing.
 //!
+//! Modules whose names end with `_macos`, `_linux`, `_windows` or `_unix`, which stands for the
+//! first two, are only there for those systems, where they are known without that ending.
+//!
 //! This is compiled without checks of the stack. Code here may use lists and text, but whatever
 //! those are made of has to do its work with bare memory.
 
 mod compare;
 mod contract;
-mod crypto;
+mod crypto_linux;
+mod crypto_macos;
+mod files_unix;
 mod float;
 mod list;
 mod memory;
+mod net_unix;
 mod number;
 mod order;
 mod os;
+mod own_linux;
+mod own_macos;
 mod pieces;
 mod powers;
+mod programs_unix;
 mod socket;
 mod start;
-mod system;
+mod system_unix;
 mod task;
 mod text;
 mod types;

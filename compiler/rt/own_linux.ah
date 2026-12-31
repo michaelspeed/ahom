@@ -1,0 +1,198 @@
+//! What Linux does in another way than macOS. This is for the GNU C library, since version 2.29.
+
+use crate::system::{Time, c_text, stamp};
+use crate::types::*;
+
+extern "C" {
+    fn ahom_raw_stack() -> usize;
+    fn __errno_location() -> *const i32;
+    fn getrandom(to: P, n: usize, how: u32) -> isize;
+    fn pthread_condattr_init(how: P) -> i32;
+    fn pthread_condattr_setclock(how: P, which: i32) -> i32;
+    fn pthread_condattr_destroy(how: P) -> i32;
+    fn pthread_cond_init(c: P, how: P) -> i32;
+    fn pthread_cond_timedwait(c: P, m: P, t: *const Time) -> i32;
+    fn pthread_sigmask(what: i32, set: P, old: P) -> i32;
+    fn sigemptyset(set: P) -> i32;
+    fn sigaddset(set: P, signal: i32) -> i32;
+    fn sigtimedwait(set: P, info: usize, t: *const Time) -> i32;
+    fn readlink(path: *const u8, to: P, n: usize) -> isize;
+    fn statx(folder: i32, path: *const u8, flags: i32, what: u32, out: P) -> i32;
+    fn pipe2(out: *mut i32, how: i32) -> i32;
+    fn write(to: i32, from: *const u8, n: usize) -> isize;
+    #[link_name = "send"]
+    fn c_send(s: i32, from: *const u8, n: usize, how: i32) -> isize;
+    fn accept4(s: i32, from: usize, len: usize, how: i32) -> i32;
+}
+
+pub const SYSTEM: i64 = 3;
+/// `CLOCK_MONOTONIC`
+pub const FORWARD: i32 = 1;
+/// `_SC_NPROCESSORS_ONLN`
+pub const PROCESSORS: i32 = 84;
+/// `MAP_SHARED` and `MAP_ANONYMOUS`
+pub const SHARED: i32 = 0x21;
+/// How to open a file for reading, to write it anew, and to write at its end. Other programs do not
+/// get it.
+pub const READS: usize = 0x8_0000;
+pub const EMPTIES: usize = 0x8_0241;
+pub const ADDS: usize = 0x8_0441;
+/// `O_NONBLOCK`
+pub const HURRIES: usize = 0x800;
+/// `SOCK_CLOEXEC`: what the kind of a new socket needs, so that other programs do not get it.
+pub const ALONE: i32 = 0x8_0000;
+/// `SOL_SOCKET` and `SO_REUSEADDR`
+pub const SOCKET: i32 = 1;
+pub const REUSE: i32 = 2;
+/// `AI_NUMERICSERV`
+pub const NUMBER: i32 = 0x400;
+/// `EAGAIN`, `EISCONN` and `ECONNABORTED`
+pub const AGAIN: i32 = 11;
+pub const CONNECTED: i32 = 106;
+pub const GONE: i32 = 103;
+
+/// `addrinfo` of C.
+pub struct Address {
+    pub flags: i32,
+    pub family: i32,
+    pub kind: i32,
+    pub protocol: i32,
+    pub len: u32,
+    pub at: usize,
+    pub name: usize,
+    pub next: *const Address,
+}
+
+/// The number of the last error.
+pub fn wrong() -> i32 {
+    unsafe { *__errno_location() }
+}
+
+/// The errors that have a number for programs, or 0.
+pub fn kind(n: i32) -> i64 {
+    match n {
+        2 => -1,
+        1 | 13 => -2,
+        17 => -3,
+        32 | 103 | 104 | 107 => -4,
+        111 => -5,
+        _ => 0,
+    }
+}
+
+pub fn random(to: P, n: usize) {
+    // So few bytes always come at once, unless a signal is faster.
+    while unsafe { getrandom(to, n, 0) } != n as isize {}
+}
+
+pub fn start_condition(c: P) {
+    let mut how = [0 as u64; 2];
+    let h = how.as_mut_ptr() as P;
+    unsafe {
+        pthread_condattr_init(h);
+        // The usual clock jumps when somebody sets it.
+        pthread_condattr_setclock(h, FORWARD);
+        pthread_cond_init(c, h);
+        pthread_condattr_destroy(h);
+    }
+}
+
+pub fn wait_for(c: P, m: P, limit: Time) {
+    let mut end = stamp(FORWARD);
+    end.seconds = end.seconds.saturating_add(limit.seconds);
+    end.nanos += limit.nanos;
+    if end.nanos >= 1_000_000_000 {
+        end.seconds = end.seconds.saturating_add(1);
+        end.nanos -= 1_000_000_000;
+    }
+    unsafe { pthread_cond_timedwait(c, m, &end) };
+}
+
+/// The stack of the program itself. Only the pages that it touches take memory.
+const STACK: usize = 1 << 30;
+
+fn with_stack(code: P) -> P {
+    unsafe {
+        crate::world::world().first.floor = ahom_raw_stack() - STACK + (1 << 20);
+        (*(&code as *const P as *const fn(P) -> P))(none())
+    }
+}
+
+/// Runs the program itself. The first thread has a small stack, so another one does it.
+pub fn begin(code: fn(P) -> P) {
+    let code = unsafe { *(&code as *const fn(P) -> P as *const P) };
+    let id = crate::system::start_thread(with_stack, code, STACK);
+    if id == 0 {
+        crate::start::stop("the system cannot start another task", nowhere());
+    }
+    crate::system::join_thread(id);
+}
+
+/// The path of the program, with a zero at its end.
+pub fn executable(to: P, room: u32) -> bool {
+    unsafe {
+        let n = readlink("/proc/self/exe\0".as_ptr(), to, room as usize - 1);
+        if n < 0 {
+            return false;
+        }
+        *to.add(n as usize) = 0;
+    }
+    true
+}
+
+/// What kind of file something is, as `st_mode` says it, or 0. The path has to end with a zero.
+pub fn mode(path: &str, follow: bool) -> u16 {
+    let mut room = [0 as u64; 32];
+    let p = room.as_mut_ptr() as P;
+    // `AT_FDCWD`, `AT_SYMLINK_NOFOLLOW`, and `STATX_TYPE` with `STATX_MODE`
+    let flags = if follow { 0 } else { 0x100 };
+    unsafe {
+        if statx(-100, path.as_ptr(), flags, 3, p) == 0 { *(p.add(28) as *const u16) } else { 0 }
+    }
+}
+
+/// The name in what `readdir` gives.
+pub fn name_of(entry: *const u8) -> &[u8] {
+    c_text(unsafe { entry.add(19) })
+}
+
+pub fn make_pipe(out: *mut i32) -> bool {
+    // `O_CLOEXEC`
+    unsafe { pipe2(out, 0x8_0000) == 0 }
+}
+
+/// Another program gets no files but those that it is given, since each one is opened so.
+pub fn hide_files(_: P) {}
+
+pub fn calm(_: i32) {}
+
+/// Writing to a socket whose other side is gone is an error, and not the end of this program.
+pub fn send(s: i32, from: *const u8, n: usize) -> isize {
+    // `MSG_NOSIGNAL`
+    unsafe { c_send(s, from, n, 0x4000) }
+}
+
+/// The same for a pipe, which can only send a signal. So that waits, and is taken away.
+pub fn feed(file: i32, from: *const u8, n: usize) -> isize {
+    let mut room = [0 as u64; 32];
+    let (set, old) = (room.as_mut_ptr() as P, unsafe { room.as_mut_ptr().add(16) } as P);
+    unsafe {
+        sigemptyset(set);
+        // `SIGPIPE`, `SIG_BLOCK` and later `SIG_SETMASK`
+        sigaddset(set, 13);
+        pthread_sigmask(0, set, old);
+        let out = write(file, from, n);
+        let e = wrong();
+        if out < 0 && e == 32 {
+            let none = Time { seconds: 0, nanos: 0 };
+            sigtimedwait(set, 0, &none);
+        }
+        pthread_sigmask(2, old, 0 as P);
+        *(__errno_location() as *mut i32) = e;
+        out
+    }
+}
+
+pub fn take_in(s: i32) -> i32 {
+    unsafe { accept4(s, 0, 0, ALONE) }
+}

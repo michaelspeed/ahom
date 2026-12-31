@@ -10,7 +10,6 @@ extern "C" {
     fn ahom_raw_data() -> usize;
     fn ahom_raw_add(p: *mut usize, n: usize) -> usize;
     fn ahom_raw_swap(p: *mut usize, n: usize) -> usize;
-    fn pthread_getspecific(key: usize) -> usize;
 }
 
 /// Whether memory that is never given back is counted, for the tests of the compiler.
@@ -62,6 +61,7 @@ pub struct World {
     pub key: usize,
     pub arguments: usize,
     pub argument_count: usize,
+    pub variables: usize,
     pub seed: u64,
     pub since: u64,
 
@@ -96,6 +96,8 @@ pub struct World {
     pub typed_at: usize,
     pub typed_lock: Mutex,
     pub asked: usize,
+    /// Only one program starts at a time on Windows.
+    pub starting: Mutex,
 
     pub live: usize,
     pub kept: usize,
@@ -107,7 +109,7 @@ pub fn world() -> &mut World {
 
 pub fn me() -> &mut Local {
     let w = world();
-    let p = unsafe { pthread_getspecific(w.key) };
+    let p = crate::system::word();
     if p == 0 { &mut w.first } else { unsafe { &mut *(p as *mut Local) } }
 }
 

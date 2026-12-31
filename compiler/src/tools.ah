@@ -1,10 +1,11 @@
 //! Finds what belongs to the compiler besides its own file: the standard library and the runtime.
 //! They stand in the folder `lib/ahom`, next to the program or next to its folder.
 
+use crate::ast::{Item, ItemKind};
 use crate::check::{Library, Options, check};
 use crate::loader;
 use crate::native;
-use crate::native::target::Target;
+use crate::native::target::{System, Target};
 use crate::package::{is_file, real};
 use std::env::Env;
 use std::fs::{Files, read_text};
@@ -92,6 +93,36 @@ pub fn runtime(
     Ok(spare.to_string())
 }
 
+/// Leaves out the modules of the runtime for other systems, whose names say so, and calls the rest as
+/// if there were no others.
+fn pick_modules(items: &mut Vec<Item>, system: System) {
+    let unix = system != System::Windows;
+    let endings = [
+        ("_macos", system == System::MacOs),
+        ("_linux", system == System::Linux),
+        ("_windows", !unix),
+        ("_unix", unix),
+    ];
+    let mut picked = Vec::new();
+    for item in take(items) {
+        let mut item = item;
+        let mut wanted = true;
+        if let ItemKind::Mod(m) = &mut item.kind {
+            for (ending, here) in &endings {
+                if let Some(name) = m.name.name.strip_suffix(ending) {
+                    m.name.name = name.to_string();
+                    wanted = *here;
+                    break;
+                }
+            }
+        }
+        if wanted {
+            picked.push(item);
+        }
+    }
+    *items = picked;
+}
+
 /// The object file of a runtime.
 pub fn make_runtime(
     path: &str,
@@ -102,6 +133,7 @@ pub fn make_runtime(
     if let Some(d) = loaded.diags.first() {
         return Err("the runtime has errors:\n{d.render(&loaded.map)}");
     }
+    pick_modules(&mut loaded.root.items, target.system);
     let found = check(&std, &mut loaded.map, &loaded.root, Options::new());
     if let Some(d) = found.diags.first() {
         return Err("the runtime has errors:\n{d.render(&loaded.map)}");

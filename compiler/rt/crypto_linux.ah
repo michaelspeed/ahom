@@ -1,0 +1,68 @@
+//! What the library OpenSSL can do, if the system has it. `out` has room for 32 bytes.
+
+use crate::types::*;
+
+extern "C" {
+    fn dlopen(name: *const u8, how: i32) -> usize;
+    fn dlsym(library: usize, name: *const u8) -> usize;
+}
+
+/// The address of a function, whose name ends with a zero.
+fn find(name: &str) -> Option<usize> {
+    for library in ["libcrypto.so.3\0", "libcrypto.so.1.1\0", "libcrypto.so\0"] {
+        unsafe {
+            // 2 is `RTLD_NOW`. Opening it again gives the same library.
+            let l = dlopen(library.as_ptr(), 2);
+            let f = if l == 0 { 0 } else { dlsym(l, name.as_ptr()) };
+            if f != 0 {
+                return Some(f);
+            }
+        }
+    }
+    None
+}
+
+fn digest() -> Option<usize> {
+    let f = find("EVP_sha256\0")?;
+    Some(unsafe { (*(&f as *const usize as *const fn() -> usize))() })
+}
+
+/// The length of something as an `int`.
+fn length(n: usize) -> Option<i32> {
+    if n > 0x7fff_ffff { None } else { Some(n as i32) }
+}
+
+pub fn sha256(data: &[u8], out: P) -> bool {
+    let Some(f) = find("SHA256\0") else { return false };
+    let f = unsafe { *(&f as *const usize as *const fn(*const u8, usize, P) -> usize) };
+    f(data.as_ptr(), data.len(), out) != 0
+}
+
+pub fn hmac(key: &[u8], data: &[u8], out: P) -> bool {
+    let (Some(f), Some(d), Some(n)) = (find("HMAC\0"), digest(), length(key.len())) else {
+        return false;
+    };
+    let f = unsafe {
+        *(&f as *const usize as *const fn(usize, *const u8, i32, *const u8, usize, P, P) -> usize)
+    };
+    f(d, key.as_ptr(), n, data.as_ptr(), data.len(), out, none()) != 0
+}
+
+pub fn pbkdf2(password: &[u8], salt: &[u8], rounds: u32, out: P) -> bool {
+    let (Some(f), Some(d)) = (find("PKCS5_PBKDF2_HMAC\0"), digest()) else { return false };
+    let (Some(p), Some(s)) = (length(password.len()), length(salt.len())) else { return false };
+    let Some(r) = length(rounds as usize) else { return false };
+    let f = unsafe {
+        *(&f as *const usize as *const fn(
+            *const u8,
+            i32,
+            *const u8,
+            i32,
+            i32,
+            usize,
+            i32,
+            P,
+        ) -> i32)
+    };
+    f(password.as_ptr(), p, salt.as_ptr(), s, r, d, 32, out) == 1
+}
