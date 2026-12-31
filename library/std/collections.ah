@@ -952,6 +952,71 @@ impl<K: Ord, V> BTreeMap<K, V> {
     }
 }
 
+impl<K: Ord, V> BTreeMap<K, V> {
+    /// The entry with the smallest key.
+    pub fn first_key_value(&self) -> Option<(&K, &V)> {
+        self.first()
+    }
+
+    /// The entry with the largest key.
+    pub fn last_key_value(&self) -> Option<(&K, &V)> {
+        self.last()
+    }
+
+    /// The entries whose keys are not smaller than `key`, in their order.
+    pub fn starting_at(&self, key: &K) -> Sorted<K, V> from self {
+        let (part, at, _) = self.find(key);
+        // A key after all others belongs to the end of the last part, where nothing is.
+        let over = part == self.parts.len() || at == self.parts[part].len();
+        let (part, at) = if over { (self.parts.len(), 0) } else { (part, at) };
+        Sorted { parts: &self.parts, part, at }
+    }
+
+    /// The entry with the largest key that is smaller than `key`.
+    pub fn last_before(&self, key: &K) -> Option<(&K, &V)> from self {
+        let (part, at, _) = self.find(key);
+        let e = if at > 0 {
+            &self.parts[part][at - 1]
+        } else if part > 0 {
+            self.parts[part - 1].last()?
+        } else {
+            return None;
+        };
+        Some((&e.0, &e.1))
+    }
+}
+
+impl<K: Whole, V> BTreeMap<K, V> {
+    /// The entries whose keys are in a range such as `10..20`. For other keys than numbers, there is
+    /// `starting_at`.
+    pub fn range(&self, keys: Range<K>) -> SortedRange<K, V> from self {
+        let all = match keys.start() {
+            Some(key) => self.starting_at(&key),
+            None => self.iter(),
+        };
+        SortedRange { all, end: keys.end(), whole: keys.is_inclusive() }
+    }
+}
+
+/// What `BTreeMap::range` gives.
+pub struct SortedRange<K, V> {
+    all: Sorted<K, V>,
+    end: Option<K>,
+    whole: bool,
+}
+
+impl<K: Whole, V> Iterator for SortedRange<K, V> {
+    type Item = (&K, &V);
+
+    fn next(&mut self) -> Option<(&K, &V)> {
+        let (k, v) = self.all.next()?;
+        match self.end {
+            Some(end) if *k > end || *k == end && !self.whole => None,
+            _ => Some((k, v)),
+        }
+    }
+}
+
 /// What `BTreeMap::entry` gives.
 pub struct SortedPlace<K, V> {
     map: &mut BTreeMap<K, V>,
@@ -1191,6 +1256,11 @@ impl<T: Ord> BTreeSet<T> {
     pub fn pop_last(&mut self) -> Option<T> {
         let (x, _) = self.map.pop_last()?;
         Some(x)
+    }
+
+    /// The values that are not smaller than `x`, in their order.
+    pub fn starting_at(&self, x: &T) -> SortedKeys<T, ()> from self {
+        SortedKeys { all: self.map.starting_at(x) }
     }
 
     pub fn is_subset(&self, other: &BTreeSet<T>) -> bool {

@@ -6,9 +6,10 @@
 use crate::check::body::{Body, mk};
 use crate::check::builtins::{OPTION, RESULT, TRIED};
 use crate::check::contract::Outside;
-use crate::check::defs::{Def, Ns};
+use crate::check::defs::{Def, Ns, PRELUDE};
 use crate::check::tir::{self, Bind, Expr, ExprKind, LoopId, Pat, PatKind, Stmt};
-use crate::check::ty::{Cap, Ty};
+use crate::check::traits::Answer;
+use crate::check::ty::{Cap, TraitRef, Ty};
 use crate::ast::{self, Block};
 use crate::diag::Diagnostic;
 use crate::source::Span;
@@ -215,6 +216,7 @@ impl Body {
                 continue;
             }
             let (pat, value) = self.bound(t, span);
+            let value = self.converted(value, span);
             let body = self.fail_with(value, span);
             arms.push(tir::Arm { pat: whole(i, Vec::from([pat])), guard: None, body });
         }
@@ -342,6 +344,40 @@ impl Body {
             }
             None => self.give_err(value, span),
         }
+    }
+
+    /// `?` makes the failure that is listed out of another one, if `From` says how.
+    fn converted(&mut self, value: Expr, span: Span) -> Expr {
+        let from = self.full(&value.ty);
+        let to: Vec<Ty> = match self.handlers.last() {
+            Some(Handler::Row(row) | Handler::Panic { row: Some(row), .. }) => row.clone(),
+            Some(Handler::Try { single: Some(one), .. }) => Vec::from([one.clone()]),
+            Some(_) => return value,
+            None => match self.ret.clone().map(|t| self.at(&t)) {
+                Some(Ty::Adt(RESULT, args)) => Vec::from([args[1].clone()]),
+                _ => return value,
+            },
+        };
+        let to: Vec<Ty> = to.iter().map(|t| self.full(t)).collect();
+        if from.is_open() || from == Ty::Never || from == Ty::Error || to.contains(&from) {
+            return value;
+        }
+        let Ok(
+            (Def::Trait(id), _),
+        ) = self.ck.resolve_from(PRELUDE, &["From"], false, Ns::Type, &mut Vec::new()) else {
+            return value;
+        };
+        let mut fits = to.into_iter().filter(|t| {
+            !t.is_open()
+                && (match self.ck.solve(t, &TraitRef { id, args: Vec::from([from.clone()]) }) {
+                    Answer::Yes(_) => true,
+                    _ => false,
+                })
+        });
+        let (Some(one), None) = (fits.next(), fits.next()) else { return value };
+        let f = self.ck.traits[id].function("from");
+        let call = ExprKind::Call(f, Vec::from([one.clone(), from]), Vec::from([value]));
+        mk(call, one, span)
     }
 
     fn note_failure(&mut self, ty: Ty) {

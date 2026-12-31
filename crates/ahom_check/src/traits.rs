@@ -695,7 +695,8 @@ impl<'a> Checker<'a> {
                 && !self.apart(other, &ty)
                 && !self.apart(def, &other.ty)
                 && o.args.iter().zip(&tr.args).all(|(a, b)| crate::defs::overlaps(a, b));
-            if same {
+            let all = [(&other.ty, &ty)].into_iter().chain(o.args.iter().zip(&tr.args));
+            if same && !crate::defs::conflict(&all.collect::<Vec<_>>()) {
                 let message = format!("`{name}` is implemented twice for `{}`", self.show(&ty));
                 let d = Diagnostic::error("E0102", span, message).see(other.span, "also here");
                 self.diags.push(d);

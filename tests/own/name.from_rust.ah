@@ -8,7 +8,16 @@ use std::sync::Mutex;
 
 fn main() {}
 
-//# other_functions: error E0207 `u8` has nothing named `try_from`
+//# other_functions: error E0207 `i32` has nothing named `from_str_radix`
 fn main() {
-    let x = u8::try_from(300);
+    let x = i32::from_str_radix("ff", 16);
+}
+
+//# attributes: error E0002 there is no attribute `cfg`
+#[cfg(not(target_os = "macos"))]
+fn main() {}
+
+//# ref_in_patterns: error E0002 `ref` is not a part of patterns
+fn main() {
+    let (ref a, _) = (1, 2);
 }

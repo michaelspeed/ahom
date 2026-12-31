@@ -2259,6 +2259,16 @@ impl usize {
 }
 
 impl f64 {
+    pub const MAX: f64 = 1.7976931348623157e308;
+    pub const MIN: f64 = -1.7976931348623157e308;
+    /// The smallest number above zero with all of its digits.
+    pub const MIN_POSITIVE: f64 = 2.2250738585072014e-308;
+    /// The difference between 1 and the next larger number.
+    pub const EPSILON: f64 = 2.220446049250313e-16;
+    pub const INFINITY: f64 = 1.0 / 0.0;
+    pub const NEG_INFINITY: f64 = -1.0 / 0.0;
+    pub const NAN: f64 = 0.0 / 0.0;
+
     /// The bits that the number is made of.
     pub fn to_bits(self) -> u64 {
         host_bits(self)
@@ -2432,3 +2442,35 @@ impl Whole for u64 {}
 impl Whole for u128 {}
 
 impl Whole for usize {}
+
+// What the compiler knows by itself, as functions with a path: `numbers.map(f64::sqrt)`.
+
+impl f64 {
+    pub fn sqrt(self) -> f64 {
+        self.sqrt()
+    }
+
+    pub fn floor(self) -> f64 {
+        self.floor()
+    }
+
+    pub fn ceil(self) -> f64 {
+        self.ceil()
+    }
+
+    pub fn round(self) -> f64 {
+        self.round()
+    }
+
+    pub fn abs(self) -> f64 {
+        self.abs()
+    }
+
+    pub fn min(self, other: f64) -> f64 {
+        self.min(other)
+    }
+
+    pub fn max(self, other: f64) -> f64 {
+        self.max(other)
+    }
+}

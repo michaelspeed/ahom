@@ -279,6 +279,15 @@ impl str {
         (&self[..at], &self[at..])
     }
 
+    /// Every `what` in the text.
+    pub fn matches<P: Pattern>(&self, what: P) -> Items<&str> from self {
+        let mut out = Vec::new();
+        for (_, text) in self.match_indices(what) {
+            out.push(text);
+        }
+        out.into_iter()
+    }
+
     /// Where each `what` starts, and the text that it is.
     pub fn match_indices<P: Pattern>(&self, what: P) -> Vec<(usize, &str)> from self {
         let mut what = what;
@@ -1162,5 +1171,78 @@ impl u8 {
 
     pub fn to_ascii_uppercase(self) -> u8 {
         if self.is_ascii_lowercase() { self - 32 } else { self }
+    }
+}
+
+// What the compiler knows by itself, as functions with a path: `texts.map(str::len)`. In these, the
+// call is the one that the compiler knows.
+
+impl str {
+    pub fn len(&self) -> usize {
+        self.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.is_empty()
+    }
+
+    pub fn trim(&self) -> &str {
+        self.trim()
+    }
+
+    pub fn chars(&self) -> Items<char> {
+        self.chars()
+    }
+
+    pub fn lines(&self) -> Items<&str> {
+        self.lines()
+    }
+
+    pub fn split_whitespace(&self) -> Items<&str> {
+        self.split_whitespace()
+    }
+}
+
+impl String {
+    pub fn len(&self) -> usize {
+        self.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.is_empty()
+    }
+
+    pub fn trim(&self) -> &str {
+        self.trim()
+    }
+
+    pub fn chars(&self) -> Items<char> {
+        self.chars()
+    }
+
+    pub fn lines(&self) -> Items<&str> {
+        self.lines()
+    }
+
+    pub fn split_whitespace(&self) -> Items<&str> {
+        self.split_whitespace()
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl char {
+    pub fn is_alphabetic(self) -> bool {
+        self.is_alphabetic()
+    }
+
+    pub fn is_numeric(self) -> bool {
+        self.is_numeric()
+    }
+
+    pub fn is_whitespace(self) -> bool {
+        self.is_whitespace()
     }
 }

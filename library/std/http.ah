@@ -1,5 +1,6 @@
 //! HTTP 1.1: a server, and requests to others, also over TLS.
 
+pub use super::form::{Field, Form};
 use super::format::digits;
 use super::json::{self, FromJson, Json, JsonError, ToJson};
 use super::net::{Listener, Net, Stream};
@@ -190,6 +191,106 @@ impl Request {
     pub fn json<T: FromJson>(&self) -> T fails { JsonError } {
         read_json(&self.body)?
     }
+
+    /// The form that a browser sent, with its files, or `None` if this is not a form.
+    pub fn form(&self) -> Option<Form> {
+        Form::read(self.headers.get("Content-Type")?, &self.body)
+    }
+
+    /// The same request with a form as its body.
+    pub fn with_form(self, form: &Form) -> Request {
+        let mut out = self;
+        let (body, kind) = form.write();
+        out.body = body;
+        out.headers.set("Content-Type", &kind);
+        out
+    }
+
+    /// The value of a cookie that came with it.
+    pub fn cookie(&self, name: &str) -> Option<&str> from self {
+        for (n, all) in self.headers.iter() {
+            if n.to_ascii_lowercase() != "cookie" {
+                continue;
+            }
+            for part in all.split(";") {
+                if let Some((n, value)) = part.split_once("=") && n.trim() == name {
+                    let value = value.trim();
+                    let inner = value.strip_prefix("\"").and_then(|v| v.strip_suffix("\""));
+                    return Some(inner.unwrap_or(value));
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Something that a browser keeps and sends back. Without other wishes, only requests from the same
+/// site carry it, scripts cannot read it, and it ends when the browser does.
+#[derive(Clone, Eq, Debug)]
+pub struct Cookie {
+    pub name: String,
+    pub value: String,
+    pub path: String,
+    /// The site whose parts all get it. Without this, only the very server does.
+    pub domain: Option<String>,
+    /// How many seconds the browser keeps it. 0 removes it.
+    pub seconds: Option<u64>,
+    /// Whether it is only sent over TLS.
+    pub secure: bool,
+    /// Whether scripts of the page cannot read it.
+    pub http_only: bool,
+    /// `Strict`, `Lax` or `None`.
+    pub same_site: String,
+}
+
+impl Cookie {
+    pub fn new(name: &str, value: &str) -> Cookie {
+        Cookie {
+            name: name.to_string(),
+            value: value.to_string(),
+            path: "/".to_string(),
+            domain: None,
+            seconds: None,
+            secure: true,
+            http_only: true,
+            same_site: "Lax".to_string(),
+        }
+    }
+
+    /// Makes the browser forget it.
+    pub fn removed(name: &str) -> Cookie {
+        Cookie { seconds: Some(0), ..Cookie::new(name, "") }
+    }
+
+    fn text(&self) -> String {
+        // What has a meaning of its own cannot be in a name or a value.
+        let plain = |s: &str| {
+            let mut all = String::new();
+            for c in s.chars() {
+                let special = c == ';' || c == ',' || c == ' ' || c == '"' || c == '\\';
+                if c.is_ascii() && !c.is_control() && !special {
+                    all.push(c);
+                }
+            }
+            all
+        };
+        let mut out = "{plain(&self.name).replace("=", "")}={plain(&self.value)}";
+        out.push_str("; Path={plain(&self.path)}");
+        if let Some(domain) = &self.domain {
+            out.push_str("; Domain={plain(domain)}");
+        }
+        if let Some(n) = self.seconds {
+            out.push_str("; Max-Age={n}");
+        }
+        if self.secure {
+            out.push_str("; Secure");
+        }
+        if self.http_only {
+            out.push_str("; HttpOnly");
+        }
+        out.push_str("; SameSite={plain(&self.same_site)}");
+        out
+    }
 }
 
 fn read_json<T: FromJson>(body: &[u8]) -> T fails { JsonError } {
@@ -273,6 +374,13 @@ impl Response {
     pub fn with_header(self, name: &str, value: &str) -> Response {
         let mut out = self;
         out.headers.set(name, value);
+        out
+    }
+
+    /// The same answer, which tells the browser to keep a cookie.
+    pub fn with_cookie(self, cookie: &Cookie) -> Response {
+        let mut out = self;
+        out.headers.add("Set-Cookie", &cookie.text());
         out
     }
 

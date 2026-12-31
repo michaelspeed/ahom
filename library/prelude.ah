@@ -1038,6 +1038,51 @@ pub enum Ordering {
     Greater,
 }
 
+impl Ordering {
+    /// `Less` instead of `Greater`, and the other way round.
+    pub fn reverse(self) -> Ordering {
+        match self {
+            Ordering::Less => Ordering::Greater,
+            Ordering::Equal => Ordering::Equal,
+            Ordering::Greater => Ordering::Less,
+        }
+    }
+
+    /// `next` decides if this does not.
+    pub fn then(self, next: Ordering) -> Ordering {
+        if self == Ordering::Equal { next } else { self }
+    }
+
+    /// What `f` gives decides if this does not.
+    pub fn then_with<F: FnOnce() -> Ordering>(self, f: F) -> Ordering {
+        if self == Ordering::Equal { f() } else { self }
+    }
+
+    pub fn is_eq(self) -> bool {
+        self == Ordering::Equal
+    }
+
+    pub fn is_ne(self) -> bool {
+        self != Ordering::Equal
+    }
+
+    pub fn is_lt(self) -> bool {
+        self == Ordering::Less
+    }
+
+    pub fn is_gt(self) -> bool {
+        self == Ordering::Greater
+    }
+
+    pub fn is_le(self) -> bool {
+        self != Ordering::Greater
+    }
+
+    pub fn is_ge(self) -> bool {
+        self != Ordering::Less
+    }
+}
+
 impl<I: Iterator> IntoIterator for I {
     type Item = I::Item;
     type Iter = I;
@@ -1127,6 +1172,7 @@ impl<I: Iterator> Iterator for Box<I> {
 }
 
 /// Gives one item, or none: what `once(x)` and an `Option` make.
+#[derive(Clone)]
 pub struct Once<T> {
     item: Option<T>,
 }
@@ -1337,6 +1383,7 @@ impl<A: Default, B: Default, C: Default, D: Default> Default for (A, B, C, D) {
     }
 }
 
+#[derive(Clone)]
 pub struct Cloned<I, T> {
     items: I,
 }
@@ -1375,6 +1422,7 @@ impl<J: IntoIterator, I: Iterator<Item = J>> Iterator for Flatten<I, J> {
     }
 }
 
+#[derive(Clone)]
 pub struct Scan<I, S, F, B> {
     items: I,
     state: S,
@@ -1390,6 +1438,7 @@ impl<I: Iterator, S, B, F: FnMut(&mut S, I::Item) -> Option<B>> Iterator for Sca
     }
 }
 
+#[derive(Clone)]
 pub struct FilterMap<I, F, B> {
     items: I,
     f: F,
@@ -1408,6 +1457,7 @@ impl<B, I: Iterator, F: FnMut(I::Item) -> Option<B>> Iterator for FilterMap<I, F
     }
 }
 
+#[derive(Clone)]
 pub struct SkipWhile<I, F> {
     items: I,
     f: F,
@@ -1428,6 +1478,12 @@ impl<I: Iterator, F: FnMut(&I::Item) -> bool> Iterator for SkipWhile<I, F> {
     }
 }
 
+impl<I: Clone, F: Clone, B> Clone for Map<I, F, B> {
+    fn clone(&self) -> Map<I, F, B> {
+        Map { items: self.items.clone(), f: self.f.clone() }
+    }
+}
+
 pub struct Map<I, F, B> {
     items: I,
     f: F,
@@ -1444,6 +1500,7 @@ impl<B, I: Iterator, F: FnMut(I::Item) -> B> Iterator for Map<I, F, B> {
     }
 }
 
+#[derive(Clone)]
 pub struct Filter<I, F> {
     items: I,
     f: F,
@@ -1486,6 +1543,7 @@ impl<I: Iterator, J: IntoIterator, F: FnMut(I::Item) -> J> Iterator for FlatMap<
     }
 }
 
+#[derive(Clone)]
 pub struct Enumerate<I> {
     items: I,
     at: usize,
@@ -1505,6 +1563,7 @@ impl<I: Iterator> Iterator for Enumerate<I> {
     }
 }
 
+#[derive(Clone)]
 pub struct Zip<I, J> {
     a: I,
     b: J,
@@ -1520,6 +1579,7 @@ impl<I: Iterator, J: Iterator> Iterator for Zip<I, J> {
     }
 }
 
+#[derive(Clone)]
 pub struct Chain<I, J> {
     a: Option<I>,
     b: J,
@@ -1539,6 +1599,7 @@ impl<I: Iterator, J: Iterator<Item = I::Item>> Iterator for Chain<I, J> {
     }
 }
 
+#[derive(Clone)]
 pub struct Take<I> {
     items: I,
     left: usize,
@@ -1556,6 +1617,7 @@ impl<I: Iterator> Iterator for Take<I> {
     }
 }
 
+#[derive(Clone)]
 pub struct Skip<I> {
     items: I,
     left: usize,
@@ -1573,6 +1635,7 @@ impl<I: Iterator> Iterator for Skip<I> {
     }
 }
 
+#[derive(Clone)]
 pub struct TakeWhile<I, F> {
     items: I,
     f: F,
@@ -1858,6 +1921,10 @@ impl Number for f64 {
     }
 }
 
+fn room_of<T>() -> usize {
+    size_of::<T>()
+}
+
 /// Exchanges two values.
 pub fn swap<T>(a: &mut T, b: &mut T) {
     // Nothing can stop the program between the two steps, so each value has one owner in the end.
@@ -1904,6 +1971,7 @@ pub mod std {
 
     pub mod env;
 
+    pub mod form;
     pub mod format;
     pub mod fs;
 
@@ -1912,6 +1980,7 @@ pub mod std {
     pub mod io;
 
     pub mod json;
+    pub mod jwt;
 
     pub mod iter;
 
@@ -1920,6 +1989,27 @@ pub mod std {
     pub mod log;
 
     pub mod math;
+
+    pub mod array {
+        pub use super::list::array_from_fn as from_fn;
+    }
+
+    /// What moves values from one place to another.
+    pub mod mem {
+        pub use super::super::{swap, take};
+
+        /// Puts `value` in a place, and gives what was there.
+        pub fn replace<T>(place: &mut T, value: T) -> T {
+            let mut out = value;
+            swap(place, &mut out);
+            out
+        }
+
+        /// How many bytes a value of this type takes.
+        pub fn size_of<T>() -> usize {
+            super::super::room_of::<T>()
+        }
+    }
 
     pub mod net;
 
@@ -2001,9 +2091,436 @@ pub trait Into<T> {
     fn into(self) -> T;
 }
 
+impl<T> From<T> for T {
+    fn from(x: T) -> T {
+        x
+    }
+}
+
+impl From<&str> for String {
+    fn from(x: &str) -> String {
+        x.to_string()
+    }
+}
+
+impl From<char> for String {
+    fn from(x: char) -> String {
+        x.to_string()
+    }
+}
+
+impl From<&String> for String {
+    fn from(x: &String) -> String {
+        x.clone()
+    }
+}
+
+// Nothing is lost in these.
+
+impl From<u8> for u16 {
+    fn from(x: u8) -> u16 {
+        x as u16
+    }
+}
+
+impl From<u8> for u32 {
+    fn from(x: u8) -> u32 {
+        x as u32
+    }
+}
+
+impl From<u8> for u64 {
+    fn from(x: u8) -> u64 {
+        x as u64
+    }
+}
+
+impl From<u8> for u128 {
+    fn from(x: u8) -> u128 {
+        x as u128
+    }
+}
+
+impl From<u8> for usize {
+    fn from(x: u8) -> usize {
+        x as usize
+    }
+}
+
+impl From<u8> for i16 {
+    fn from(x: u8) -> i16 {
+        x as i16
+    }
+}
+
+impl From<u8> for i32 {
+    fn from(x: u8) -> i32 {
+        x as i32
+    }
+}
+
+impl From<u8> for i64 {
+    fn from(x: u8) -> i64 {
+        x as i64
+    }
+}
+
+impl From<u8> for i128 {
+    fn from(x: u8) -> i128 {
+        x as i128
+    }
+}
+
+impl From<u8> for isize {
+    fn from(x: u8) -> isize {
+        x as isize
+    }
+}
+
+impl From<u8> for f32 {
+    fn from(x: u8) -> f32 {
+        x as f32
+    }
+}
+
+impl From<u8> for f64 {
+    fn from(x: u8) -> f64 {
+        x as f64
+    }
+}
+
+impl From<u8> for char {
+    fn from(x: u8) -> char {
+        x as char
+    }
+}
+
+impl From<u16> for u32 {
+    fn from(x: u16) -> u32 {
+        x as u32
+    }
+}
+
+impl From<u16> for u64 {
+    fn from(x: u16) -> u64 {
+        x as u64
+    }
+}
+
+impl From<u16> for u128 {
+    fn from(x: u16) -> u128 {
+        x as u128
+    }
+}
+
+impl From<u16> for usize {
+    fn from(x: u16) -> usize {
+        x as usize
+    }
+}
+
+impl From<u16> for i32 {
+    fn from(x: u16) -> i32 {
+        x as i32
+    }
+}
+
+impl From<u16> for i64 {
+    fn from(x: u16) -> i64 {
+        x as i64
+    }
+}
+
+impl From<u16> for i128 {
+    fn from(x: u16) -> i128 {
+        x as i128
+    }
+}
+
+impl From<u16> for f32 {
+    fn from(x: u16) -> f32 {
+        x as f32
+    }
+}
+
+impl From<u16> for f64 {
+    fn from(x: u16) -> f64 {
+        x as f64
+    }
+}
+
+impl From<u32> for u64 {
+    fn from(x: u32) -> u64 {
+        x as u64
+    }
+}
+
+impl From<u32> for u128 {
+    fn from(x: u32) -> u128 {
+        x as u128
+    }
+}
+
+impl From<u32> for i64 {
+    fn from(x: u32) -> i64 {
+        x as i64
+    }
+}
+
+impl From<u32> for i128 {
+    fn from(x: u32) -> i128 {
+        x as i128
+    }
+}
+
+impl From<u32> for f64 {
+    fn from(x: u32) -> f64 {
+        x as f64
+    }
+}
+
+impl From<u64> for u128 {
+    fn from(x: u64) -> u128 {
+        x as u128
+    }
+}
+
+impl From<u64> for i128 {
+    fn from(x: u64) -> i128 {
+        x as i128
+    }
+}
+
+impl From<i8> for i16 {
+    fn from(x: i8) -> i16 {
+        x as i16
+    }
+}
+
+impl From<i8> for i32 {
+    fn from(x: i8) -> i32 {
+        x as i32
+    }
+}
+
+impl From<i8> for i64 {
+    fn from(x: i8) -> i64 {
+        x as i64
+    }
+}
+
+impl From<i8> for i128 {
+    fn from(x: i8) -> i128 {
+        x as i128
+    }
+}
+
+impl From<i8> for isize {
+    fn from(x: i8) -> isize {
+        x as isize
+    }
+}
+
+impl From<i8> for f32 {
+    fn from(x: i8) -> f32 {
+        x as f32
+    }
+}
+
+impl From<i8> for f64 {
+    fn from(x: i8) -> f64 {
+        x as f64
+    }
+}
+
+impl From<i16> for i32 {
+    fn from(x: i16) -> i32 {
+        x as i32
+    }
+}
+
+impl From<i16> for i64 {
+    fn from(x: i16) -> i64 {
+        x as i64
+    }
+}
+
+impl From<i16> for i128 {
+    fn from(x: i16) -> i128 {
+        x as i128
+    }
+}
+
+impl From<i16> for isize {
+    fn from(x: i16) -> isize {
+        x as isize
+    }
+}
+
+impl From<i16> for f32 {
+    fn from(x: i16) -> f32 {
+        x as f32
+    }
+}
+
+impl From<i16> for f64 {
+    fn from(x: i16) -> f64 {
+        x as f64
+    }
+}
+
+impl From<i32> for i64 {
+    fn from(x: i32) -> i64 {
+        x as i64
+    }
+}
+
+impl From<i32> for i128 {
+    fn from(x: i32) -> i128 {
+        x as i128
+    }
+}
+
+impl From<i32> for f64 {
+    fn from(x: i32) -> f64 {
+        x as f64
+    }
+}
+
+impl From<i64> for i128 {
+    fn from(x: i64) -> i128 {
+        x as i128
+    }
+}
+
+impl From<f32> for f64 {
+    fn from(x: f32) -> f64 {
+        x as f64
+    }
+}
+
+impl From<char> for u32 {
+    fn from(x: char) -> u32 {
+        x as u32
+    }
+}
+
+impl From<char> for u64 {
+    fn from(x: char) -> u64 {
+        x as u64
+    }
+}
+
+impl From<bool> for u8 {
+    fn from(x: bool) -> u8 {
+        if x { 1 } else { 0 }
+    }
+}
+
+impl From<bool> for u16 {
+    fn from(x: bool) -> u16 {
+        if x { 1 } else { 0 }
+    }
+}
+
+impl From<bool> for u32 {
+    fn from(x: bool) -> u32 {
+        if x { 1 } else { 0 }
+    }
+}
+
+impl From<bool> for u64 {
+    fn from(x: bool) -> u64 {
+        if x { 1 } else { 0 }
+    }
+}
+
+impl From<bool> for usize {
+    fn from(x: bool) -> usize {
+        if x { 1 } else { 0 }
+    }
+}
+
+impl From<bool> for i32 {
+    fn from(x: bool) -> i32 {
+        if x { 1 } else { 0 }
+    }
+}
+
+impl From<bool> for i64 {
+    fn from(x: bool) -> i64 {
+        if x { 1 } else { 0 }
+    }
+}
+
 impl<T, U: From<T>> Into<U> for T {
     fn into(self) -> U {
         U::from(self)
+    }
+}
+
+/// `A::try_from(b)`, for what does not always work.
+pub trait TryFrom<T> {
+    type Error;
+
+    fn try_from(x: T) -> Result<Self, Self::Error>;
+}
+
+/// `b.try_into()`. Every type has it for what can be made `TryFrom` it.
+pub trait TryInto<T> {
+    type Error;
+
+    fn try_into(self) -> Result<T, Self::Error>;
+}
+
+impl<T, U: TryFrom<T>> TryInto<U> for T {
+    type Error = U::Error;
+
+    fn try_into(self) -> Result<U, U::Error> {
+        U::try_from(self)
+    }
+}
+
+/// A value has another size than what it should become.
+#[derive(Clone, Copy, Eq, Debug)]
+pub struct TryFromError;
+
+impl Display for TryFromError {
+    fn to_string(&self) -> String {
+        "the value does not fit".to_string()
+    }
+}
+
+impl<A: Whole, B: Whole> TryFrom<A> for B {
+    type Error = TryFromError;
+
+    fn try_from(x: A) -> Result<B, TryFromError> {
+        x.try_to().ok_or(TryFromError)
+    }
+}
+
+impl TryFrom<u32> for char {
+    type Error = TryFromError;
+
+    fn try_from(x: u32) -> Result<char, TryFromError> {
+        char::from_u32(x).ok_or(TryFromError)
+    }
+}
+
+impl<T, const N: usize> TryFrom<Vec<T>> for [T; N] {
+    /// The list, if it has another length.
+    type Error = Vec<T>;
+
+    fn try_from(x: Vec<T>) -> Result<[T; N], Vec<T>> {
+        x.into_array()
+    }
+}
+
+impl<T: Clone, const N: usize> TryFrom<&[T]> for [T; N] {
+    type Error = TryFromError;
+
+    fn try_from(x: &[T]) -> Result<[T; N], TryFromError> {
+        x.to_vec().into_array().map_err(|_| TryFromError)
     }
 }
 

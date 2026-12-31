@@ -981,7 +981,37 @@ impl Checker {
 
     fn no_defaults(&mut self, g: &Generics) {
         if let Some(d) = g.params.iter().find_map(|p| p.default.as_ref()) {
-            self.error("E0002", d.span, "only the parameters of a trait can have defaults");
+            self.error("E0002", d.span, "only the parameters of a type or trait can have defaults");
+        }
+    }
+
+    fn defaults_last(&mut self, g: &Generics) {
+        let first = g.params.iter().position(|p| p.default.is_some());
+        let Some(first) = first else { return };
+        if let Some(p) = g.params[first..].iter().find(|p| p.default.is_none()) {
+            let message = "a parameter without a default cannot come after one that has one";
+            self.error("E0002", p.name.span, message);
+        }
+    }
+
+    /// Adds the defaults of the type parameters that `args` leaves out, as in `Id` for `Id<u32>`.
+    fn default_args(&mut self, def: Def, args: &mut Vec<Ty>) {
+        let (ast, module) = match def {
+            Def::Adt(id) => match &self.adts[id].item.kind {
+                ItemKind::Struct(s) => (&s.generics, self.adts[id].module),
+                ItemKind::Enum(e) => (&e.generics, self.adts[id].module),
+                _ => return,
+            },
+            Def::Alias(id) => (&self.aliases[id].ast.generics, self.aliases[id].module),
+            _ => return,
+        };
+        while args.len() < ast.params.len() {
+            let Some(d) = &ast.params[args.len()].default else { return };
+            let generics = self.names_only(ast);
+            let of = generics[args.len()].of;
+            let mut inner = TyScope::new(module, &generics);
+            let ty = self.generic_arg(&GenericArg::Type(d.clone()), of, &mut inner);
+            args.push(ty.subst(args));
         }
     }
 
@@ -1059,7 +1089,7 @@ impl Checker {
                     }
                 }
                 self.generics(&t.generics, &[]);
-                self.no_defaults(&t.generics);
+                self.defaults_last(&t.generics);
                 if let Some(b) = t.generics.params.iter().flat_map(|p| &p.bounds).next() {
                     self.error("E0002", b.span, "an alias cannot have bounds");
                 }
@@ -1282,8 +1312,22 @@ impl Checker {
                 None => "mark it `pub` to use it from here".to_string(),
             });
         }
+        let in_rust = match (i, name.name.as_str()) {
+            (0, _) => None,
+            (i, "args") if path[i - 1].name == "env" => Some("write `std::env::Env::args()`"),
+            (i, "var") if path[i - 1].name == "env" => Some("write `std::env::Env::var(name)`"),
+            (
+                i,
+                "exit",
+            ) if path[i - 1].name
+                == "process" => { Some("`main` can return a `u8`, which is the exit status") }
+            _ => None,
+        };
         // Whoever knows more names adds what they suggest.
-        if let PathError::Missing(0) = error && let Some(text) = self.suggest(&name.name, &[]) {
+        if let Some(text) = in_rust {
+            d = d.help(text);
+        } else if let PathError::Missing(0) = error
+            && let Some(text) = self.suggest(&name.name, &[]) {
             d = d.help(text);
         } else if let PathError::Missing(_) = error
             && let Some(text) = crate::check::choices::from_rust(&name.name) {
@@ -1675,7 +1719,7 @@ impl Checker {
             == Some((Def::Trait(id), 1))
     }
 
-    fn resolve_from(
+    pub fn resolve_from(
         &self,
         m: ModId,
         path: &[&str],
@@ -2009,7 +2053,13 @@ impl Checker {
             ItemKind::Enum(e) => &e.generics,
             _ => panic("unreachable"),
         };
-        self.no_defaults(g);
+        self.defaults_last(g);
+        for (p, g) in g.params.iter().zip(&generics) {
+            if let Some(d) = &p.default {
+                let mut within = TyScope::new(module, &generics);
+                self.generic_arg(&GenericArg::Type(d.clone()), g.of, &mut within);
+            }
+        }
         let mut within = TyScope::new(module, &generics);
         self.preds(g, 0, &mut within);
         let preds = within.preds;
@@ -2604,6 +2654,20 @@ impl Checker {
                 Ty::Array(Box::new(ty), Box::new(n))
             }
             TypeKind::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| self.sized_ty(t, within)).collect()),
+            TypeKind::Of(on, None, name) => {
+                let on = self.ty(on, within);
+                self.assoc_ty(on, name, within)
+            }
+            TypeKind::Of(on, Some(tr), name) => {
+                let on = self.ty(on, within);
+                let Some(tr) = self.one_trait(&on, tr, within) else { return Ty::Error };
+                if !self.assoc_names(tr.id).contains(&name.name.as_str()) {
+                    let message = "`{self.traits[tr.id].name}` has no type `{name.name}`";
+                    self.error("E0207", name.span, message);
+                    return Ty::Error;
+                }
+                Ty::Assoc(Box::new(on), tr, name.name.clone())
+            }
             TypeKind::Never => Ty::Never,
             TypeKind::Known(id) => {
                 let args = within.generics.iter().enumerate().map(|(i, g)| g.param(i));
@@ -2718,6 +2782,13 @@ impl Checker {
         })
     }
 
+    /// The trait in `<T as Trait>`.
+    pub fn one_trait(&mut self, on: &Ty, tr: &Type, within: &mut TyScope) -> Option<TraitRef> {
+        let mut found = Vec::new();
+        self.bounds(on, &[tr.clone()], within, &mut found);
+        found.into_iter().next().map(|p| p.tr)
+    }
+
     fn path_ty(&mut self, p: &Path, within: &mut TyScope) -> Ty {
         if let [on, name] = &p.segments[..] && !p.global {
             let generic = last_position(&within.generics, |g| g.name == on.ident.name);
@@ -2830,6 +2901,7 @@ impl Checker {
             }
             tys.push(ty);
         }
+        self.default_args(def, &mut tys);
         if tys.is_empty() && let Some(f) = &mut within.infer {
             tys = (0..wanted).map(|_| f(span)).collect();
         }
@@ -2962,5 +3034,47 @@ pub fn overlaps(a: &Ty, b: &Ty) -> bool {
         (Ty::Ref(m, a), Ty::Ref(n, b)) => m == n && overlaps(a, b),
         (Ty::Array(a, n), Ty::Array(b, m)) => overlaps(n, m) && overlaps(a, b),
         _ => a == b,
+    }
+}
+
+/// Whether no type can be both of these, although each of their parts `overlaps`: one parameter would
+/// have to be two things, as `T` in `From<T> for T` next to `From<char> for String`.
+pub fn conflict(all: &[(&Ty, &Ty)]) -> bool {
+    let mut met = Vec::new();
+    for (a, b) in all {
+        met.append(&mut params_met(a, b));
+    }
+    met
+        .iter()
+        .enumerate()
+        .any(|(
+            i,
+            x,
+        )| { met[..i].iter().any(|y| x.0 == y.0 && x.1 == y.1 && !overlaps(&x.2, &y.2)) })
+}
+
+/// What stands on the other side of each parameter: whether it is one of `a`, its number, and that.
+fn params_met(a: &Ty, b: &Ty) -> Vec<(bool, usize, Ty)> {
+    let all = |xs: &Vec<Ty>, ys: &Vec<Ty>| {
+        let mut out = Vec::new();
+        for (a, b) in xs.iter().zip(ys) {
+            out.append(&mut params_met(a, b));
+        }
+        out
+    };
+    match (a, b) {
+        (Ty::Param(i, _), _) => Vec::from([(true, *i, b.clone())]),
+        (_, Ty::Param(i, _)) => Vec::from([(false, *i, a.clone())]),
+        (Ty::Adt(_, xs), Ty::Adt(_, ys)) | (Ty::Tuple(xs), Ty::Tuple(ys)) => all(xs, ys),
+        (Ty::Vec(a), Ty::Vec(b))
+        | (Ty::Box(a), Ty::Box(b))
+        | (Ty::Slice(a), Ty::Slice(b))
+        | (Ty::Ref(_, a), Ty::Ref(_, b)) => params_met(a, b),
+        (Ty::Array(a, n), Ty::Array(b, m)) => {
+            let mut out = params_met(a, b);
+            out.append(&mut params_met(n, m));
+            out
+        }
+        _ => Vec::new(),
     }
 }

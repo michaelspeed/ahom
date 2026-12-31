@@ -1,0 +1,78 @@
+//# names_of_traits: run
+trait Shape {
+    const SIDES: u32;
+    type Unit;
+    fn new() -> Self;
+    fn name(&self) -> String;
+
+    fn pick<T: Display>(t: T) -> String {
+        "{t}/{Self::SIDES}"
+    }
+}
+
+trait Named {
+    fn name(&self) -> String;
+}
+
+struct Sq;
+
+impl Shape for Sq {
+    const SIDES: u32 = 4;
+    type Unit = u8;
+
+    fn new() -> Sq {
+        Sq
+    }
+
+    fn name(&self) -> String {
+        "square".to_string()
+    }
+}
+
+impl Named for Sq {
+    fn name(&self) -> String {
+        "Sq".to_string()
+    }
+}
+
+fn first<I: Iterator>(it: I) -> Option<<I as Iterator>::Item> {
+    let mut it = it;
+    <I as Iterator>::next(&mut it)
+}
+
+fn conv<T>(x: T) -> String
+where
+    T: Into<String>,
+{
+    <T as Into<String>>::into(x)
+}
+
+fn unit(x: <Sq as Shape>::Unit) -> u8 {
+    x + 1
+}
+
+fn main() {
+    println(
+        "{<Sq as Shape>::SIDES} {<Sq>::SIDES} {<Sq as Shape>::pick(3)} {<Sq as Shape>::pick::<bool>(true)}",
+    );
+    println("{<Sq as Shape>::name(&Sq)} {<Sq as Named>::name(&<Sq as Shape>::new())}");
+    println("{first(3..5):?} {conv("x".to_string())} {unit(3)} {<Vec<i32>>::new().len()}");
+    let f = <i32 as Display>::to_string;
+    println("{f(&5)} {1 < 2 && 3 < 4}");
+}
+
+//= 4 4 3/4 true/4
+//= square Sq
+//= Some(3) x 4 0
+//= 5 true
+
+//# no_such_name: error E0207 `Display` has nothing named `show`
+fn main() {
+    println("{<i32 as Display>::show(&1)}");
+}
+
+//# no_such_trait: error E0205 `bool` does not have `Iterator`
+fn main() {
+    let mut x = true;
+    <bool as Iterator>::next(&mut x);
+}

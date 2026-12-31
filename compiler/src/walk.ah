@@ -9,7 +9,7 @@ pub fn expr(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> bool) {
         return;
     }
     match &mut e.kind {
-        ExprKind::Lit(_) | ExprKind::Path(_) | ExprKind::Continue(_) => {}
+        ExprKind::Lit(_) | ExprKind::Of(..) | ExprKind::Path(_) | ExprKind::Continue(_) => {}
         ExprKind::Text(parts) => {
             for p in parts {
                 if let StrPart::Expr { expr: e, .. } = p {

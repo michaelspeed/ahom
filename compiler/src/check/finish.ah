@@ -115,6 +115,11 @@ impl Body {
                 };
             }
         }
+        for (open, list) in take(&mut self.lists) {
+            if let Ty::Infer(_) = self.at(&open) {
+                self.unify(&open, &list);
+            }
+        }
     }
 
     fn settle(&mut self, l: Later) {

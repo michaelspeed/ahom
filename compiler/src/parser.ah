@@ -202,6 +202,7 @@ impl Parser {
         let Tok::P(all) = self.tok() else { return false };
         let rest = match (p, all.text()) {
             (">", ">>") => ">",
+            ("<", "<<") => "<",
             (">", ">=") => "=",
             (">", ">>=") => ">=",
             ("&", "&&") => "&",
@@ -421,6 +422,26 @@ impl Parser {
             self.bump();
             self.expect("[")?;
             let path = self.path(false)?;
+            if let [one] = &path.segments[..] && let Some(help) = rust_attr(&one.ident.name) {
+                let message = "there is no attribute `{one.ident.name}`";
+                self.diags.push(Diagnostic::error("E0002", path.span, message).help(help));
+                let mut depth = 0;
+                while depth > 0 || !self.at("]") {
+                    if self.at("(") {
+                        depth += 1;
+                    } else if self.at(")") {
+                        depth -= 1;
+                    } else if (match self.tok() {
+                            Tok::Eof => true,
+                            _ => false,
+                        }) {
+                        break;
+                    }
+                    self.bump();
+                }
+                self.expect("]")?;
+                continue;
+            }
             let args = if self.eat("(") {
                 AttrArgs::List(
                     self.list(")", |p| {
@@ -948,9 +969,10 @@ impl Parser {
         loop {
             let ident = self.path_ident()?;
             let mut args = Vec::new();
-            if in_type && self.at("<") || self.at("::") && self.nth_at(1, "<") {
+            let next = if self.at("::") { 1 } else { 0 };
+            if (in_type || next == 1) && (self.nth_at(next, "<") || self.two_opened(next)) {
                 self.eat("::");
-                self.bump();
+                self.expect("<")?;
                 args = self.generic_args()?;
             }
             segments.push(Segment { ident, args });
@@ -958,6 +980,47 @@ impl Parser {
                 return Ok(Path { global, segments, span: self.from(lo), within: None });
             }
         }
+    }
+
+    /// Whether the `<<` there opens two lists, as in `Vec<<T as Trait>::Name>`. It can also be the
+    /// operator, as in `x as u64 << 3`.
+    fn two_opened(&self, at: usize) -> bool {
+        if !self.nth_at(at, "<<") {
+            return false;
+        }
+        let mut depth = 1;
+        for i in at + 1..at + 60 {
+            let Tok::P(p) = self.nth(i) else { continue };
+            match p.text() {
+                "<" => depth += 1,
+                "<<" => depth += 2,
+                ">" => depth -= 1,
+                ">>" => depth -= 2,
+                ";" | "{{" | "}}" | "=" | ")" if depth == 1 => return false,
+                _ => continue,
+            }
+            if depth <= 0 {
+                return depth == 0 && self.nth_at(i + 1, "::");
+            }
+        }
+        false
+    }
+
+    /// `<T as Trait>::name`.
+    fn of_type(&mut self, in_type: bool) -> Res<(Box<Type>, Option<Box<Type>>, Segment)> {
+        self.expect("<")?;
+        let on = Box::new(self.ty()?);
+        let tr = if self.eat_word("as") { Some(Box::new(self.ty()?)) } else { None };
+        self.expect(">")?;
+        self.expect("::")?;
+        let ident = self.ident()?;
+        let mut args = Vec::new();
+        if !in_type && self.at("::") && self.nth_at(1, "<") {
+            self.bump();
+            self.bump();
+            args = self.generic_args()?;
+        }
+        Ok((on, tr, Segment { ident, args }))
     }
 
     fn generic_args(&mut self) -> Res<Vec<GenericArg>> {
@@ -1036,6 +1099,9 @@ impl Parser {
                 return Ok(Type { kind: tys.remove(0).kind, span: self.from(lo) });
             }
             TypeKind::Tuple(tys)
+        } else if self.at("<") || self.at("<<") {
+            let (on, tr, name) = self.of_type(true)?;
+            TypeKind::Of(on, tr, name.ident)
         } else if self.eat("!") {
             TypeKind::Never
         } else if self.eat_word("_") {
@@ -1102,6 +1168,13 @@ impl Parser {
         Ok(PatLit { negative, lit: self.lit()? })
     }
 
+    fn no_ref(&mut self) -> Res<Pat> {
+        let message = "`ref` is not a part of patterns";
+        let help = "take `&x` apart instead of `x`, and all names in the pattern are references";
+        self.diags.push(Diagnostic::error("E0002", self.span(), message).help(help));
+        Err(Failed)
+    }
+
     fn pat_inner(&mut self) -> Res<Pat> {
         let lo = self.span();
         let kind = if self.eat_word("_") {
@@ -1143,6 +1216,8 @@ impl Parser {
             } else {
                 PatKind::Lit(a)
             }
+        } else if self.at_word("ref") && self.name_at(1) {
+            return self.no_ref();
         } else if self.at_word("mut")
                 || self.name_at(0) && !["::", "(", "{{"].iter().any(|p| self.nth_at(1, p)) {
             let mutable = self.eat_word("mut");
@@ -1164,6 +1239,9 @@ impl Parser {
                     if self.eat("..") {
                         rest = true;
                         break;
+                    }
+                    if self.at_word("ref") && self.name_at(1) {
+                        return self.no_ref();
                     }
                     if self.at_word("mut") {
                         let lo = self.bump();
@@ -1726,6 +1804,10 @@ impl Parser {
                 }
                 return Ok(ExprKind::Tuple(items));
             }
+            Tok::P(p) if p.is("<") || p.is("<<") => {
+                let (on, tr, name) = self.of_type(false)?;
+                return Ok(ExprKind::Of(on, tr, name));
+            }
             Tok::P(p) if p.is("[") => {
                 self.bump();
                 if self.eat("]") {
@@ -2100,4 +2182,18 @@ fn formed(value: Expr, form: &Form) -> Expr {
     let arm = Arm { pat: Pat { kind: pat, span }, ty: None, guard: None, body: out, span };
     let value = at(ExprKind::Ref(false, Box::new(value)));
     at(ExprKind::Match(Box::new(value), Vec::from([arm])))
+}
+
+/// What to do instead of an attribute of Rust.
+fn rust_attr(name: &str) -> Option<&str> {
+    Some(match name {
+        "inline" | "cold" => "the compiler finds out what is worth it, so leave it out",
+        "must_use" => "leave it out; `linear struct` is for values that have to be used",
+        "allow" | "warn" | "deny" | "expect" => "leave it out",
+        "deprecated" => "say it in the documentation, with `///`",
+        "cfg" | "cfg_attr" => "`std::env::system()` says on which system a program runs",
+        "test" => "write `test \"what it shows\" {{ .. }}`",
+        "tokio" | "async_trait" => "no function has to be `async`; tasks wait by themselves",
+        _ => return None,
+    })
 }

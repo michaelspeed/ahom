@@ -2700,3 +2700,33 @@ pub fn overlaps(a: &Ty, b: &Ty) -> bool {
         _ => a == b,
     }
 }
+
+/// Whether no type can be both of these, although each of their parts `overlaps`: one parameter would
+/// have to be two things, as `T` in `From<T> for T` next to `From<char> for String`.
+pub fn conflict(all: &[(&Ty, &Ty)]) -> bool {
+    let met: Vec<_> = all.iter().flat_map(|(a, b)| params_met(a, b)).collect();
+    met.iter()
+        .enumerate()
+        .any(|(i, x)| met[..i].iter().any(|y| x.0 == y.0 && x.1 == y.1 && !overlaps(&x.2, &y.2)))
+}
+
+/// What stands on the other side of each parameter: whether it is one of `a`, its number, and that.
+fn params_met(a: &Ty, b: &Ty) -> Vec<(bool, usize, Ty)> {
+    match (a, b) {
+        (Ty::Param(i, _), _) => vec![(true, *i as usize, b.clone())],
+        (_, Ty::Param(i, _)) => vec![(false, *i as usize, a.clone())],
+        (Ty::Adt(_, xs), Ty::Adt(_, ys)) | (Ty::Tuple(xs), Ty::Tuple(ys)) => {
+            xs.iter().zip(ys).flat_map(|(a, b)| params_met(a, b)).collect()
+        }
+        (Ty::Vec(a), Ty::Vec(b))
+        | (Ty::Box(a), Ty::Box(b))
+        | (Ty::Slice(a), Ty::Slice(b))
+        | (Ty::Ref(_, a), Ty::Ref(_, b)) => params_met(a, b),
+        (Ty::Array(a, n), Ty::Array(b, m)) => {
+            let mut out = params_met(a, b);
+            out.extend(params_met(n, m));
+            out
+        }
+        _ => vec![],
+    }
+}

@@ -366,6 +366,8 @@ pub enum TypeKind {
     FnTrait(Ident, Vec<Type>, Option<Box<Type>>),
     Dyn(Vec<Type>),
     Impl(Vec<Type>),
+    /// `<T as Trait>::Name`, or `<T>::Name`.
+    Of(Box<Type>, Option<Box<Type>>, Ident),
     Never,
     Infer,
     /// A struct or an enum by its number. No source has this; derives use it.
@@ -544,6 +546,8 @@ pub enum Cond {
 pub enum ExprKind {
     /// `x is Some(_)`.
     Is(Box<Expr>, Box<Pat>),
+    /// `<T as Trait>::name`, or `<T>::name`.
+    Of(Box<Type>, Option<Box<Type>>, Segment),
     /// `'a: { .. break 'a x; .. }`.
     Labelled(Ident, Block),
     Lit(Lit),

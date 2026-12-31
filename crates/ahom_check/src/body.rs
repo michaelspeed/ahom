@@ -3182,6 +3182,21 @@ impl<'c, 'a> Body<'c, 'a> {
         loop {
             place.ty = self.at(&place.ty);
             let ty = place.ty.clone();
+            // The library has some of these as well, for paths such as `Vec::len`.
+            let known = matches!(
+                ty,
+                Ty::Vec(_)
+                    | Ty::Array(..)
+                    | Ty::Slice(_)
+                    | Ty::Str
+                    | Ty::String
+                    | Ty::Int(_)
+                    | Ty::Float(_)
+                    | Ty::Char
+            );
+            if known && let Some(e) = self.builtin_method(&place, name, args, span) {
+                return e;
+            }
             if let Some((true, id, impl_args)) = self.find_impl(&ty, &name.name, span) {
                 return self.user_method(id, impl_args, place, name, targs, args, span);
             }

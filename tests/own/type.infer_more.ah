@@ -1,0 +1,86 @@
+//# collect_in_closures: run
+fn main() {
+    {
+        let q: Vec<String> = ["ab", "c"].iter().map(|c| c.chars().rev().collect()).collect();
+        println("{q:?}");
+    }
+    {
+        let v = Vec::from(["b a", "c"]);
+        let w = v.iter().map(|s| s.split(" ").collect()).max_by_key(|p| p.len());
+        println("{w:?}");
+        let x = v.iter().map(|s| s.chars().collect()).collect();
+        println("{x:?}");
+    }
+    {
+        let v = Some("a b").map(|s| s.split(" ").collect()).unwrap_or_default();
+        println("{v:?}");
+        let n: HashMap<
+            String,
+            Vec<char>,
+        > = ["ab"].iter().map(|s| (s.to_string(), s.chars().collect())).collect();
+        println("{n:?}");
+    }
+    {
+        let r: Vec<HashSet<i32>> = (0..2).map(|i| (0..i).collect()).collect();
+        println("{r:?}");
+        let f = |s: &str| s.chars().collect();
+        let s: String = f("ab");
+        println("{s}");
+    }
+}
+
+//= ["ba", "c"]
+//= Some(["b", "a"])
+//= [['b', ' ', 'a'], ['c']]
+//= ["a", "b"]
+//= {"ab": ['a', 'b']}
+//= [{}, {0}]
+//= ab
+
+//# bounds_and_numbers: run
+fn main() {
+    {
+        println("{[1,5,2].iter().copied().reduce(|a, b| a.max(b)):?}");
+    }
+    {
+        let q: Result<Vec<i32>, String> = [Ok(1), Err("x".to_string())].into_iter().collect();
+        println("{q:?}");
+    }
+    {
+        let words = "a b".split(" ").map(|s| s.to_string()).collect::<Vec<_>>();
+        let n: HashSet<_> = words.iter().map(|s| s.len()).collect();
+        println("{n:?} {words.concat()}");
+    }
+    {
+        let w = [1, 2];
+        let n: BTreeSet<_> = w.iter().map(|x| x + 1).collect();
+        println("{n:?}");
+        let m = w.iter().map(|x| (x, "a")).collect::<HashMap<_, _>>();
+        println("{m.len()}");
+    }
+}
+
+//= Some(5)
+//= Err("x")
+//= {1} ab
+//= {2, 3}
+//= 2
+
+//# behind_references: run
+fn len(s: &str) -> usize {
+    s.len()
+}
+
+fn sum(s: &[i32]) -> i32 {
+    s.iter().sum()
+}
+
+fn main() {
+    let a = Some("ab").map(|s| s.chars().rev().collect()).unwrap();
+    println("{len(&a)}");
+    let b = Some(3).map(|n| (0..n).collect()).unwrap();
+    println("{sum(&b)}");
+}
+
+//= 2
+//= 3

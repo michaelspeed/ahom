@@ -1,0 +1,238 @@
+//! What a browser sends for a form: names with texts, and files.
+
+use super::crypto::{hex, random_bytes};
+use super::random::Random;
+use super::url::{decode, encode};
+
+/// One value of a form.
+#[derive(Clone, Eq, Debug)]
+pub struct Field {
+    pub name: String,
+    /// The name that a file had on the other computer. Anyone can send anything here, so it is no
+    /// path to write to.
+    pub file: Option<String>,
+    /// Such as `image/png`, as the other side says.
+    pub kind: Option<String>,
+    pub bytes: Vec<u8>,
+}
+
+impl Field {
+    /// `None` if it is not text.
+    pub fn text(&self) -> Option<String> {
+        String::from_utf8(&self.bytes)
+    }
+}
+
+/// The values of a form in their order. A name can be there more than once.
+#[derive(Clone, Eq, Debug)]
+pub struct Form {
+    pub fields: Vec<Field>,
+}
+
+impl Form {
+    pub fn new() -> Form {
+        Form { fields: Vec::new() }
+    }
+
+    /// The same form with one more text.
+    pub fn with(self, name: &str, value: &str) -> Form {
+        let mut out = self;
+        let bytes = value.to_string().into_bytes();
+        out.fields.push(Field { name: name.to_string(), file: None, kind: None, bytes });
+        out
+    }
+
+    /// The same form with one more file.
+    pub fn with_file(self, name: &str, file: &str, kind: &str, bytes: &[u8]) -> Form {
+        let mut out = self;
+        let (file, kind) = (Some(file.to_string()), Some(kind.to_string()));
+        out.fields.push(Field { name: name.to_string(), file, kind, bytes: bytes.to_vec() });
+        out
+    }
+
+    /// The first value with a name.
+    pub fn get(&self, name: &str) -> Option<&Field> from self {
+        self.fields.iter().find(|f| f.name == *name)
+    }
+
+    /// The first value with a name, if it is text.
+    pub fn text(&self, name: &str) -> Option<String> {
+        self.get(name)?.text()
+    }
+
+    /// Reads the body of a request, whose kind its header `Content-Type` tells. Gives `None` if this
+    /// is not a form, or a broken one.
+    pub(super) fn read(kind: &str, body: &[u8]) -> Option<Form> {
+        let (name, rest) = kind.split_once(";").unwrap_or((kind, ""));
+        match name.trim().to_ascii_lowercase().as_str() {
+            "application/x-www-form-urlencoded" => Some(from_pairs(&String::from_utf8(body)?)),
+            "multipart/form-data" => {
+                let mark = parameter(rest, "boundary")?;
+                if mark.is_empty() || mark.len() > 70 {
+                    return None;
+                }
+                from_parts(&mark, body)
+            }
+            _ => None,
+        }
+    }
+
+    /// The body for this form, and what `Content-Type` has to say.
+    pub(super) fn write(&self) -> (Vec<u8>, String) {
+        if self.fields.iter().all(|f| f.file.is_none()) {
+            let mut out = String::new();
+            for f in &self.fields {
+                if !out.is_empty() {
+                    out.push('&');
+                }
+                let text = f.text().unwrap_or(String::new());
+                out.push_str("{encode(&f.name)}={encode(&text)}");
+            }
+            return (out.into_bytes(), "application/x-www-form-urlencoded".to_string());
+        }
+        // Nobody can know it, so no file can hold it.
+        let mark = provide { Random::host } {
+            hex(&random_bytes(16))
+        };
+        let mut out: Vec<u8> = Vec::new();
+        for f in &self.fields {
+            let mut head = "--{mark}\r\nContent-Disposition: form-data; name=\"{quoted(&f.name)}\"";
+            if let Some(file) = &f.file {
+                head.push_str("; filename=\"{quoted(file)}\"");
+            }
+            if let Some(kind) = &f.kind {
+                let kind = kind.replace("\r", "").replace("\n", "");
+                head.push_str("\r\nContent-Type: {kind}");
+            }
+            head.push_str("\r\n\r\n");
+            out.extend_from_slice(head.as_bytes());
+            out.extend_from_slice(&f.bytes);
+            out.extend_from_slice(&[13, 10]);
+        }
+        out.extend_from_slice("--{mark}--\r\n".as_bytes());
+        (out, "multipart/form-data; boundary={mark}")
+    }
+}
+
+/// How browsers write a name between quotes.
+fn quoted(name: &str) -> String {
+    name.replace("\"", "%22").replace("\r", "%0D").replace("\n", "%0A")
+}
+
+fn from_pairs(text: &str) -> Form {
+    let mut out = Form::new();
+    for part in text.split("&").filter(|p| !p.is_empty()) {
+        let (name, value) = part.split_once("=").unwrap_or((part, ""));
+        let read = |s: &str| decode(&s.replace("+", " "));
+        out = out.with(&read(name), &read(value));
+    }
+    out
+}
+
+/// The value of `name` in a text such as `; name="a"; filename="b.png"`.
+fn parameter(text: &str, name: &str) -> Option<String> {
+    let mut rest = text;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c == ';' || c.is_whitespace());
+        if rest.is_empty() {
+            return None;
+        }
+        let (key, after) = rest.split_once("=")?;
+        let value = if let Some(inner) = after.strip_prefix("\"") {
+            let mut out = String::new();
+            let mut chars = inner.char_indices();
+            let mut end = None;
+            while let Some((i, c)) = chars.next() {
+                if c == '"' {
+                    end = Some(i + 1);
+                    break;
+                }
+                // Browsers send a path of Windows as it is, so only a quote can be protected.
+                if c == '\\' && inner[i + 1..].starts_with("\"") {
+                    chars.next();
+                    out.push('"');
+                } else {
+                    out.push(c);
+                }
+            }
+            rest = &inner[end?..];
+            out
+        } else {
+            let end = after.find(";").unwrap_or(after.len());
+            rest = &after[end..];
+            after[..end].trim().to_string()
+        };
+        if key.trim().to_ascii_lowercase() == *name {
+            return Some(value);
+        }
+    }
+}
+
+/// Where `what` starts in `all`, not before `from`.
+fn find(all: &[u8], what: &[u8], from: usize) -> Option<usize> {
+    let first = what[0];
+    let mut i = from;
+    while i + what.len() <= all.len() {
+        if all[i] == first && all[i..i + what.len()] == *what {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn from_parts(mark: &str, body: &[u8]) -> Option<Form> {
+    let mut out = Form::new();
+    let line = "\r\n--{mark}";
+    let line = line.as_bytes();
+    // The first mark needs no line before it.
+    let mut at = if body.starts_with(&line[2..]) {
+        line.len() - 2
+    } else {
+        find(body, line, 0)? + line.len()
+    };
+    loop {
+        if body[at..].starts_with("--".as_bytes()) {
+            return Some(out);
+        }
+        // Spaces may follow the mark.
+        while at < body.len() && (body[at] == 32 || body[at] == 9) {
+            at += 1;
+        }
+        if !body[at..].starts_with(&[13, 10]) {
+            return None;
+        }
+        // A part without headers starts with an empty line.
+        let head = find(body, &[13, 10, 13, 10], at)?;
+        let end = find(body, line, head + 2)?;
+        let lines = String::from_utf8(&body[at..head])?;
+        let mut field = Field { name: String::new(), file: None, kind: None, bytes: Vec::new() };
+        let mut named = false;
+        for l in lines.split("\r\n") {
+            let Some((name, value)) = l.split_once(":") else { continue };
+            match name.trim().to_ascii_lowercase().as_str() {
+                "content-disposition" => {
+                    let (kind, rest) = value.split_once(";").unwrap_or((value, ""));
+                    if kind.trim().to_ascii_lowercase() != "form-data" {
+                        return None;
+                    }
+                    let plain = |s: String| {
+                        s.replace("%22", "\"").replace("%0D", "\r").replace("%0A", "\n")
+                    };
+                    field.name = plain(parameter(rest, "name")?);
+                    field.file = parameter(rest, "filename").map(plain);
+                    named = true;
+                }
+                "content-type" => field.kind = Some(value.trim().to_string()),
+                _ => {}
+            }
+        }
+        if !named {
+            return None;
+        }
+        let start = (head + 4).min(end);
+        field.bytes = body[start..end].to_vec();
+        out.fields.push(field);
+        at = end + line.len();
+    }
+}

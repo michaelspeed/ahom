@@ -731,6 +731,17 @@ impl Formatter {
         self.path_with(p, "::<")
     }
 
+    fn of_type(&mut self, on: &Type, tr: Option<&Type>, name: Doc) -> Doc {
+        let mut d = Vec::from([text("<"), self.ty(on)]);
+        if let Some(tr) = tr {
+            d.push(text(" as "));
+            d.push(self.ty(tr));
+        }
+        d.push(text(">::"));
+        d.push(name);
+        cat(d)
+    }
+
     fn path_with(&mut self, p: &Path, open: &str) -> Doc {
         let mut d = Vec::new();
         for (i, s) in p.segments.iter().enumerate() {
@@ -791,6 +802,10 @@ impl Formatter {
                 n,
             ) => { cat(Vec::from([text("["), self.ty(t), text("; "), self.expr(n), text("]")])) }
             TypeKind::Tuple(ts) => self.tuple(ts, Self::ty),
+            TypeKind::Of(on, tr, name) => {
+                let name = self.name(name);
+                self.of_type(on, tr.as_deref(), name)
+            }
             TypeKind::Fn(ps, r) => self.fn_type(text("fn"), ps, r),
             TypeKind::FnTrait(n, ps, r) => {
                 let word = self.name(n);
@@ -1208,6 +1223,13 @@ impl Formatter {
                 l,
                 b,
             ) => { cat(Vec::from([self.label(&Some(l.clone())), self.block(b, true)])) }
+            ExprKind::Of(on, tr, s) => {
+                let mut name = self.name(&s.ident);
+                if !s.args.is_empty() {
+                    name = cat(Vec::from([name, self.generic_args(&s.args, "::<")]));
+                }
+                self.of_type(on, tr.as_deref(), name)
+            }
             ExprKind::Is(e, p) => cat(Vec::from([self.expr(e), text(" is "), self.pat(p)])),
             ExprKind::Unsafe(b) => self.word_block("unsafe ", b),
             ExprKind::Try(b) => self.word_block("try ", b),

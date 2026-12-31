@@ -1,6 +1,7 @@
 //! What the methods of `Iterator` return, and functions that make iterators.
 
 /// Every `step`-th item, from the first on.
+#[derive(Clone)]
 pub struct StepBy<I> {
     items: I,
     skip: usize,
@@ -83,6 +84,7 @@ impl<I: Iterator> Peekable<I> {
 }
 
 /// The items that a function has looked at.
+#[derive(Clone)]
 pub struct Inspect<I, F> {
     items: I,
     f: F,
@@ -103,6 +105,7 @@ impl<I: Iterator, F: FnMut(&I::Item)> Iterator for Inspect<I, F> {
 }
 
 /// What a function makes of the items, until it gives `None`.
+#[derive(Clone)]
 pub struct MapWhile<I, F, B> {
     items: I,
     f: F,
@@ -169,6 +172,7 @@ where
 }
 
 /// The items that a function gives, until it gives `None`.
+#[derive(Clone)]
 pub struct FromFn<F, T> {
     f: F,
 }
@@ -186,6 +190,7 @@ impl<T, F: FnMut() -> Option<T>> Iterator for FromFn<F, T> {
     }
 }
 
+#[derive(Clone)]
 pub struct Successors<T, F> {
     next: Option<T>,
     f: F,
@@ -206,6 +211,7 @@ impl<T, F: FnMut(&T) -> Option<T>> Iterator for Successors<T, F> {
     }
 }
 
+#[derive(Clone)]
 pub struct Repeat<T> {
     item: T,
 }

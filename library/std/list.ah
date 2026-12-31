@@ -418,11 +418,29 @@ struct Bare {
 impl<T, const N: usize> [T; N] {
     /// An array of what `f` makes of each item.
     pub fn map<U, F: FnMut(T) -> U>(self, f: F) -> [U; N] {
-        let mut all: Vec<U> = self.into_iter().map(f).collect();
-        let out = unsafe { (all.as_mut_ptr() as *mut [U; N]).read() };
-        // The items belong to the array now, and only their room is given back.
-        unsafe { (*(&mut all as *mut Vec<U> as *mut Bare)).len = 0 };
-        out
+        array_of(self.into_iter().map(f).collect())
+    }
+}
+
+/// An array of what `f` makes of the numbers from 0 on: `let a: [usize; 4] = array_from_fn(|i| i)`.
+pub fn array_from_fn<T, const N: usize, F: FnMut(usize) -> T>(f: F) -> [T; N] {
+    array_of((0..N).map(f).collect())
+}
+
+/// The items in an array. There have to be `N` of them.
+fn array_of<T, const N: usize>(items: Vec<T>) -> [T; N] {
+    let mut all = items;
+    assert(all.len() == N);
+    let out = unsafe { (all.as_mut_ptr() as *mut [T; N]).read() };
+    // The items belong to the array now, and only their room is given back.
+    unsafe { (*(&mut all as *mut Vec<T> as *mut Bare)).len = 0 };
+    out
+}
+
+impl<T> Vec<T> {
+    /// The items as an array, or the list again if it has another length.
+    pub fn into_array<const N: usize>(self) -> Result<[T; N], Vec<T>> {
+        if self.len() == N { Ok(array_of(self)) } else { Err(self) }
     }
 }
 
@@ -497,6 +515,9 @@ impl<T: Eq> Vec<T> {
 }
 
 /// The numbers of a range, the last one first: `(0..3).rev()`.
+/// What walks over the items of a list that is not needed any more.
+pub type IntoIter<T> = Items<T>;
+
 pub struct Down<T> {
     range: Range<T>,
 }
@@ -592,5 +613,58 @@ impl<T> [T] {
 
     pub fn sort_unstable_by_key<K: Ord, F: FnMut(&T) -> K>(&mut self, mut f: F) {
         self.sort_by(|a, b| f(a).cmp(&f(b)));
+    }
+}
+
+// What the compiler knows by itself, as functions with a path: `lists.map(Vec::len)`. In these, the
+// call is the one that the compiler knows.
+
+impl<T> Vec<T> {
+    pub fn len(&self) -> usize {
+        self.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.is_empty()
+    }
+
+    pub fn first(&self) -> Option<&T> {
+        self.first()
+    }
+
+    pub fn last(&self) -> Option<&T> {
+        self.last()
+    }
+
+    pub fn iter(&self) -> Items<&T> {
+        self.iter()
+    }
+}
+
+impl<T> [T] {
+    pub fn len(&self) -> usize {
+        self.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.is_empty()
+    }
+
+    pub fn first(&self) -> Option<&T> {
+        self.first()
+    }
+
+    pub fn last(&self) -> Option<&T> {
+        self.last()
+    }
+
+    pub fn iter(&self) -> Items<&T> {
+        self.iter()
+    }
+}
+
+impl<T: Clone> [T] {
+    pub fn to_vec(&self) -> Vec<T> {
+        self.to_vec()
     }
 }

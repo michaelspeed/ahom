@@ -1,0 +1,106 @@
+//# forms_cookies_and_tokens: run
+use std::http::{Cookie, Form, Request, Response};
+use std::json::{FromJson, ToJson};
+use std::jwt;
+use std::time::Clock;
+
+#[derive(FromJson, ToJson, Debug)]
+struct Claims {
+    sub: String,
+    exp: i64,
+}
+
+fn show(r: &Request) needs { Stdio } {
+    match r.form() {
+        None => println("no form"),
+        Some(form) => {
+            for f in &form.fields {
+                println("{f.name:?} {f.file:?} {f.kind:?} {f.text():?} {f.bytes.len()}");
+            }
+        }
+    }
+}
+
+fn raw(kind: &str, body: &str) -> Request {
+    let mut r = Request::new("POST", "/").with_header("Content-Type", kind);
+    r.body = body.to_string().into_bytes();
+    r
+}
+
+fn main() {
+    let form = Form::new().with("name", "Zoë & co").with("a=b", "1+1");
+    let r = Request::new("POST", "/").with_form(&form);
+    println("{r.text():?} {r.headers.get("Content-Type"):?}");
+    println("{r.form().as_ref() == Some(&form)}");
+    let files = form.with_file(
+        "photo",
+        "a\"b.png",
+        "image/png",
+        &[0, 13, 10, 45, 45, 255],
+    ).with("", "");
+    let r = Request::new("POST", "/").with_form(&files);
+    println("{r.form().as_ref() == Some(&files)}");
+    show(&r);
+    let kind = "multipart/form-data; charset=utf-8; boundary=\"x y\"";
+    show(
+        &raw(
+            kind,
+            "before\r\n--x y  \r\ncontent-disposition: form-data; name=a; filename=\"C:\\x\"\r\n\r\n\r\n--x y--",
+        ),
+    );
+    show(&raw(kind, "--x y\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nno end"));
+    show(&raw(kind, "--x y\r\nX: 1\r\n\r\n1\r\n--x y--"));
+    show(&raw("text/plain", "a=1"));
+    show(&raw("multipart/form-data", "a=1"));
+    let r = Response::new(
+        200,
+    ).with_cookie(&Cookie::new("s", "a; b\r\nX")).with_cookie(&Cookie::removed("t"));
+    for (n, v) in r.headers.iter() {
+        println("{n}: {v}");
+    }
+    let r = Request::get("/").with_header("Cookie", "a=1; s=\"x=y\"; b");
+    println("{r.cookie("a"):?} {r.cookie("s"):?} {r.cookie("b"):?}");
+
+    let key = "a very long secret that nobody knows".as_bytes();
+    let token = jwt::sign(&Claims { sub: "ann".to_string(), exp: 2000 }, key);
+    println("{token}");
+    provide { Clock::fixed(1999000, 1000) } {
+        println("{try { jwt::verify::<Claims>(&token, key)? }:?}");
+        println("{try { jwt::verify::<Claims>(&token, key)? }:?}");
+    }
+    provide { Clock::fixed(0, 0) } {
+        for t in [
+            token.replace("eyJzdWIi", "eyJzdWIj"),
+            "eyJhbGciOiJub25lIn0.eyJzdWIiOiJhIn0.".to_string(),
+            "a.b".to_string(),
+            jwt::sign(&5, key),
+        ] {
+            println("{try { jwt::verify::<Claims>(&t, key)? }.map_err(|e| e.to_string()):?}");
+        }
+        println("{try { jwt::verify::<Claims>(&token, "other".as_bytes())? }:?}");
+    }
+}
+
+//= Some("name=Zo%C3%AB%20%26%20co&a%3Db=1%2B1") Some("application/x-www-form-urlencoded")
+//= true
+//= true
+//= "name" None None Some("Zoë & co") 9
+//= "a=b" None None Some("1+1") 3
+//= "photo" Some("a\"b.png") Some("image/png") None 6
+//= "" None None Some("") 0
+//= "a" Some("C:\\x") None Some("") 0
+//= no form
+//= no form
+//= no form
+//= no form
+//= Set-Cookie: s=abX; Path=/; Secure; HttpOnly; SameSite=Lax
+//= Set-Cookie: t=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax
+//= Some("1") Some("x=y") None
+//= eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbm4iLCJleHAiOjIwMDB9.L4h-CGRUhM-3KV3o7KY5z-EZfUTfDyvJGhRTovrtAr8
+//= Ok(Claims { sub: "ann", exp: 2000 })
+//= Err(Expired)
+//= Err("the token was not made here")
+//= Err("this is not a token")
+//= Err("this is not a token")
+//= Err("this is not a token")
+//= Err(WrongSignature)

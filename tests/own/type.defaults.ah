@@ -1,0 +1,42 @@
+//# of_types_and_aliases: run
+struct Id<T = u32> {
+    v: T,
+}
+
+#[derive(Debug)]
+struct Two<A, B = Vec<A>> {
+    a: A,
+    b: [B; 2],
+}
+
+type Pair<T = i32> = (T, T);
+
+impl<T: Display> Id<T> {
+    fn show(&self) -> String {
+        "{self.v}"
+    }
+}
+
+fn plain(x: Id) -> u32 {
+    x.v
+}
+
+fn main() {
+    let a: Id = Id { v: 3 };
+    let b = Id { v: "x" };
+    println("{plain(a)} {b.show()} {Id { v: 2.5 }.show()}");
+    let t: Two<u8> = Two { a: 1, b: [Vec::from([2]), Vec::new()] };
+    let p: Pair = (1, 2);
+    println("{t:?} {p:?}");
+}
+
+//= 3 x 2.5
+//= Two { a: 1, b: [[2], []] } (1, 2)
+
+//# they_come_last: error E0002 a parameter without a default cannot come after one that has one
+struct Two<A = u8, B> {
+    a: A,
+    b: B,
+}
+
+fn main() {}

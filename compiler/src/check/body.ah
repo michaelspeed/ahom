@@ -135,6 +135,10 @@ pub struct Body {
     /// Associated types that the `impl` around the body sets.
     pub assoc: HashMap<String, Ty>,
     goals: Vec<Goal>,
+    /// What `collect` makes if nothing else says it: a type that is open, and the list.
+    pub lists: Vec<(Ty, Ty)>,
+    /// Every `Goal::Part` that there was.
+    parts: Vec<Pred>,
     /// Closures of this body, whose types can still be open.
     closures: Vec<usize>,
     /// Closures that are used in a way that asks for a certain kind.
@@ -173,6 +177,9 @@ pub enum KindOf {
 /// Something about traits that has to be true, and may also tell what a type is.
 pub enum Goal {
     Holds(Pred, Span),
+    /// A bound of the only `impl` that fits another goal. It can say what open types are, and the
+    /// other goal reports it if it does not hold.
+    Part(Pred, Span),
     /// `out` is the associated type `name`.
     Is { ty: Ty, tr: TraitRef, name: String, out: Ty, span: Span },
 }
@@ -437,6 +444,8 @@ impl Body {
             fixed: false,
             assoc: HashMap::new(),
             goals: Vec::new(),
+            lists: Vec::new(),
+            parts: Vec::new(),
             closures: Vec::new(),
             kinds: Vec::new(),
             marks: Vec::new(),
@@ -686,9 +695,13 @@ impl Body {
         while take(&mut moved) {
             self.sync_closures();
             for g in take(&mut self.goals) {
+                let count = self.goals.len();
                 match self.pursue(g) {
                     Ok(()) => moved = true,
-                    Err(g) => self.goals.push(g),
+                    Err(g) => {
+                        moved = moved || self.goals.len() > count;
+                        self.goals.push(g);
+                    }
                 }
             }
         }
@@ -706,7 +719,8 @@ impl Body {
 
     fn pursue(&mut self, g: Goal) -> Result<(), Goal> {
         let (ty, tr, span) = match &g {
-            Goal::Holds(p, span) => (self.full(&p.ty), self.full_ref(&p.tr), *span),
+            Goal::Holds(p, span)
+            | Goal::Part(p, span) => (self.full(&p.ty), self.full_ref(&p.tr), *span),
             Goal::Is { ty, tr, span, .. } => (self.full(ty), self.full_ref(tr), *span),
         };
         let ty = self.ck.normalize(&ty);
@@ -714,13 +728,16 @@ impl Body {
             Answer::Yes(s) => s,
             Answer::Maybe(found) => {
                 // With one candidate left, its shape is what the open types must be.
-                let open = tr.args.iter().any(Ty::is_open) || is_call(tr.id);
+                let open = ty.is_open() || tr.args.iter().any(Ty::is_open) || is_call(tr.id);
                 match &found[..] {
                     [s] if open
                         && !(match ty {
                             Ty::Infer(_) => true,
                             _ => false,
-                        }) => self.commit(s, &ty, &tr, span),
+                        }) => {
+                        self.commit(s, &ty, &tr, span);
+                        self.add_parts(s, &ty, &tr, span);
+                    }
                     _ => {}
                 }
                 return Err(g);
@@ -728,6 +745,7 @@ impl Body {
             Answer::No => {
                 match &g {
                     Goal::Holds(..) => self.refused(&ty, &tr, span),
+                    Goal::Part(..) => {}
                     // The bound that makes the name usable is a goal of its own.
                     Goal::Is { out, .. } => {
                         self.unify(out, &Ty::Error);
@@ -773,6 +791,7 @@ impl Body {
                     }
                 }
             }
+            Goal::Part(..) => {}
             Goal::Is { name, out, .. } => {
                 let found = self.ck.project(&ty, &tr, &name);
                 if !self.unify(&out, &found) {
@@ -825,6 +844,42 @@ impl Body {
         };
         for (a, b) in args.iter().zip(&tr.args) {
             self.unify(b, a);
+        }
+    }
+
+    /// Looks into the bounds of an `impl` that is the only one left, for what they say about types
+    /// that are open.
+    fn add_parts(&mut self, s: &Source, ty: &Ty, tr: &TraitRef, span: Span) {
+        let Source::Impl(i, _) = s else { return };
+        let def = &self.ck.trait_impls[*i];
+        if def.preds.is_empty() {
+            return;
+        }
+        let (n, on, preds) = (def.generics, def.ty.clone(), def.preds.clone());
+        let of = def.of_trait.clone().unwrap();
+        let vars: Vec<Ty> = (0..n).map(|_| self.any(span)).collect();
+        self.unify(&on.subst(&vars), ty);
+        for (a, b) in of.args.iter().zip(&tr.args) {
+            self.unify(&a.subst(&vars), b);
+        }
+        for v in &vars {
+            if self.at(v) == *v {
+                self.unify(v, &Ty::Error);
+            }
+        }
+        for p in preds {
+            let p = p.subst(&vars);
+            let (on, tr) = (self.full(&p.ty), self.full_ref(&p.tr));
+            let broken = |t: &Ty| t.any(|t| *t == Ty::Error);
+            let open = on.is_open() || tr.args.iter().any(Ty::is_open);
+            if !open || broken(&on) || tr.args.iter().any(broken) {
+                continue;
+            }
+            let same = |p: &Pred| self.full(&p.ty) == on && self.full_ref(&p.tr) == tr;
+            if !self.parts.iter().any(same) {
+                self.parts.push(Pred { ty: on.clone(), tr: tr.clone(), assoc: Vec::new() });
+                self.goals.push(Goal::Part(Pred { ty: on, tr, assoc: Vec::new() }, span));
+            }
         }
     }
 
@@ -938,11 +993,37 @@ impl Body {
             ) {
             return self.to_dyn(e, inner, to.clone());
         }
+        if let (Ty::Ref(false, t), Ty::Ref(_, u)) = (&to, &from)
+            && self.at(t) == Ty::str_ref()
+                && (match self.at(u) {
+                    Ty::Str | Ty::String => true,
+                    _ => false,
+                }) {
+            // `m.get("a")`, where the keys are `&str`.
+            let span = e.span;
+            let text = self.coerce(e, &Ty::str_ref());
+            return mk(ExprKind::Ref(false, Box::new(text)), to, span);
+        }
         if let (Ty::Ref(m_to, to_inner), Ty::Ref(m_from, from_inner)) = (&to, &from)
             && (*m_from || !m_to) {
             let span = e.span;
             let goal = self.at(to_inner);
             let mut inner = self.at(from_inner);
+            if (match inner {
+                    Ty::Infer(_) => true,
+                    _ => false,
+                })
+                    && self.lists.iter().any(|l| self.at(&l.0) == inner) {
+                // What `collect` makes has a size.
+                match goal {
+                    Ty::Slice(_) => self.settle_now(&inner),
+                    Ty::Str => {
+                        self.unify(&inner, &Ty::String);
+                    }
+                    _ => {}
+                }
+                inner = self.at(&inner);
+            }
             if (match goal {
                     Ty::Infer(_) => true,
                     _ => false,
@@ -1250,6 +1331,16 @@ impl Body {
     }
 
     fn def_ty(&mut self, def: Def, args: &[ast::GenericArg], span: Span) -> Option<Ty> {
+        // In `Id {{ v: 1 }}` and `Id::new()`, the types are found, and not the defaults.
+        let count = match def {
+            Def::Adt(id) if args.is_empty() => self.ck.adts[id].generics.len(),
+            _ => 0,
+        };
+        let open = ast::Type { kind: ast::TypeKind::Infer, span };
+        let found: Vec<
+            ast::GenericArg,
+        > = (0..count).map(|_| ast::GenericArg::Type(open.clone())).collect();
+        let args = if count > 0 { &found[..] } else { args };
         let vars = &mut self.vars;
         let mut infer = |span: Span| {
             vars.push(Var { kind: VarKind::Any, value: None, span });
@@ -1699,7 +1790,14 @@ impl Body {
                 }
                 mk(ExprKind::Text(out), Ty::String, span)
             }
-            A::Path(p) => self.path(p, span),
+            A::Path(p) => {
+                let v = self.lookup(p);
+                self.value_of(v, span)
+            }
+            A::Of(on, tr, name) => {
+                let v = self.of_type(on, tr.as_deref(), name);
+                self.value_of(v, span)
+            }
             A::Struct {
                 path,
                 fields,
@@ -2569,7 +2667,7 @@ impl Body {
         value: &ast::Expr,
         span: Span,
     ) -> Expr {
-        if let (None, ast::ExprKind::Tuple(_)) = (op, &place.kind) {
+        if let (None, ast::ExprKind::Tuple(_) | ast::ExprKind::Array(_)) = (op, &place.kind) {
             let mut sets = Vec::new();
             let (pat, ty) = self.assign_parts(place, &mut sets);
             let init = self.check(value, &ty);
@@ -2628,6 +2726,19 @@ impl Body {
                 }
                 let ty = Ty::Tuple(tys);
                 return (pat(tir::PatKind::Tuple(pats), &ty), ty);
+            }
+            ast::ExprKind::Array(parts) => {
+                let item = self.any(span);
+                let mut pats = Vec::new();
+                for p in parts {
+                    let (one, ty) = self.assign_parts(p, sets);
+                    if !self.unify(&item, &ty) {
+                        self.mismatch(p.span, &item, &ty);
+                    }
+                    pats.push(one);
+                }
+                let ty = Ty::array(item, parts.len() as u64);
+                return (pat(tir::PatKind::Slice(pats, None), &ty), ty);
             }
             ast::ExprKind::Path(p) if p.segments.len() == 1 && p.segments[0].ident.name == "_" => {
                 let ty = self.any(span);
@@ -2964,8 +3075,34 @@ impl Body {
 
     // Paths, fields and calls
 
-    fn path(&mut self, p: &ast::Path, span: Span) -> Expr {
-        match self.lookup(p) {
+    /// `<T as Trait>::name`.
+    fn of_type(&mut self, on: &ast::Type, tr: Option<&ast::Type>, name: &ast::Segment) -> Value {
+        let on = self.ty(on);
+        let Some(tr) = tr else { return self.associated(&on, name, name.ident.span) };
+        let vars = &mut self.vars;
+        let mut infer = |span: Span| {
+            vars.push(Var { kind: VarKind::Any, value: None, span });
+            Ty::Infer(vars.len() - 1)
+        };
+        let mut within = TyScope {
+            module: self.module,
+            generics: &self.generics,
+            self_ty: self.self_ty.as_ref(),
+            preds: self.ck.env.clone(),
+            assoc: Some(&self.assoc),
+            unnamed: None,
+            result_of: None,
+            infer: Some(&mut infer),
+        };
+        let found = self.ck.one_trait(&on, tr, &mut within);
+        match found {
+            Some(tr) => self.trait_item(tr.id, Some((on, tr)), name, name.ident.span),
+            None => Value::Error,
+        }
+    }
+
+    fn value_of(&mut self, v: Value, span: Span) -> Expr {
+        match v {
             Value::Local(id) => self.variable(id, span),
             Value::Variant(adt, variant, args) => {
                 let v = &self.ck.adts[adt].variants[variant];
@@ -3156,8 +3293,17 @@ impl Body {
                     Ok((Def::Adt(_) | Def::Alias(_), n)) if n == path.segments.len() => true,
                     _ => false,
                 }) {
-            let kind = ast::TypeKind::Path(path.clone());
-            let ty = self.ty(&ast::Type { kind, span: path.span });
+            let ty = match self.ck.resolve(self.module, path, Ns::Type) {
+                Ok(
+                    (def @ Def::Adt(_), n),
+                ) => {
+                    self.def_ty(def, &path.segments[n - 1].args, path.span).unwrap_or(Ty::Error)
+                }
+                _ => {
+                    let kind = ast::TypeKind::Path(path.clone());
+                    self.ty(&ast::Type { kind, span: path.span })
+                }
+            };
             if let Ty::Adt(id, args) = &ty && !self.ck.adts[*id].is_enum {
                 return Some((*id, 0, args.clone()));
             }
@@ -3272,6 +3418,42 @@ impl Body {
         }
     }
 
+    /// The same where the type has to be known now. Numbers that what is left depends on get the type
+    /// that they would have in the end.
+    fn settle_now(&mut self, ty: &Ty) {
+        self.settle_ty(ty);
+        while let Ty::Infer(_) = self.at(ty) {
+            let is_list = |s: &Self, l: &(Ty, Ty)| s.at(&l.0) == s.at(ty);
+            if let Some(i) = (0..self.lists.len()).find(|i| is_list(self, &self.lists[*i])) {
+                let (open, list) = self.lists.remove(i);
+                self.unify(&open, &list);
+                self.progress();
+                continue;
+            }
+            let mut tys = Vec::new();
+            for g in &self.goals {
+                let (ty, tr) = match g {
+                    Goal::Holds(p, _) | Goal::Part(p, _) => (&p.ty, &p.tr),
+                    Goal::Is { ty, tr, .. } => (ty, tr),
+                };
+                tys.push(self.full(ty));
+                tys.extend(tr.args.iter().map(|t| self.full(t)));
+            }
+            let numbers = (0..self.vars.len()).filter(|v| {
+                let var = &self.vars[*v];
+                var.kind != VarKind::Any
+                    && var.value.is_none()
+                    && tys.iter().any(|t| t.any(|t| *t == Ty::Infer(*v)))
+            });
+            let open: Vec<Ty> = numbers.map(Ty::Infer).collect();
+            if open.is_empty() {
+                return;
+            }
+            open.iter().for_each(|t| self.close_number(t));
+            self.progress();
+        }
+    }
+
     fn unknown(&mut self, span: Span) -> Expr {
         let d = Diagnostic::error(
             "E0202",
@@ -3284,7 +3466,7 @@ impl Body {
 
     fn field(&mut self, e: &ast::Expr, name: &Ident, span: Span) -> Expr {
         let base = self.expr(e, None);
-        self.settle_ty(&base.ty);
+        self.settle_now(&base.ty);
         if marked(&name.name) {
             self.choose_member(&base);
         }
@@ -3330,7 +3512,7 @@ impl Body {
 
     fn index(&mut self, e: &ast::Expr, i: &ast::Expr, span: Span) -> Expr {
         let base = self.expr(e, None);
-        self.settle_ty(&base.ty);
+        self.settle_now(&base.ty);
         let mut base = self.deref_until(base, |_| false);
         while is_user(&base.ty) && !self.is_indexed(&base.ty) && let Some(held) = self.held(&base) {
             base = self.deref_until(held, |_| false);
@@ -3401,12 +3583,13 @@ impl Body {
         if self.indexed(&ty, &index) {
             return self.index_call(base, index, span);
         }
-        // `m["a"]` works for a map with keys of the type `String`.
-        let text = Ty::String.shared();
+        // `m["a"]` works for a map with keys of the type `String` or `&str`.
         if self.at(&index.ty) == Ty::str_ref() {
-            let index = self.coerce(index, &text);
-            if self.indexed(&ty, &index) {
-                return self.index_call(base, index, span);
+            for of in [Ty::String, Ty::str_ref()] {
+                let index = self.coerce(index.clone(), &of.shared());
+                if self.indexed(&ty, &index) {
+                    return self.index_call(base, index, span);
+                }
             }
         }
         self.no_index(&base.ty, span)
@@ -3488,9 +3671,16 @@ impl Body {
         wanted: Option<&Ty>,
         span: Span,
     ) -> Expr {
-        let ast::ExprKind::Path(p) = &f.kind else {
-            let f = self.expr(f, None);
-            return self.call_value(f, args, span);
+        let p = match &f.kind {
+            ast::ExprKind::Path(p) => p,
+            ast::ExprKind::Of(on, tr, name) => {
+                let v = self.of_type(on, tr.as_deref(), name);
+                return self.call_of(v, f.span, args, wanted, span);
+            }
+            _ => {
+                let f = self.expr(f, None);
+                return self.call_value(f, args, span);
+            }
         };
         if self.pure
                 && (match &p.segments[..] {
@@ -3499,7 +3689,19 @@ impl Body {
                 }) {
             return self.old(args, span);
         }
-        match self.lookup(p) {
+        let v = self.lookup(p);
+        self.call_of(v, p.span, args, wanted, span)
+    }
+
+    fn call_of(
+        &mut self,
+        v: Value,
+        at: Span,
+        args: &[ast::Expr],
+        wanted: Option<&Ty>,
+        span: Span,
+    ) -> Expr {
+        match v {
             Value::Variant(adt, variant, targs) => {
                 let v = &self.ck.adts[adt].variants[variant];
                 if v.shape != Shape::Tuple {
@@ -3514,7 +3716,7 @@ impl Body {
                 self.require(&preds, &targs, span);
                 let tys: Vec<Ty> = fields.iter().map(|f| self.inst(&f.2, &targs, span)).collect();
                 for (visible, name, _) in &fields {
-                    self.seen(*visible, &Ident { name: name.clone(), span: p.span });
+                    self.seen(*visible, &Ident { name: name.clone(), span: at });
                 }
                 let ty = Ty::Adt(adt, targs);
                 // What is wanted can help the arguments, as in `Some(&text)`.
@@ -3548,11 +3750,11 @@ impl Body {
                 self.err(span)
             }
             Value::Local(id) => {
-                let f = self.variable(id, f.span);
+                let f = self.variable(id, at);
                 self.call_value(f, args, span)
             }
-            Value::Const(..) | Value::Param(..) => {
-                let f = self.path(p, f.span);
+            other @ (Value::Const(..) | Value::Param(..)) => {
+                let f = self.value_of(other, at);
                 self.call_value(f, args, span)
             }
         }
@@ -3560,7 +3762,7 @@ impl Body {
 
     /// Calls a closure, a function pointer, or something with an `Fn` bound.
     fn call_value(&mut self, mut f: Expr, args: &[ast::Expr], span: Span) -> Expr {
-        self.settle_ty(&f.ty);
+        self.settle_now(&f.ty);
         self.close_number(&f.ty);
         self.sync_closures();
         let (params, ret) = loop {
@@ -3812,11 +4014,20 @@ impl Body {
         let on = self.full(&items.ty);
         let mut out = self.method_on(items, name, &[], &[], span);
         let Some(goal) = goal else { return Some(out) };
+        let open = (match self.at(&goal) {
+            Ty::Infer(v) => self.vars[v].kind == VarKind::Any,
+            _ => false,
+        });
+        if open {
+            // The code around it can still say what it wants.
+            self.lists.push((goal.clone(), out.ty.clone()));
+        }
         if word == "collect"
             && let ExprKind::Call(_, _, given) = &mut out.kind
             && given.len() == 1
                 && !(match self.at(&goal) {
-                    Ty::Vec(_) | Ty::Infer(_) | Ty::Error | Ty::Never => true,
+                    Ty::Infer(_) => !open,
+                    Ty::Vec(_) | Ty::Error | Ty::Never => true,
                     _ => false,
                 }) {
             let to = self.ck.normalize(&self.full(&goal));
@@ -3901,7 +4112,7 @@ impl Body {
                 VarKind::Int => self.unify(&recv.ty, &Ty::Int(IntTy::I32)),
                 VarKind::Float => self.unify(&recv.ty, &Ty::Float(64)),
                 VarKind::Any => {
-                    self.progress();
+                    self.settle_now(&recv.ty);
                     if let Ty::Infer(_) = self.at(&recv.ty) {
                         return self.unknown(recv.span);
                     }
@@ -3916,6 +4127,21 @@ impl Body {
         loop {
             place.ty = self.at(&place.ty);
             let ty = place.ty.clone();
+            // The library has some of these as well, for paths such as `Vec::len`.
+            let known = (match ty {
+                Ty::Vec(_)
+                | Ty::Array(..)
+                | Ty::Slice(_)
+                | Ty::Str
+                | Ty::String
+                | Ty::Int(_)
+                | Ty::Float(_)
+                | Ty::Char => true,
+                _ => false,
+            });
+            if known && let Some(e) = self.builtin_method(&place, name, args, span) {
+                return e;
+            }
             if let Some((true, id, impl_args)) = self.find_impl(&ty, &name.name, span) {
                 return self.user_method(id, impl_args, place, name, targs, args, span);
             }
@@ -3947,6 +4173,20 @@ impl Body {
                 [] => {}
                 [tr] => {
                     let id = self.ck.traits[tr.id].function(&name.name);
+                    let whole = (match (&ty, self.ck.fns[id].self_kind) {
+                        (Ty::Slice(_) | Ty::Str, Some(SelfKind::Value)) => true,
+                        _ => false,
+                    });
+                    if whole {
+                        // Such a value cannot be given away, but a reference to it can.
+                        for a in &tr.args {
+                            if let Ty::Infer(v) = a {
+                                self.vars[*v].value = Some(Ty::Error);
+                            }
+                        }
+                        place = self.borrow(place, false);
+                        continue;
+                    }
                     let all = once(ty).chain(tr.args.iter().cloned()).collect();
                     return self.user_method(id, all, place, name, targs, args, span);
                 }
@@ -3966,7 +4206,13 @@ impl Body {
                     self.close_number(&ty);
                     continue;
                 }
-                Ty::Infer(_) => return self.unknown(recv.span),
+                Ty::Infer(_) => {
+                    self.settle_now(&ty);
+                    if self.at(&ty) == ty {
+                        return self.unknown(recv.span);
+                    }
+                    continue;
+                }
                 _ => {}
             }
             // Lists have the methods of slices as well, and a `String` those of `str`.

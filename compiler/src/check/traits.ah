@@ -608,7 +608,7 @@ impl Checker {
         Some(Pred { ty: on.clone(), tr: TraitRef { id, args }, assoc })
     }
 
-    fn assoc_names(&self, id: TraitId) -> Vec<&str> {
+    pub fn assoc_names(&self, id: TraitId) -> Vec<&str> {
         let ast = self.traits[id].ast;
         let names = ast.members.iter().filter_map(|m| match &m.kind {
             ItemKind::TypeAlias(t) => Some(t.name.name.as_str()),
@@ -778,7 +778,9 @@ impl Checker {
                 && !self.apart(other, &ty)
                 && !self.apart(def, &other.ty)
                 && o.args.iter().zip(&tr.args).all(|(a, b)| crate::check::defs::overlaps(a, b));
-            if same {
+            let mut all = Vec::from([(&other.ty, &ty)]);
+            all.extend(o.args.iter().zip(&tr.args));
+            if same && !crate::check::defs::conflict(&all) {
                 let message = "`{name}` is implemented twice for `{self.show(&ty)}`";
                 let d = Diagnostic::error("E0102", span, message).see(other.span, "also here");
                 self.diags.push(d);
