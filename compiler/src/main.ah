@@ -25,7 +25,7 @@ fn main() {
     let args = Env::args();
     if args.len() < 2 {
         eprintln(
-            "usage: ahomc tokens|tree|format|load|check|found FILE.., or ahomc build FILE OUT",
+            "usage: ahomc tokens|tree|format|load|check|found FILE.., ahomc build FILE OUT, or ahomc objects FOLDER FILE..",
         );
         return;
     }
@@ -34,6 +34,18 @@ fn main() {
     }
     if args[0] == "build" && args.len() == 3 {
         return build_file(&args[1], &args[2]);
+    }
+    if args[0] == "objects" {
+        for path in args[2..].iter() {
+            let name = path.split("/").last().unwrap_or(path);
+            let name = name.strip_suffix(".ah").unwrap_or(name);
+            if let Some(bytes) = object_of(path, &"ahom_start_{name}") {
+                Files::write(&"{args[1]}/{name}.o", &bytes) catch {
+                    e => eprintln("cannot write the object of {path}: {e:?}"),
+                };
+            }
+        }
+        return;
     }
     if args[0] == "load" {
         return load_files(&args[1..]);
@@ -86,29 +98,60 @@ fn library() -> check::Library needs { Env, Files } fails { IoError } {
     check::Library { prelude, modules }
 }
 
-/// Makes a native program.
-fn build_file(path: &str, out: &str) needs { Env, Files, Programs, Random, Stdio } {
+/// Checks a program, and does something with it if nothing is wrong.
+fn checked<
+    T,
+    F: FnOnce(&mut check::tir::Program, &SourceMap) -> Result<T, String>,
+>(path: &str, f: F) -> Option<T> needs { Env, Files, Programs, Random, Stdio } {
     let std = library() catch {
-        e: IoError => return eprintln("cannot read the standard library: {e:?}"),
+        e: IoError => {
+            eprintln("cannot read the standard library: {e:?}");
+            return None;
+        }
     };
     let mut loaded = match loader::load(path) {
         Ok(loaded) => loaded,
-        Err(e) => return eprintln("cannot read {path}: {e:?}"),
+        Err(e) => {
+            eprintln("cannot read {path}: {e:?}");
+            return None;
+        }
     };
     let mut diags = take(&mut loaded.diags);
+    let mut out = None;
     if diags.is_empty() {
         let how = check::Options::new();
         let found = check::check(&std, &mut loaded.map, &loaded.root, how);
         diags = found.diags;
         if let Some(mut program) = found.program {
-            if let Err(e) = native::build(&mut program, &loaded.map, out) {
-                eprintln(&e);
+            match f(&mut program, &loaded.map) {
+                Ok(v) => out = Some(v),
+                Err(e) => eprintln("{path}: {e}"),
             }
         }
     }
     for d in &diags {
         eprint(&d.render(&loaded.map));
     }
+    out
+}
+
+/// Makes a native program.
+fn build_file(path: &str, out: &str) needs { Env, Files, Programs, Random, Stdio } {
+    let made = checked(path, |p, map| {
+        Ok((native::object(p, map, "ahom_start")?, take(&mut p.libraries)))
+    });
+    let Some((bytes, libraries)) = made else { return };
+    if let Err(e) = native::link(&bytes, &libraries, out) {
+        eprintln(&e);
+    }
+}
+
+/// The object file of a program, whose function `start` runs it.
+fn object_of(
+    path: &str,
+    start: &str,
+) -> Option<Vec<u8>> needs { Env, Files, Programs, Random, Stdio } {
+    checked(path, |p, map| native::object(p, map, start))
 }
 
 /// Reads programs with all their modules and packages, and prints them.

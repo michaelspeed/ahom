@@ -289,17 +289,122 @@ fn compare(programs: &[(String, String)], fuel: Option<u64>, debug: bool) -> usi
             Err(e) => differs(i, &wanted, e),
         }
     }
-    let exe = temp_file();
-    ahom_native::bundle(&objects, &exe).unwrap();
-    let got = each(ready.len(), |n| native(&exe, ready[n].0));
-    let _ = std::fs::remove_file(&exe);
+    let got = run_all(&objects);
     for ((i, wanted), got) in ready.iter().zip(got) {
         if got != *wanted {
             differs(*i, wanted, format!("{got:?}"));
         }
     }
+    if OWN_CODE && !debug {
+        let of = |i: &usize| (*i, programs[*i].1.as_str());
+        let made = own_objects(&ready.iter().map(|r| of(&r.0)).collect::<Vec<_>>());
+        let got = run_all(&made);
+        for ((i, wanted), got) in ready.iter().zip(got) {
+            // There, the program has its number as a name.
+            let got = (got.0, got.1, got.2.replace(&format!("{i}.ah:"), "case.ah:"));
+            if got != *wanted {
+                differs(*i, wanted, format!("{got:?} from the compiler in Ahom"));
+            }
+        }
+    }
     assert!(failed.is_empty(), "{} differ\n{}", failed.len(), failed.join("\n"));
     ready.len()
+}
+
+/// Whether the compiler in Ahom can write machine code for this system.
+const OWN_CODE: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+
+/// Puts programs into one file, and runs each.
+fn run_all(objects: &[(usize, Vec<u8>)]) -> Vec<Outcome> {
+    let exe = temp_file();
+    ahom_native::bundle(objects, &exe).unwrap();
+    let got = each(objects.len(), |n| native(&exe, objects[n].0));
+    let _ = std::fs::remove_file(&exe);
+    got
+}
+
+/// The compiler in Ahom, as the one in Rust makes it.
+fn ahomc() -> &'static Path {
+    static MADE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    MADE.get_or_init(|| {
+        let exe = temp_file();
+        let (status, _, err) = ahom(&["build", "compiler", "-o", exe.to_str().unwrap()]);
+        assert_eq!((status, err.as_str()), (0, ""));
+        exe
+    })
+}
+
+/// Lets the compiler in Ahom make object files of programs.
+fn own_objects(programs: &[(usize, &str)]) -> Vec<(usize, Vec<u8>)> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let f = Folder::new(&format!("objects-{}", NEXT.fetch_add(1, Relaxed)));
+    for (i, source) in programs {
+        f.write(&format!("{i}.ah"), source);
+    }
+    let jobs: Vec<_> = programs.chunks(12).collect();
+    each(jobs.len(), |j| {
+        let ran = Command::new(ahomc())
+            .args(["objects", "."])
+            .args(jobs[j].iter().map(|p| format!("{}.ah", p.0)))
+            .env("AHOM_STD", root().canonicalize().unwrap().join("crates/ahom_check/src"))
+            .current_dir(&f.0)
+            .output()
+            .unwrap();
+        assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+    });
+    let read = |i: usize| std::fs::read(f.0.join(format!("{i}.o")));
+    programs.iter().map(|(i, _)| (*i, read(*i).unwrap())).collect()
+}
+
+/// Programs that need the system do the same with the code of both compilers.
+#[test]
+fn both_compilers_make_the_same_programs() {
+    if !OWN_CODE {
+        return;
+    }
+    let mut all = all_cases();
+    all.retain(|c| ["run", "status", "panic"].contains(&c.kind.split(' ').next().unwrap()));
+    // Libraries are not linked into the file with all of them.
+    all.retain(|c| !c.source.contains("#[link"));
+    let sources: Vec<_> = all.iter().enumerate().map(|(i, c)| (i, c.source.as_str())).collect();
+    let theirs = each(sources.len(), |i| {
+        let mut map = SourceMap::default();
+        let id = map.add(format!("{i}.ah"), sources[i].1.into());
+        let parsed = parser::parse(id, sources[i].1);
+        let mut program = ahom_check::check(&mut map, &parsed.file).program.unwrap();
+        (i, ahom_native::object(&mut program, &map, &format!("ahom_start_{i}"), false).unwrap())
+    });
+    let (wanted, got) = (run_all(&theirs), run_all(&own_objects(&sources)));
+    for (c, (wanted, got)) in all.iter().zip(wanted.iter().zip(&got)) {
+        assert_eq!(got, wanted, "{}", c.name);
+    }
+    assert!(got.len() > 350);
+}
+
+/// The compiler in Ahom makes itself. What comes out makes exactly the same once more.
+#[test]
+fn the_compiler_makes_itself() {
+    if !OWN_CODE {
+        return;
+    }
+    let f = Folder::new("itself");
+    std::fs::write(f.0.join("rt.a"), ahom_native::runtime()).unwrap();
+    let make = |with: &Path, to: &str| {
+        std::fs::create_dir(f.0.join(to)).unwrap();
+        // The name of the file is a part of what the linker writes.
+        let out = f.0.join(to).join("ahomc");
+        let ran = Command::new(with)
+            .args(["build", "compiler/src/main.ah", out.to_str().unwrap()])
+            .env("AHOM_RT", f.0.join("rt.a"))
+            .current_dir(root())
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&ran.stderr), "");
+        (std::fs::read(&out).unwrap(), out)
+    };
+    let (first, exe) = make(ahomc(), "first");
+    let (second, _) = make(&exe, "second");
+    assert!(first == second, "the compiler makes something else when it made itself");
 }
 
 fn runnable() -> Vec<Case> {
@@ -675,9 +780,7 @@ fn packages_come_from_git() {
 #[test]
 fn both_loaders_agree() {
     let f = Folder::new("loaders");
-    let exe = f.0.join(format!("ahomc{}", std::env::consts::EXE_SUFFIX));
-    let (status, _, err) = ahom(&["build", "compiler", "-o", exe.to_str().unwrap()]);
-    assert_eq!((status, err.as_str()), (0, ""));
+    let exe = ahomc();
     let agree = |path: &Path, lock: Option<&Path>| {
         let run = || {
             let mut c = Command::new(&exe);
@@ -779,9 +882,7 @@ fn both_loaders_agree() {
 #[test]
 fn both_checkers_agree() {
     let f = Folder::new("checkers");
-    let exe = f.0.join(format!("ahomc{}", std::env::consts::EXE_SUFFIX));
-    let (status, _, err) = ahom(&["build", "compiler", "-o", exe.to_str().unwrap()]);
-    assert_eq!((status, err.as_str()), (0, ""));
+    let exe = ahomc();
     let mut files = Vec::new();
     let all = |place: &str| {
         let all = std::fs::read_dir(root().join(place)).unwrap().map(|e| e.unwrap().path());
@@ -867,10 +968,7 @@ kind "
 /// The compiler in Ahom has to understand every program like this one does.
 #[test]
 fn both_compilers_agree() {
-    let f = Folder::new("both");
-    let exe = f.0.join(format!("ahomc{}", std::env::consts::EXE_SUFFIX));
-    let (status, _, err) = ahom(&["build", "compiler", "-o", exe.to_str().unwrap()]);
-    assert_eq!((status, err.as_str()), (0, ""));
+    let exe = ahomc();
     let mut files = Vec::new();
     let places = [
         "compiler/src/format",

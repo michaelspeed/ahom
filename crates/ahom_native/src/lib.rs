@@ -113,6 +113,11 @@ pub fn bundle(objects: &[(usize, Vec<u8>)], out: &Path) -> Result<(), String> {
     link(&files, &[], false, out, false)
 }
 
+/// The library that every program needs, as an archive.
+pub fn runtime() -> &'static [u8] {
+    RUNTIME
+}
+
 /// Makes a native program, and runs it at once. Gives the status that it ends with.
 pub fn run(program: &mut Program, map: &SourceMap, args: &[String]) -> Result<i32, String> {
     let exe = temp_exe("run");

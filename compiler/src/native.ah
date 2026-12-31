@@ -16,7 +16,7 @@ pub mod object;
 pub mod pattern;
 pub mod scan;
 
-use crate::check::tir::Program;
+use crate::check::tir::{Library, Program};
 use crate::check::ty::Ty;
 use crate::source::SourceMap;
 use std::env::Env;
@@ -32,30 +32,33 @@ pub fn object(program: &mut Program, map: &SourceMap, start: &str) -> Result<Vec
     Ok(cx.finish())
 }
 
-/// Writes a program that can run on its own to `out`.
-pub fn build(
-    program: &mut Program,
-    map: &SourceMap,
+/// Puts an object file together with the runtime. This writes a program that can run on its own
+/// to `out`.
+pub fn link(
+    object: &[u8],
+    libraries: &[Library],
     out: &str,
 ) -> Result<(), String> needs { Env, Files, Programs } {
-    let bytes = object(program, map, "ahom_start")?;
     let file = "{out}.o";
-    Files::write(&file, &bytes) catch {
+    Files::write(&file, object) catch {
         e => return Err("cannot write {file}: {e:?}"),
     };
-    let done = link(&file, program, out);
+    let done = link_file(&file, libraries, out);
     Files::remove(&file) catch {
         _ => {}
     };
     done
 }
 
-/// Puts an object file together with the runtime.
-fn link(file: &str, program: &Program, out: &str) -> Result<(), String> needs { Env, Programs } {
+fn link_file(
+    file: &str,
+    libraries: &[Library],
+    out: &str,
+) -> Result<(), String> needs { Env, Programs } {
     let runtime = Env::var("AHOM_RT").unwrap_or("libahom_rt.a".to_string());
     let mut args: Vec<&str> = Vec::from([file, &runtime, "-o", out]);
     let mut names: Vec<String> = Vec::new();
-    for l in &program.libraries {
+    for l in libraries {
         if l.framework {
             names.push("-framework".to_string());
             names.push(l.name.clone());
