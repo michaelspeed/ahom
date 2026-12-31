@@ -1,6 +1,7 @@
 //! Files and folders.
 
 use super::os::{IoError, call, taken, text};
+use super::path::parts_at;
 
 /// The files of the system.
 pub service Files {
@@ -95,6 +96,12 @@ pub layer Files::host {
     }
 }
 
+/// The rest of a path that is inside of a folder.
+fn inside(name: &str, folder: &str) -> Option<&str> from name {
+    let rest = name.strip_prefix(folder)?;
+    if rest.chars().next().is_some_and(|c| parts_at(c)) { Some(&rest[1..]) } else { None }
+}
+
 /// Files that only exist while the layer does. Folders exist as soon as a file is in them.
 pub layer Files::memory(mut files: HashMap<String, Vec<u8>>) {
     fn read(path: &str) -> Vec<u8> fails { IoError } {
@@ -113,18 +120,15 @@ pub layer Files::memory(mut files: HashMap<String, Vec<u8>>) {
     }
 
     fn exists(path: &str) -> bool {
-        let folder = "{path}/";
-        files.keys().any(|name| name == path || name.starts_with(&folder))
+        files.keys().any(|name| name == path || inside(name, path).is_some())
     }
 
     fn is_folder(path: &str) -> bool {
-        let folder = "{path}/";
-        files.keys().any(|name| name.starts_with(&folder))
+        files.keys().any(|name| inside(name, path).is_some())
     }
 
     fn real(path: &str) -> String fails { IoError } {
-        let folder = "{path}/";
-        if !files.keys().any(|name| name == path || name.starts_with(&folder)) {
+        if !files.keys().any(|name| name == path || inside(name, path).is_some()) {
             fail IoError::NotFound;
         }
         path.to_string()
@@ -137,9 +141,8 @@ pub layer Files::memory(mut files: HashMap<String, Vec<u8>>) {
     }
 
     fn remove_all(path: &str) fails { IoError } {
-        let folder = "{path}/";
         let before = files.len();
-        files.retain(|name, _| name != path && !name.starts_with(&folder));
+        files.retain(|name, _| name != path && inside(name, path).is_none());
         if files.len() == before {
             fail IoError::NotFound;
         }
@@ -157,12 +160,11 @@ pub layer Files::memory(mut files: HashMap<String, Vec<u8>>) {
     fn make_folder(_path: &str) fails { IoError } {}
 
     fn list(path: &str) -> Vec<String> fails { IoError } {
-        let folder = "{path}/";
         let mut out: Vec<String> = Vec::new();
         for name in files.keys() {
-            if let Some(rest) = name.strip_prefix(&folder) {
-                let first = rest.split("/").next().unwrap_or(rest);
-                out.push(first.to_string());
+            if let Some(rest) = inside(name, path) {
+                let end = rest.char_indices().find(|p| parts_at(p.1)).map_or(rest.len(), |p| p.0);
+                out.push(rest[..end].to_string());
             }
         }
         if out.is_empty() {

@@ -1,0 +1,528 @@
+//! Locks, threads and other things of the system that several modules need.
+
+use crate::list::push_char;
+use crate::pieces::decode;
+use crate::types::*;
+use crate::world::world;
+
+/// The C library of Windows has no such function.
+#[export_name = "memmem"]
+fn find(p: *const u8, n: usize, q: *const u8, m: usize) -> usize {
+    if m == 0 {
+        return p as usize;
+    }
+    let mut at = 0;
+    while at + m <= n {
+        unsafe {
+            let next = memchr(p.add(at), *q as i32, n - at - m + 1);
+            if next == 0 {
+                return 0;
+            }
+            if memcmp(next as *const u8, q, m) == 0 {
+                return next;
+            }
+            at = next - p as usize + 1;
+        }
+    }
+    0
+}
+
+extern "C" {
+    fn memchr(p: *const u8, byte: i32, n: usize) -> usize;
+    fn memcmp(p: *const u8, q: *const u8, n: usize) -> i32;
+    fn ahom_raw_stack() -> usize;
+    fn AcquireSRWLockExclusive(m: *mut Mutex);
+    fn TryAcquireSRWLockExclusive(m: *mut Mutex) -> u8;
+    fn ReleaseSRWLockExclusive(m: *mut Mutex);
+    fn SleepConditionVariableSRW(c: *mut Cond, m: *mut Mutex, ms: u32, how: u32) -> i32;
+    fn WakeConditionVariable(c: *mut Cond);
+    fn WakeAllConditionVariable(c: *mut Cond);
+    fn CreateThread(
+        safety: usize,
+        stack: usize,
+        code: fn(P) -> P,
+        data: P,
+        how: u32,
+        id: usize,
+    ) -> usize;
+    fn WaitForSingleObject(what: usize, ms: u32) -> u32;
+    fn CloseHandle(what: usize) -> i32;
+    fn TlsAlloc() -> u32;
+    fn TlsGetValue(key: u32) -> usize;
+    fn TlsSetValue(key: u32, value: P) -> i32;
+    fn GetLastError() -> u32;
+    fn SetLastError(n: u32);
+    fn BCryptGenRandom(from: usize, to: P, n: u32, how: u32) -> i32;
+    fn QueryPerformanceCounter(out: *mut u64) -> i32;
+    fn QueryPerformanceFrequency(out: *mut u64) -> i32;
+    fn GetSystemTimePreciseAsFileTime(out: *mut u64);
+    fn Sleep(ms: u32);
+    fn GetEnvironmentVariableW(name: *const u16, to: *mut u16, room: u32) -> u32;
+    fn SetEnvironmentVariableW(name: *const u16, value: *const u16) -> i32;
+    fn GetCommandLineW() -> *const u16;
+    fn GetModuleFileNameW(which: usize, to: *mut u16, room: u32) -> u32;
+    fn GetActiveProcessorCount(group: u16) -> u32;
+    fn FormatMessageW(
+        how: u32,
+        from: usize,
+        n: u32,
+        language: u32,
+        to: *mut u16,
+        room: u32,
+        more: usize,
+    ) -> u32;
+    fn GetStdHandle(which: u32) -> usize;
+    fn GetConsoleMode(file: usize, out: *mut u32) -> i32;
+    fn WriteConsoleW(file: usize, from: *const u16, n: u32, done: *mut u32, zero: usize) -> i32;
+    fn WriteFile(file: usize, from: *const u8, n: u32, done: *mut u32, zero: usize) -> i32;
+    fn SetConsoleCtrlHandler(f: fn(u32) -> i32, add: i32) -> i32;
+    fn _exit(status: i32) -> !;
+    fn GetCurrentProcessId() -> u32;
+    fn CreateFileMappingW(
+        file: usize,
+        safety: usize,
+        may: u32,
+        high: u32,
+        low: u32,
+        name: *const u16,
+    ) -> usize;
+    fn MapViewOfFile(map: usize, how: u32, high: u32, low: u32, n: usize) -> P;
+}
+
+/// Which system this is, for `std::env::system`.
+pub const NUMBER: i64 = 1;
+
+pub const FOREVER: u32 = 0xffff_ffff;
+
+/// A lock of the system is one word, which is zero at first. So is a condition.
+pub struct Mutex {
+    word: usize,
+}
+
+pub struct Cond {
+    word: usize,
+}
+
+impl Mutex {
+    pub fn start(&mut self) {
+        self.word = 0;
+    }
+
+    pub fn lock(&mut self) {
+        unsafe { AcquireSRWLockExclusive(self) };
+    }
+
+    pub fn try_lock(&mut self) -> bool {
+        unsafe { TryAcquireSRWLockExclusive(self) != 0 }
+    }
+
+    pub fn unlock(&mut self) {
+        unsafe { ReleaseSRWLockExclusive(self) };
+    }
+}
+
+impl Cond {
+    pub fn start(&mut self) {
+        self.word = 0;
+    }
+
+    pub fn end(&mut self) {}
+
+    pub fn wait(&mut self, m: &mut Mutex) {
+        unsafe { SleepConditionVariableSRW(self, m, FOREVER, 0) };
+    }
+
+    pub fn wait_for(&mut self, m: &mut Mutex, nanos: u64) {
+        // Less than a millisecond would not wait at all.
+        let ms = nanos / 1_000_000 + 1;
+        let ms = if ms > 1_000_000_000 { 1_000_000_000 } else { ms as u32 };
+        unsafe { SleepConditionVariableSRW(self, m, ms, 0) };
+    }
+
+    pub fn wake_one(&mut self) {
+        unsafe { WakeConditionVariable(self) };
+    }
+
+    pub fn wake_all(&mut self) {
+        unsafe { WakeAllConditionVariable(self) };
+    }
+}
+
+/// Runs `code(data)` in a new thread. Gives a number for `join_thread`, or 0.
+pub fn start_thread(code: fn(P) -> P, data: P, stack: usize) -> usize {
+    // `STACK_SIZE_PARAM_IS_A_RESERVATION`: memory is only taken when it is touched.
+    unsafe { CreateThread(0, stack, code, data, 0x1_0000, 0) }
+}
+
+pub fn join_thread(id: usize) {
+    unsafe {
+        WaitForSingleObject(id, FOREVER);
+        CloseHandle(id);
+    }
+}
+
+pub fn random(to: P, n: usize) {
+    // 2 asks for the generator of the system.
+    unsafe { BCryptGenRandom(0, to, n as u32, 2) };
+}
+
+/// The stack of the program itself. Only the pages that it touches take memory.
+const STACK: usize = 1 << 30;
+
+fn with_stack(code: P) -> P {
+    unsafe {
+        world().first.floor = ahom_raw_stack() - STACK + (1 << 20);
+        (*(&code as *const P as *const fn(P) -> P))(none())
+    }
+}
+
+/// Runs the program itself. The first thread has a small stack, so another one does it.
+pub fn begin_with(code: fn(P) -> P) {
+    let code = unsafe { *(&code as *const fn(P) -> P as *const P) };
+    let id = start_thread(with_stack, code, STACK);
+    if id == 0 {
+        crate::start::stop("the system cannot start another task", nowhere());
+    }
+    join_thread(id);
+}
+
+/// Prepares the word that each thread has for itself, which is 0 at first.
+pub fn start_word() {
+    world().key = unsafe { TlsAlloc() } as usize;
+}
+
+pub fn word() -> usize {
+    unsafe {
+        // Asking for it would forget the last error.
+        let last = GetLastError();
+        let v = TlsGetValue(world().key as u32);
+        SetLastError(last);
+        v
+    }
+}
+
+pub fn set_word(value: P) {
+    unsafe { TlsSetValue(world().key as u32, value) };
+}
+
+/// Nanoseconds that only go forward.
+pub fn now() -> u64 {
+    let (mut n, mut second): (u64, u64) = (0, 1);
+    unsafe {
+        QueryPerformanceCounter(&mut n);
+        QueryPerformanceFrequency(&mut second);
+    }
+    n / second * 1_000_000_000 + n % second * 1_000_000_000 / second
+}
+
+/// Milliseconds since 1970.
+pub fn date() -> u64 {
+    let mut n: u64 = 0;
+    unsafe { GetSystemTimePreciseAsFileTime(&mut n) };
+    // It counts steps of 100 nanoseconds since 1601.
+    n.saturating_sub(116_444_736_000_000_000) / 10_000
+}
+
+pub fn pause(ms: u32) {
+    unsafe { Sleep(ms) };
+}
+
+/// A text as the system wants it, with a zero at its end. The one that is given may have one, too.
+pub fn wide(s: &str) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    let mut at = 0;
+    while at < s.len() {
+        let (c, n) = decode(s.as_ptr(), at);
+        at += n;
+        if c == 0 && at == s.len() {
+            break;
+        }
+        if c >= 0x1_0000 {
+            out.push((0xd800 + (c - 0x1_0000 >> 10)) as u16);
+            out.push((0xdc00 + (c - 0x1_0000 & 0x3ff)) as u16);
+        } else {
+            out.push(c as u16);
+        }
+    }
+    out.push(0);
+    out
+}
+
+/// Adds what the system wrote to a text. A sign stands for what is none.
+pub fn narrow(from: *const u16, n: usize, out: &mut Vec<u8>) {
+    let l = &mut *out as *mut Vec<u8> as *mut List;
+    let mut i = 0;
+    while i < n {
+        let c = unsafe { *from.add(i) } as u32;
+        i += 1;
+        if c < 0xd800 || c >= 0xe000 {
+            push_char(l, c);
+            continue;
+        }
+        let next = if i < n { (unsafe { *from.add(i) }) as u32 } else { 0 };
+        if c < 0xdc00 && next >= 0xdc00 && next < 0xe000 {
+            push_char(l, 0x1_0000 + (c - 0xd800 << 10) + next - 0xdc00);
+            i += 1;
+        } else {
+            push_char(l, 0xfffd);
+        }
+    }
+}
+
+pub fn wide_len(p: *const u16) -> usize {
+    let mut n = 0;
+    while unsafe { *p.add(n) } != 0 {
+        n += 1;
+    }
+    n
+}
+
+/// Room for that many units of text.
+pub fn wide_room(n: usize) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    crate::memory::grow(&mut out as *mut Vec<u16> as *mut List, n, 2, 2);
+    out
+}
+
+/// Calls `f` with room for a text, and with more if it needs that. Gives what it wrote.
+pub fn asked_for(f: &dyn Fn(*mut u16, u32) -> u32) -> Option<Vec<u8>> {
+    let mut size: u32 = 512;
+    loop {
+        let mut room = wide_room(size as usize);
+        let n = f(room.as_mut_ptr(), size);
+        if n == 0 {
+            return None;
+        }
+        // Some say how much they need, and others that all of it is full.
+        if n < size {
+            let mut out: Vec<u8> = Vec::new();
+            narrow(room.as_ptr(), n as usize, &mut out);
+            return Some(out);
+        }
+        size = if n > size { n + 1 } else { size * 2 };
+    }
+}
+
+/// A variable of the environment.
+pub fn variable(name: &str) -> Option<Vec<u8>> {
+    let name = wide(name);
+    unsafe { SetLastError(0) };
+    let value = asked_for(&|to, n| unsafe { GetEnvironmentVariableW(name.as_ptr(), to, n) });
+    // Nothing comes back for an empty one, too.
+    if value.is_none() && wrong() == 0 {
+        return Some(Vec::new());
+    }
+    value
+}
+
+pub fn is_set(name: &str) -> bool {
+    variable(name).is_some()
+}
+
+/// The arguments of the program, each with a zero at its end. The system only has one text for all
+/// of them, which each program takes apart in the way of the C library.
+pub fn arguments(out: &mut Vec<u8>) {
+    let p = unsafe { GetCommandLineW() };
+    let at = |i: usize| unsafe { *p.add(i) };
+    let mut i = 0;
+    // The name of the program has no signs with a meaning but quotes.
+    let mut quoted = false;
+    while at(i) != 0 && (quoted || at(i) != 32 && at(i) != 9) {
+        if at(i) == 34 {
+            quoted = !quoted;
+        }
+        i += 1;
+    }
+    loop {
+        while at(i) == 32 || at(i) == 9 {
+            i += 1;
+        }
+        if at(i) == 0 {
+            return;
+        }
+        let mut one: Vec<u16> = Vec::new();
+        quoted = false;
+        while at(i) != 0 && (quoted || at(i) != 32 && at(i) != 9) {
+            let mut slashes = 0;
+            while at(i) == 92 {
+                slashes += 1;
+                i += 1;
+            }
+            // Before a quote, two of them stand for one, and a single one for the quote itself.
+            let quote = at(i) == 34;
+            for _ in 0..if quote { slashes / 2 } else { slashes } {
+                one.push(92);
+            }
+            if !quote {
+                if slashes == 0 {
+                    one.push(at(i));
+                    i += 1;
+                }
+                continue;
+            }
+            i += 1;
+            if slashes % 2 == 1 {
+                one.push(34);
+            } else if quoted && at(i) == 34 {
+                // Two quotes inside of quotes are one, too.
+                one.push(34);
+                i += 1;
+            } else {
+                quoted = !quoted;
+            }
+        }
+        narrow(one.as_ptr(), one.len(), out);
+        out.push(0);
+    }
+}
+
+/// The path of the program itself.
+pub fn executable() -> Option<Vec<u8>> {
+    asked_for(&|to, n| unsafe { GetModuleFileNameW(0, to, n) })
+}
+
+pub fn processors() -> i64 {
+    // `ALL_PROCESSOR_GROUPS`
+    unsafe { GetActiveProcessorCount(0xffff) as i64 }
+}
+
+/// The number of the last error of the system.
+pub fn wrong() -> i32 {
+    unsafe { (GetLastError() & 0x7fff_ffff) as i32 }
+}
+
+/// The errors that have a number for programs, or 0. Those from 10000 on are about connections.
+pub fn kind(n: i32) -> i64 {
+    match n {
+        2 | 3 | 15 | 53 | 67 => -1,
+        5 | 10013 => -2,
+        80 | 183 => -3,
+        38 | 109 | 232 | 10053 | 10054 | 10057 => -4,
+        10061 => -5,
+        _ => 0,
+    }
+}
+
+/// What the system says about an error.
+pub fn message(n: i32, out: &mut Vec<u8>) {
+    // `FORMAT_MESSAGE_FROM_SYSTEM` and `FORMAT_MESSAGE_IGNORE_INSERTS`
+    let said = asked_for(
+        &|to, room| unsafe { FormatMessageW(0x1200, 0, n as u32, 0, to, room, 0) },
+    );
+    let mut said = said.unwrap_or(Vec::new());
+    // There is a line break at the end.
+    while said.last().is_some_and(|b| *b <= 32) {
+        said.pop();
+    }
+    out.extend_from_slice(&said);
+}
+
+/// Whether the last call only has to be made again.
+pub fn retry() -> bool {
+    let n = wrong();
+    // `WSAEINTR` and `WSAEWOULDBLOCK`
+    n == 10004 || n == 10035
+}
+
+/// Writes all of it, unless that does not work.
+pub fn write_to(file: usize, from: *const u8, len: usize) -> bool {
+    let mut at = 0;
+    while at < len {
+        let left = len - at;
+        let most = if left > 1 << 30 { 1 << 30 } else { left };
+        let mut n: u32 = 0;
+        if unsafe { WriteFile(file, from.add(at), most as u32, &mut n, 0) } == 0 || n == 0 {
+            return false;
+        }
+        at += n as usize;
+    }
+    true
+}
+
+/// Whether people see what is written there.
+pub fn is_console(file: usize) -> bool {
+    let mut mode: u32 = 0;
+    unsafe { GetConsoleMode(file, &mut mode) != 0 }
+}
+
+/// Writes all of it to the output, or with 2 to the errors, unless that does not work.
+pub fn write_all(to: i32, from: *const u8, len: usize) -> bool {
+    let file = unsafe { GetStdHandle(if to == 1 { 0xffff_fff5 } else { 0xffff_fff4 }) };
+    // Programs with windows have no output, which is no reason to stop.
+    if file == 0 || file == usize::MAX {
+        return true;
+    }
+    if !is_console(file) {
+        return write_to(file, from, len);
+    }
+    // It would take bytes for the letters of an old alphabet.
+    let all = wide(text(from, len));
+    let count = all.len() - 1;
+    let mut at = 0;
+    while at < count {
+        let most = if count - at > 8192 { 8192 } else { count - at };
+        let mut n: u32 = 0;
+        let p = unsafe { all.as_ptr().add(at) };
+        if unsafe { WriteConsoleW(file, p, most as u32, &mut n, 0) } == 0 || n == 0 {
+            return false;
+        }
+        at += n as usize;
+    }
+    true
+}
+
+/// Ends the program at once.
+pub fn leave(status: i32) -> ! {
+    unsafe { _exit(status) }
+}
+
+fn asked(what: u32) -> i32 {
+    // The first two are for keys. The system ends the program after others in any case.
+    if what > 1 {
+        return 0;
+    }
+    crate::os::ask(0);
+    1
+}
+
+/// Calls `ask` when somebody wants the program to end.
+pub fn when_asked() {
+    unsafe { SetConsoleCtrlHandler(asked, 1) };
+}
+
+fn mapped(name: &str, size: usize) -> P {
+    let name = wide(name);
+    unsafe {
+        // 4 is `PAGE_READWRITE`, and 6 allows to read and write.
+        let map = CreateFileMappingW(usize::MAX, 0, 4, 0, size as u32, name.as_ptr());
+        if map == 0 { none() } else { MapViewOfFile(map, 6, 0, 0, 0) }
+    }
+}
+
+/// Memory for the choices of a test, all zeros, that `once` shares with this process, or 0. It is
+/// also said whether this is one of the runs that `once` starts, and whether that is a loud one.
+pub fn board(size: usize) -> (P, Option<bool>) {
+    match variable("AHOM_BOARD") {
+        Some(name) => { (mapped(text(name.as_ptr(), name.len()), size), Some(is_set("AHOM_LOUD"))) }
+        None => (mapped(&board_name(), size), None),
+    }
+}
+
+fn board_name() -> String {
+    "Local\\ahom-orders-{unsafe { GetCurrentProcessId() }}"
+}
+
+fn set_variable(name: &str, value: Option<&str>) {
+    let name = wide(name);
+    let value = value.map(|v| wide(v));
+    let p = value.as_ref().map_or(0 as *const u16, |v| v.as_ptr());
+    unsafe { SetEnvironmentVariableW(name.as_ptr(), p) };
+}
+
+/// Lets `attempt` go on in another process, which is this program once more. Gives its status, or
+/// `None` if none can start.
+pub fn once(loud: bool, _: fn(bool)) -> Option<i32> {
+    set_variable("AHOM_BOARD", Some(&board_name()));
+    set_variable("AHOM_LOUD", if loud { Some("1") } else { None });
+    crate::programs::again(loud)
+}

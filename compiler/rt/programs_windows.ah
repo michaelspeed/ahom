@@ -1,0 +1,358 @@
+//! Other programs.
+
+use crate::files::{read_all, some};
+use crate::memory::{give_back, obtain};
+use crate::os::{Command, failed, leave_ended, other};
+use crate::start::flush;
+use crate::system::*;
+use crate::types::*;
+use crate::world::{Local, world};
+
+extern "C" {
+    fn CreateProcessW(
+        program: *const u16,
+        line: *mut u16,
+        safety: usize,
+        thread_safety: usize,
+        inherit: i32,
+        how: u32,
+        variables: *const u16,
+        folder: *const u16,
+        start: *mut Start,
+        out: *mut Process,
+    ) -> i32;
+    fn GetCommandLineW() -> *const u16;
+    fn GetEnvironmentStringsW() -> *const u16;
+    fn FreeEnvironmentStringsW(all: *const u16) -> i32;
+    fn GetExitCodeProcess(process: usize, out: *mut u32) -> i32;
+    fn WaitForSingleObject(what: usize, ms: u32) -> u32;
+    fn TerminateProcess(process: usize, status: u32) -> i32;
+    fn CreatePipe(from: *mut usize, to: *mut usize, safety: usize, size: u32) -> i32;
+    fn SetHandleInformation(what: usize, which: u32, how: u32) -> i32;
+    fn GetStdHandle(which: u32) -> usize;
+    fn CreateFileW(
+        path: *const u16,
+        access: u32,
+        share: u32,
+        safety: usize,
+        how: u32,
+        flags: u32,
+        like: usize,
+    ) -> usize;
+    fn CloseHandle(what: usize) -> i32;
+    fn memset(p: P, byte: i32, n: usize) -> P;
+}
+
+/// `STARTUPINFOW`
+struct Start {
+    size: u32,
+    names: [usize; 3],
+    places: [u32; 7],
+    flags: u32,
+    shown: u32,
+    more: usize,
+    input: usize,
+    output: usize,
+    errors: usize,
+}
+
+/// `PROCESS_INFORMATION`
+struct Process {
+    process: usize,
+    thread: usize,
+    id: u32,
+    thread_id: u32,
+}
+
+fn close(file: usize) {
+    unsafe { CloseHandle(file) };
+}
+
+/// Adds an argument in the way that programs take their text apart again.
+fn quote(s: &str, line: &mut String) {
+    let plain = !s.is_empty() && !s.contains(" ") && !s.contains("\t") && !s.contains("\"");
+    if plain {
+        line.push_str(s);
+        return;
+    }
+    line.push('"');
+    let mut slashes = 0;
+    for c in s.chars() {
+        if c == '\\' {
+            slashes += 1;
+        } else {
+            if c == '"' {
+                // Slashes only have a meaning before a quote, where each needs another one.
+                for _ in 0..slashes + 1 {
+                    line.push('\\');
+                }
+            }
+            slashes = 0;
+        }
+        line.push(c);
+    }
+    for _ in 0..slashes {
+        line.push('\\');
+    }
+    line.push('"');
+}
+
+fn upper(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        out.push(if c >= 'a' && c <= 'z' { (c as u8 - 32) as char } else { c });
+    }
+    out
+}
+
+/// The variables that a program gets, each with a zero at its end, and one more after the last.
+fn variables(c: &Command) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    // Big and small letters are the same here.
+    let names: Vec<String> = c.variables.iter().map(|v| "{upper(&v.0)}=").collect();
+    unsafe {
+        let all = GetEnvironmentStringsW();
+        let mut p = all;
+        while *p != 0 {
+            let n = wide_len(p);
+            let mut one: Vec<u8> = Vec::new();
+            narrow(p, n, &mut one);
+            let one = upper(text(one.as_ptr(), one.len()));
+            if !names.iter().any(|name| one.starts_with(name.as_str())) {
+                for i in 0..n + 1 {
+                    out.push(*p.add(i));
+                }
+            }
+            p = p.add(n + 1);
+        }
+        FreeEnvironmentStringsW(all);
+    }
+    for (name, value) in &c.variables {
+        out.extend(wide(&"{name}={value}"));
+    }
+    if out.is_empty() {
+        out.push(0);
+    }
+    out.push(0);
+    out
+}
+
+/// Starts a program with its input, output and errors, which it inherits.
+fn create(
+    line: &mut Vec<u16>,
+    variables: *const u16,
+    folder: *const u16,
+    files: [usize; 3],
+) -> Result<usize, i64> {
+    let [input, output, errors] = files;
+    // `STARTF_USESTDHANDLES`
+    let mut start = Start {
+        size: size_of::<Start>() as u32,
+        names: [0; 3],
+        places: [0; 7],
+        flags: 0x100,
+        shown: 0,
+        more: 0,
+        input,
+        output,
+        errors,
+    };
+    let mut out = Process { process: 0, thread: 0, id: 0, thread_id: 0 };
+    let w = world();
+    // Another program that starts at the same time must not get these files. It would keep a pipe
+    // open, and whoever reads that would wait for its end.
+    w.starting.lock();
+    let inherit = |yes: u32| {
+        for f in files {
+            if f != 0 && f != usize::MAX {
+                unsafe { SetHandleInformation(f, 1, yes) };
+            }
+        }
+    };
+    inherit(1);
+    // `CREATE_UNICODE_ENVIRONMENT`
+    let status = unsafe {
+        CreateProcessW(
+            0 as *const u16,
+            line.as_mut_ptr(),
+            0,
+            0,
+            1,
+            0x400,
+            variables,
+            folder,
+            &mut start,
+            &mut out,
+        )
+    };
+    let result = if status == 0 { Err(failed()) } else { Ok(out.process) };
+    inherit(0);
+    w.starting.unlock();
+    if status != 0 {
+        close(out.thread);
+    }
+    result
+}
+
+fn start(c: &Command, files: [usize; 3]) -> Result<usize, i64> {
+    let name = upper(&c.arguments[0]);
+    if name.ends_with(".BAT") || name.ends_with(".CMD") {
+        // `cmd` takes arguments apart in another way, so they could become commands.
+        return Err(other("scripts for `cmd` cannot be started"));
+    }
+    if c.arguments.iter().any(|a| a.contains("\0")) {
+        return Err(other("nul byte found in provided data"));
+    }
+    let mut line = String::new();
+    for a in &c.arguments {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        quote(a, &mut line);
+    }
+    let folder = wide(&c.folder);
+    let at = if c.folder.is_empty() { 0 as *const u16 } else { folder.as_ptr() };
+    flush();
+    create(&mut wide(&line), variables(c).as_ptr(), at, files)
+}
+
+/// Waits for the end of a program. Gives its status.
+fn end_of(process: usize) -> u32 {
+    let mut status: u32 = 0;
+    unsafe {
+        WaitForSingleObject(process, FOREVER);
+        GetExitCodeProcess(process, &mut status);
+    }
+    close(process);
+    status
+}
+
+/// Ends a program that still runs.
+pub fn stop_program(process: usize) {
+    unsafe { TerminateProcess(process, 1) };
+    end_of(process);
+}
+
+fn own_files() -> [usize; 3] {
+    unsafe { [GetStdHandle(0xffff_fff6), GetStdHandle(0xffff_fff5), GetStdHandle(0xffff_fff4)] }
+}
+
+/// Runs a program that reads and writes what this one does.
+pub fn join(c: &Command) -> Result<i64, i64> {
+    let status = end_of(start(c, own_files())?);
+    // The system uses large numbers for programs that it stops.
+    Ok(if status < 256 { status as i64 } else { 256 + status as i64 })
+}
+
+/// Runs this program once more, with the same arguments. Nobody sees what it writes unless it is
+/// `loud`. Gives its status.
+pub fn again(loud: bool) -> Option<i32> {
+    let line = unsafe { GetCommandLineW() };
+    let mut copy: Vec<u16> = Vec::new();
+    for i in 0..wide_len(line) + 1 {
+        copy.push(unsafe { *line.add(i) });
+    }
+    let mut files = own_files();
+    let mut hidden: usize = 0;
+    if !loud {
+        // `GENERIC_WRITE`, shared with all, and `OPEN_EXISTING`
+        let name = wide("NUL");
+        hidden = unsafe { CreateFileW(name.as_ptr(), 0x4000_0000, 7, 0, 3, 128, 0) };
+        files = [files[0], hidden, hidden];
+    }
+    let started = create(&mut copy, 0 as *const u16, 0 as *const u16, files);
+    if !loud {
+        close(hidden);
+    }
+    let Ok(process) = started else { return None };
+    Some((end_of(process) & 0x7fff_ffff) as i32)
+}
+
+/// What a thread writes to a program, or reads from it.
+struct Talk {
+    file: usize,
+    from: *const u8,
+    len: usize,
+    list: *mut List,
+    /// What the thread knows about itself. It counts memory in there.
+    local: P,
+}
+
+fn feed(p: P) -> P {
+    let t = unsafe { &*(p as *const Talk) };
+    // It need not read all of it.
+    write_to(t.file, t.from, t.len);
+    close(t.file);
+    none()
+}
+
+fn collect(p: P) -> P {
+    let t = unsafe { &*(p as *const Talk) };
+    set_word(t.local);
+    // If this fails, what came before is all there is.
+    let _ = read_all(t.file, t.list);
+    let local = unsafe { &mut *(t.local as *mut Local) };
+    local.left = Vec::new();
+    set_word(none());
+    close(t.file);
+    none()
+}
+
+/// Runs another program to its end, and leaves what it wrote. Gives its status.
+pub fn run(c: &Command, input: &[u8]) -> Result<i64, i64> {
+    let mut ends = [0 as usize; 6];
+    let p = ends.as_mut_ptr();
+    for i in 0..3 {
+        if unsafe { CreatePipe(p.add(i * 2), p.add(i * 2 + 1), 0, 0) } == 0 {
+            let e = failed();
+            for j in 0..i * 2 {
+                close(ends[j]);
+            }
+            return Err(e);
+        }
+    }
+    let started = start(c, [ends[0], ends[3], ends[5]]);
+    close(ends[0]);
+    close(ends[3]);
+    close(ends[5]);
+    if started.is_err() {
+        close(ends[1]);
+        close(ends[2]);
+        close(ends[4]);
+    }
+    let process = started?;
+    let (mut out, mut errors): (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
+    let size = size_of::<Local>();
+    let local = obtain(size, 8);
+    unsafe { memset(local, 0, size) };
+    let nothing = 0 as *mut List;
+    let mut to = Talk {
+        file: ends[1],
+        from: input.as_ptr(),
+        len: input.len(),
+        list: nothing,
+        local,
+    };
+    let list = &mut errors as *mut Vec<u8> as *mut List;
+    let mut from = Talk { file: ends[4], from: 0 as *const u8, len: 0, list, local };
+    // It may write a lot before it reads everything, so all three happen at the same time.
+    let feeds = start_thread(feed, &mut to as *mut Talk as P, 1 << 20);
+    let collects = start_thread(collect, &mut from as *mut Talk as P, 1 << 20);
+    if feeds == 0 || collects == 0 {
+        crate::start::stop("the system cannot start another task", nowhere());
+    }
+    let done = read_all(ends[2], &mut out as *mut Vec<u8> as *mut List);
+    close(ends[2]);
+    join_thread(feeds);
+    join_thread(collects);
+    give_back(local, size);
+    let status = end_of(process);
+    done?;
+    leave_ended(&out, &errors);
+    Ok((status & 255) as i64)
+}
+
+/// A socket is no file here that every program can read and write.
+pub fn talk_to(_: &Command, _: &[u8]) -> Result<i64, i64> {
+    Err(other("programs cannot be talked to on this system yet"))
+}

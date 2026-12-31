@@ -327,8 +327,8 @@ fn run_all(objects: &[(usize, Vec<u8>)], runtime: Option<&[u8]>) -> Vec<Outcome>
     got
 }
 
-/// The same for another system or processor, as far as this machine can run such programs. For Linux,
-/// `linux.c` takes the place of the system.
+/// The same for another system or processor, as far as this machine can run such programs. For Linux
+/// and Windows, `linux.c` and `windows.c` take the place of the system.
 fn run_all_for(target: &str, objects: &[(usize, Vec<u8>)], runtime: &[u8]) -> Vec<Outcome> {
     let f = Folder::new(target);
     f.write("choose.c", &ahom_native::chooser(objects));
@@ -351,20 +351,38 @@ fn run_all_for(target: &str, objects: &[(usize, Vec<u8>)], runtime: &[u8]) -> Ve
         run(cc, &args.into_iter().chain(names).collect::<Vec<_>>());
         return each(objects.len(), |n| native(&[f.0.join("all").as_path()], objects[n].0));
     }
-    let source = root().canonicalize().unwrap().join("crates/ahom/tests/linux.c");
-    run(cc, &["-O1", "-w", "-arch", processor, source.to_str().unwrap(), "-o", "linux"]);
-    std::fs::write(f.0.join("libc.c"), run(&f.0.join("linux"), &[])).unwrap();
+    let lld = linker().unwrap();
+    // The C program that takes the place of the system, and the names that it knows.
+    let source = format!("crates/ahom/tests/{system}.c");
+    let source = root().canonicalize().unwrap().join(source);
+    let host = f.0.join("host");
+    run(cc, &["-O1", "-w", "-arch", processor, source.to_str().unwrap(), "-o", "host"]);
+    let known = run(&host, &[]);
+    let go = || each(objects.len(), |n| native(&[&host, &f.0.join("all")], objects[n].0));
+    if system == "windows" {
+        std::fs::write(f.0.join("system.def"), known).unwrap();
+        let args =
+            ["-flavor", "link", "/lib", "/def:system.def", "/out:system.lib", "/machine:x64"];
+        run(&lld, &args);
+        let kind = "--target=x86_64-pc-windows-msvc";
+        run(cc, &[kind, "-fno-builtin", "-w", "-c", "choose.c"]);
+        let mut args = vec!["-flavor", "link", "/subsystem:console", "/entry:main", "/opt:ref"];
+        args.extend(["/nodefaultlib", "/dynamicbase", "/out:all"]);
+        // This system has larger pages.
+        args.extend(["/align:16384", "choose.o", "rt.o", "system.lib"]);
+        run(&lld, &args.into_iter().chain(names).collect::<Vec<_>>());
+        return go();
+    }
+    std::fs::write(f.0.join("libc.c"), known).unwrap();
     let kind = if processor == "arm64" { "aarch64" } else { processor };
     let kind = format!("--target={kind}-linux-gnu");
     run(cc, &[&kind, "-fPIC", "-fno-builtin", "-w", "-c", "libc.c", "choose.c"]);
-    let lld = linker().unwrap();
     run(&lld, &["-flavor", "gnu", "-shared", "libc.o", "-o", "libc.so"]);
     let mut args = vec!["-flavor", "gnu", "-pie", "--gc-sections", "-e", "main", "-o", "all"];
-    // This system has larger pages.
     args.extend(["-z", "max-page-size=0x4000", "-z", "separate-loadable-segments"]);
     args.extend(["choose.o", "rt.o", "libc.so"]);
     run(&lld, &args.into_iter().chain(names).collect::<Vec<_>>());
-    each(objects.len(), |n| native(&[f.0.join("linux").as_path(), &f.0.join("all")], objects[n].0))
+    go()
 }
 
 /// The linker that comes with Rust, which knows every format.
@@ -458,15 +476,19 @@ fn both_compilers_make_the_same_programs() {
     let wanted = run_all(&theirs, None);
     let compare = |target: &str, got: Vec<Outcome>| {
         for (c, (wanted, got)) in all.iter().zip(wanted.iter().zip(&got)) {
+            // Nobody can talk to programs there yet.
+            if target.contains("windows") && c.source.contains("Programs::start") {
+                continue;
+            }
             assert_eq!(got, wanted, "{} for {target}", c.name);
         }
         assert!(got.len() > 350);
     };
     let own = own_objects(&sources, OWN);
     compare(OWN, run_all(&own, Some(&own_runtime(true, OWN))));
-    for target in ["x86_64-macos", "arm64-linux", "x86_64-linux"] {
+    for target in ["x86_64-macos", "arm64-linux", "x86_64-linux", "x86_64-windows"] {
         if target.starts_with("x86") && !has_rosetta()
-            || target.contains("linux") && linker().is_none()
+            || !target.contains("macos") && linker().is_none()
         {
             println!("{target} was left out, because something for it is missing here");
             continue;

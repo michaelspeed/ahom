@@ -1,0 +1,73 @@
+//! What the library of the system can do. `out` has room for 32 bytes.
+
+use crate::types::*;
+
+extern "C" {
+    fn BCryptHash(
+        kind: usize,
+        key: *const u8,
+        key_len: u32,
+        data: *const u8,
+        len: u32,
+        out: P,
+        out_len: u32,
+    ) -> i32;
+    fn BCryptDeriveKeyPBKDF2(
+        kind: usize,
+        password: *const u8,
+        password_len: u32,
+        salt: *const u8,
+        salt_len: u32,
+        rounds: u64,
+        out: P,
+        out_len: u32,
+        how: u32,
+    ) -> i32;
+}
+
+// Numbers that stand for methods which are always open.
+const SHA256: usize = 0x41;
+const HMAC_SHA256: usize = 0xb1;
+
+const MOST: usize = 0xffff_ffff;
+
+fn hash(kind: usize, key: &[u8], data: &[u8], out: P) -> bool {
+    if key.len() > MOST || data.len() > MOST {
+        return false;
+    }
+    // An address without a length would be a mistake.
+    let k = if key.is_empty() { 0 as *const u8 } else { key.as_ptr() };
+    let (n, len) = (key.len() as u32, data.len() as u32);
+    unsafe { BCryptHash(kind, k, n, data.as_ptr(), len, out, 32) == 0 }
+}
+
+pub fn sha256(data: &[u8], out: P) -> bool {
+    hash(SHA256, &[], data, out)
+}
+
+pub fn hmac(key: &[u8], data: &[u8], out: P) -> bool {
+    // The method fills short keys up with zeros, so this is the same as none.
+    let zero = [0 as u8];
+    hash(HMAC_SHA256, if key.is_empty() { &zero } else { key }, data, out)
+}
+
+pub fn pbkdf2(password: &[u8], salt: &[u8], rounds: u32, out: P) -> bool {
+    if password.len() > MOST || salt.len() > MOST {
+        return false;
+    }
+    let (p, s) = (password.len() as u32, salt.len() as u32);
+    unsafe {
+        BCryptDeriveKeyPBKDF2(
+            HMAC_SHA256,
+            password.as_ptr(),
+            p,
+            salt.as_ptr(),
+            s,
+            rounds as u64,
+            out,
+            32,
+            0,
+        )
+            == 0
+    }
+}

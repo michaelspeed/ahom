@@ -1,0 +1,213 @@
+//! Files and folders.
+
+use crate::os::failed;
+use crate::system::{asked_for, is_console, narrow, wide, wide_len, wide_room, write_to, wrong};
+use crate::types::*;
+
+extern "C" {
+    fn CreateFileW(
+        path: *const u16,
+        access: u32,
+        share: u32,
+        safety: usize,
+        how: u32,
+        flags: u32,
+        like: usize,
+    ) -> usize;
+    fn CloseHandle(file: usize) -> i32;
+    fn ReadFile(file: usize, to: P, n: u32, done: *mut u32, zero: usize) -> i32;
+    fn ReadConsoleW(file: usize, to: *mut u16, n: u32, done: *mut u32, zero: usize) -> i32;
+    fn GetStdHandle(which: u32) -> usize;
+    fn GetFileAttributesW(path: *const u16) -> u32;
+    fn GetFileInformationByHandle(file: usize, out: *mut u32) -> i32;
+    fn DeleteFileW(path: *const u16) -> i32;
+    fn RemoveDirectoryW(path: *const u16) -> i32;
+    fn CreateDirectoryW(path: *const u16, safety: usize) -> i32;
+    fn MoveFileExW(from: *const u16, to: *const u16, how: u32) -> i32;
+    fn FindFirstFileW(what: *const u16, out: P) -> usize;
+    fn FindNextFileW(all: usize, out: P) -> i32;
+    fn FindClose(all: usize) -> i32;
+    fn GetFinalPathNameByHandleW(file: usize, to: *mut u16, room: u32, how: u32) -> u32;
+}
+
+const NONE: u32 = 0xffff_ffff;
+const FOLDER: u32 = 16;
+/// `FILE_ATTRIBUTE_REPARSE_POINT`: links are such files.
+const LINK: u32 = 1024;
+/// `FILE_FLAG_BACKUP_SEMANTICS`, without which folders cannot be opened.
+const FOLDERS: u32 = 0x200_0000;
+
+fn done(status: i32) -> Result<i64, i64> {
+    if status != 0 { Ok(0) } else { Err(failed()) }
+}
+
+/// Opens a file, which others can go on to use. All paths here end with a zero.
+fn open(path: &str, access: u32, how: u32, flags: u32) -> Result<usize, i64> {
+    let path = wide(path);
+    let file = unsafe { CreateFileW(path.as_ptr(), access, 7, 0, how, flags, 0) };
+    if file == usize::MAX { Err(failed()) } else { Ok(file) }
+}
+
+/// Reads up to `room` bytes. Gives none at the end.
+pub fn some(file: usize, to: P, room: usize) -> Result<usize, i64> {
+    let mut n: u32 = 0;
+    if unsafe { ReadFile(file, to, room as u32, &mut n, 0) } != 0 {
+        return Ok(n as usize);
+    }
+    // `ERROR_BROKEN_PIPE` and `ERROR_HANDLE_EOF`: nobody writes anymore.
+    let e = wrong();
+    if e == 109 || e == 38 { Ok(0) } else { Err(failed()) }
+}
+
+/// The same for the input of the program.
+pub fn typed(to: P, room: usize) -> Result<usize, i64> {
+    let file = unsafe { GetStdHandle(0xffff_fff6) };
+    if file == 0 || file == usize::MAX {
+        return Ok(0);
+    }
+    if !is_console(file) {
+        return some(file, to, room);
+    }
+    // A unit of this text is three bytes at most.
+    let most = room / 3;
+    let mut all = wide_room(most);
+    let mut n: u32 = 0;
+    if unsafe { ReadConsoleW(file, all.as_mut_ptr(), most as u32, &mut n, 0) } == 0 {
+        return Err(failed());
+    }
+    // Control and Z at the start of a line stand for the end.
+    if n == 0 || unsafe { *all.as_ptr() } == 26 {
+        return Ok(0);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    narrow(all.as_ptr(), n as usize, &mut out);
+    crate::memory::copy(out.as_ptr(), to, out.len());
+    Ok(out.len())
+}
+
+pub fn read(path: &str, l: *mut List) -> Result<i64, i64> {
+    // `GENERIC_READ` and `OPEN_EXISTING`
+    let file = open(path, 0x8000_0000, 3, 128)?;
+    let out = read_all(file, l);
+    unsafe { CloseHandle(file) };
+    out
+}
+
+/// Reads until the end.
+pub fn read_all(file: usize, l: *mut List) -> Result<i64, i64> {
+    let mut room: usize = 65536;
+    loop {
+        crate::memory::grow(l, room, 1, 1);
+        let n = some(file, unsafe { (*l).ptr.add((*l).len) }, room)?;
+        if n == 0 {
+            return Ok(0);
+        }
+        unsafe { (*l).len += n };
+        if n == room && room < 1 << 24 {
+            room *= 2;
+        }
+    }
+}
+
+/// Writes a file anew, or at its end.
+pub fn write(path: &str, adds: bool, all: &[u8]) -> Result<i64, i64> {
+    // `FILE_GENERIC_WRITE` without `FILE_WRITE_DATA`, and `OPEN_ALWAYS`, or else `GENERIC_WRITE` and
+    // `CREATE_ALWAYS`
+    let file = if adds { open(path, 0x12_0114, 4, 128)? } else { open(path, 0x4000_0000, 2, 128)? };
+    let fine = write_to(file, all.as_ptr(), all.len());
+    let out = if fine { Ok(0) } else { Err(failed()) };
+    unsafe { CloseHandle(file) };
+    out
+}
+
+/// What kind of file something is, or `NONE`.
+fn attributes(path: &str, follow: bool) -> u32 {
+    let at = wide(path);
+    let found = unsafe { GetFileAttributesW(at.as_ptr()) };
+    if found == NONE || !follow || found & LINK == 0 {
+        return found;
+    }
+    let Ok(file) = open(path, 0, 3, FOLDERS) else { return NONE };
+    let mut all = [0 as u32; 13];
+    let status = unsafe { GetFileInformationByHandle(file, all.as_mut_ptr()) };
+    unsafe { CloseHandle(file) };
+    if status == 0 { NONE } else { all[0] }
+}
+
+pub fn exists(path: &str) -> bool {
+    attributes(path, true) != NONE
+}
+
+/// Whether something is a folder. A link is none, unless it is followed.
+pub fn is_folder(path: &str, follow: bool) -> bool {
+    let a = attributes(path, follow);
+    a != NONE && a & FOLDER != 0 && (follow || a & LINK == 0)
+}
+
+/// Removes a file, a link or an empty folder.
+pub fn remove(path: &str) -> Result<i64, i64> {
+    let a = attributes(path, false);
+    let folder = a != NONE && a & FOLDER != 0;
+    let p = wide(path);
+    done(unsafe { if folder { RemoveDirectoryW(p.as_ptr()) } else { DeleteFileW(p.as_ptr()) } })
+}
+
+pub fn rename(from: &str, to: &str) -> Result<i64, i64> {
+    let (from, to) = (wide(from), wide(to));
+    // `MOVEFILE_REPLACE_EXISTING`
+    done(unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 1) })
+}
+
+/// Makes a folder. The error is -1 if the one around it is missing.
+pub fn make_folder(path: &str) -> Result<i64, i64> {
+    let path = wide(path);
+    done(unsafe { CreateDirectoryW(path.as_ptr(), 0) })
+}
+
+pub fn is_slash(b: u8) -> bool {
+    b == 47 || b == 92
+}
+
+/// The names in a folder, each with a zero at its end.
+pub fn names_in(path: &str, out: &mut Vec<u8>) -> Result<i64, i64> {
+    let what = wide(&"{&path[..path.len() - 1]}\\*");
+    let mut room = [0 as u64; 74];
+    let p = room.as_mut_ptr() as P;
+    let all = unsafe { FindFirstFileW(what.as_ptr(), p) };
+    if all == usize::MAX {
+        return Err(failed());
+    }
+    let mut result = Ok(0);
+    loop {
+        let name = unsafe { p.add(44) } as *const u16;
+        let n = wide_len(name);
+        let hidden = n < 3 && (0..n).all(|i| unsafe { *name.add(i) } == 46);
+        if !hidden {
+            narrow(name, n, out);
+            out.push(0);
+        }
+        if unsafe { FindNextFileW(all, p) } == 0 {
+            // `ERROR_NO_MORE_FILES`
+            if wrong() != 18 {
+                result = Err(failed());
+            }
+            break;
+        }
+    }
+    unsafe { FindClose(all) };
+    result
+}
+
+/// The path of something without links and dots.
+pub fn full(path: &str, out: &mut Vec<u8>) -> Result<i64, i64> {
+    let file = open(path, 0, 3, FOLDERS)?;
+    let found = asked_for(&|to, n| unsafe { GetFinalPathNameByHandleW(file, to, n, 0) });
+    let result = if found.is_some() { Ok(0) } else { Err(failed()) };
+    unsafe { CloseHandle(file) };
+    let found = found.unwrap_or(Vec::new());
+    let long = text(found.as_ptr(), found.len());
+    // This is a long form that few programs understand.
+    let short = long.strip_prefix("\\\\?\\").filter(|p| !p.starts_with("UNC"));
+    out.extend_from_slice(bytes_of(short.unwrap_or(long)));
+    result
+}
