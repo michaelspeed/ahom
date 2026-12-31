@@ -920,6 +920,7 @@ impl<'c, 'a> Flow<'c, 'a> {
                 self.value(e);
                 self.linear_unused(&e.ty.clone(), e.span);
             }
+            Stmt::Defer(..) | Stmt::RunDefers(_) => unreachable!("`fail::expand` replaces it"),
             Stmt::Declare { local, mutable, span } => {
                 if !*mutable {
                     self.fixed.insert(*local);

@@ -1,0 +1,207 @@
+//# order: run
+fn f(n: i32) -> i32 needs { Stdio } {
+    defer println("first in, last out");
+    defer println("second");
+    if n == 0 {
+        return 0;
+    }
+    {
+        defer println("end of inner");
+        println("inner");
+    }
+    println("body");
+    n * 2
+}
+
+fn main() {
+    println("{f(0)}");
+    println("{f(2)}");
+}
+
+//= second
+//= first in, last out
+//= 0
+//= inner
+//= end of inner
+//= body
+//= second
+//= first in, last out
+//= 4
+
+//# loops: run
+fn main() {
+    for i in 0..5 {
+        defer println("end {i}");
+        if i == 1 {
+            continue;
+        }
+        if i == 3 {
+            break;
+        }
+        println("turn {i}");
+    }
+    let x = 'a: loop {
+        defer println("outer");
+        loop {
+            defer {
+                println("inner");
+            }
+            break 'a 5;
+        }
+    };
+    println("{x}");
+}
+
+//= turn 0
+//= end 0
+//= end 1
+//= turn 2
+//= end 2
+//= end 3
+//= inner
+//= outer
+//= 5
+
+//# value_first: run
+fn f(log: &mut Vec<i32>) -> usize {
+    defer log.push(1);
+    log.len()
+}
+
+fn main() {
+    let mut log = Vec::new();
+    println("{f(&mut log)} {f(&mut log)} {log:?}");
+}
+
+//= 0 1 [1, 1]
+
+//# on_failure: run
+#[derive(Debug)]
+struct Bad(i32);
+
+fn step(n: i32) -> i32 fails { Bad } {
+    if n > 2 {
+        fail Bad(n);
+    }
+    n
+}
+
+fn work(n: i32) -> i32 needs { Stdio } fails { Bad } {
+    defer println("always");
+    errdefer println("undo {n}");
+    let a = step(n)?;
+    if a == 2 {
+        fail Bad(0);
+    }
+    a
+}
+
+fn main() {
+    for n in 1..4 {
+        println("{work(n) catch { Bad(m) => -m }}");
+    }
+    let r = try {
+        errdefer println("left the try");
+        step(5)?
+    };
+    println("{r:?}");
+}
+
+//= always
+//= 1
+//= undo 2
+//= always
+//= 0
+//= undo 3
+//= always
+//= -3
+//= left the try
+//= Err(Bad(5))
+
+//# result: run
+fn f(r: Result<i32, String>) -> Result<i32, String> needs { Stdio } {
+    errdefer println("failed");
+    let x = r?;
+    if x == 0 {
+        return Err("zero".to_string());
+    }
+    Ok(x)
+}
+
+fn main() {
+    println("{f(Ok(1)):?}");
+    println("{f(Err("no".to_string())):?}");
+    println("{f(Ok(0)):?}");
+}
+
+//= Ok(1)
+//= failed
+//= Err("no")
+//= Err("zero")
+
+//# in_closure: run
+fn main() {
+    let f = |n: i32| {
+        defer println("done {n}");
+        if n == 0 {
+            return 1;
+        }
+        n
+    };
+    println("{f(0)} {f(3)}");
+    let mut count = 0;
+    {
+        defer count += 1;
+        defer (|| println("a closure"))();
+    }
+    println("{count}");
+}
+
+//= done 0
+//= done 3
+//= 1 3
+//= a closure
+//= 1
+
+//# main_fails: panic `main` failed with "bad"
+fn main() fails { String } {
+    defer println("cleaned up");
+    fail "bad".to_string();
+}
+
+//= cleaned up
+
+//# moved: error E0405
+fn eat(s: String) {}
+
+fn main() {
+    let s = "a".to_string();
+    defer println(&s);
+    eat(s);
+}
+
+//# leaves: error E0101
+fn main() {
+    loop {
+        defer break;
+    }
+}
+
+//# returns: error E0002
+fn main() {
+    defer return;
+}
+
+//# fails: error E0502
+struct A;
+
+fn f() fails { A } {
+    defer fail A;
+}
+
+fn main() {}
+
+//# never_runs: warn W0504
+fn main() {
+    errdefer println("no");
+}

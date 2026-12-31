@@ -14,6 +14,7 @@ impl Body<'_, '_> {
         self.fin_params(params);
         self.value(&mut body.expr);
         self.check_kinds();
+        crate::fail::expand(&mut body.expr);
         body.locals = self.locals.len();
     }
 
@@ -430,7 +431,8 @@ impl Body<'_, '_> {
                             let ty = self.locals[*local].ty.clone();
                             self.full(&ty);
                         }
-                        Stmt::Expr(e) => {
+                        Stmt::RunDefers(_) => {}
+                        Stmt::Expr(e) | Stmt::Defer(_, e) => {
                             // `x;` only names a place, and moves nothing.
                             if e.kind.is_place() { self.place(e) } else { self.value(e) }
                         }
@@ -633,7 +635,11 @@ impl Body<'_, '_> {
             }
         }
         if let Some(w) = cx.useful(&rows, &[P::Wild], tys) {
-            let message = format!("this `match` does not cover `{}`", w[0]);
+            let what = match ty {
+                Ty::Adt(crate::builtins::TRIED, _) => "`catch`",
+                _ => "`match`",
+            };
+            let message = format!("this {what} does not cover `{}`", w[0]);
             let d = Diagnostic::error("E0301", span, message)
                 .help(format!("add an arm for `{}`, or `_` for all other values", w[0]));
             self.ck.diags.push(d);

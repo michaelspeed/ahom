@@ -575,6 +575,7 @@ impl<'p, 'o> Vm<'p, 'o> {
             Stmt::Expr(e) => {
                 self.eval(e, f)?;
             }
+            Stmt::Defer(..) | Stmt::RunDefers(_) => unreachable!("gone after checking"),
             Stmt::Declare { local, .. } => {
                 f[*local] = Some(Rc::new(RefCell::new(Value::Moved)));
             }

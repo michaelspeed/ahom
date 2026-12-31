@@ -1245,7 +1245,7 @@ impl Parser {
                 ExprKind::Index(Box::new(e), Box::new(index))
             } else if self.at_word("catch") {
                 self.bump();
-                ExprKind::Catch(Box::new(e), self.arms()?)
+                ExprKind::Catch(Box::new(e), self.arms(true)?)
             } else if self.eat(".") {
                 let span = self.span();
                 let number = matches!(self.tok(), Tok::Int { .. } | Tok::Float { .. });
@@ -1299,18 +1299,19 @@ impl Parser {
         }
     }
 
-    fn arms(&mut self) -> Res<Vec<Arm>> {
+    fn arms(&mut self, typed: bool) -> Res<Vec<Arm>> {
         self.expect("{")?;
         let mut arms = Vec::new();
         self.with_struct(true, |p| {
             while !p.at("}") {
                 let lo = p.span();
                 let pat = p.pat()?;
+                let ty = if typed && p.eat(":") { Some(p.ty()?) } else { None };
                 let guard = if p.eat_word("if") { Some(p.expr()?) } else { None };
                 p.expect("=>")?;
                 let body = p.stmt_expr()?;
                 let block = body.kind.is_block_like();
-                arms.push(Arm { pat, guard, body, span: p.from(lo) });
+                arms.push(Arm { pat, ty, guard, body, span: p.from(lo) });
                 if !p.eat(",") && !block && !p.at("}") {
                     return p.unexpected("`,` or `}`");
                 }
@@ -1468,7 +1469,7 @@ impl Parser {
                 "match" => {
                     self.bump();
                     let subject = Box::new(self.head_expr()?);
-                    return Ok(ExprKind::Match(subject, self.arms()?));
+                    return Ok(ExprKind::Match(subject, self.arms(false)?));
                 }
                 "unsafe" => {
                     self.bump();

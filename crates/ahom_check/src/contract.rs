@@ -4,8 +4,10 @@
 //! and nothing moves when it reads a value.
 
 use crate::body::{Body, Old, mk};
+use crate::builtins::TRIED;
 use crate::capture::Uses;
 use crate::defs::Checker;
+use crate::fail::Handler;
 use crate::tir::{self, Clause, Contract, Expr, ExprKind, FnId, FnKind, LocalId, Modifies};
 use crate::ty::{AdtId, Pred, Ty};
 use ahom_syntax::ast::{self, ClauseKind, ParamKind, StmtKind};
@@ -116,8 +118,12 @@ pub fn check_contract(ck: &mut Checker, id: FnId) -> Option<Contract> {
             let span = b.locals[old].span;
             b.error("E0102", span, "`result` stands for what the function returns in `ensures`");
         }
-        let id = b.local("result", ret.clone(), false, ast.name.span);
-        out.result = Some(id);
+        let whole = b.local("result", ret.clone(), false, ast.name.span);
+        out.result = Some(whole);
+        let (id, ret) = match crate::fail::parts(&ret) {
+            Some((good, _)) => (b.local("result", good.clone(), false, ast.name.span), good),
+            None => (whole, ret),
+        };
         for (_, alias) in refined.iter().filter(|r| r.0.is_none()) {
             let place = mk(ExprKind::Local(id), ret.clone(), ast.name.span);
             out.ensures.push(b.refinement(*alias, place, "result"));
@@ -130,9 +136,36 @@ pub fn check_contract(ck: &mut Checker, id: FnId) -> Option<Contract> {
             out.ensures.push(e);
         }
     }
+    if let Some(whole) = out.result
+        && let ty @ Ty::Adt(TRIED, _) = b.locals[whole].ty.clone()
+    {
+        for c in &mut out.ensures {
+            unless_failed(c, whole, &ty);
+        }
+    }
     b.fin_contract(&mut out, pats);
     drop_repeats(ck, before);
     Some(out)
+}
+
+/// A function that fails gives no value, so it does not have to ensure anything about one.
+fn unless_failed(c: &mut Clause, whole: LocalId, ty: &Ty) {
+    let Ty::Adt(_, args) = ty else { unreachable!() };
+    let span = c.expr.span;
+    let pat = |kind, ty: &Ty| tir::Pat { kind, ty: ty.clone(), span };
+    let name = pat(tir::PatKind::Bind(whole + 1, tir::Bind::Move, None), &args[0]);
+    let done = pat(tir::PatKind::Variant(TRIED, 0, vec![name]), ty);
+    let holds = std::mem::replace(&mut c.expr, mk(ExprKind::Error, Ty::Error, span));
+    let arms = vec![
+        tir::Arm { pat: done, guard: None, body: holds },
+        tir::Arm {
+            pat: pat(tir::PatKind::Wild, ty),
+            guard: None,
+            body: mk(ExprKind::Bool(true), Ty::Bool, span),
+        },
+    ];
+    let whole = Box::new(mk(ExprKind::Local(whole), ty.clone(), span));
+    c.expr = mk(ExprKind::Match(whole, arms), Ty::Bool, span);
 }
 
 /// The invariants of a struct.
@@ -257,6 +290,7 @@ pub fn check_test<'a>(
         params.push(b.pattern(pat, ty, &mut bound));
     }
     b.scopes.push(bound);
+    b.handlers.push(Handler::Panic { what: "the test", row: None });
     let e = b.block(&test.body, Some(&unit));
     let expr = b.coerce(e, &unit);
     let mut body = tir::Body { locals: 0, ty: unit.clone(), expr };
@@ -279,17 +313,41 @@ fn drop_repeats(ck: &mut Checker, before: usize) {
     }
 }
 
+/// What a piece of code can leave. Code that runs at another time cannot leave what is around it.
+#[derive(Default)]
+pub struct Outside {
+    pub ret: Option<Ty>,
+    pub loops: Vec<crate::body::LoopCx>,
+    pub handlers: Vec<Handler>,
+    pub defers: Vec<(usize, bool)>,
+}
+
 impl<'a> Body<'_, 'a> {
+    /// Takes away what the code around this place could leave.
+    pub fn outside(&mut self, new: Outside) -> Outside {
+        Outside {
+            ret: std::mem::replace(&mut self.ret, new.ret),
+            loops: std::mem::replace(&mut self.loops, new.loops),
+            handlers: std::mem::replace(&mut self.handlers, new.handlers),
+            defers: std::mem::replace(&mut self.defers, new.defers),
+        }
+    }
+
+    pub fn back(&mut self, old: Outside) {
+        self.outside(old);
+    }
+
     fn text(&self, span: Span) -> String {
         self.ck.source(span)
     }
 
     /// Checks one condition or measure, which only looks at values.
     pub fn clause(&mut self, e: &'a ast::Expr, wanted: Option<&Ty>) -> Clause {
-        let outer = (self.ret.take(), std::mem::take(&mut self.loops));
+        let outer = self.outside(Outside::default());
         let pure = std::mem::replace(&mut self.pure, true);
         let clause = self.condition(e, wanted);
-        (self.ret, self.loops, self.pure) = (outer.0, outer.1, pure);
+        self.back(outer);
+        self.pure = pure;
         clause
     }
 

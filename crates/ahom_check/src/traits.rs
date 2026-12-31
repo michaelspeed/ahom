@@ -793,6 +793,21 @@ impl<'a> Checker<'a> {
         }
         let mut args = full.to_vec();
         args.extend((0..own).map(|i| f.generics[outer + i].param(outer + i)));
+        // Whoever calls it has to be ready for everything that the trait lists.
+        let row: Vec<Ty> = w.fails.iter().map(|t| self.normalize(&t.subst(&args))).collect();
+        let found: Vec<Ty> = f.fails.iter().map(|t| self.normalize(t)).collect();
+        if let Some(t) = found.iter().find(|t| !row.contains(t)) {
+            let message =
+                format!("the trait does not say that this can fail with `{}`", self.show(t));
+            let d = Diagnostic::error("E0502", span, message).see(w.span, "declared here");
+            self.diags.push(d);
+            return;
+        }
+        if !row.is_empty() {
+            let good = crate::fail::parts(&f.ret).map_or(f.ret.clone(), |p| p.0);
+            (self.fns[id].ret, self.fns[id].fails) = (crate::fail::tried(good, &row), row);
+        }
+        let (f, w): (&FnDef, &FnDef) = (&self.fns[id], &self.fns[wanted]);
         let tys = f.params.iter().chain([&f.ret]).zip(w.params.iter().chain([&w.ret]));
         let mut diags = Vec::new();
         for (i, (found, wanted)) in tys.enumerate() {

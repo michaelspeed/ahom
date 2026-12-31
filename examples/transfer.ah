@@ -1,0 +1,72 @@
+//! Failures have types, and a transaction has to be ended on every way out.
+
+#[derive(Debug)]
+enum BankError {
+    NoAccount(String),
+    TooLittle { missing: i64 },
+}
+
+#[derive(Debug)]
+struct Locked;
+
+struct Account {
+    name: String,
+    balance: i64,
+}
+
+struct Bank {
+    accounts: Vec<Account>,
+    locked: bool,
+}
+
+impl Bank {
+    fn find(&self, name: &str) -> usize fails { BankError } {
+        for (i, a) in self.accounts.iter().enumerate() {
+            if a.name == name {
+                return i;
+            }
+        }
+        fail BankError::NoAccount(name.to_string())
+    }
+
+    fn transfer(&mut self, from: &str, to: &str, amount: i64) fails { BankError, Locked }
+        requires amount > 0
+    {
+        if self.locked {
+            fail Locked;
+        }
+        self.locked = true;
+        defer self.locked = false;
+
+        let (a, b) = (self.find(from)?, self.find(to)?);
+        let balance = self.accounts[a].balance;
+        if balance < amount {
+            fail BankError::TooLittle { missing: amount - balance };
+        }
+        self.accounts[a].balance -= amount;
+        self.accounts[b].balance += amount;
+    }
+}
+
+fn main() {
+    let mut bank = Bank {
+        accounts: Vec::from([
+            Account { name: "Ada".to_string(), balance: 100 },
+            Account { name: "Bo".to_string(), balance: 20 },
+        ]),
+        locked: false,
+    };
+    for (from, to, amount) in [("Ada", "Bo", 70), ("Ada", "Bo", 70), ("Ada", "Cy", 1)] {
+        try {
+            bank.transfer(from, to, amount)?;
+            println("moved {amount} from {from} to {to}");
+        } catch {
+            BankError::NoAccount(name) => println("nobody is called {name}"),
+            BankError::TooLittle { missing } => println("{from} needs {missing} more"),
+            Locked => println("busy"),
+        }
+    }
+    for a in &bank.accounts {
+        println("{a.name}: {a.balance}");
+    }
+}

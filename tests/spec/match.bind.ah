@@ -52,3 +52,14 @@ fn main() {
         None => {}
     }
 }
+
+//# struct_without_fields: run
+struct Unit;
+
+fn main() {
+    let u = Unit;
+    match u {
+        Unit => println("unit"),
+    }
+}
+//= unit

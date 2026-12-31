@@ -67,3 +67,21 @@ fn main() {}
 test "functions" (f: fn(i32) -> i32) {}
 
 fn main() {}
+
+//# failure: fails the test failed with Odd(3)
+#[derive(Debug)]
+struct Odd(i32);
+
+fn half(n: i32) -> i32 fails { Odd } {
+    if n % 2 != 0 {
+        fail Odd(n);
+    }
+    n / 2
+}
+
+test "halves" {
+    assert(half(4)? == 2);
+    assert(half(3)? == 1);
+}
+
+fn main() {}

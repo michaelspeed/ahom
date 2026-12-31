@@ -336,6 +336,10 @@ pub enum Stmt {
         span: Span,
     },
     Expr(Expr),
+    /// Code that runs when the block is left. It and `RunDefers` are gone after `fail::expand`.
+    Defer(usize, Expr),
+    /// Such code, in the order it runs.
+    RunDefers(Vec<usize>),
 }
 
 #[derive(Clone, Debug)]
@@ -533,8 +537,8 @@ impl Expr {
                 let mut out = Vec::new();
                 for s in stmts {
                     match s {
-                        Stmt::Declare { .. } => {}
-                        Stmt::Expr(e) => out.push(e),
+                        Stmt::Declare { .. } | Stmt::RunDefers(_) => {}
+                        Stmt::Expr(e) | Stmt::Defer(_, e) => out.push(e),
                         Stmt::Let { init, els, .. } => {
                             out.push(init);
                             out.extend(els.iter_mut());
@@ -557,7 +561,7 @@ impl Expr {
                 .iter_mut()
                 .filter_map(|s| match s {
                     Stmt::Let { pat, .. } => Some(pat),
-                    Stmt::Expr(_) | Stmt::Declare { .. } => None,
+                    _ => None,
                 })
                 .collect(),
             _ => Vec::new(),

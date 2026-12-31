@@ -31,7 +31,7 @@ Ahom is at an early stage, and nothing is stable yet. `ahom run` interprets a pr
 
 1. **Core (done):** the specification, parser, formatter, type checker and interpreter.
 2. **Native and safe (done):** traits, closures, iterators, move and borrow checking, destructors, linear structs, `const fn`, constant type parameters, derives, native code, `unsafe`, C calls and a language server.
-3. **Effects and tests (contracts and `ahom test` work already):** providing services, typed failures, tasks.
+3. **Effects and tests (in progress):** typed failures, `defer`, contracts and `ahom test` work; next are services that a program provides, and tasks.
 4. **Backend:** the application layer, HTTP, JSON, PostgreSQL.
 5. **UI:** one GPU-drawn interface for macOS, Windows and Linux.
 6. **Proofs:** proving contracts with the Z3 solver, so that they hold for every input.
@@ -111,6 +111,22 @@ This gives a programmer or an AI a precise answer after each change, without tes
 - **Numbers never wrap silently:** overflow panics in every build, and so does an `as` between integers when the value does not fit. `wrapping_add` and `checked_add` say otherwise.
 - **Services are visible:** a function that prints, or calls one that does, says so with `needs { Stdio }`. Files, time and network will work the same way.
 
+- **Failures have types:** a header lists them with `fails`, `?` passes one on, and `catch` has to handle each. There is no error type that hides what went wrong.
+
+```rust
+fn load(path: &str) -> Config fails { ReadError, ParseError } {
+    let text = read(path)?;
+    parse(&text)?
+}
+
+let config = load("app.conf") catch {
+    ReadError::Missing => Config::default(),
+    e: ReadError => panic("cannot read: {e:?}"),
+    ParseError { line } => panic("mistake in line {line}"),
+};
+```
+
+- **`defer`** runs code when a block is left, and `errdefer` only when a failure leaves it.
 - **Derives are ordinary code:** a trait says itself how a type gets it by `#[derive(..)]`, and the compiler checks the result like any other code.
 
 ```rust

@@ -21,6 +21,7 @@ pub fn associated(ty: &Ty, name: &str) -> Option<Builtin> {
 
 pub const OPTION: usize = 0;
 pub const RESULT: usize = 1;
+pub const TRIED: usize = 2;
 
 fn option(t: Ty) -> Ty {
     Ty::Adt(OPTION, vec![t])

@@ -164,7 +164,9 @@ pub struct FnDef<'a> {
     pub self_ty: Option<Ty>,
     pub self_kind: Option<SelfKind>,
     pub params: Vec<Ty>,
+    /// For a function that can fail, a `Tried`.
     pub ret: Ty,
+    pub fails: Vec<Ty>,
     pub needs: Vec<usize>,
     pub visible: Visible,
     pub span: Span,
@@ -1197,6 +1199,7 @@ impl<'a> Checker<'a> {
             self_kind: None,
             params: Vec::new(),
             ret: Ty::Error,
+            fails: Vec::new(),
             needs: Vec::new(),
             visible,
             span: ast.name.span,
@@ -1629,7 +1632,7 @@ impl<'a> Checker<'a> {
             }
             None => Ty::unit(),
         };
-        let mut needs = Vec::new();
+        let (mut needs, mut fails) = (Vec::new(), Vec::new());
         for c in &ast.clauses {
             match &c.kind {
                 ClauseKind::Needs(ts) => {
@@ -1650,12 +1653,39 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
-                ClauseKind::Fails(_) => self.later(c.span, "`fails` is", 3),
+                ClauseKind::Fails(ts) => {
+                    for t in ts {
+                        let ty = self.ty(t, &mut scope);
+                        self.sized(&ty, t.span);
+                        if ty == Ty::Never || fails.contains(&ty) {
+                            let message = format!("`{}` does not belong here", self.show(&ty));
+                            self.error("E0502", t.span, message);
+                        } else if ty != Ty::Error {
+                            fails.push(ty);
+                        }
+                    }
+                    if ast.is_const || self.fns[id].foreign.is_some() {
+                        let message = "a `const fn` or a function of C cannot fail this way";
+                        self.error("E0502", c.span, message);
+                        fails.clear();
+                    }
+                    if fails.len() > crate::fail::MOST {
+                        let most = crate::fail::MOST;
+                        let message = format!("a function can fail in at most {most} ways");
+                        let d = Diagnostic::error("E0502", c.span, message)
+                            .help("an enum can hold several of them");
+                        self.diags.push(d);
+                        fails.truncate(most);
+                    }
+                }
                 _ => {}
             }
         }
+        let is_main = module == ROOT && ast.name.name == "main" && self_ty.is_none();
+        let ret = if fails.is_empty() || is_main { ret } else { crate::fail::tried(ret, &fails) };
         let f = &mut self.fns[id];
         (f.params, f.ret, f.needs, f.self_kind) = (params, ret, needs, kind);
+        f.fails = fails;
         f.refined = refined;
         if f.foreign.is_some() {
             self.check_foreign(id);
@@ -2164,6 +2194,10 @@ impl<'a> Checker<'a> {
             Ty::Ptr(true, t) => format!("*mut {}", self.show(t)),
             Ty::Ptr(false, t) => format!("*const {}", self.show(t)),
             Ty::Adt(id, ts) if ts.is_empty() => self.adts[*id].name.clone(),
+            Ty::Adt(crate::builtins::TRIED, _) => {
+                let (good, row) = crate::fail::parts(ty).unwrap();
+                format!("{} fails {{ {} }}", self.show(&good), list(&row))
+            }
             Ty::Adt(id, ts) => format!("{}<{}>", self.adts[*id].name, list(ts)),
             Ty::Param(_, n) => n.clone(),
             Ty::Fn(ps, r) if r.is_unit() => format!("fn({})", list(ps)),

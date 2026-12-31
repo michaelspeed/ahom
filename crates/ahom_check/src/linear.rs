@@ -2,7 +2,7 @@
 //! that this happens at most once, so what is left is to find values that are still there at the
 //! end.
 
-use crate::builtins::{OPTION, RESULT};
+use crate::builtins::{OPTION, RESULT, TRIED};
 use crate::defs::{Checker, SelfKind};
 use crate::flow::{Act, Flow, Kind, Place};
 use crate::tir::{FnId, LocalId, Pat, PatKind};
@@ -14,7 +14,7 @@ impl Checker<'_> {
     /// Whether values of the type have to be used up.
     pub fn is_linear(&self, ty: &Ty) -> bool {
         match ty {
-            Ty::Adt(OPTION | RESULT, args) => args.iter().any(|t| self.is_linear(t)),
+            Ty::Adt(OPTION | RESULT | TRIED, args) => args.iter().any(|t| self.is_linear(t)),
             Ty::Adt(id, _) => self.adts[*id].linear,
             Ty::Tuple(ts) => ts.iter().any(|t| self.is_linear(t)),
             _ => false,
@@ -31,7 +31,9 @@ impl Checker<'_> {
             | Ty::Slice(t)
             | Ty::Range(t)
             | Ty::Iter(t) => lost(t),
-            Ty::Adt(OPTION | RESULT, ts) | Ty::Tuple(ts) => ts.iter().any(|t| self.hides_linear(t)),
+            Ty::Adt(OPTION | RESULT | TRIED, ts) | Ty::Tuple(ts) => {
+                ts.iter().any(|t| self.hides_linear(t))
+            }
             Ty::Adt(_, args) => args.iter().any(lost),
             Ty::Ref(_, t) | Ty::Ptr(_, t) => self.hides_linear(t),
             Ty::Closure(id, args) => {
@@ -148,7 +150,7 @@ impl Flow<'_, '_> {
             _ if !self.can_miss(p) => false,
             (PatKind::Bind(_, _, Some(p)), _) => self.leaves_linear(p),
             (PatKind::Or(ps), _) => ps.iter().all(|p| self.leaves_linear(p)),
-            (PatKind::Variant(id @ (OPTION | RESULT), at, ps), Ty::Adt(_, args)) => {
+            (PatKind::Variant(id @ (OPTION | RESULT | TRIED), at, ps), Ty::Adt(_, args)) => {
                 let others = self.ck.adts[*id].variants.iter().enumerate().filter(|(i, _)| i != at);
                 let mut fields = others.flat_map(|(_, v)| &v.fields);
                 fields.any(|f| self.ck.is_linear(&f.ty.subst(args)))

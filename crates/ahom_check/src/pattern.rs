@@ -343,14 +343,18 @@ impl<'a> Body<'_, 'a> {
     }
 
     /// Whether a lone name in a pattern refers to a variant or a constant.
-    fn is_constructor(&self, name: &str) -> bool {
+    pub fn is_constructor(&self, name: &str) -> bool {
         let ident = ast::Ident { name: name.into(), span: Span::default() };
         let segments = vec![ast::Segment { ident, args: Vec::new() }];
         let path = ast::Path { global: false, segments, span: Span::default() };
-        matches!(
-            self.ck.resolve(self.module, &path, Ns::Value),
-            Ok((Def::Variant(..) | Def::Const(_), _))
-        )
+        match self.ck.resolve(self.module, &path, Ns::Value) {
+            Ok((Def::Variant(..) | Def::Const(_), _)) => return true,
+            Ok(_) => return false,
+            Err(_) => {}
+        }
+        // A struct without fields is its own only value.
+        matches!(self.ck.resolve(self.module, &path, Ns::Type), Ok((Def::Adt(id), _))
+            if !self.ck.adts[id].is_enum && self.ck.adts[id].variants[0].shape == Shape::Unit)
     }
 
     fn names_constant(&self, p: &ast::Pat) -> bool {

@@ -328,6 +328,19 @@ pub enum Result<T, E> {
     Err(E),
 }
 
+/// What a function with `fails` gives. Programs only see it through `?` and `catch`.
+enum Tried<T, A, B, C, D, E, F, G, H> {
+    Done(T),
+    A(A),
+    B(B),
+    C(C),
+    D(D),
+    E(E),
+    F(F),
+    G(G),
+    H(H),
+}
+
 impl<T, E> Result<T, E> {
     pub fn is_ok(&self) -> bool {
         match self {

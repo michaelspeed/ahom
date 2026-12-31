@@ -452,6 +452,8 @@ pub enum StrPart {
 #[derive(Clone, Debug)]
 pub struct Arm {
     pub pat: Pat,
+    /// Which failure it is about. Only an arm of `catch` has one.
+    pub ty: Option<Type>,
     pub guard: Option<Expr>,
     pub body: Expr,
     pub span: Span,

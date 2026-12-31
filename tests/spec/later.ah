@@ -1,4 +1,0 @@
-//# fails: error E0900
-fn f() fails { Error } {}
-
-fn main() {}

@@ -9,6 +9,7 @@ mod contract;
 mod defs;
 mod derive;
 mod exhaust;
+mod fail;
 mod finish;
 mod flow;
 mod linear;

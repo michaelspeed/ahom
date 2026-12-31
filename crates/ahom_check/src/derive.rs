@@ -229,10 +229,16 @@ impl Template<'_> {
                             let kind = PatKind::Lit(PatLit { negative: false, lit });
                             let body = ExprKind::Call(Box::new(some("Some")), vec![v]);
                             let pat = Pat { kind, span };
-                            arms.push(Arm { pat, guard: None, body: at(body, span), span });
+                            arms.push(Arm {
+                                pat,
+                                ty: None,
+                                guard: None,
+                                body: at(body, span),
+                                span,
+                            });
                         }
                         let pat = Pat { kind: PatKind::Wild, span };
-                        arms.push(Arm { pat, guard: None, body: some("None"), span });
+                        arms.push(Arm { pat, ty: None, guard: None, body: some("None"), span });
                         e.kind = ExprKind::Match(Box::new(name), arms);
                     }
                     _ => return false,
@@ -278,7 +284,7 @@ impl Template<'_> {
                 }
             };
             let body = at(code(self, part, &place), span);
-            arms.push(Arm { pat: Pat { kind, span }, guard: None, body, span });
+            arms.push(Arm { pat: Pat { kind, span }, ty: None, guard: None, body, span });
         }
         ExprKind::Match(Box::new(this), arms)
     }

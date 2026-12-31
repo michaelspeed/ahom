@@ -1,5 +1,6 @@
 //! Finds values that no pattern covers, after "Warnings for pattern matching" (Maranget, 2007).
 
+use crate::builtins::TRIED;
 use crate::tir::{Adt, Lit, Pat, PatKind, Shape};
 use crate::ty::Ty;
 
@@ -123,7 +124,12 @@ impl Cx<'_> {
             .filter_map(|p| if let P::Con(c, _) = p { Some(c) } else { None })
             .collect();
         match ty {
-            Ty::Adt(id, _) => (0..self.adts[*id].variants.len()).map(Con::Variant).collect(),
+            Ty::Adt(id, _) => {
+                let all = (0..self.adts[*id].variants.len()).map(Con::Variant);
+                // There is no value of type `!`, and so none of a variant that holds one.
+                let real = |c: &Con| used.contains(&c) || !self.fields(c, ty).contains(&Ty::Never);
+                all.filter(real).collect()
+            }
             Ty::Tuple(_) => vec![Con::Single],
             Ty::Ref(_, t) if **t != Ty::Str => vec![Con::Single],
             Ty::Bool => ranges(&used, &[(0, 1)]),
@@ -174,6 +180,7 @@ impl Cx<'_> {
 
     fn show(&self, con: &Con, fields: &[String], ty: &Ty) -> String {
         match (con, ty) {
+            (Con::Variant(_), Ty::Adt(TRIED, _)) => fields[0].clone(),
             (Con::Variant(v), Ty::Adt(id, _)) => {
                 let adt = &self.adts[*id];
                 let v = &adt.variants[*v];

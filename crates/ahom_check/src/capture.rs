@@ -55,8 +55,8 @@ impl Uses {
             ExprKind::Block(stmts, tail) => {
                 for s in stmts {
                     match s {
-                        Stmt::Declare { .. } => {}
-                        Stmt::Expr(e) => self.walk(e),
+                        Stmt::Declare { .. } | Stmt::RunDefers(_) => {}
+                        Stmt::Expr(e) | Stmt::Defer(_, e) => self.walk(e),
                         Stmt::Let { pat, init, els } => {
                             let used = bound(pat);
                             self.place(init, used);

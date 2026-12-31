@@ -936,6 +936,9 @@ impl<'a> Formatter<'a> {
             |_, _| false,
             |f, a| {
                 let mut d = vec![f.pat(&a.pat)];
+                if let Some(t) = &a.ty {
+                    d.extend([text(": "), f.ty(t)]);
+                }
                 if let Some(g) = &a.guard {
                     d.push(text(" if "));
                     d.push(f.expr(g));

@@ -216,9 +216,7 @@ fn get(n: i32) -> Result<T, String> {
     if n > 0 { Ok(T {}) } else { Err("no {n}".to_string()) }
 }
 
-fn run(n: i32) -> Result<i32, String>
-    needs { Stdio }
-{
+fn run(n: i32) -> Result<i32, String> needs { Stdio } {
     let r = get(1);
     println("{r.is_ok()}");
     if let Ok(t) = r {
@@ -252,3 +250,76 @@ fn main() {
         println("{n}");
     }
 }
+
+//# with_failures: run
+linear struct Tx {
+    name: String,
+}
+
+struct Refused;
+
+impl Tx {
+    fn commit(self) needs { Stdio } {
+        let Tx { name } = self;
+        println("commit {name}");
+    }
+
+    fn cancel(self) needs { Stdio } {
+        let Tx { name } = self;
+        println("cancel {name}");
+    }
+}
+
+fn begin(name: &str) -> Tx fails { Refused } {
+    if name == "" {
+        fail Refused;
+    }
+    Tx { name: name.to_string() }
+}
+
+fn write(n: i32) fails { Refused } {
+    if n < 0 {
+        fail Refused;
+    }
+}
+
+fn pay(name: &str, n: i32) needs { Stdio } fails { Refused } {
+    let tx = begin(name)?;
+    {
+        errdefer tx.cancel();
+        write(n)?;
+        write(n - 1)?;
+    }
+    tx.commit();
+}
+
+fn main() {
+    for (name, n) in [("a", 5), ("b", 0), ("", 1)] {
+        pay(name, n) catch {
+            Refused => println("refused"),
+        }
+    }
+}
+
+//= commit a
+//= cancel b
+//= refused
+//= refused
+
+//# lost_by_a_failure: error E0412
+linear struct Tx {}
+
+struct Refused;
+
+fn write() fails { Refused } {}
+
+fn end(tx: Tx) {
+    let Tx {} = tx;
+}
+
+fn pay(tx: Tx) fails { Refused } {
+    write()?;
+    end(tx);
+}
+
+fn main() {}

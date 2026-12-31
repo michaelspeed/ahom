@@ -17,6 +17,7 @@ fn main() {
     }
     println("");
 }
+
 //= 8
 //= 7 5
 
@@ -35,6 +36,7 @@ fn main() {
     }
     println("");
 }
+
 //= 00 01 02 10 11 12
 
 //# while_let: run
@@ -45,6 +47,7 @@ fn main() {
     }
     println("");
 }
+
 //= 321
 
 //# outside: error E0101
@@ -72,3 +75,14 @@ fn main() {
         continue(1);
     }
 }
+
+//# endless_inside: run
+fn main() {
+    let x = 'a: loop {
+        loop {
+            break 'a 5;
+        }
+    };
+    println("{x}");
+}
+//= 5

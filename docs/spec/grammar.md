@@ -121,8 +121,9 @@ primary = literal | path | path '{' (ident (':' expr)?),* ('..' expr)? '}' | '('
         | block | 'unsafe' block | 'if' cond block ('else' (if | block))? | 'match' expr '{' arm* '}'
         | label? ('loop' block | 'while' cond block | 'for' pattern 'in' expr block) | 'break' label? expr? | 'continue' label?
         | 'return' expr? | 'fail' expr | 'move'? ('|' (pattern (':' type)?),* '|') ('->' type block | expr)
-        | 'try' block ('catch' '{' arm* '}')? | 'provide' '{' expr,* '}' block | 'scope' block | 'race' '{' expr,* '}'
+        | 'try' block ('catch' '{' caught* '}')? | 'provide' '{' expr,* '}' block | 'scope' block | 'race' '{' expr,* '}'
 cond    = ('let' pattern '=' expr | expr), joined by '&&'
 arm     = pattern ('if' expr)? '=>' expr ','?
+caught  = pattern (':' type)? ('if' expr)? '=>' expr ','?
 label   = "'" ident ':'
 ```

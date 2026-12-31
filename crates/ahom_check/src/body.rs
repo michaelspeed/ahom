@@ -1,9 +1,11 @@
 //! Checks one body: infers types, and makes borrows, dereferences and conversions explicit.
 
-use crate::builtins::{OPTION, RESULT};
+use crate::builtins::TRIED;
+use crate::contract::Outside;
 use crate::defs::{
     Checker, ClosureDef, Def, Dep, Generic, ModId, Ns, PathError, SelfKind, TyScope,
 };
+use crate::fail::Handler;
 use crate::tir::{self, Builtin, Expr, ExprKind, FnId, FnKind, LocalId, LoopId, Shape};
 use crate::traits::{Answer, Source};
 use crate::ty::{
@@ -44,6 +46,8 @@ pub struct LoopCx {
     /// The type that `break` gives, for a `loop`.
     value: Option<Ty>,
     broken: bool,
+    /// How much was deferred before it.
+    defers: usize,
 }
 
 /// A condition on a type that may not be known until the end of the body.
@@ -70,6 +74,11 @@ pub struct Body<'c, 'a> {
     pub ret: Option<Ty>,
     pub loops: Vec<LoopCx>,
     next_loop: LoopId,
+    /// Where failures go. The last one is the closest.
+    pub handlers: Vec<Handler>,
+    /// What runs when a block is left, and whether only a failure does that.
+    pub defers: Vec<(usize, bool)>,
+    pub next_defer: usize,
     pub later: Vec<Later>,
     /// `None` allows every service.
     needs: Option<Vec<usize>>,
@@ -135,6 +144,7 @@ pub fn check_fn<'a>(ck: &mut Checker<'a>, id: FnId) -> tir::Fn {
     ck.enter(&preds);
     let params: Vec<Ty> = ck.fns[id].params.iter().map(|t| ck.normalize(t)).collect();
     let ret = ck.normalize(&ck.fns[id].ret);
+    let row: Vec<Ty> = ck.fns[id].fails.iter().map(|t| ck.normalize(t)).collect();
     let mut b = Body::new(ck, module, generics, self_ty, Some(ret.clone()), needs);
     b.assoc = assoc;
     b.derived = b.ck.fns[id].derived.is_some();
@@ -143,8 +153,16 @@ pub fn check_fn<'a>(ck: &mut Checker<'a>, id: FnId) -> tir::Fn {
     let hidden = b.any(ast.name.span);
     let open =
         |t: &Ty| t.map(&mut |t| matches!(t, Ty::Opaque(f, _) if *f == id).then(|| hidden.clone()));
-    let ret = open(&ret);
+    let whole = open(&ret);
+    let ret = crate::fail::parts(&whole).map_or(whole.clone(), |p| p.0);
     b.ret = Some(ret.clone());
+    if is_main {
+        // Without `fails`, it says so like any other function.
+        let row = Some(row);
+        b.handlers.push(Handler::Panic { what: "`main`", row });
+    } else if !row.is_empty() {
+        b.handlers.push(Handler::Row(row));
+    }
     b.fixed = ast.is_const;
     if opaque.is_empty() {
         b.unify(&hidden, &Ty::unit());
@@ -181,12 +199,20 @@ pub fn check_fn<'a>(ck: &mut Checker<'a>, id: FnId) -> tir::Fn {
     let expr = match &ast.body {
         Some(block) => {
             let e = b.block(block, Some(&ret));
-            b.coerce(e, &ret)
+            let e = b.coerce(e, &ret);
+            match whole {
+                Ty::Adt(TRIED, _) => {
+                    let (fields, span) = (vec![(0, e)], block.span);
+                    let kind = ExprKind::Adt { adt: TRIED, variant: 0, fields, base: None };
+                    mk(kind, whole.clone(), span)
+                }
+                _ => e,
+            }
         }
         // A trait's function without a default, or one that was refused.
         None => mk(ExprKind::Error, Ty::Error, ast.name.span),
     };
-    let mut body = tir::Body { locals: 0, ty: ret.clone(), expr };
+    let mut body = tir::Body { locals: 0, ty: whole, expr };
     b.finish(&mut pats, &mut body);
     let olds = b.fin_olds();
     let hidden = b.full(&hidden);
@@ -264,6 +290,9 @@ impl<'c, 'a> Body<'c, 'a> {
             ret,
             loops: Vec::new(),
             next_loop: 0,
+            handlers: Vec::new(),
+            defers: Vec::new(),
+            next_defer: 0,
             later: Vec::new(),
             needs,
             uses: Vec::new(),
@@ -836,6 +865,7 @@ impl<'c, 'a> Body<'c, 'a> {
             self.module = self.ck.declare_block(module, items.into_iter());
         }
         let out = self.scoped(|s| {
+            let first = s.defers.len();
             let mut stmts = Vec::new();
             let mut diverges = false;
             for stmt in &b.stmts {
@@ -843,7 +873,7 @@ impl<'c, 'a> Body<'c, 'a> {
                 diverges |= match &stmt {
                     tir::Stmt::Let { init, .. } => s.at(&init.ty) == Ty::Never,
                     tir::Stmt::Expr(e) => s.at(&e.ty) == Ty::Never,
-                    tir::Stmt::Declare { .. } => false,
+                    _ => false,
                 };
                 stmts.push(stmt);
             }
@@ -859,6 +889,11 @@ impl<'c, 'a> Body<'c, 'a> {
                 None => (None, Ty::unit()),
             };
             let ty = if diverges && tail.is_none() { Ty::Never } else { ty };
+            let tail = match s.at(&ty) {
+                Ty::Never => tail,
+                _ => s.run_defers(tail.map(|e| *e), first, false, &mut stmts).map(Box::new),
+            };
+            s.defers.truncate(first);
             mk(ExprKind::Block(stmts, tail), ty, b.span)
         });
         self.module = module;
@@ -921,10 +956,7 @@ impl<'c, 'a> Body<'c, 'a> {
                 let e = if *semi { self.expr(expr, None) } else { self.check(expr, &Ty::unit()) };
                 Some(tir::Stmt::Expr(e))
             }
-            StmtKind::Defer { .. } => {
-                self.ck.later(s.span, "`defer` is", 3);
-                None
-            }
+            StmtKind::Defer { on_failure, expr } => Some(self.defer(*on_failure, expr, s.span)),
             StmtKind::Invariant(_) | StmtKind::Decreases(_) => {
                 if !self.read_clauses.contains(&s.span) {
                     let message = "this belongs at the start of a loop's body";
@@ -941,7 +973,7 @@ impl<'c, 'a> Body<'c, 'a> {
 
     // Names
 
-    fn ty(&mut self, t: &ast::Type) -> Ty {
+    pub fn ty(&mut self, t: &ast::Type) -> Ty {
         let (ty, met) = self.refined_ty(t);
         if let [alias, ..] = met[..] {
             let name = &self.ck.aliases[alias].ast.name.name;
@@ -1467,8 +1499,14 @@ impl<'c, 'a> Body<'c, 'a> {
                 let e = mk(ExprKind::Cast(Box::new(e)), to, span);
                 self.refine(e, &refined)
             }
-            A::Call(f, args) => self.call(f, args, wanted, span),
-            A::MethodCall { recv, name, targs, args } => self.method(recv, name, targs, args, span),
+            A::Call(f, args) => {
+                let e = self.call(f, args, wanted, span);
+                self.handled(e)
+            }
+            A::MethodCall { recv, name, targs, args } => {
+                let e = self.method(recv, name, targs, args, span);
+                self.handled(e)
+            }
             A::Field(e, name) => self.field(e, name, span),
             A::Index(e, i) => self.index(e, i, span),
             A::Block(b) => self.block(b, wanted),
@@ -1500,6 +1538,9 @@ impl<'c, 'a> Body<'c, 'a> {
                     let b = s.block(body, None);
                     s.coerce(b, &Ty::unit())
                 });
+                if !broken && matches!(self.at(&value), Ty::Infer(_)) {
+                    self.unify(&value, &Ty::Never);
+                }
                 let ty = if broken { value } else { Ty::Never };
                 let Some(check) = check else {
                     return mk(ExprKind::Loop(id, Box::new(body)), ty, span);
@@ -1572,7 +1613,7 @@ impl<'c, 'a> Body<'c, 'a> {
                 let id = self.loops[at].id;
                 let ty = self.loops[at].value.clone();
                 let value = match (value, ty) {
-                    (Some(v), Some(ty)) => Some(Box::new(self.check(v, &ty))),
+                    (Some(v), Some(ty)) => Some(self.check(v, &ty)),
                     (Some(v), None) => {
                         self.error("E0201", v.span, "only `loop` can give a value to `break`");
                         None
@@ -1585,10 +1626,14 @@ impl<'c, 'a> Body<'c, 'a> {
                     }
                     (None, None) => None,
                 };
-                mk(ExprKind::Break(id, value), Ty::Never, span)
+                let from = self.loops[at].defers;
+                self.leave(value, from, false, span, |v| ExprKind::Break(id, v))
             }
             A::Continue(label) => match self.find_loop(label, span, "continue") {
-                Some(at) => mk(ExprKind::Continue(self.loops[at].id), Ty::Never, span),
+                Some(at) => {
+                    let (id, from) = (self.loops[at].id, self.loops[at].defers);
+                    self.leave(None, from, false, span, |_| ExprKind::Continue(id))
+                }
                 None => self.err(span),
             },
             A::Return(value) => {
@@ -1597,7 +1642,7 @@ impl<'c, 'a> Body<'c, 'a> {
                     return self.err(span);
                 };
                 let value = match value {
-                    Some(v) => Some(Box::new(self.check(v, &ret))),
+                    Some(v) => Some(self.check(v, &ret)),
                     None => {
                         if !self.unify(&ret, &Ty::unit()) {
                             self.mismatch(span, &ret, &Ty::unit());
@@ -1605,7 +1650,7 @@ impl<'c, 'a> Body<'c, 'a> {
                         None
                     }
                 };
-                mk(ExprKind::Return(value), Ty::Never, span)
+                self.give_back(value, span)
             }
             A::Unsafe(b) => {
                 if self.fixed {
@@ -1620,8 +1665,9 @@ impl<'c, 'a> Body<'c, 'a> {
                 self.closure(*is_move, params, ret.as_ref(), body, wanted, span)
             }
             A::Question(e) => self.question(e, span),
-            A::Catch(..) | A::Try(_) => self.later(span, "`try` and `catch` are", 3),
-            A::Fail(_) => self.later(span, "`fail` is", 3),
+            A::Catch(e, arms) => self.catch(e, arms, wanted, span),
+            A::Try(b) => self.try_expr(b, wanted, span),
+            A::Fail(e) => self.fail(e, span),
             A::Provide(..) => self.later(span, "`provide` is", 3),
             A::Scope(_) | A::Race(_) => self.later(span, "tasks are", 3),
         }
@@ -1689,64 +1735,6 @@ impl<'c, 'a> Body<'c, 'a> {
     }
 
     /// `e?` unwraps `Some` and `Ok`, and returns `None` and `Err` from the function.
-    fn question(&mut self, e: &'a ast::Expr, span: Span) -> Expr {
-        let e = self.expr(e, None);
-        let (adt, args) = match self.at(&e.ty) {
-            Ty::Adt(id @ (OPTION | RESULT), args) => (id, args),
-            Ty::Error => return self.err(span),
-            Ty::Never => return e,
-            other => {
-                let found = self.quote(&other);
-                let message = format!("`?` needs an `Option` or a `Result`, found {found}");
-                self.error("E0201", e.span, message);
-                return self.err(span);
-            }
-        };
-        let Some(ret) = self.ret.clone() else {
-            self.error("E0002", span, "there is nothing to return from here");
-            return self.err(span);
-        };
-        let other = match self.at(&ret) {
-            Ty::Adt(id, args) if id == adt => args,
-            Ty::Error => return self.err(span),
-            _ => {
-                let kind = if adt == OPTION { "Option" } else { "Result" };
-                let message = format!(
-                    "this `?` needs a function that returns `{kind}`, not {}",
-                    self.quote(&ret)
-                );
-                self.error("E0201", span, message);
-                return self.err(span);
-            }
-        };
-        let (good, bad) = if adt == OPTION { (1, 0) } else { (0, 1) };
-        let bind = |s: &mut Self, ty: &Ty| {
-            let id = s.local("value", ty.clone(), false, span);
-            let kind = tir::PatKind::Bind(id, tir::Bind::Move, None);
-            (tir::Pat { kind, ty: ty.clone(), span }, mk(ExprKind::Local(id), ty.clone(), span))
-        };
-        let whole = |variant, pats| tir::Pat {
-            kind: tir::PatKind::Variant(adt, variant, pats),
-            ty: e.ty.clone(),
-            span,
-        };
-        let (pat, value) = bind(self, &args[0]);
-        let go_on = tir::Arm { pat: whole(good, vec![pat]), guard: None, body: value };
-        let (mut pats, mut fields) = (Vec::new(), Vec::new());
-        if adt == RESULT {
-            let (pat, value) = bind(self, &args[1]);
-            if !self.unify(&other[1], &args[1]) {
-                self.mismatch(span, &other[1], &args[1]);
-            }
-            pats.push(pat);
-            fields.push((0, value));
-        }
-        let failed = mk(ExprKind::Adt { adt, variant: bad, fields, base: None }, ret, span);
-        let leave = mk(ExprKind::Return(Some(Box::new(failed))), Ty::Never, span);
-        let stop = tir::Arm { pat: whole(bad, pats), guard: None, body: leave };
-        mk(ExprKind::Match(Box::new(e), vec![go_on, stop]), args[0].clone(), span)
-    }
-
     /// Gives two branches one type.
     fn join(&mut self, a: Expr, b: Expr, wanted: Option<&Ty>) -> (Expr, Expr, Ty) {
         let ty = match wanted {
@@ -1770,29 +1758,45 @@ impl<'c, 'a> Body<'c, 'a> {
         let ty = subject.ty.clone();
         let mut result = wanted.cloned();
         let mut out = Vec::new();
-        let mut never = true;
         for arm in arms {
-            self.scoped(|s| {
-                let mut names = Vec::new();
-                let pat = s.pattern(&arm.pat, &ty, &mut names);
-                s.bind_names(names);
-                let guard = arm.guard.as_ref().map(|g| s.check(g, &Ty::Bool));
-                let mut body = s.expr(&arm.body, result.as_ref());
-                if s.at(&body.ty) != Ty::Never {
-                    never = false;
-                    match &result {
-                        Some(t) => body = s.coerce(body, t),
-                        None => result = Some(body.ty.clone()),
-                    }
-                }
-                out.push(tir::Arm { pat, guard, body });
-            });
+            let arm = self.arm(arm, &ty, &mut result, |p| p);
+            out.push(arm);
         }
+        let never = out.iter().all(|a| self.at(&a.body.ty) == Ty::Never);
         let ty = match result {
             Some(t) if !never => t,
             _ => Ty::Never,
         };
         mk(ExprKind::Match(Box::new(subject), out), ty, span)
+    }
+
+    /// One arm of a `match` or `catch`. The first one with a value decides the type of all.
+    pub fn arm(
+        &mut self,
+        arm: &'a ast::Arm,
+        ty: &Ty,
+        result: &mut Option<Ty>,
+        wrap: impl FnOnce(tir::Pat) -> tir::Pat,
+    ) -> tir::Arm {
+        self.scoped(|s| {
+            let mut names = Vec::new();
+            let pat = wrap(s.pattern(&arm.pat, ty, &mut names));
+            s.bind_names(names);
+            let guard = arm.guard.as_ref().map(|g| s.check(g, &Ty::Bool));
+            let mut body = s.expr(&arm.body, result.as_ref());
+            if s.at(&body.ty) != Ty::Never {
+                match result {
+                    Some(t) => body = s.coerce(body, t),
+                    None => *result = Some(body.ty.clone()),
+                }
+            }
+            tir::Arm { pat, guard, body }
+        })
+    }
+
+    pub fn new_loop(&mut self) -> LoopId {
+        self.next_loop += 1;
+        self.next_loop - 1
     }
 
     fn in_loop(
@@ -1801,10 +1805,9 @@ impl<'c, 'a> Body<'c, 'a> {
         value: Option<Ty>,
         f: impl FnOnce(&mut Self) -> Expr,
     ) -> (LoopId, bool, Expr) {
-        let id = self.next_loop;
-        self.next_loop += 1;
+        let (id, defers) = (self.new_loop(), self.defers.len());
         let label = label.as_ref().map(|l| l.name.clone());
-        self.loops.push(LoopCx { label, id, value, broken: false });
+        self.loops.push(LoopCx { label, id, value, broken: false, defers });
         let body = f(self);
         let cx = self.loops.pop().unwrap();
         (id, cx.broken, body)
@@ -2293,6 +2296,14 @@ impl<'c, 'a> Body<'c, 'a> {
                         .help("write a function or closure that calls it in an `unsafe` block");
                     self.ck.diags.push(d);
                 }
+                if crate::fail::parts(&ret).is_some() {
+                    let message = format!("`{name}` can fail, so it cannot be used as a value");
+                    let d = Diagnostic::error("E0502", span, message).help(format!(
+                        "a closure can give a `Result`, as in `|x| try {{ {name}(x)? }}`"
+                    ));
+                    self.ck.diags.push(d);
+                    return self.err(span);
+                }
                 mk(ExprKind::FnValue(id, targs), Ty::Fn(params, Box::new(ret)), span)
             }
             Value::Builtin(..) => {
@@ -2598,7 +2609,7 @@ impl<'c, 'a> Body<'c, 'a> {
         }
     }
 
-    fn call(
+    pub fn call(
         &mut self,
         f: &'a ast::Expr,
         args: &'a [ast::Expr],
@@ -2769,7 +2780,7 @@ impl<'c, 'a> Body<'c, 'a> {
             (None, None) => self.any(body.span),
         };
         let first = self.locals.len();
-        let outer = (self.ret.replace(ret.clone()), std::mem::take(&mut self.loops));
+        let outer = self.outside(Outside { ret: Some(ret.clone()), ..Outside::default() });
         let (pats, body) = self.scoped(|s| {
             let mut names = Vec::new();
             let pats =
@@ -2778,7 +2789,7 @@ impl<'c, 'a> Body<'c, 'a> {
             let body = s.expr(body, Some(&ret));
             (pats, s.coerce(body, &ret))
         });
-        (self.ret, self.loops) = outer;
+        self.back(outer);
         self.make_closure(takes, tys, ret, pats, body, first, span)
     }
 
@@ -2848,7 +2859,7 @@ impl<'c, 'a> Body<'c, 'a> {
         (params, self.inst(&ret, targs, span))
     }
 
-    fn method(
+    pub fn method(
         &mut self,
         recv: &'a ast::Expr,
         name: &Ident,

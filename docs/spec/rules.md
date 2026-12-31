@@ -85,8 +85,8 @@
 - `need.declare` (now): a function that uses a service, directly or through a call, lists it in `needs`. `main` has the host's services without listing them. The only service so far is `Stdio`. A closure can use what the function that makes it may use, and calling it needs nothing more.
 - `need.provide` (step 3): `service`, `layer` and `provide`.
 - `fail.question` (now): `x?` gives the value inside `Some` or `Ok`. For `None` or `Err` it returns that from the function, whose result must have the same kind and the same error type.
-- `fail.row` (step 3): `fails`, `fail`, `try` and `catch`, and `?` on calls that fail.
-- `defer.run` (step 3): `defer` and `errdefer`.
+- `fail.row` (now): `fails { A, B }` in a header lists the types that a function can fail with, at most eight, and `fail x` fails. A call of such a function has to be followed by `?`, which passes the failure on, or by `catch { .. }`, whose arms handle every failure. An arm is about the type that its pattern names; `e: A => ..` says it, `_` stands for all of them. `try { .. } catch { .. }` handles the failures of a whole block, and `try { .. }` alone gives a `Result`. `?` and `catch` also work on a `Result`. A failure goes to the closest `try`, or else out of the function, which has to list its type or return a `Result` with it. If `main` or a test fails, the program panics with the failure. A trait's function lists what every `impl` may fail with. `ensures` is about calls that do not fail.
+- `defer.run` (now): `defer x;` runs `x` when the block around it is left, in whatever way except a panic. Several run from the last to the first, after the value of the block is known and before its variables end. `errdefer x;` runs only when `?` or `fail` leaves the block. The deferred code cannot leave the block itself, and may only use what is still there at that time.
 - `task.scope` (step 3): `scope` and `race`.
 
 ## Contracts

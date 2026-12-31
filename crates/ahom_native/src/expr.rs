@@ -324,6 +324,7 @@ impl Gen<'_, '_, '_> {
     fn stmt(&mut self, s: &Stmt) -> Res {
         match s {
             Stmt::Expr(e) => self.discard(e)?,
+            Stmt::Defer(..) | Stmt::RunDefers(_) => unreachable!("gone after checking"),
             Stmt::Declare { local, .. } => {
                 let ty = self.cx.infos[&self.frame].types.get(local).cloned();
                 if let Some(ty) = ty {

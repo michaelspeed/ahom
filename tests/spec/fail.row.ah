@@ -1,0 +1,471 @@
+//# passing_on: run
+#[derive(Debug)]
+enum ReadError {
+    Missing,
+    Broken(i32),
+}
+
+#[derive(Debug)]
+struct TooBig {
+    size: i32,
+}
+
+fn read(n: i32) -> String fails { ReadError } {
+    if n == 0 {
+        fail ReadError::Missing;
+    }
+    if n < 0 {
+        fail ReadError::Broken(n)
+    }
+    "text {n}"
+}
+
+fn load(n: i32) -> String fails { ReadError, TooBig } {
+    let text = read(n)?;
+    if n > 10 {
+        fail TooBig { size: n };
+    }
+    "<{text}>"
+}
+
+fn show(n: i32) -> String {
+    load(n) catch {
+        ReadError::Missing => "missing".to_string(),
+        ReadError::Broken(by) if by < -5 => "very broken".to_string(),
+        ReadError::Broken(by) => "broken by {by}",
+        TooBig { size } => "too big: {size}",
+    }
+}
+
+fn main() {
+    for n in [3, 0, -1, -9, 11] {
+        println(&show(n));
+    }
+}
+
+//= <text 3>
+//= missing
+//= broken by -1
+//= very broken
+//= too big: 11
+
+//# typed_arms: run
+#[derive(Debug)]
+struct A(i32);
+
+#[derive(Debug)]
+struct B;
+
+fn f(n: i32) -> i32 fails { A, B } {
+    match n {
+        0 => fail A(7),
+        1 => fail B,
+        _ => n,
+    }
+}
+
+fn main() {
+    for n in 0..3 {
+        let x = f(n) catch {
+            a: A => a.0 * 10,
+            b: B => {
+                println("{b:?}");
+                -1
+            }
+        };
+        println("{x}");
+    }
+    let y = f(0) catch {
+        _ => 5,
+    };
+    println("{y}");
+}
+
+//= 70
+//= B
+//= -1
+//= 2
+//= 5
+
+//# try_block: run
+#[derive(Debug)]
+struct Low;
+
+#[derive(Debug, Eq)]
+struct High(i32);
+
+fn low(n: i32) -> i32 fails { Low } {
+    if n < 0 {
+        fail Low;
+    }
+    n
+}
+
+fn high(n: i32) -> i32 fails { High } {
+    if n > 9 {
+        fail High(n);
+    }
+    n
+}
+
+fn sum(a: i32, b: i32) -> i32 {
+    try {
+        let a = low(a)?;
+        let b = high(b)?;
+        a + b
+    } catch {
+        Low => -1,
+        High(n) => -n,
+    }
+}
+
+fn main() {
+    println("{sum(1, 2)} {sum(-1, 2)} {sum(1, 20)}");
+    let r = try { high(3)? + high(4)? };
+    let s = try { high(3)? + high(40)? };
+    println("{r:?} {s:?} {s == Err(High(40))}");
+    let t: Result<i32, High> = try { 1 };
+    println("{t:?}");
+}
+
+//= 3 -1 -20
+//= Ok(7) Err(High(40)) true
+//= Ok(1)
+
+//# results: run
+fn half(n: i32) -> Result<i32, String> {
+    if n % 2 == 0 { Ok(n / 2) } else { Err("{n} is odd") }
+}
+
+fn quarter(n: i32) -> i32 fails { String } {
+    half(half(n)?)?
+}
+
+fn eighth(n: i32) -> Result<i32, String> {
+    let q = quarter(n)?;
+    if q == 0 {
+        fail "nothing left".to_string();
+    }
+    half(q)
+}
+
+fn main() {
+    println("{quarter(8) catch { _ => 0 }} {eighth(8):?} {eighth(6):?} {eighth(0):?}");
+    println("{half(3) catch { e => e.len() as i32 }}");
+}
+
+//= 2 Ok(1) Err("3 is odd") Err("nothing left")
+//= 8
+
+//# methods_and_traits: run
+#[derive(Debug)]
+struct Gone;
+
+#[derive(Debug)]
+struct Full;
+
+trait Store {
+    fn get(&self, at: usize) -> &str fails { Gone };
+    fn put(&mut self, text: &str) fails { Gone, Full };
+}
+
+struct Memory {
+    items: Vec<String>,
+}
+
+impl Store for Memory {
+    fn get(&self, at: usize) -> &str fails { Gone } {
+        if at >= self.items.len() {
+            fail Gone;
+        }
+        &self.items[at]
+    }
+
+    fn put(&mut self, text: &str) fails { Full } {
+        if self.items.len() == 2 {
+            fail Full;
+        }
+        self.items.push(text.to_string());
+    }
+}
+
+fn fill<S: Store>(s: &mut S) -> usize fails { Gone, Full } {
+    s.put("one")?;
+    s.put("two")?;
+    s.get(1)?.len()
+}
+
+fn look(s: &dyn Store, at: usize) -> String {
+    let text = s.get(at) catch {
+        Gone => "gone",
+    };
+    text.to_string()
+}
+
+fn main() {
+    let mut m = Memory { items: Vec::new() };
+    println("{fill(&mut m) catch { Gone => 0, Full => 1 }}");
+    println("{fill(&mut m) catch { Gone => 0, Full => 1 }}");
+    let d: &dyn Store = &m;
+    println(
+        "{d.get(0) catch { _ => "none" }} {look(d, 1)} {look(d, 2)} {d.get(5) catch { _ => "none" }}",
+    );
+}
+
+//= 3
+//= 1
+//= one two gone none
+
+//# main_fails: panic `main` failed with Broken(3)
+#[derive(Debug)]
+struct Broken(i32);
+
+fn f(n: i32) -> i32 fails { Broken } {
+    fail Broken(n)
+}
+
+fn main() fails { Broken } {
+    println("start");
+    let x = f(3)?;
+    println("{x}");
+}
+
+//= start
+
+//# contract: panic `f` did not ensure `result > 0`
+struct No;
+
+fn f(n: i32) -> i32 fails { No }
+    ensures result > 0
+{
+    if n < 0 {
+        fail No;
+    }
+    n
+}
+
+fn main() {
+    println("{f(-1) catch { No => 0 }} {f(3) catch { No => 0 }}");
+    let x = f(0) catch {
+        No => 0,
+    };
+}
+
+//= 0 3
+
+//# generic: run
+fn check<T, E>(value: Option<T>, or: E) -> T fails { E } {
+    let Some(x) = value else { fail or };
+    x
+}
+
+fn both() -> i32 fails { String, bool } {
+    check(Some(1), "no".to_string())? + check(None, true)?
+}
+
+fn main() {
+    println("{both() catch { s: String => s.len() as i32, b: bool => if b { 7 } else { 8 } }}");
+}
+
+//= 7
+
+//# leaves_loops: run
+struct Stop;
+
+fn at(n: i32) -> i32 fails { Stop } {
+    if n > 3 {
+        fail Stop;
+    }
+    n
+}
+
+fn main() {
+    let mut sum = 0;
+    for i in 0..10 {
+        sum += at(i) catch {
+            Stop => break,
+        };
+    }
+    println("{sum}");
+    let mut turns = 0;
+    loop {
+        try {
+            turns += 1;
+            if turns == 2 {
+                continue;
+            }
+            if turns == 5 {
+                break;
+            }
+            at(turns)?;
+        } catch {
+            Stop => println("stopped at {turns}"),
+        }
+    }
+    println("{turns}");
+}
+
+//= 6
+//= stopped at 4
+//= 5
+
+//# unhandled: error E0502 this call can fail with `E`
+struct E;
+
+fn f() fails { E } {
+    fail E;
+}
+
+fn main() {
+    f();
+}
+
+//# not_listed: error E0502 this can fail with `B`, which the function does not list
+struct A;
+
+struct B;
+
+fn f() fails { B } {
+    fail B;
+}
+
+fn g() fails { A } {
+    f()?;
+}
+
+fn main() {}
+
+//# plain_function: error E0502
+struct A;
+
+fn g() {
+    fail A;
+}
+
+fn main() {}
+
+//# main_lists_none: error E0502
+#[derive(Debug)]
+struct A;
+
+fn main() {
+    fail A;
+}
+
+//# missing_arm: error E0301 this `catch` does not cover `B`
+struct A;
+
+struct B;
+
+fn f() fails { A, B } {
+    fail B;
+}
+
+fn main() {
+    f() catch {
+        A => {}
+    }
+}
+
+//# missing_variant: error E0301 this `catch` does not cover `E::Y(_)`
+enum E {
+    X,
+    Y(i32),
+}
+
+fn f() fails { E } {
+    fail E::X;
+}
+
+fn main() {
+    f() catch {
+        E::X => {}
+    }
+}
+
+//# unclear_arm: error E0502 this could be `A` or `B`
+struct A;
+
+struct B;
+
+fn f() fails { A, B } {
+    fail B;
+}
+
+fn main() {
+    f() catch {
+        e => {}
+    }
+}
+
+//# wrong_arm: error E0502 this fails with `A`, not `B`
+struct A;
+
+struct B;
+
+fn f() fails { A } {
+    fail A;
+}
+
+fn main() {
+    f() catch {
+        b: B => {}
+        _ => {}
+    }
+}
+
+//# nothing_to_catch: error E0502
+fn f() -> i32 {
+    3
+}
+
+fn main() {
+    let x = f() catch {
+        _ => 1,
+    };
+}
+
+//# listed_twice: error E0502
+fn f() fails { bool, bool } {}
+
+fn main() {}
+
+//# trait_lists_less: error E0502
+struct A;
+
+trait T {
+    fn f(&self);
+}
+
+impl T for A {
+    fn f(&self) fails { A } {
+        fail A;
+    }
+}
+
+fn main() {}
+
+//# as_value: error E0502
+struct A;
+
+fn f(n: i32) -> i32 fails { A } {
+    fail A;
+}
+
+fn main() {
+    let g = f;
+}
+
+//# moved_before: error E0405
+struct E;
+
+fn f(s: String) -> usize fails { E } {
+    s.len()
+}
+
+fn main() {
+    let s = "a".to_string();
+    let n = try { f(s)? } catch {
+        E => s.len(),
+    };
+}
