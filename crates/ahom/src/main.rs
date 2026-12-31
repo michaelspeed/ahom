@@ -302,6 +302,15 @@ fn test(program: &mut ahom_check::tir::Program, map: &SourceMap, only: &str, see
             let _ = std::io::stdout().write_all(&out);
             if status == Some(0) {
                 passed += 1;
+                let mut words = message.trim_end().rsplit('\n').next().unwrap_or("").split(' ');
+                if let (Some("orders"), Some(n), Some(how)) =
+                    (words.next(), words.next(), words.next())
+                {
+                    match how {
+                        "all" => println!("{name} passes in all orders of its tasks: {n}"),
+                        _ => println!("note: {name} has too many orders, and only {n} of them ran"),
+                    }
+                }
             } else {
                 failed += 1;
                 let how = if status.is_none() { "it was stopped by the system\n" } else { "" };

@@ -1,0 +1,135 @@
+//# nothing_is_lost: passes
+use std::sync::Lock;
+
+#[every_order]
+test "adds" {
+    let n = Lock::new(0);
+    scope {
+        for _ in 0..3 {
+            spawn(|| n.with(|n| *n += 1));
+        }
+    }
+    assert(n.get() == 3);
+}
+
+fn main() {}
+
+//# an_add_is_lost: fails assertion failed: n.get() == 2
+use std::sync::Lock;
+
+#[every_order]
+test "adds" {
+    let n = Lock::new(0);
+    scope {
+        for _ in 0..2 {
+            spawn(|| {
+                let old = n.get();
+                n.set(old + 1);
+            });
+        }
+    }
+    assert(n.get() == 2);
+}
+
+fn main() {}
+
+//# locks_in_two_orders: fails every task waits for another one
+use std::sync::Lock;
+
+#[every_order]
+test "locks" {
+    let a = Lock::new(0);
+    let b = Lock::new(0);
+    scope {
+        spawn(|| a.with(|_| b.with(|b| *b += 1)));
+        spawn(|| b.with(|_| a.with(|a| *a += 1)));
+    }
+}
+
+fn main() {}
+
+//# steps_are_shown: fails task 1 takes lock 2
+use std::sync::Lock;
+
+#[every_order]
+test "locks" {
+    let a = Lock::new(0);
+    let b = Lock::new(0);
+    scope {
+        spawn(|| a.with(|_| b.with(|b| *b += 1)));
+        spawn(|| b.with(|_| a.with(|a| *a += 1)));
+    }
+}
+
+fn main() {}
+
+//# races: fails r == 1
+#[every_order]
+test "race" {
+    let r = race {
+        1,
+        2,
+    };
+    assert(r == 1);
+}
+
+fn main() {}
+
+//# channels: passes
+use std::sync::channel;
+
+#[every_order]
+test "channel" {
+    let (tx, rx) = channel(1);
+    let mut got = Vec::new();
+    scope {
+        spawn(move || for i in 0..3 {
+            tx.send(i).ok();
+        });
+        for x in rx {
+            got.push(x);
+        }
+    }
+    assert(got == Vec::from([0, 1, 2]));
+}
+
+fn main() {}
+
+//# time_passes_when_all_wait: passes
+use std::sync::Lock;
+use std::time::sleep;
+
+#[every_order]
+test "sleep" {
+    let log = Lock::new(Vec::new());
+    scope {
+        spawn(|| {
+            sleep(100000);
+            log.with(|l| l.push(2));
+        });
+        spawn(|| {
+            sleep(1);
+            log.with(|l| l.push(1));
+        });
+        log.with(|l| l.push(0));
+    }
+    assert(log.get() == Vec::from([0, 1, 2]));
+}
+
+fn main() {}
+
+//# waits_for_a_task: passes
+#[every_order]
+test "polls" {
+    scope {
+        let t = spawn(|| 5);
+        while !t.is_done() {}
+        assert(t.join() == 5);
+    }
+}
+
+fn main() {}
+
+//# only_tests: error E0101 this attribute has no meaning here
+#[every_order]
+fn main() {}

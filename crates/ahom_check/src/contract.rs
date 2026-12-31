@@ -256,7 +256,16 @@ pub fn check_examples(ck: &mut Checker, id: FnId) -> Vec<tir::Example> {
         let locals = b.locals.len();
         let (name, clause) = (name.clone(), Some(clause));
         let (params, names) = (Vec::new(), Vec::new());
-        out.push(tir::Example { name, span: c.span, locals, clause, body: None, params, names });
+        out.push(tir::Example {
+            name,
+            span: c.span,
+            locals,
+            clause,
+            body: None,
+            params,
+            names,
+            orders: false,
+        });
     }
     out
 }
@@ -301,7 +310,8 @@ pub fn check_test<'a>(
         _ => String::new(),
     };
     let (span, locals) = (test.name.span, body.locals);
-    tir::Example { name, span, locals, clause: None, body: Some(body.expr), params, names }
+    let orders = ck.orders.contains(&test.name.span);
+    tir::Example { name, span, locals, clause: None, body: Some(body.expr), params, names, orders }
 }
 
 /// The parameters are checked again for a contract, and would report the same mistakes.

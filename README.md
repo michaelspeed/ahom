@@ -27,14 +27,14 @@ fn main() {
 
 ## Status
 
-Ahom is at an early stage, and nothing is stable yet. `ahom run` interprets a program, and `ahom build` turns it into a native one. The [plan](docs/plan.md) has eight steps, and the first five are done:
+Ahom is at an early stage, and nothing is stable yet. `ahom run` interprets a program, and `ahom build` turns it into a native one. The [plan](docs/plan.md) has eight steps, and the first six are done:
 
 1. **Core (done):** the specification, parser, formatter, type checker and interpreter.
 2. **Native and safe (done):** traits, closures, iterators, move and borrow checking, destructors, linear structs, `const fn`, constant type parameters, derives, native code, `unsafe`, C calls and a language server.
 3. **Effects and tests (done):** typed failures, `defer`, services with `provide`, contracts, `ahom test`, tasks, locks, channels, and the core of the standard library.
 4. **Backend (done):** the application layer, HTTP, JSON, PostgreSQL. Connections are not encrypted yet, so put a proxy in front of a service.
 5. **UI (done):** windows with one look everywhere, drawn on the GPU, for macOS and Linux. Windows comes with the toolchain of step 7.
-6. **Proofs:** proving contracts with the Z3 solver, so that they hold for every input.
+6. **Proofs (done):** proving contracts with the Z3 solver, so that they hold for every input, and running tests in every order of their tasks.
 7. **Toolchain 1.0:** packages, API checks, documentation, debugging.
 8. **Self-hosting:** the compiler rewritten in Ahom.
 
@@ -102,7 +102,72 @@ FAILED contract of `midpoint` with a = -2147483646, b = -3
 panic at mid.ah:5:6: `+` overflows `i32`
 ```
 
-This gives a programmer or an AI a precise answer after each change, without tests written by hand. It is a search, not a proof: proofs come in step 6. Until then, contracts are checked each time the code runs. [`contracts.ah`](examples/contracts.ah) is a complete example.
+This gives a programmer or an AI a precise answer after each change, without tests written by hand. It is a search, not a proof.
+
+### Proofs
+
+`ahom verify` proves that functions keep their contracts and do not panic, for all arguments. It needs the solver [Z3](https://github.com/Z3Prover/z3), as `z3` on the path, next to `ahom`, or named by `AHOM_Z3`.
+
+```text
+error[E0701]: `+` may overflow `i32`
+  --> mid.ah:5:6
+   |
+ 5 |     (a + b) / 2
+   |      ^^^^^
+  help: it may fail with a = -2147483648, b = -1
+```
+
+With `#[verified]` on a function, a program only builds once that function is proved. `#[total]` also asks for a proof that it comes to an end. What was proved is remembered, so only changes take time.
+
+A proof of a loop needs to know what holds on every turn. Simple facts are found without help, and an `invariant` gives the rest:
+
+```rust
+#[verified]
+fn search(xs: &[i32], x: i32) -> Option<usize>
+    requires forall(1..xs.len(), |i| xs[i - 1] <= xs[i])
+    ensures match result {
+        Some(i) => xs[i] == x,
+        None => !xs.contains(&x),
+    }
+{
+    let (mut lo, mut hi) = (0, xs.len());
+    while lo < hi {
+        invariant lo <= hi && hi <= xs.len();
+        invariant forall(0..lo, |i| xs[i] < x);
+        invariant forall(hi..xs.len(), |i| xs[i] > x);
+        let mid = lo + (hi - lo) / 2;
+        if xs[mid] == x {
+            return Some(mid);
+        }
+        if xs[mid] < x { lo = mid + 1; } else { hi = mid; }
+    }
+    None
+}
+```
+
+Proofs trust Z3, the compiler, and the loops inside of the standard library. Contracts are still checked while a program runs, even if they were proved. Raw pointers and values that hold `&mut` references inside of enums are not covered, and `ahom verify` says so where it meets them. [`contracts.ah`](examples/contracts.ah) is a complete example.
+
+### Tasks in every order
+
+A bug that depends on which task is faster hides from ordinary tests. `#[every_order]` runs a test in all orders that make a difference:
+
+```rust
+#[every_order]
+test "adds are not lost" {
+    let n = Lock::new(0);
+    scope {
+        for _ in 0..2 {
+            spawn(|| {
+                let old = n.get();
+                n.set(old + 1);
+            });
+        }
+    }
+    assert(n.get() == 2);
+}
+```
+
+`ahom test` finds the order in which one of the two adds is lost, and lists its steps. It finds tasks that wait for each other forever in the same way.
 
 ## Standard library
 
@@ -345,6 +410,7 @@ language-servers = ["ahom"]
 | `crates/ahom_check` | names, types, exhaustive matching |
 | `crates/ahom_interp` | interpreter, which says what programs mean |
 | `crates/ahom_native` | native code, and the runtime that is linked to it |
+| `crates/ahom_verify` | proofs with Z3 |
 | `crates/ahom_ui` | windows, drawing, text, clipboard and screen readers for `std::ui` |
 | `crates/ahom_lsp` | language server |
 | `crates/ahom` | the `ahom` command |

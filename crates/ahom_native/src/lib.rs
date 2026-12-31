@@ -113,7 +113,7 @@ pub type Ending = (Vec<u8>, Option<i32>, String);
 
 /// Runs all examples and tests without parameters, each in a process of its own.
 pub fn test(program: &mut Program, map: &SourceMap) -> Result<Vec<Ending>, String> {
-    let mut tests = Vec::new();
+    let (mut tests, mut orders) = (Vec::new(), Vec::new());
     for x in program.examples.iter().filter(|x| x.params.is_empty()) {
         let expr = match (&x.clause, &x.body) {
             (Some(c), _) => {
@@ -129,6 +129,7 @@ pub fn test(program: &mut Program, map: &SourceMap) -> Result<Vec<Ending>, Strin
             (_, Some(e)) => e.clone(),
             _ => continue,
         };
+        orders.push(x.orders);
         tests.push(program.fns.len());
         program.fns.push(Fn {
             name: x.name.clone(),
@@ -158,7 +159,12 @@ pub fn test(program: &mut Program, map: &SourceMap) -> Result<Vec<Ending>, Strin
             if i >= tests.len() {
                 return out;
             }
-            let ran = Command::new(&exe).env("AHOM_TEST", i.to_string()).output();
+            let mut run = Command::new(&exe);
+            run.env("AHOM_TEST", i.to_string());
+            if orders[i] {
+                run.env("AHOM_ORDERS", "1");
+            }
+            let ran = run.output();
             out.push((i, ran));
         }
     };

@@ -262,6 +262,8 @@ pub struct Example {
     pub body: Option<Expr>,
     /// Values that a test asks for.
     pub params: Vec<Pat>,
+    /// It runs in every order that its tasks can have.
+    pub orders: bool,
     pub names: Vec<String>,
 }
 

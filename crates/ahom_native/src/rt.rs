@@ -235,6 +235,7 @@ mod count {
         let _ = std::io::Write::write_all(&mut std::io::stderr(), b"");
         super::task::warm();
         super::os::warm();
+        super::order::anew();
         let before = LIVE.load(Relaxed);
         let status = f();
         super::STATE.with_borrow_mut(|s| {
@@ -254,6 +255,14 @@ mod count {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn main() -> i32 {
+    if std::env::var_os("AHOM_ORDERS").is_some() {
+        order::explore();
+    }
+    begin()
+}
+
+/// Starts the program itself.
+fn begin() -> i32 {
     // Only the first thread of a program may open windows on macOS. The linker made its stack large.
     #[cfg(target_os = "macos")]
     unsafe {
@@ -364,6 +373,7 @@ fn stop(message: &str, loc: *const Loc, note: Option<(&str, *const Loc)>) -> ! {
     {
         let _ = writeln!(out, "  {note}: {at}");
     }
+    out += &order::told();
     let _ = std::io::stderr().write_all(out.as_bytes());
     std::process::exit(101)
 }
@@ -1935,6 +1945,7 @@ pub unsafe extern "C" fn ahom_keeps(d: &Desc, p: P, own: &Desc, by: &Name, loc: 
 // Tasks
 
 mod task {
+    use super::order::Op;
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
     use std::sync::{Arc, Condvar};
@@ -2057,6 +2068,11 @@ mod task {
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn ahom_sync_enter(p: *mut usize) -> bool {
         let owner = unsafe { atomic(p) };
+        let mine = me();
+        order::step(Op::write(p as usize, "takes a lock"), None, &|| {
+            let o = owner.load(SeqCst);
+            o == 0 || o == mine
+        });
         loop {
             match owner.compare_exchange(0, me(), SeqCst, SeqCst) {
                 Ok(_) => return true,
@@ -2093,6 +2109,16 @@ mod task {
         let (owner, count) = unsafe { (atomic(p), atomic(p.add(1))) };
         let before = count.load(SeqCst);
         owner.store(0, SeqCst);
+        if order::on() {
+            let (group, mine) = (GROUP.with_borrow(|g| g.clone()), me());
+            let op = Op::write(p as usize, "looks at a lock again").or_stop();
+            order::step(op, None, &|| {
+                let stopped = group.as_ref().is_some_and(|g| g.stopped());
+                owner.load(SeqCst) == 0 && (count.load(SeqCst) != before || stopped)
+            });
+            owner.store(mine, SeqCst);
+            return !stopped();
+        }
         wake(p as usize);
         // Odd addresses are for waits that a stop ends.
         wait(p as usize | 1, || count.load(SeqCst) != before || stopped(), None);
@@ -2107,6 +2133,7 @@ mod task {
 
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn ahom_sync_load(p: *const usize) -> usize {
+        order::step(Op::read(p as usize, "looks whether a task is done"), None, &|| true);
         unsafe { atomic(p as *mut usize) }.load(SeqCst)
     }
 
@@ -2128,6 +2155,8 @@ mod task {
 
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn ahom_sync_group_stop(g: *const Group) {
+        let op = Op::write(0, "decides a race").or_stop();
+        order::step(op, None, &|| true);
         let mut w = lock(&WAITING);
         unsafe { (*g).stopped.store(true, SeqCst) };
         // The others only look whether they should stop, and go on waiting. Those that wait for a
@@ -2163,9 +2192,11 @@ mod task {
         group.left.fetch_add(1, SeqCst);
         lock(&WAITING).running += 1;
         let all = Send((code, data, group.clone()));
+        let number = order::add();
         let start = move || {
             let all = all;
             let Send((code, data, group)) = all;
+            order::begin(number);
             let marker = 0u8;
             let task = Task::new(&raw const marker as usize - STACK + (1 << 20));
             TASK.set(&task);
@@ -2182,6 +2213,8 @@ mod task {
                 drop(w);
                 super::stop("every task waits for another one", std::ptr::null(), None);
             }
+            drop(w);
+            order::end();
         };
         match std::thread::Builder::new().stack_size(STACK).spawn(start) {
             Ok(t) => {
@@ -2199,6 +2232,8 @@ mod task {
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn ahom_sync_finish(g: *const Group) {
         let g = unsafe { &*g };
+        let op = Op::write(&raw const g.left as usize, "waits for the tasks of its scope");
+        order::step(op, None, &|| g.left.load(SeqCst) == 0);
         while g.left.load(SeqCst) != 0 {
             wait(&raw const g.left as usize, || g.left.load(SeqCst) == 0, None);
         }
@@ -2211,6 +2246,7 @@ mod task {
     /// Says that something is over, for `ahom_sync_await`.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn ahom_sync_over(done: *mut usize) {
+        order::step(Op::write(done as usize, "is done"), None, &|| true);
         unsafe { atomic(done) }.store(1, SeqCst);
         wake(done as usize);
     }
@@ -2218,6 +2254,8 @@ mod task {
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn ahom_sync_await(done: *mut usize) {
         let over = unsafe { atomic(done) };
+        let op = Op::read(done as usize, "joins a task");
+        order::step(op, None, &|| over.load(SeqCst) != 0);
         while over.load(SeqCst) == 0 {
             wait(done as usize, || over.load(SeqCst) != 0, None);
         }
@@ -2225,12 +2263,20 @@ mod task {
 
     #[unsafe(no_mangle)]
     pub extern "C" fn ahom_sync_stopped() -> bool {
+        order::step(Op::look("looks whether to stop"), None, &|| true);
         stopped()
     }
 
     /// Gives `false` if this task should stop, which also ends the sleep early.
     #[unsafe(no_mangle)]
     pub extern "C" fn ahom_sync_sleep(ms: u64) -> bool {
+        if order::on() {
+            let group = GROUP.with_borrow(|g| g.clone());
+            order::step(Op::look("wakes up"), Some(ms), &|| {
+                group.as_ref().is_some_and(|g| g.stopped())
+            });
+            return !stopped();
+        }
         let end = std::time::Instant::now() + Duration::from_millis(ms);
         loop {
             let left = end.saturating_duration_since(std::time::Instant::now());
@@ -2278,6 +2324,402 @@ mod task {
     }
 }
 
+/// Runs a test in every order that its tasks can have.
+///
+/// Only one task runs at a time. Before anything that another task could notice, it stops, and one
+/// of the tasks that can go on does so. Each order is a run in a process of its own, which follows
+/// a list of choices and goes on with the first choice after the end of that list. The next list
+/// changes the last choice that has not been tried in all ways.
+///
+/// Two steps that have nothing to do with each other lead to the same state in both orders. So a
+/// task that was tried at some point sleeps in the other ways from there, until a step happens that
+/// matters to it. This leaves out most orders, but no outcome.
+mod order {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Condvar;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    /// What a task does next.
+    #[derive(Clone, Copy)]
+    pub struct Op {
+        /// The address that it is about, or 0.
+        at: usize,
+        write: bool,
+        /// It has to do with a group that stops.
+        stop: bool,
+        what: &'static str,
+    }
+
+    impl Op {
+        pub fn write(at: usize, what: &'static str) -> Op {
+            Op { at, write: true, stop: false, what }
+        }
+
+        pub fn read(at: usize, what: &'static str) -> Op {
+            Op { at, write: false, stop: false, what }
+        }
+
+        pub fn look(what: &'static str) -> Op {
+            Op { at: 0, write: false, stop: true, what }
+        }
+
+        pub fn or_stop(self) -> Op {
+            Op { stop: true, ..self }
+        }
+
+        /// Whether the order of the two steps matters.
+        fn matters(&self, other: &Op) -> bool {
+            let decides = |o: &Op| o.stop && o.at == 0 && o.write;
+            self.at != 0 && self.at == other.at && (self.write || other.write)
+                || self.stop && other.stop && (decides(self) || decides(other))
+        }
+
+        /// Nothing depends on when this happens.
+        fn alone(&self) -> bool {
+            self.at == 0 && !self.stop
+        }
+    }
+
+    struct One {
+        over: bool,
+        op: Op,
+        /// Whether it can go on. This belongs to the task, which stays where it is.
+        ready: *const (dyn Fn() -> bool + 'static),
+        until: Option<u64>,
+        asleep: bool,
+        /// How often the address had changed when the task last looked at it.
+        looked: HashMap<usize, usize>,
+    }
+
+    unsafe impl Send for One {}
+
+    #[derive(Default)]
+    struct Order {
+        tasks: Vec<One>,
+        current: usize,
+        /// Time only passes when every task waits.
+        now: u64,
+        depth: usize,
+        changes: HashMap<usize, usize>,
+        story: Vec<(usize, Op)>,
+    }
+
+    /// A point where several tasks could go on, as bits.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Choice {
+        could: u64,
+        tried: u64,
+        taken: u64,
+    }
+
+    /// Choices in one run.
+    const MOST: usize = 4000;
+    const ORDERS: usize = 20_000;
+
+    /// What a run and the process that started it share.
+    #[repr(C)]
+    struct Board {
+        /// How many choices the run has to follow, and how many there were.
+        given: usize,
+        count: usize,
+        /// It turned out to be the same as an earlier one, or too long.
+        same: bool,
+        long: bool,
+        choices: [Choice; MOST],
+    }
+
+    static ON: AtomicBool = AtomicBool::new(false);
+    static LOUD: AtomicBool = AtomicBool::new(false);
+    static ORDER: Mutex<Option<Order>> = Mutex::new(None);
+    static TURN: Condvar = Condvar::new();
+    static BOARD: std::sync::atomic::AtomicPtr<Board> =
+        std::sync::atomic::AtomicPtr::new(null_mut());
+
+    thread_local! {
+        static ME: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub fn on() -> bool {
+        ON.load(SeqCst)
+    }
+
+    unsafe extern "C" {
+        fn fork() -> i32;
+        fn waitpid(id: i32, status: *mut i32, options: i32) -> i32;
+        fn mmap(at: *mut u8, len: usize, may: i32, how: i32, file: i32, from: i64) -> *mut u8;
+        fn open(path: *const u8, how: i32) -> i32;
+        fn dup2(from: i32, to: i32) -> i32;
+        fn _exit(status: i32) -> !;
+    }
+
+    /// Runs the test again and again. Only returns in the processes that do so.
+    pub fn explore() {
+        let anywhere = if cfg!(target_os = "macos") { 0x1001 } else { 0x21 };
+        let board = unsafe { mmap(null_mut(), size_of::<Board>(), 3, anywhere, -1, 0) };
+        if board as isize == -1 {
+            super::stop("there is no memory for the choices of a test", std::ptr::null(), None);
+        }
+        let b = unsafe { &mut *(board as *mut Board) };
+        BOARD.store(b, SeqCst);
+        let start = std::time::Instant::now();
+        let (mut orders, mut whole) = (0, true);
+        loop {
+            let status = attempt(b, false);
+            if status != 0 && !b.same {
+                // Once more, now for people.
+                let status = attempt(b, true);
+                eprintln!("order {} of its tasks fails", orders + 1);
+                unsafe { _exit(if status == 0 { 101 } else { status }) }
+            }
+            orders += !b.same as usize;
+            whole &= !b.long;
+            if orders >= ORDERS || start.elapsed().as_secs() >= 60 {
+                whole = false;
+                break;
+            }
+            // The next one differs in the last choice that has more ways.
+            while b.count > 0 {
+                let c = &mut b.choices[b.count - 1];
+                c.tried |= 1 << c.taken;
+                let left = c.could & !c.tried;
+                if left != 0 {
+                    c.taken = left.trailing_zeros() as u64;
+                    break;
+                }
+                b.count -= 1;
+            }
+            if b.count == 0 {
+                break;
+            }
+            b.given = b.count;
+        }
+        eprintln!("orders {orders} {}", if whole { "all" } else { "some" });
+        unsafe { _exit(0) }
+    }
+
+    fn attempt(b: &mut Board, loud: bool) -> i32 {
+        if loud {
+            b.given = b.count;
+        }
+        (b.count, b.same, b.long) = (0, false, false);
+        let id = unsafe { fork() };
+        if id < 0 {
+            super::stop("the system cannot start another process", std::ptr::null(), None);
+        }
+        if id == 0 {
+            if !loud {
+                unsafe {
+                    let nowhere = open(c"/dev/null".as_ptr() as *const u8, 1);
+                    dup2(nowhere, 1);
+                    dup2(nowhere, 2);
+                }
+            }
+            LOUD.store(loud, SeqCst);
+            let mut o = Order::default();
+            o.tasks.push(One::new());
+            *lock(&ORDER) = Some(o);
+            ON.store(true, SeqCst);
+            // The rest of this process is the test.
+            super::begin();
+            unsafe { _exit(70) }
+        }
+        let mut status = 0;
+        while unsafe { waitpid(id, &mut status, 0) } != id {}
+        // Zero for an end without an error, else the status or the signal.
+        if status & 127 != 0 { 128 + (status & 127) } else { status >> 8 & 255 }
+    }
+
+    impl One {
+        fn new() -> One {
+            const ALWAYS: &dyn Fn() -> bool = &|| true;
+            One {
+                over: false,
+                op: Op { at: 0, write: false, stop: false, what: "starts" },
+                ready: ALWAYS,
+                until: None,
+                asleep: false,
+                looked: HashMap::new(),
+            }
+        }
+    }
+
+    /// Forgets what happened before the test.
+    #[cfg(count)]
+    pub fn anew() {
+        if let Some(o) = lock(&ORDER).as_mut() {
+            o.tasks.truncate(1);
+            o.story.clear();
+        }
+    }
+
+    /// Adds a task, which does not run yet.
+    pub fn add() -> usize {
+        let mut o = lock(&ORDER);
+        let Some(o) = o.as_mut() else { return 0 };
+        o.tasks.push(One::new());
+        if o.tasks.len() > 64 {
+            super::stop("a test in every order can have 63 tasks at most", std::ptr::null(), None);
+        }
+        o.tasks.len() - 1
+    }
+
+    pub fn begin(number: usize) {
+        if on() {
+            ME.set(number);
+            wait(lock(&ORDER));
+        }
+    }
+
+    fn wait(mut o: MutexGuard<'_, Option<Order>>) {
+        while o.as_ref().unwrap().current != ME.get() {
+            o = TURN.wait(o).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    pub fn end() {
+        if on() {
+            let mut o = lock(&ORDER);
+            o.as_mut().unwrap().tasks[ME.get()].over = true;
+            drop(pick(o));
+        }
+    }
+
+    /// Lets the others go first in some of the orders, and waits until `ready` holds. With `after`,
+    /// it also goes on when that many milliseconds are over.
+    pub fn step(op: Op, after: Option<u64>, ready: &dyn Fn() -> bool) {
+        if !on() {
+            return;
+        }
+        let mut o = lock(&ORDER);
+        let all = o.as_mut().unwrap();
+        let now = all.now;
+        let me = &mut all.tasks[ME.get()];
+        me.op = op;
+        me.until = after.map(|a| now + a);
+        // It is only used until this function ends.
+        me.ready =
+            unsafe { std::mem::transmute::<&dyn Fn() -> bool, &'static dyn Fn() -> bool>(ready) };
+        wait(pick(o));
+    }
+
+    /// Chooses who goes on.
+    fn pick(mut guard: MutexGuard<'_, Option<Order>>) -> MutexGuard<'_, Option<Order>> {
+        let o = guard.as_mut().unwrap();
+        let b = unsafe { &mut *BOARD.load(SeqCst) };
+        let taken = loop {
+            let ready = |t: &One| {
+                !t.over && (unsafe { (*t.ready)() } || t.until.is_some_and(|u| u <= o.now))
+            };
+            let mut can: Vec<usize> = (0..o.tasks.len()).filter(|i| ready(&o.tasks[*i])).collect();
+            // A task that looks at the same thing again and again waits for it to change.
+            let news = |i: &usize| {
+                let t = &o.tasks[*i];
+                let version = o.changes.get(&t.op.at).copied().unwrap_or(0);
+                t.op.write || t.until.is_some() || t.looked.get(&t.op.at) != Some(&version)
+            };
+            if can.iter().any(news) {
+                can.retain(news);
+            }
+            if can.is_empty() {
+                let next = o.tasks.iter().filter(|t| !t.over).filter_map(|t| t.until).min();
+                let Some(next) = next else {
+                    drop(guard);
+                    super::stop("every task waits for another one", std::ptr::null(), None);
+                };
+                o.now = next;
+                continue;
+            }
+            if let Some(i) = can.iter().find(|i| o.tasks[**i].op.alone()) {
+                break *i;
+            }
+            let awake: Vec<usize> = can.iter().copied().filter(|i| !o.tasks[*i].asleep).collect();
+            if awake.is_empty() {
+                b.same = true;
+                unsafe { _exit(0) }
+            }
+            if can.len() == 1 {
+                break can[0];
+            }
+            let at = o.depth;
+            o.depth += 1;
+            if at >= MOST {
+                b.long = true;
+                unsafe { _exit(0) }
+            }
+            let could = awake.iter().fold(0, |bits, i| bits | 1 << i);
+            if at >= b.given {
+                let first = if awake.contains(&o.current) { o.current } else { awake[0] };
+                b.choices[at] = Choice { could, tried: 0, taken: first as u64 };
+            }
+            b.count = at + 1;
+            let c = b.choices[at];
+            if c.could != could {
+                LOUD.store(true, SeqCst);
+                drop(guard);
+                let message = "this test does something else in each run, even with the same order";
+                super::stop(message, std::ptr::null(), None);
+            }
+            for (i, t) in o.tasks.iter_mut().enumerate() {
+                t.asleep |= c.tried >> i & 1 == 1;
+            }
+            break c.taken as usize;
+        };
+        let op = o.tasks[taken].op;
+        for t in o.tasks.iter_mut() {
+            t.asleep &= !t.op.matters(&op);
+        }
+        if op.write {
+            *o.changes.entry(op.at).or_default() += 1;
+        } else {
+            let version = o.changes.get(&op.at).copied().unwrap_or(0);
+            o.tasks[taken].looked.insert(op.at, version);
+        }
+        if op.what != "starts" || taken > 0 {
+            o.story.push((taken, op));
+        }
+        o.current = taken;
+        TURN.notify_all();
+        guard
+    }
+
+    /// The steps that led here, for a test that failed.
+    pub fn told() -> String {
+        if !on() || !LOUD.load(SeqCst) {
+            return String::new();
+        }
+        // Whoever stops the program may have been choosing.
+        let Ok(o) = ORDER.try_lock() else { return String::new() };
+        let Some(o) = o.as_ref() else { return String::new() };
+        const SHOWN: usize = 40;
+        let mut out = "  the steps that lead here:\n".to_string();
+        if o.story.len() > SHOWN {
+            let _ = writeln!(out, "    .. {} more", o.story.len() - SHOWN);
+        }
+        // Locks have no names here, so they get numbers.
+        let mut locks = Vec::new();
+        for (i, (who, op)) in o.story.iter().enumerate() {
+            let mut what = op.what.to_string();
+            if what.contains("a lock") {
+                let known = locks.iter().position(|l| *l == op.at);
+                let n = known.unwrap_or_else(|| {
+                    locks.push(op.at);
+                    locks.len() - 1
+                });
+                what = what.replace("a lock", &format!("lock {}", n + 1));
+            }
+            if i + SHOWN >= o.story.len() {
+                let _ = match who {
+                    0 => writeln!(out, "    the test {what}"),
+                    n => writeln!(out, "    task {n} {what}"),
+                };
+            }
+        }
+        out
+    }
+}
+
 /// Files, connections and the rest of the system. `std::os` calls this with a number for each
 /// thing to do, and gets a number back. Bytes wait in `LEFT` until it takes them.
 mod os {
@@ -2322,6 +2764,10 @@ mod os {
         loop {
             if task::stopped() {
                 return Err(-6);
+            }
+            if order::on() {
+                let message = "a test that runs in every order cannot wait for the system";
+                super::stop(message, std::ptr::null(), None);
             }
             match unsafe { poll(&mut p, 1, 50) } {
                 0 if ms > 0 && start.elapsed().as_millis() as u64 >= ms => return Err(-8),

@@ -37,6 +37,7 @@ pub fn build(ck: &Checker, main: FnId) -> Result<(Program, Vec<FnId>), Diagnosti
     }
     let main = m.function(main, Vec::new());
     let mut examples = ck.examples.clone();
+    m.native |= examples.iter().any(|x| x.orders);
     for x in &mut examples {
         x.clause.iter_mut().flat_map(|c| c.exprs()).chain(&mut x.body).for_each(|e| m.expr(e, &[]));
         x.params.iter_mut().for_each(|p| m.pat(p, &[]));
