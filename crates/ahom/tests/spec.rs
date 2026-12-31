@@ -495,6 +495,70 @@ fn the_compiler_makes_itself() {
     assert!(first == second, "the compiler makes something else when it made itself");
 }
 
+/// Programs with windows use a library in Ahom, which draws this picture.
+#[test]
+fn windows_need_no_rust() {
+    if !OWN_CODE {
+        return;
+    }
+    let f = Folder::new("windows");
+    std::fs::write(f.0.join("rt.o"), own_runtime(false)).unwrap();
+    let source = r#"
+        use std::ui::{self, Color, View, Window};
+
+        fn view(_s: &u32, v: &mut View<u32>) {
+            v.title("MMMMMMMM");
+            v.button("Go", 1).fill(Color::rgb(200, 40, 80));
+            v.card(|v| {
+                v.text("In a card");
+            });
+        }
+
+        fn main() {
+            let w = Window::new("Test").size(200.0, 160.0);
+            println("{ui::save_picture("out.bmp", &w, 2.0, &0, view)}");
+        }
+    "#;
+    f.write("main.ah", source);
+    let run = |exe: &Path, args: &[&str]| {
+        let ran = Command::new(exe)
+            .args(args)
+            .env("AHOM_STD", root().canonicalize().unwrap().join("crates/ahom_check/src"))
+            .env("AHOM_RT", f.0.join("rt.o"))
+            .env("AHOM_UI", f.0.join("ui.o"))
+            .current_dir(&f.0)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&ran.stderr), "");
+        String::from_utf8(ran.stdout).unwrap()
+    };
+    let library = root().canonicalize().unwrap().join("compiler/ui/macos/main.ah");
+    run(ahomc(), &["dev", "library", library.to_str().unwrap(), "ui.o"]);
+    run(ahomc(), &["build", "main.ah", "-o", "window"]);
+    assert_eq!(run(&f.0.join("window"), &[]), "true\n");
+
+    let bytes = std::fs::read(f.0.join("out.bmp")).unwrap();
+    let number = |at: usize| i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    assert_eq!((number(18), number(22)), (400, -320));
+    let start = number(10) as usize;
+    let pixel = |x: usize, y: usize| {
+        let at = start + (y * 400 + x) * 4;
+        [bytes[at + 2], bytes[at + 1], bytes[at]]
+    };
+    let back = [246, 247, 249];
+    assert_eq!([pixel(2, 2), pixel(397, 317)], [back, back]);
+    // How many pixels of some rows look like this.
+    let count = |rows: std::ops::Range<usize>, look: &dyn Fn([u8; 3]) -> bool| {
+        rows.flat_map(|y| (0..400).map(move |x| (x, y))).filter(|p| look(pixel(p.0, p.1))).count()
+    };
+    let dark = count(0..90, &|p| p.iter().all(|c| *c < 80));
+    assert!((1000..6000).contains(&dark), "the title has {dark} dark pixels");
+    let red = count(0..320, &|p| p == [200, 40, 80]);
+    assert!((3000..12000).contains(&red), "the button has {red} pixels");
+    let white = count(170..320, &|p| p == [255, 255, 255]);
+    assert!(white > 10000, "the card has {white} pixels");
+}
+
 fn runnable() -> Vec<Case> {
     programs(&["run", "status", "panic"])
 }

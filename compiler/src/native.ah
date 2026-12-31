@@ -79,8 +79,13 @@ pub fn link(
 }
 
 /// What the library for windows in Ahom uses of the system.
-const FRAMEWORKS: [&str; 5] =
-    ["AppKit", "CoreFoundation", "CoreGraphics", "CoreText", "Foundation"];
+const FRAMEWORKS: [&str; 5] = [
+    "AppKit",
+    "CoreFoundation",
+    "CoreGraphics",
+    "CoreText",
+    "Foundation",
+];
 
 /// The same for the one in Rust.
 const WINDOW_FRAMEWORKS: [&str; 10] = [

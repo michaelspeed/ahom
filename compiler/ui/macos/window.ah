@@ -762,6 +762,10 @@ pub fn run(title: &str, width: f64, height: f64, handler: Handler, data: *mut u8
     h.texts.scale = float(window, "backingScaleFactor\0");
     send_with(window, "makeKeyAndOrderFront:\0", 0);
     send_with(app, "activateIgnoringOtherApps:\0", 1);
+    // It opens behind others if the system does not let it come to the front.
+    if !yes(window, "isKeyWindow\0") {
+        tell(FOCUS, 0.0, 0.0, "", 0);
+    }
     send(app, "run\0");
 
     let h = host();
