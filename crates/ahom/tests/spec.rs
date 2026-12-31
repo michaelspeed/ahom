@@ -1603,7 +1603,15 @@ fn both_interpreters_agree() {
             let start = format!("== {}\n", path.display());
             let got = out.split_once(&start).map_or("nothing", |x| x.1);
             let got = got.split_once("\n== ").map_or(got, |x| x.0).trim_end();
-            if got != wanted.trim_end() {
+            // How deep a function can call itself is not the same everywhere, so a search for inputs
+            // that break something may only find a full stack in one of them.
+            let full = |l: &str| l.contains("the stack is full");
+            let same = |(a, b): (&str, &str)| {
+                a == b || a.starts_with("tried ") && b.starts_with("tried ") && full(a) != full(b)
+            };
+            let wanted = wanted.trim_end();
+            let lines = got.lines().count() == wanted.lines().count();
+            if !lines || !got.lines().zip(wanted.lines()).all(same) {
                 let name = path.file_name().unwrap().display();
                 wrong.push(format!("--- {name}\nwanted\n{wanted}\ngot\n{got}"));
             }
