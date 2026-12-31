@@ -274,9 +274,9 @@ impl Mono {
         self.ck.marks(id).verified && self.ck.is_own(f.module)
             || f.foreign.is_none()
                 && match self.ck.prove {
-                    crate::Prove::Marked => false,
-                    crate::Prove::Contracts => self.has_contract(id),
-                    crate::Prove::All => self.ck.is_own(f.module),
+                    crate::check::Prove::Marked => false,
+                    crate::check::Prove::Contracts => self.has_contract(id),
+                    crate::check::Prove::All => self.ck.is_own(f.module),
                 }
     }
 
@@ -330,7 +330,7 @@ impl Mono {
     }
 
     fn written(&self, args: &[Ty]) -> String {
-        args.iter().map(|t| self.ck.show(t)).collect::<Vec<_>>().join(", ")
+        args.iter().map(|t| self.ck.show(t)).collect().join(", ")
     }
 
     fn param_names(&self, id: FnId) -> Vec<String> {
@@ -380,7 +380,7 @@ impl Mono {
             if let Some(&wanted) = ck.traits[tr.id].fns.get(&f.name)
                 && let Some(c) = &ck.fns[wanted].contract
             {
-                let tys = std::iter::once(&imp.ty).chain(&tr.args);
+                let tys = once(&imp.ty).chain(&tr.args);
                 let mut full: Vec<Ty> = tys.map(|t| self.concrete(t, args)).collect();
                 full.extend_from_slice(&args[imp.generics..]);
                 f.contracts.push(self.contract(c, &full));
@@ -523,7 +523,7 @@ impl Mono {
         let mut fns = Vec::new();
         for (t, f) in self.ck.table(tr) {
             let args = t.args.iter().map(|t| self.concrete(t, &[]));
-            let args = std::iter::once(ty.clone()).chain(args).collect();
+            let args = once(ty.clone()).chain(args).collect();
             fns.push(self.address(f, args));
         }
         self.tables[at] = fns;
@@ -675,7 +675,7 @@ fn no_code() -> ClosureCode {
 }
 
 fn depth(ty: &Ty) -> usize {
-    let mut most = 0;
+    let mut most: usize = 0;
     let mut top = true;
     ty.map(&mut |t| {
         if take(&mut top) {

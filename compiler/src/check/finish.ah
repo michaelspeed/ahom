@@ -389,13 +389,13 @@ impl Body {
                 }
                 self.value(&mut code.body);
                 let mut olds: Vec<_> = self.olds.iter().map(|o| o.id).collect();
-                olds.extend(&self.host_locals);
+                olds.extend(self.host_locals.iter().copied());
                 let mut uses = Uses::new(code.locals.clone(), &olds);
                 uses.walk(&mut code.body);
                 for (local, (used, at)) in uses.found {
                     let ty = self.full(&self.locals[local].ty.clone());
                     let copy = self.pure || self.ck.has(&ty, Cap::Copy, false);
-                    code.kind = code.kind.max(used);
+                    code.kind = code.kind.or_more(used);
                     let how = match used {
                         // It keeps the service that was there when it was made.
                         _ if self.locals[local].service => Bind::Copy,
@@ -596,7 +596,7 @@ impl Body {
         }
         let adts = self.ck.tir_adts();
         let cx = Cx { adts: &adts };
-        let missed = cx.useful(&[Vec::from([lower(p)])], &[P::Wild], std::slice::from_ref(&p.ty));
+        let missed = cx.useful(&[Vec::from([lower(p)])], &[P::Wild], &[p.ty.clone()]);
         if let Some(w) = missed {
             let message =
                 "{place} needs a pattern that always matches, but `{w[0]}` does not";
@@ -609,7 +609,7 @@ impl Body {
     }
 
     fn has_errors(&self) -> bool {
-        self.ck.diags.iter().any(|d| d.is_error() && !["E0301", "E0302"].contains(&d.code))
+        self.ck.diags.iter().any(|d| d.is_error() && d.code != "E0301" && d.code != "E0302")
     }
 
     fn exhaustive(&mut self, ty: &Ty, arms: &[Arm], span: Span) {
@@ -618,7 +618,7 @@ impl Body {
         }
         let adts = self.ck.tir_adts();
         let cx = Cx { adts: &adts };
-        let tys = std::slice::from_ref(ty);
+        let tys = &[ty.clone()];
         let mut rows: Vec<Vec<P>> = Vec::new();
         for a in arms {
             let row = Vec::from([lower(&a.pat)]);

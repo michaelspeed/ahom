@@ -31,7 +31,7 @@ impl State {
         for (p, g) in &other.gone {
             self.gone.entry(p.clone()).or_insert(*g);
         }
-        self.set.extend(&other.set);
+        self.set.extend(other.set.iter().copied());
         before != (self.gone.len(), self.set.len())
     }
 

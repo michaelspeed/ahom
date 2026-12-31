@@ -5,6 +5,7 @@ use crate::check::choices::{Choice, Kind, kind_of};
 use crate::check::defs::{Checker, Def};
 use crate::check::ty::Ty;
 use crate::source::Span;
+use std::sync::Lock;
 
 #[derive(Default)]
 pub struct Notes {
@@ -19,8 +20,9 @@ pub struct Notes {
     pub choices: Vec<Choice>,
 }
 
-/// Nothing is collected while this is `None`.
-pub type Collector = Option<RefCell<Notes>>;
+/// Nothing is collected while this is `None`. The lock is there because names are looked up through
+/// shared references.
+pub type Collector = Option<Lock<Notes>>;
 
 impl Checker {
     pub fn note_type(&self, span: Span, ty: &Ty) {
@@ -28,7 +30,7 @@ impl Checker {
             && *ty != Ty::Error
         {
             let text = self.show(ty);
-            n.borrow_mut().types.push((span, text));
+            n.with(|n| n.types.push((span, text)));
         }
     }
 
@@ -37,10 +39,11 @@ impl Checker {
             && to != Span::default()
             && from.hi > from.lo
         {
-            let mut n = n.borrow_mut();
-            n.links.push((from, to));
-            n.kinds.push((from, kind));
-            n.kinds.push((to, kind));
+            n.with(|n| {
+                n.links.push((from, to));
+                n.kinds.push((from, kind));
+                n.kinds.push((to, kind));
+            });
         }
     }
 
@@ -53,7 +56,7 @@ impl Checker {
         } else if !(match def { Def::Error => true, _ => false })
             && let Some(n) = &self.notes
         {
-            n.borrow_mut().kinds.push((from, kind_of(def)));
+            n.with(|n| n.kinds.push((from, kind_of(def))));
         }
     }
 
@@ -61,9 +64,10 @@ impl Checker {
         if let Some(n) = &self.notes
             && at != Span::default()
         {
-            let mut n = n.borrow_mut();
-            n.declared.push(at);
-            n.kinds.push((at, kind));
+            n.with(|n| {
+                n.declared.push(at);
+                n.kinds.push((at, kind));
+            });
         }
     }
 

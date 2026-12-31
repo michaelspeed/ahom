@@ -86,7 +86,7 @@ pub struct Fn {
 }
 
 /// The attributes of a function that ask for a proof.
-#[derive(Clone, Copy, Eq, Debug)]
+#[derive(Clone, Copy, Default, Eq, Debug)]
 pub struct Marks {
     pub verified: bool,
     /// It also comes to an end, which includes `verified`.
@@ -324,6 +324,13 @@ pub enum FnKind {
     Fn,
     Mut,
     Once,
+}
+
+impl FnKind {
+    /// The one that asks for more.
+    pub fn or_more(self, other: FnKind) -> FnKind {
+        if other > self { other } else { self }
+    }
 }
 
 #[derive(Clone, Debug)]

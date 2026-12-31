@@ -75,7 +75,7 @@ impl Body {
     ) -> Expr {
         let mut stmts = Vec::new();
         let value = self.run_defers(value, from, failed, &mut stmts);
-        let out = mk(how(value.map(Box::new)), Ty::Never, span);
+        let out = mk(how(value.map(|e| Box::new(e))), Ty::Never, span);
         if stmts.is_empty() {
             return out;
         }

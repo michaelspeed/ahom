@@ -107,5 +107,5 @@ fn bound(p: &mut Pat) -> FnKind {
         PatKind::Bind(_, Bind::Ref(true), _) => FnKind::Mut,
         _ => FnKind::Fn,
     };
-    p.children().into_iter().map(bound).max().unwrap_or(FnKind::Fn).max(own)
+    p.children().into_iter().map(bound).fold(own, |a, b| a.or_more(b))
 }
