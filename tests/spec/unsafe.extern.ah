@@ -43,11 +43,11 @@ fn main() {
 extern "C" {
     fn isdigit(c: i32) -> i32;
     #[link_name = "abs"]
-    fn small(n: i8) -> i32;
+    fn size(n: i32) -> i32;
 }
 
 fn main() {
-    println("{unsafe { isdigit('7' as i32) != 0 }} {unsafe { small(-3) }}");
+    println("{unsafe { isdigit('7' as i32) != 0 }} {unsafe { size(-3) }}");
 }
 //= true 3
 
