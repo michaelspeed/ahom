@@ -23,11 +23,11 @@ use std::random::Random;
 fn main() {
     let args = Env::args();
     if args.len() < 2 {
-        eprintln("usage: ahomc tokens|tree|format|load|check FILE..");
+        eprintln("usage: ahomc tokens|tree|format|load|check|found FILE..");
         return;
     }
-    if args[0] == "check" {
-        return check_files(&args[1..]);
+    if args[0] == "check" || args[0] == "found" {
+        return check_files(&args[1..], args[0] == "found");
     }
     if args[0] == "load" {
         return load_files(&args[1..]);
@@ -95,8 +95,30 @@ fn load_files(paths: &[String]) needs { Env, Files, Programs, Random, Stdio } {
     }
 }
 
-/// Checks programs, and prints what is wrong with them.
-fn check_files(paths: &[String]) needs { Env, Files, Programs, Random, Stdio } {
+/// Where something stands, as numbers.
+fn place(s: source::Span) -> String {
+    "{s.file.0}:{s.lo}-{s.hi}"
+}
+
+/// Prints what an editor gets to know.
+fn print_notes(notes: &check::notes::Notes) needs { Stdio } {
+    for (at, ty) in &notes.types {
+        println("type {place(*at)} {ty}");
+    }
+    for (from, to) in &notes.links {
+        println("link {place(*from)} {place(*to)}");
+    }
+    for at in &notes.declared {
+        println("declared {place(*at)}");
+    }
+    for (at, kind) in &notes.kinds {
+        println("kind {place(*at)} {kind:?}");
+    }
+    println("{notes.choices:?}");
+}
+
+/// Checks programs, and prints what is wrong with them, and with `all` also what else was found.
+fn check_files(paths: &[String], all: bool) needs { Env, Files, Programs, Random, Stdio } {
     let std = library() catch {
         e: IoError => return eprintln("cannot read the standard library: {e:?}"),
     };
@@ -109,10 +131,23 @@ fn check_files(paths: &[String]) needs { Env, Files, Programs, Random, Stdio } {
             }
         };
         let mut diags = take(&mut loaded.diags);
-        if diags.is_empty() {
-            diags = check::check(&std, &mut loaded.map, &loaded.root, check::Options::new()).diags;
-        }
         println("== {path}");
+        if diags.is_empty() {
+            let mut how = check::Options::new();
+            how.notes = all;
+            if all {
+                how.public = Some(false);
+            }
+            let found = check::check(&std, &mut loaded.map, &loaded.root, how);
+            diags = found.diags;
+            if all {
+                if let Some(p) = &found.program {
+                    println("{p:?}");
+                }
+                println("{found.public:?}");
+                print_notes(&found.notes);
+            }
+        }
         for d in &diags {
             print(&d.render(&loaded.map));
         }

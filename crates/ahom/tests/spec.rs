@@ -775,6 +775,95 @@ fn both_loaders_agree() {
     agree(&app, Some(&f.0.join("app/ahom.lock")));
 }
 
+/// The compiler in Ahom has to find the same mistakes, and to make the same programs.
+#[test]
+fn both_checkers_agree() {
+    let f = Folder::new("checkers");
+    let exe = f.0.join(format!("ahomc{}", std::env::consts::EXE_SUFFIX));
+    let (status, _, err) = ahom(&["build", "compiler", "-o", exe.to_str().unwrap()]);
+    assert_eq!((status, err.as_str()), (0, ""));
+    let mut files = Vec::new();
+    let all = |place: &str| {
+        let all = std::fs::read_dir(root().join(place)).unwrap().map(|e| e.unwrap().path());
+        let mut all: Vec<_> = all.filter(|p| p.extension().is_some_and(|e| e == "ah")).collect();
+        all.sort();
+        all
+    };
+    for path in all("tests/spec") {
+        let name = path.file_stem().unwrap().to_str().unwrap();
+        for c in cases(name, &std::fs::read_to_string(&path).unwrap()) {
+            let name = format!("cases/{}.ah", c.name.replace('/', "-"));
+            f.write(&name, &c.source);
+            files.push(f.0.join(name));
+        }
+    }
+    files.extend(all("examples"));
+    assert!(files.len() > 500);
+    let place = |s: &ahom_syntax::Span| format!("{}:{}-{}", s.file.0, s.lo, s.hi);
+    let ours = |path: &Path| {
+        let read = |p: &Path| std::fs::read_to_string(p);
+        let load = || ahom_syntax::loader::load_with(path, &read).unwrap();
+        let mut l = load();
+        let mut out = format!("== {}\n", path.display());
+        let mut diags = std::mem::take(&mut l.diags);
+        if diags.is_empty() {
+            let mut same = load();
+            let public = ahom_check::offers(&mut same.map, &same.root, false).public;
+            let found = ahom_check::inspect(&mut l.map, &l.root);
+            diags = found.diags;
+            out.extend(found.program.map(|p| format!("{p:?}\n")));
+            out += &format!("{public:?}\n");
+            let n = found.notes;
+            out.extend(n.types.iter().map(|(s, t)| format!("type {} {t}\n", place(s))));
+            let link = |(a, b): &(_, _)| format!("link {} {}\n", place(a), place(b));
+            out.extend(n.links.iter().map(link));
+            out.extend(n.declared.iter().map(|s| format!("declared {}\n", place(s))));
+            out.extend(n.kinds.iter().map(|(s, k)| format!("kind {} {k:?}\n", place(s))));
+            out += &format!("{:?}\n", n.choices);
+        }
+        out.extend(diags.iter().map(|d| d.render(&l.map)));
+        out
+    };
+    let next = AtomicUsize::new(0);
+    let jobs: Vec<&[PathBuf]> = files.chunks(25).collect();
+    let work = || {
+        let mut wrong = Vec::new();
+        while let Some(part) = jobs.get(next.fetch_add(1, Relaxed)) {
+            let run = |files: &[PathBuf]| {
+                let mut c = Command::new(&exe);
+                c.arg("found").args(files).env("AHOM_STD", root().join("crates/ahom_check/src"));
+                let out = c.output().unwrap();
+                String::from_utf8_lossy(&out.stdout).into_owned()
+            };
+            let theirs = run(part);
+            assert!(
+                theirs.contains(
+                    "
+kind "
+                ),
+                "nothing was found"
+            );
+            if theirs == part.iter().map(|p| ours(p)).collect::<String>() {
+                continue;
+            }
+            let bad = part.iter().filter(|p| run(&[p.to_path_buf()]) != ours(p));
+            wrong.extend(bad.map(|p| p.display().to_string()));
+        }
+        wrong
+    };
+    let wrong: Vec<String> = std::thread::scope(|s| {
+        let start = || std::thread::Builder::new().stack_size(STACK).spawn_scoped(s, work).unwrap();
+        let all: Vec<_> = (0..4).map(|_| start()).collect();
+        all.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    assert!(
+        wrong.is_empty(),
+        "the two compilers do not agree on {}:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
 /// The compiler in Ahom has to understand every program like this one does.
 #[test]
 fn both_compilers_agree() {

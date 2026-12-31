@@ -10,6 +10,7 @@ pub type ConstId = usize;
 pub type LocalId = usize;
 pub type LoopId = usize;
 
+#[derive(Debug)]
 pub struct Program {
     pub adts: Vec<Adt>,
     pub fns: Vec<Fn>,
@@ -35,6 +36,7 @@ pub struct Library {
     pub framework: bool,
 }
 
+#[derive(Debug)]
 pub struct Adt {
     pub name: String,
     pub is_enum: bool,
@@ -50,6 +52,7 @@ pub struct Adt {
     pub closed: bool,
 }
 
+#[derive(Debug)]
 pub struct Variant {
     pub name: String,
     pub shape: Shape,
@@ -63,7 +66,7 @@ pub enum Shape {
     Named,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Fn {
     pub name: String,
     pub params: Vec<Pat>,
@@ -106,7 +109,7 @@ pub struct Proof {
     pub args: String,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Body {
     pub locals: usize,
     /// The type it was declared with. The one of `expr` may be `!`.
