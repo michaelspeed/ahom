@@ -42,6 +42,23 @@ impl SourceFile {
         SourceFile { name, text, line_starts }
     }
 
+    /// The comments with `///` above the line of an offset.
+    pub fn docs(&self, offset: usize) -> String {
+        let start = self.line(offset).1;
+        let mut docs = Vec::new();
+        for line in self.text[..start].lines().rev() {
+            match line.trim() {
+                l if l.starts_with("///") => {
+                    docs.push(l[3..].strip_prefix(' ').unwrap_or(&l[3..]).trim_end());
+                }
+                l if l.starts_with("#[") => {}
+                _ => break,
+            }
+        }
+        docs.reverse();
+        docs.join("\n")
+    }
+
     /// The line of an offset, counted from 0, and where it starts.
     pub fn line(&self, offset: usize) -> (usize, usize) {
         let line = self.line_starts.partition_point(|&s| s <= offset) - 1;

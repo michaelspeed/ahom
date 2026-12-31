@@ -209,6 +209,9 @@ impl Reader<'_> {
         if out.name.is_empty() {
             return Err((self.whole, "the `[package]` has no `name`".into()));
         }
+        if out.version.is_empty() {
+            out.version = "0.0.0".into();
+        }
         if let Some((e, span)) = edition
             && e != EDITION
         {

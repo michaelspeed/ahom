@@ -27,6 +27,7 @@ pub mod ty;
 
 pub use choices::{Choice, Kind, MARK, is_builtin_type};
 pub use notes::Notes;
+pub mod public;
 
 use ahom_syntax::ast::{File, Item, ItemKind};
 use ahom_syntax::{Diagnostic, SourceMap};
@@ -37,6 +38,8 @@ pub struct Checked {
     pub diags: Vec<Diagnostic>,
     /// Empty unless `inspect` was called.
     pub notes: Notes,
+    /// Empty unless `offers` was called.
+    pub public: Vec<public::Entry>,
 }
 
 /// Adds the prelude's source to `map`, so that messages can point into it.
@@ -66,6 +69,12 @@ enum Prove {
 /// The same, along with what an editor wants to know.
 pub fn inspect(map: &mut SourceMap, root: &File) -> Checked {
     start(map, root, true)
+}
+
+/// The same, along with what the program's package offers to others, or with `std` what the
+/// standard library does.
+pub fn offers(map: &mut SourceMap, root: &File, std: bool) -> Checked {
+    run(map, root, Run { public: Some(std), whole: std, ..Run::default() })
 }
 
 /// The modules of `std`. The prelude names them.
@@ -155,10 +164,11 @@ struct Run {
     notes: bool,
     whole: bool,
     prove: Prove,
+    public: Option<bool>,
 }
 
 fn run(map: &mut SourceMap, root: &File, how: Run) -> Checked {
-    let Run { notes, whole, prove } = how;
+    let Run { notes, whole, prove, public } = how;
     let wanted = if notes || whole { None } else { Some(reached(map)) };
     let text = include_str!("prelude.ah");
     let id = map.add("<prelude>".into(), text.into());
@@ -170,6 +180,7 @@ fn run(map: &mut SourceMap, root: &File, how: Run) -> Checked {
     checker.notes = notes.then(Default::default);
     checker.whole = whole;
     checker.prove = prove;
+    checker.offer = public;
     let mut out = checker.run(&prelude.file, root);
     // This one is only of use if there is nothing better to say.
     let better = |d: &Diagnostic| d.is_error() && d.message != flow::NO_VALUE;

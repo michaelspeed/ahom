@@ -388,7 +388,7 @@ fn every_rule_has_a_test() {
     let tested: BTreeSet<String> = all_cases()
         .iter()
         .map(|c| c.name.split('/').next().unwrap().to_string())
-        .chain(["mod.file", "mod.package", "mod.rights"].map(String::from))
+        .chain(["mod.file", "mod.package", "mod.rights", "mod.api"].map(String::from))
         .filter(|n| n != "later")
         .collect();
     assert_eq!(now, tested);
@@ -528,6 +528,61 @@ fn packages_use_each_other() {
         f.write("app/ahom.toml", manifest);
         fails(&["check", "app"], &[text, "ahom.toml"]);
     }
+}
+
+#[test]
+fn a_public_api_stays_as_it_was() {
+    let f = Folder::new("api");
+    let manifest = |v: &str| {
+        f.write("ahom.toml", &format!("[package]\nname = \"shop\"\nversion = \"{v}\"\n"));
+    };
+    manifest("1.0.0");
+    let old = "//! Prices.\n\nmod money;\npub use money::Cents;\n\n/// What `n` of them cost, if n < 9.\n\
+               pub fn total<T: Clone>(\n    price: Cents, // for one\n    mut n: i64,\n) -> Cents\n    \
+               requires n >= 0\n{\n    Cents::new(price.get() * n)\n}\nfn hidden() {}\n";
+    let money = "#[derive(Copy, Clone)]\npub struct Cents { n: i64 }\nimpl Cents {\n    \
+                 pub fn new(n: i64) -> Cents { Cents { n } }\n    \
+                 pub fn get(&self) -> i64 { self.n }\n    fn own(&self) {}\n}\n\
+                 impl Display for Cents {\n    \
+                 fn to_string(&self) -> String { \"c\".to_string() }\n}\n";
+    f.write("src/lib.ah", old);
+    f.write("src/money.ah", money);
+    let (status, _, err) = f.ahom(&["api"]);
+    assert_eq!(status, 0, "{err}");
+    let text = std::fs::read_to_string(f.0.join("api.txt")).unwrap();
+    for line in [
+        "version 1.0.0\n",
+        "\nfn total<T: Clone>(price: Cents, n: i64) -> Cents\n    requires n >= 0\n",
+        "\nfn Cents::new(n: i64) -> Cents\n",
+        "\nstruct Cents\n    derive Copy\n    derive Clone\n    private fields\n",
+        "\nimpl Display for Cents\n",
+    ] {
+        assert!(text.contains(line), "`{line}` in {text}");
+    }
+    assert!(!text.contains("hidden") && !text.contains("own"), "{text}");
+    assert_eq!(f.ahom(&["api", "check"]).0, 0);
+
+    f.write("src/lib.ah", &old.replace("    requires n >= 0\n", "    ensures true\n"));
+    let (status, out, _) = f.ahom(&["api", "check"]);
+    assert!(status == 0 && out.ends_with("nothing breaks, 2 other changes\n"), "{out}");
+    f.write("src/lib.ah", &old.replace("n >= 0", "n > 0"));
+    let (status, out, _) = f.ahom(&["api", "check"]);
+    assert!(status == 1 && out.contains("BREAKS added to fn total"), "{out}");
+    manifest("1.1.0");
+    assert_eq!(f.ahom(&["api", "check"]).0, 1);
+    manifest("2.0.0");
+    assert_eq!(f.ahom(&["api", "check"]).0, 0);
+
+    assert_eq!(f.ahom(&["doc"]).0, 0);
+    let page = std::fs::read_to_string(f.0.join("shop.html")).unwrap();
+    for part in
+        ["<p>Prices.</p>", "What <code>n</code> of them cost, if n &lt; 9.", "Version 2.0.0"]
+    {
+        assert!(page.contains(part), "`{part}` in {page}");
+    }
+    assert_eq!(f.ahom(&["doc", "--std"]).0, 0);
+    let page = std::fs::read_to_string(f.0.join("std.html")).unwrap();
+    assert!(page.contains(">HashMap</a>"));
 }
 
 #[test]

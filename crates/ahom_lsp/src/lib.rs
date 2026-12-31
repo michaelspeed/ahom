@@ -442,22 +442,13 @@ fn declaration(f: &SourceFile, name: Span) -> (String, String) {
     });
     let end = end.map_or(text.len(), |(i, _)| name.hi as usize + i);
     let header = text[start..end].trim();
-    let mut docs = Vec::new();
-    for line in text[..start].lines().rev() {
-        match line.trim() {
-            l if l.starts_with("///") => docs.push(l[3..].trim()),
-            l if l.starts_with("#[") => {}
-            _ => break,
-        }
-    }
-    docs.reverse();
     // Lines after the first one keep their layout, but not the one of what is around them.
     let indent = text[start..].len() - text[start..].trim_start().len();
     let lines = header.lines().map(|l| {
         let own = l.len() - l.trim_start().len();
         &l[own.min(indent)..]
     });
-    (lines.collect::<Vec<_>>().join("\n"), docs.join("\n"))
+    (lines.collect::<Vec<_>>().join("\n"), f.docs(name.lo as usize))
 }
 
 fn diagnostic(d: &Diagnostic, m: &SourceMap) -> Json {

@@ -280,6 +280,8 @@ pub struct Checker<'a> {
     /// Whether to check all of `std`, even what the program does not use.
     pub whole: bool,
     pub prove: crate::Prove,
+    /// Whether to list what is public, in `std` or else in the program.
+    pub offer: Option<bool>,
     /// The attributes of functions, by the places of their names.
     marks: HashMap<Span, tir::Marks>,
     met: Vec<usize>,
@@ -345,7 +347,11 @@ pub enum PathError {
 /// What a path leads to, and how many of its segments that took.
 pub type Resolved = Result<(Def, usize), PathError>;
 
-impl AdtDef<'_> {
+impl<'a> AdtDef<'a> {
+    pub fn item(&self) -> &'a Item {
+        self.item
+    }
+
     pub fn has_invariant(&self) -> bool {
         !self.invariants.is_empty() || !self.refined.is_empty()
     }
@@ -381,6 +387,7 @@ impl<'a> Checker<'a> {
             derives: Vec::new(),
             whole: false,
             prove: Default::default(),
+            offer: None,
             marks: HashMap::new(),
             services: Vec::new(),
             layers: Vec::new(),
@@ -499,7 +506,8 @@ impl<'a> Checker<'a> {
             .collect();
         self.diags.retain(|d| d.is_error() || !others.contains(&d.span.file));
         let notes = self.notes.take().map(|n| n.into_inner()).unwrap_or_default();
-        Checked { program, diags: self.diags, notes }
+        let public = self.offer.map_or(Vec::new(), |std| self.public(std));
+        Checked { program, diags: self.diags, notes, public }
     }
 
     /// Whether the body of a function can wait until something needs it. `std` has many functions,
@@ -1250,6 +1258,65 @@ impl<'a> Checker<'a> {
             }
         }
         out
+    }
+
+    /// The public names of a module, also those that it takes from others.
+    pub fn exports(&self, m: ModId) -> Vec<(String, Def)> {
+        let mut out: Vec<(String, u8, Def)> = Vec::new();
+        self.add_exports(m, &mut out, &mut Vec::new());
+        out.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+        out.dedup_by(|a, b| a.0 == b.0 && (a.1 == b.1 || a.2 == b.2));
+        out.into_iter().map(|(name, _, def)| (name, def)).collect()
+    }
+
+    fn add_exports(&self, m: ModId, out: &mut Vec<(String, u8, Def)>, seen: &mut Vec<ModId>) {
+        if seen.contains(&m) {
+            return;
+        }
+        seen.push(m);
+        let space = |ns| if ns == Ns::Type { 0 } else { 1 };
+        for ((ns, name), (def, visible, _)) in &self.mods[m].items {
+            // A struct of a tuple is also the function that makes it.
+            let maker = *ns == Ns::Value && matches!(def, Def::Variant(..));
+            if visible.is_none() && !maker {
+                out.push((name.clone(), space(*ns), *def));
+            }
+        }
+        let names: Vec<_> = self.mods[m].uses.iter().filter(|u| u.visible.is_none()).collect();
+        for u in names.iter().filter(|u| u.name.is_some()) {
+            for ns in [Ns::Type, Ns::Value] {
+                if let Ok(def) = self.follow(m, u, ns, &mut Vec::new())
+                    && !(ns == Ns::Value && matches!(def, Def::Adt(_) | Def::Error))
+                {
+                    let maker = matches!(def, Def::Variant(id, _) if !self.adts[id].is_enum);
+                    if !maker {
+                        out.push((u.name.unwrap().name.clone(), space(ns), def));
+                    }
+                }
+            }
+        }
+        for u in names.iter().filter(|u| u.name.is_none()) {
+            if let Ok(Def::Mod(inner)) = self.follow(m, u, Ns::Type, &mut Vec::new()) {
+                self.add_exports(inner, out, seen);
+            }
+        }
+    }
+
+    /// The file of a module that has one of its own.
+    pub fn file_of(&self, m: ModId) -> Option<ahom_syntax::FileId> {
+        let first = |m: ModId| {
+            self.mods[m]
+                .items
+                .values()
+                .map(|i| i.2)
+                .min_by_key(|s| (s.file.0, s.lo))
+                .map(|s| s.file)
+        };
+        first(m).filter(|f| self.mods[m].parent.and_then(first) != Some(*f))
+    }
+
+    pub fn service_item(&self, id: usize) -> &'a ahom_syntax::ast::ServiceItem {
+        self.services[id].ast
     }
 
     /// What `use a::*` lines in a module lead to.

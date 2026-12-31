@@ -1,7 +1,10 @@
+use ahom_check::public::{self, Entry};
 use ahom_syntax::{Diagnostic, FileId, SourceMap, loader, package};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+mod doc;
 
 const HELP: &str = "\
 Usage: ahom <command> [path]
@@ -17,6 +20,10 @@ Commands:
   verify [PATH] [--only TEXT] [--all]
                           prove that contracts hold for all arguments, with the solver Z3;
                           --all also proves that functions without one do not panic
+  api [PATH]              write down in `api.txt` what a library offers to others
+  api check [PATH]        compare it with `api.txt`, and fail if it can break the code of others
+                          although the version does not allow that
+  doc [PATH] [-o FILE]    make a page about a library; `ahom doc --std` is about `std`
   fmt [--check] PATH...   rewrite files in the standard layout; --check only lists them
   update [PATH]           take the newest commits of the packages that a package uses
   lsp                     talk to an editor over standard input and output
@@ -101,6 +108,11 @@ fn command(args: &[String]) -> u8 {
         }
         Some("fmt") => fmt(rest),
         Some("new") => new(rest),
+        Some("api") => match rest.first().map(String::as_str) {
+            Some("check") => one_path(&rest[1..], |p| api(p, true)),
+            _ => one_path(rest, |p| api(p, false)),
+        },
+        Some("doc") => document(rest),
         Some("update") => one_path(rest, update),
         Some("lsp") => {
             let (input, output) = (std::io::stdin().lock(), std::io::stdout().lock());
@@ -183,6 +195,116 @@ fn new(args: &[String]) -> u8 {
             1
         }
     }
+}
+
+/// What the library in a package offers, with its name and version.
+fn library(path: &Path) -> Option<(package::Manifest, Vec<Entry>)> {
+    let wrong = |message: String| {
+        eprintln!("error: {message}");
+        None
+    };
+    let file = path.join("src/lib.ah");
+    if !file.is_file() {
+        return wrong(format!("{} is not a library, because it has no src/lib.ah", path.display()));
+    }
+    let manifest = path.join(package::MANIFEST);
+    let text = match std::fs::read_to_string(&manifest) {
+        Ok(t) => t,
+        Err(e) => return wrong(format!("cannot read {}: {e}", manifest.display())),
+    };
+    let (mut map, mut diags) = (SourceMap::default(), Vec::new());
+    let manifest = package::read(&manifest, text, &mut map, &mut diags);
+    report(&diags, &map);
+    let mut offers = Vec::new();
+    let ok = checked_with(&file, |map, root| {
+        let mut c = ahom_check::offers(map, root, false);
+        offers = std::mem::take(&mut c.public);
+        c
+    });
+    ok?;
+    Some((manifest?, offers))
+}
+
+/// `ahom api [check] [PATH]`
+fn api(path: &Path, compare: bool) -> u8 {
+    let Some((m, offers)) = library(path) else { return 1 };
+    let file = path.join(public::FILE);
+    let new = public::write(&m.name, &m.version, &offers);
+    if !compare {
+        if let Err(e) = std::fs::write(&file, new) {
+            eprintln!("error: cannot write {}: {e}", file.display());
+            return 1;
+        }
+        println!("wrote {}", file.display());
+        return 0;
+    }
+    let old = match std::fs::read_to_string(&file) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: cannot read {}: {e}; `ahom api` makes it", file.display());
+            return 1;
+        }
+    };
+    let ((old_version, old), (_, new)) = (public::parse(&old), public::parse(&new));
+    let change = public::compare(&old, &new);
+    for b in &change.breaks {
+        println!("BREAKS {b}");
+    }
+    for a in &change.adds {
+        println!("fine   {a}");
+    }
+    let (breaks, adds) = (change.breaks.len(), change.adds.len());
+    if breaks == 0 {
+        println!("nothing breaks, {adds} other changes");
+        return 0;
+    }
+    if public::may_break(&old_version, &m.version) {
+        println!("{breaks} changes break others, which version {} may do", m.version);
+        return 0;
+    }
+    println!(
+        "{breaks} changes can break the code of others, and going from version {old_version} to {} \
+         does not say so",
+        m.version
+    );
+    1
+}
+
+/// `ahom doc [PATH | --std] [-o FILE]`
+fn document(args: &[String]) -> u8 {
+    let (mut path, mut out, mut std) = (None, None, false);
+    let mut args = args.iter();
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "-o" => match args.next() {
+                Some(file) => out = Some(PathBuf::from(file)),
+                None => return usage("`-o` needs a file"),
+            },
+            "--std" => std = true,
+            flag if flag.starts_with('-') => return usage(&format!("unknown option `{flag}`")),
+            p if path.is_none() => path = Some(p),
+            _ => return usage("expected one path"),
+        }
+    }
+    let (name, version, offers) = if std {
+        let mut map = SourceMap::default();
+        let text = "fn main() {}";
+        let root = ahom_syntax::parser::parse(map.add("main.ah".into(), text.into()), text);
+        let c = ahom_check::offers(&mut map, &root.file, true);
+        ("std".to_string(), env!("CARGO_PKG_VERSION").to_string(), c.public)
+    } else {
+        match library(Path::new(path.unwrap_or("."))) {
+            Some((m, offers)) => (m.name, m.version, offers),
+            None => return 1,
+        }
+    };
+    let out = out.unwrap_or_else(|| PathBuf::from(format!("{name}.html")));
+    if let Err(e) = std::fs::write(&out, doc::page(&name, &version, &offers)) {
+        eprintln!("error: cannot write {}: {e}", out.display());
+        return 1;
+    }
+    println!("wrote {}", out.display());
+    0
 }
 
 const PROGRAM: &str = r#"fn greeting(name: &str) -> String
@@ -275,6 +397,13 @@ fn verify(program: &mut ahom_check::tir::Program, map: &SourceMap, only: &str) -
 }
 
 fn checked(path: &Path, how: Check) -> Option<(ahom_check::tir::Program, SourceMap)> {
+    checked_with(path, how)
+}
+
+fn checked_with(
+    path: &Path,
+    how: impl FnOnce(&mut SourceMap, &ahom_syntax::ast::File) -> ahom_check::Checked,
+) -> Option<(ahom_check::tir::Program, SourceMap)> {
     let loaded = root_file(path)
         .and_then(|p| loader::load(&p).map_err(|e| format!("cannot read {}: {e}", p.display())));
     let mut loaded = match loaded {

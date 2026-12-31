@@ -16,6 +16,7 @@ use ahom_syntax::ast::*;
 use ahom_syntax::{Diagnostic, Span, ast};
 
 pub struct ServiceDef<'a> {
+    pub ast: &'a ServiceItem,
     pub name: String,
     pub span: Span,
     /// The one that stands for it.
@@ -101,7 +102,7 @@ impl<'a> Checker<'a> {
         let id = self.add_trait(module, ast);
         self.dyn_checks.push((id, Vec::new(), s.name.span));
         let (name, span) = (s.name.name.clone(), s.name.span);
-        self.services.push(ServiceDef { name, span, of: id, layers: Vec::new() });
+        self.services.push(ServiceDef { ast: s, name, span, of: id, layers: Vec::new() });
         self.add(module, Ns::Type, &s.name, item.vis, Def::Service(self.services.len() - 1));
     }
 
