@@ -49,6 +49,14 @@ jobs:
       - run: cargo build --workspace
       - run: cargo test --workspace
       - run: cargo build --release
+      - name: The compiler in Ahom makes itself
+        run: |
+          AHOM=$PWD/target/release/ahom sh compiler/bootstrap.sh own
+          mv ~/.cargo/bin ~/.cargo/no-bin
+          own/bin/ahom run examples/hello.ah
+          own/bin/ahom build examples/hello.ah -o hello && ./hello
+          AHOM=$PWD/own/bin/ahom sh compiler/bootstrap.sh again
+          mv ~/.cargo/no-bin ~/.cargo/bin
       - run: target/release/ahom test examples/tasks
       - run: target/release/ahom verify examples/contracts.ah
       - name: Programs with windows link

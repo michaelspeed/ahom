@@ -41,9 +41,15 @@ tar xzf "$file"
 mkdir -p "$home/bin" "$home/lib"
 # A program that runs keeps its old file this way.
 for f in bin/ahom lib/libahom_ui.a; do
+    [ -e "ahom/$f" ] || continue
     cp "ahom/$f" "$home/$f.new"
     mv -f "$home/$f.new" "$home/$f"
 done
+# The standard library and the runtime.
+if [ -d ahom/lib/ahom ]; then
+    rm -rf "$home/lib/ahom"
+    cp -R ahom/lib/ahom "$home/lib/ahom"
+fi
 
 "$home/bin/ahom" --version
 command -v cc > /dev/null || echo "note: ahom needs a C compiler named \`cc\` to link programs"

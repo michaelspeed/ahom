@@ -79,28 +79,28 @@ pub fn offers(map: &mut SourceMap, root: &File, std: bool) -> Checked {
 
 /// The modules of `std`. The prelude names them.
 pub(crate) const STD: &[(&str, &str)] = &[
-    ("app", include_str!("std/app.ah")),
-    ("collections", include_str!("std/collections.ah")),
-    ("crypto", include_str!("std/crypto.ah")),
-    ("db", include_str!("std/db.ah")),
-    ("env", include_str!("std/env.ah")),
-    ("fs", include_str!("std/fs.ah")),
-    ("http", include_str!("std/http.ah")),
-    ("io", include_str!("std/io.ah")),
-    ("json", include_str!("std/json.ah")),
-    ("list", include_str!("std/list.ah")),
-    ("log", include_str!("std/log.ah")),
-    ("net", include_str!("std/net.ah")),
-    ("number", include_str!("std/number.ah")),
-    ("os", include_str!("std/os.ah")),
-    ("path", include_str!("std/path.ah")),
-    ("process", include_str!("std/process.ah")),
-    ("random", include_str!("std/random.ah")),
-    ("sync", include_str!("std/sync.ah")),
-    ("text", include_str!("std/text.ah")),
-    ("time", include_str!("std/time.ah")),
-    ("ui", include_str!("std/ui.ah")),
-    ("url", include_str!("std/url.ah")),
+    ("app", include_str!("../../../library/std/app.ah")),
+    ("collections", include_str!("../../../library/std/collections.ah")),
+    ("crypto", include_str!("../../../library/std/crypto.ah")),
+    ("db", include_str!("../../../library/std/db.ah")),
+    ("env", include_str!("../../../library/std/env.ah")),
+    ("fs", include_str!("../../../library/std/fs.ah")),
+    ("http", include_str!("../../../library/std/http.ah")),
+    ("io", include_str!("../../../library/std/io.ah")),
+    ("json", include_str!("../../../library/std/json.ah")),
+    ("list", include_str!("../../../library/std/list.ah")),
+    ("log", include_str!("../../../library/std/log.ah")),
+    ("net", include_str!("../../../library/std/net.ah")),
+    ("number", include_str!("../../../library/std/number.ah")),
+    ("os", include_str!("../../../library/std/os.ah")),
+    ("path", include_str!("../../../library/std/path.ah")),
+    ("process", include_str!("../../../library/std/process.ah")),
+    ("random", include_str!("../../../library/std/random.ah")),
+    ("sync", include_str!("../../../library/std/sync.ah")),
+    ("text", include_str!("../../../library/std/text.ah")),
+    ("time", include_str!("../../../library/std/time.ah")),
+    ("ui", include_str!("../../../library/std/ui.ah")),
+    ("url", include_str!("../../../library/std/url.ah")),
 ];
 
 /// The modules that every program needs.
@@ -173,7 +173,7 @@ struct Run {
 fn run(map: &mut SourceMap, root: &File, how: Run) -> Checked {
     let Run { notes, whole, prove, public } = how;
     let wanted = if notes || whole { None } else { Some(reached(map)) };
-    let text = include_str!("prelude.ah");
+    let text = include_str!("../../../library/prelude.ah");
     let id = map.add("<prelude>".into(), text.into());
     let mut prelude = ahom_syntax::parser::parse(id, text);
     assert!(prelude.diags.is_empty(), "the prelude parses");

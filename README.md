@@ -42,16 +42,15 @@ The parser already accepts the syntax of later steps. The checker refuses it wit
 
 ## Try it
 
-On a Mac with an ARM processor, an `ahom` can make the next one, and that one needs only the linker `cc`:
+The compiler is written in Ahom, so an `ahom` makes the next one. This needs no Rust, only a linker:
 
 ```sh
-cargo build --release                                  # once, for the first `ahom`
-sh compiler/make.sh target/release/ahom ~/ahom-own     # makes ~/ahom-own/bin/ahom
+AHOM=path/to/ahom sh compiler/bootstrap.sh ~/ahom     # makes ~/ahom/bin/ahom, in three rounds
 ```
 
-Everywhere else, use the one in Rust.
+It has to be an `ahom` that knows everything that the compiler uses, which the release 0.1.0 does not. Until there is a newer one, the compiler in Rust makes the first. It is in `crates`, and stays there as a second opinion for the tests.
 
-You need [Rust](https://rustup.rs) 1.93 or newer, and a C toolchain that links native programs: `cc` on macOS and Linux, and the C++ build tools of Visual Studio on Windows. Cargo downloads [Cranelift](https://cranelift.dev), which writes the machine code.
+For that, you need [Rust](https://rustup.rs) 1.93 or newer, and a C toolchain that links native programs: `cc` on macOS and Linux, and the C++ build tools of Visual Studio on Windows. Cargo downloads [Cranelift](https://cranelift.dev), which writes the machine code.
 
 ```sh
 cargo build --release
@@ -186,7 +185,7 @@ test "adds are not lost" {
 
 ## Standard library
 
-It is written in Ahom, in [`crates/ahom_check/src/std`](crates/ahom_check/src/std). Everyday names such as `HashMap`, `println` and `spawn` are always there; the rest comes with `use`.
+It is written in Ahom, in [`library/std`](library/std). Everyday names such as `HashMap`, `println` and `spawn` are always there; the rest comes with `use`.
 
 | Module | What it holds |
 |---|---|

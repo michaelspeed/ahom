@@ -464,7 +464,7 @@ fn own_runtime(count: bool, target: &str) -> Vec<u8> {
     }
     let ran = Command::new(ahomc())
         .args(["dev", "--target", target, "runtime", "main.ah", "rt.o"])
-        .env("AHOM_STD", root().canonicalize().unwrap().join("crates/ahom_check/src"))
+        .env("AHOM_STD", root().canonicalize().unwrap().join("library"))
         .current_dir(&f.0)
         .output()
         .unwrap();
@@ -486,7 +486,7 @@ fn own_objects(programs: &[(usize, &str)], target: &str, debug: bool) -> Vec<(us
             .args(debug.then_some("--debug"))
             .args(["objects", "."])
             .args(jobs[j].iter().map(|p| format!("{}.ah", p.0)))
-            .env("AHOM_STD", root().canonicalize().unwrap().join("crates/ahom_check/src"))
+            .env("AHOM_STD", root().canonicalize().unwrap().join("library"))
             .current_dir(&f.0)
             .output()
             .unwrap();
@@ -599,7 +599,7 @@ fn both_command_lines_do_the_same() {
         for args in all {
             let mut c = Command::new(exe);
             c.args(*args).current_dir(&dir).env("AHOM_RT", f.0.join("rt.o"));
-            c.env("AHOM_STD", root().canonicalize().unwrap().join("crates/ahom_check/src"));
+            c.env("AHOM_STD", root().canonicalize().unwrap().join("library"));
             let out = c.output().unwrap();
             let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
             said.push((args, out.status.code(), text(&out.stdout), text(&out.stderr)));
@@ -634,7 +634,7 @@ fn the_compiler_makes_itself() {
         let ran = Command::new(with)
             .args(["build", "compiler/src/main.ah", "-o", out.to_str().unwrap()])
             .env("AHOM_RT", f.0.join("rt.o"))
-            .env("AHOM_STD", "crates/ahom_check/src")
+            .env("AHOM_STD", "library")
             .current_dir(root())
             .output()
             .unwrap();
@@ -674,7 +674,7 @@ fn windows_need_no_rust() {
     let run = |exe: &Path, args: &[&str]| {
         let ran = Command::new(exe)
             .args(args)
-            .env("AHOM_STD", root().canonicalize().unwrap().join("crates/ahom_check/src"))
+            .env("AHOM_STD", root().canonicalize().unwrap().join("library"))
             .env("AHOM_RT", f.0.join("rt.o"))
             .env("AHOM_UI", f.0.join("ui.o"))
             .current_dir(&f.0)
@@ -852,7 +852,7 @@ fn a_debugger_understands_programs_without_rust() {
     std::fs::write(f.0.join("rt.o"), own_runtime(false, &target)).unwrap();
     let ran = Command::new(ahomc())
         .args(["build", "--debug", "d.ah", "-o", "d"])
-        .env("AHOM_STD", root().canonicalize().unwrap().join("crates/ahom_check/src"))
+        .env("AHOM_STD", root().canonicalize().unwrap().join("library"))
         .env("AHOM_RT", f.0.join("rt.o"))
         .current_dir(&f.0)
         .output()
@@ -1409,7 +1409,7 @@ fn both_provers_agree() {
         let ran = Command::new(exe)
             .args(["dev", "prove"])
             .arg(&files[i])
-            .env("AHOM_STD", root().join("crates/ahom_check/src"))
+            .env("AHOM_STD", root().join("library"))
             .env("AHOM_Z3", &z3)
             .env("AHOM_CACHE", &theirs)
             .output()
@@ -1489,7 +1489,7 @@ fn both_checkers_agree() {
                 let mut c = Command::new(&exe);
                 c.args(["dev", "found"])
                     .args(files)
-                    .env("AHOM_STD", root().join("crates/ahom_check/src"));
+                    .env("AHOM_STD", root().join("library"));
                 let out = c.output().unwrap();
                 String::from_utf8_lossy(&out.stdout).into_owned()
             };
@@ -1596,7 +1596,7 @@ fn both_interpreters_agree() {
     let wrong: Vec<String> = each(jobs.len(), |j| {
         let mut c = Command::new(ahomc());
         c.args(["dev", "outcomes"]).args(jobs[j].iter().map(|p| p.0));
-        c.env("AHOM_STD", root().join("crates/ahom_check/src"));
+        c.env("AHOM_STD", root().join("library"));
         let ran = c.output().unwrap();
         let out = String::from_utf8_lossy(&ran.stdout).into_owned();
         let mut wrong = Vec::new();
@@ -1634,7 +1634,7 @@ fn both_interpreters_agree() {
 /// Gives the server in Ahom what the one in Rust got, and compares what they say.
 fn also(input: &[u8], status: u8, output: &[u8]) {
     let mut c = Command::new(ahomc());
-    c.arg("lsp").env("AHOM_STD", root().canonicalize().unwrap().join("crates/ahom_check/src"));
+    c.arg("lsp").env("AHOM_STD", root().canonicalize().unwrap().join("library"));
     c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut server = c.spawn().unwrap();
     let mut to = server.stdin.take().unwrap();
@@ -1737,8 +1737,8 @@ fn both_compilers_agree() {
         "compiler/src",
         "examples",
         "tests/spec",
-        "crates/ahom_check/src",
-        "crates/ahom_check/src/std",
+        "library",
+        "library/std",
     ];
     for place in places {
         let all = std::fs::read_dir(root().join(place)).unwrap().map(|e| e.unwrap().path());

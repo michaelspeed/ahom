@@ -8,16 +8,18 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$to/bin" "$to/lib/ahom"
 rm -rf "$to/lib/ahom/std" "$to/lib/ahom/rt" "$to/lib/ahom/rt.o"
 rm -rf "$to/lib/ahom/ui" "$to/lib/ahom/ui.o"
-cp "$here/crates/ahom_check/src/prelude.ah" "$to/lib/ahom/prelude.ah"
-cp -R "$here/crates/ahom_check/src/std" "$to/lib/ahom/std"
+cp "$here/library/prelude.ah" "$to/lib/ahom/prelude.ah"
+cp -R "$here/library/std" "$to/lib/ahom/std"
 cp -R "$here/compiler/rt" "$to/lib/ahom/rt"
-"$with" build "$here/compiler" -o "$to/bin/ahom.new"
-mv "$to/bin/ahom.new" "$to/bin/ahom"
+end=
+case "$(uname -s)" in MINGW* | MSYS*) end=.exe ;; esac
+"$with" build "$here/compiler" -o "$to/bin/new$end"
+mv "$to/bin/new$end" "$to/bin/ahom$end"
 # Its messages name its files, which should not depend on the folder.
 cd "$to/lib/ahom"
-../../bin/ahom dev runtime rt/main.ah rt.o
+"../../bin/ahom$end" dev runtime rt/main.ah rt.o
 # Other systems use the library for windows in Rust.
 if [ "$(uname -sm)" = "Darwin arm64" ]; then
     cp -R "$here/compiler/ui" ui
-    ../../bin/ahom dev library ui/macos/main.ah ui.o
+    "../../bin/ahom$end" dev library ui/macos/main.ah ui.o
 fi
