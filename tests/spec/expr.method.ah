@@ -77,3 +77,31 @@ fn main() {
     let v = Vec::from([3, 1, 2]);
     println("{v.contains("z")}");
 }
+
+//# one_of_several_generic_impls: run
+struct W<T> {
+    t: T,
+}
+
+impl W<String> {
+    fn first(&self) -> &str {
+        &self.t
+    }
+}
+
+impl<T> W<Vec<T>> {
+    fn first(&self) -> &T {
+        &self.t[0]
+    }
+}
+
+impl<T> W<Box<T>> {
+    fn first(&self) -> &T {
+        &*self.t
+    }
+}
+
+fn main() {
+    println("{(W { t: Box::new(5) }).first()} {(W { t: Vec::from([6]) }).first()}");
+}
+//= 5 6

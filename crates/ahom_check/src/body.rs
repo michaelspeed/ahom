@@ -1368,12 +1368,12 @@ impl<'c, 'a> Body<'c, 'a> {
             .collect();
         let several = found.len() > 1;
         for (impl_ty, n, is_fn, id) in found {
-            let args: Vec<Ty> = (0..n).map(|_| self.any(span)).collect();
-            let wanted = impl_ty.subst(&args);
-            if several && !could_match(&self.full(&wanted), &self.full(ty)) {
+            // An `impl` that is passed over must not leave variables that nothing solves.
+            if several && !could_match(&impl_ty.subst(&vec![Ty::Error; n]), &self.full(ty)) {
                 continue;
             }
-            if self.unify(&wanted, ty) {
+            let args: Vec<Ty> = (0..n).map(|_| self.any(span)).collect();
+            if self.unify(&impl_ty.subst(&args), ty) {
                 return Some((is_fn, id, args));
             }
         }
