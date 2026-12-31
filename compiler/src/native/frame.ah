@@ -1,0 +1,846 @@
+//! The code of one function: its memory, its variables, and what happens when it ends.
+//!
+//! Values that fit in a register are kept there. All others are in memory, and each expression
+//! writes its value to an address that is given to it. A value that has to be dropped is zeroed
+//! when it moves away, so dropping what is left never does harm. That is why every slot for such
+//! values starts as zeros, and why a `return` can simply drop all of them.
+
+use crate::native::data::{Cx, param_types, refuse};
+use crate::native::layout::{is_nothing, reg};
+use crate::native::scan::{FrameId, Info};
+use crate::check::tir::{Bind, LocalId, LoopId, Pat, PatKind};
+use crate::native::code::{
+    Block,
+    Code,
+    DataId,
+    FuncId,
+    IntCC,
+    Signature,
+    StackSlot,
+    Type,
+    Value,
+    Variable,
+};
+use crate::check::ty::{IntTy, Ty};
+use crate::source::Span;
+use std::collections::HashMap;
+
+/// An address, or a variable that is kept in a register.
+#[derive(Clone, Copy, Debug, Eq)]
+pub enum At {
+    Stack(StackSlot, i32),
+    /// Too large for the stack. The slot holds its address.
+    Heap(StackSlot, i32),
+    Mem(Value, i32),
+    Var(Variable),
+}
+
+impl At {
+    pub fn place(self) -> Place {
+        Place { at: self, meta: None }
+    }
+
+    pub fn add(self, n: u64) -> At {
+        match self {
+            At::Stack(s, o) => At::Stack(s, o + n as i32),
+            At::Heap(s, o) => At::Heap(s, o + n as i32),
+            At::Mem(v, o) => At::Mem(v, o + n as i32),
+            At::Var(_) => self,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Place {
+    pub at: At,
+    /// The length of a list or text, or the table of a `dyn Trait`.
+    pub meta: Option<Value>,
+}
+
+/// Where the value of an expression goes.
+#[derive(Clone, Copy, Debug)]
+pub enum Want {
+    Reg(Type),
+    Mem(At),
+}
+
+#[derive(Clone, Copy, Eq, Debug)]
+pub enum End {
+    Drop,
+    /// For snapshots, which own what their references lead to.
+    Release,
+    /// What a loop remembers for its `decreases`.
+    Measure,
+}
+
+pub struct Loop {
+    pub id: LoopId,
+    pub want: Want,
+    pub exit: Block,
+    pub next: Block,
+    /// How many scopes there are around its turns.
+    pub depth: usize,
+}
+
+/// Calls make sure of some room for the function that they call, so it cannot take a lot.
+const LARGEST: u64 = 1 << 16;
+
+type Ending = (At, Ty, End);
+
+pub struct Gen {
+    pub cx: &mut Cx,
+    pub b: Code,
+    pub params: Vec<Value>,
+    pub frame: FrameId,
+    pub slots: HashMap<LocalId, At>,
+    scopes: Vec<Vec<Ending>>,
+    /// Everything that a `return` has to end.
+    all: Vec<Ending>,
+    zeroed: Vec<(At, u64)>,
+    heap: Vec<(StackSlot, u64, u64)>,
+    pub loops: Vec<Loop>,
+    pub ret: Want,
+    prologue: Block,
+    body: Block,
+    /// Ends what is left, for a `return`.
+    pub exit: Block,
+    done: Block,
+    /// Runs once the result is there.
+    pub own: Option<Value>,
+    bytes: u64,
+    /// Holds the address of what the runtime knows about this task, if that is used.
+    task: Option<StackSlot>,
+}
+
+/// What the runtime knows about each task, in the order of its fields.
+#[derive(Clone, Copy)]
+pub enum Known {
+    Quiet,
+    Own,
+    Site,
+    Floor,
+}
+
+impl Gen {
+    pub fn new(cx: &mut Cx, sig: &Signature) -> Gen from cx {
+        let mut b = Code::new(sig);
+        let (prologue, body) = (b.create_block(), b.create_block());
+        let (exit, done) = (b.create_block(), b.create_block());
+        let params = b.params();
+        b.jump(prologue, None);
+        b.switch_to_block(body);
+        Gen {
+            cx,
+            b,
+            params,
+            frame: FrameId::None,
+            slots: HashMap::new(),
+            scopes: Vec::from([Vec::new()]),
+            all: Vec::new(),
+            zeroed: Vec::new(),
+            heap: Vec::new(),
+            loops: Vec::new(),
+            ret: Want::Reg(Type::I64),
+            prologue,
+            body,
+            exit,
+            done,
+            own: None,
+            bytes: 0,
+            task: None,
+        }
+    }
+
+    /// Takes the address for the result from the parameters, if there is one.
+    pub fn returns(&mut self, ty: &Ty) {
+        self.ret = match reg(ty) {
+            Some(r) => {
+                self.b.append_block_param(self.exit, r);
+                self.b.append_block_param(self.done, r);
+                Want::Reg(r)
+            }
+            None if is_nothing(ty) => Want::Mem(self.raw_slot(0, 1)),
+            None => Want::Mem(At::Mem(self.params.remove(0), 0)),
+        };
+    }
+
+    /// Ends the function with a value that is there already.
+    pub fn finish(&mut self, v: Option<Value>) {
+        for (at, ty, end) in self.scopes[0].clone().into_iter().rev() {
+            self.finish_value(at, &ty, end, false);
+        }
+        let done = self.done;
+        self.jump(done, v);
+        self.b.switch_to_block(self.exit);
+        let v = self.b.block_param(self.exit);
+        for (at, ty, end) in take(&mut self.all).into_iter().rev() {
+            self.finish_value(at, &ty, end, false);
+        }
+        self.jump(done, v);
+        self.b.switch_to_block(done);
+        if let Some(own) = self.own {
+            self.set_known(Known::Own, own);
+        }
+        for (slot, size, align) in self.heap.clone() {
+            let p = self.b.stack_load(Type::I64, slot, 0);
+            let (size, align) = (self.int(size as i64), self.int(align as i64));
+            self.rt("free", &[p, size, align]);
+        }
+        let v = self.b.block_param(done);
+        self.b.return_(v);
+    }
+
+    /// Gives the code, which is complete now.
+    pub fn end(mut self) -> Result<Code, String> {
+        self.b.switch_to_block(self.prologue);
+        if let Some(slot) = self.task {
+            let p = self.rt("task", &[]);
+            self.b.stack_store(p, slot, 0);
+        }
+        for (slot, size, align) in take(&mut self.heap) {
+            let (size, align) = (self.int(size as i64), self.int(align as i64));
+            let p = self.rt("alloc", &[size, align]);
+            self.b.stack_store(p, slot, 0);
+        }
+        for (at, size) in take(&mut self.zeroed) {
+            self.zero(at, size);
+        }
+        let body = self.body;
+        self.b.jump(body, None);
+        if self.bytes > 1 << 30 {
+            Err(refuse("a function needs too much memory"))
+        } else {
+            Ok(self.b)
+        }
+    }
+
+    // Functions
+
+    pub fn function(&mut self, i: usize) -> Result<(), String> {
+        let f = &self.cx.p.fns[i];
+        self.frame = FrameId::Fn(i);
+        self.returns(&f.body.ty);
+        if self.cx.has_invariants && self.cx.fns[i] == self.cx.plain[i] {
+            self.own = Some(self.known(Known::Own));
+            let none = self.int(0);
+            self.set_known(Known::Own, none);
+        }
+        let params = take(&mut self.params);
+        if let Some(symbol) = &f.foreign {
+            let v = self.foreign(symbol, &param_types(f), &params, &f.body.ty)?;
+            self.finish(v);
+            return Ok(());
+        }
+        self.enter(&f.params, &params);
+        if !f.olds.is_empty() {
+            let (go, skip) = (self.b.create_block(), self.b.create_block());
+            let quiet = self.known(Known::Quiet);
+            self.b.brif(quiet, skip, go);
+            self.b.switch_to_block(go);
+            self.fill_olds(&f.olds)?;
+            self.b.jump(skip, None);
+            self.b.switch_to_block(skip);
+        }
+        let v = self.expr(&f.body.expr, self.ret)?;
+        self.finish(v);
+        Ok(())
+    }
+
+    fn foreign(
+        &mut self,
+        symbol: &str,
+        params: &[Ty],
+        args: &[Value],
+        ret: &Ty,
+    ) -> Result<Option<Value>, String> {
+        let sig = Signature {
+            params: params.iter().map(|t| Cx::c_abi(t)).collect(),
+            returns: reg(ret),
+        };
+        let id = self.cx.foreign(symbol);
+        let code = self.data(id);
+        Ok(self.call_address(code, sig, args, ret, self.ret))
+    }
+
+    pub fn constant(&mut self, i: usize) -> Result<(), String> {
+        let c = &self.cx.p.consts[i];
+        self.frame = FrameId::Const(i);
+        self.returns(&c.ty);
+        let v = self.expr(&c.expr, self.ret)?;
+        self.finish(v);
+        Ok(())
+    }
+
+    /// Gives the address of a `static`, after computing its value if that did not happen yet.
+    pub fn getter(&mut self, i: usize) -> Result<(), String> {
+        let ty = &self.cx.p.consts[i].ty;
+        self.frame = FrameId::Const(i);
+        self.returns(&Ty::Int(IntTy::I64));
+        let l = self.cx.layouts.of(ty);
+        let (value, ready) = (self.cx.room(l.get().size, l.get().align), self.cx.room(8, 8));
+        let (make, done) = (self.b.create_block(), self.b.create_block());
+        let at = self.data(ready);
+        let known = self.b.atomic_load(at);
+        if self.cx.has_tasks {
+            // Another task may be about to compute it, or do so while this one waits.
+            let first = self.b.create_block();
+            self.b.brif(known, done, first);
+            self.b.switch_to_block(first);
+            self.rt("static_enter", &[]);
+            let known = self.global(ready);
+            let late = self.b.create_block();
+            self.b.brif(known, late, make);
+            self.b.switch_to_block(late);
+            self.rt("static_leave", &[]);
+            self.b.jump(done, None);
+        } else {
+            self.b.brif(known, done, make);
+        }
+        self.b.switch_to_block(make);
+        let before = self.rt("static_start", &[]);
+        let at = At::Mem(self.data(value), 0);
+        self.call(self.cx.consts[i], &[], ty, Want::Mem(at));
+        self.rt("static_end", &[before]);
+        let one = self.int(1);
+        let at = self.data(ready);
+        self.b.atomic_store(one, at);
+        if self.cx.has_tasks {
+            self.rt("static_leave", &[]);
+        }
+        self.b.jump(done, None);
+        self.b.switch_to_block(done);
+        let v = self.data(value);
+        self.finish(Some(v));
+        Ok(())
+    }
+
+    pub fn closure(&mut self, i: usize) -> Result<(), String> {
+        let c = &self.cx.p.closures[i];
+        self.frame = FrameId::Closure(i);
+        self.returns(&c.ret);
+        let env = self.params.remove(0);
+        let ty = Ty::Closure(i, Vec::new());
+        let l = self.cx.layouts.of(&ty);
+        let captures = self.cx.layouts.captures.get(&i).cloned().unwrap_or_default();
+        for (j, c) in captures.iter().enumerate() {
+            let at = At::Mem(env, l.get().fields[0][j] as i32);
+            let at = match c.how {
+                Bind::Ref(_) => At::Mem(self.load(at, Type::I64), 0),
+                _ => at,
+            };
+            self.slots.insert(c.local, at);
+        }
+        let params = take(&mut self.params);
+        self.enter(&c.params, &params);
+        let v = self.expr(&c.body, self.ret)?;
+        self.finish(v);
+        Ok(())
+    }
+
+    /// Calls the value of type `ty` whose address comes first.
+    pub fn thunk(&mut self, ty: &Ty, params: &[Ty], ret: &Ty) -> Result<(), String> {
+        self.returns(ret);
+        let args = take(&mut self.params);
+        let at = At::Mem(args[0], 0);
+        let v = self.call_on(at.place(), ty, &args[1..], params, ret, self.ret)?;
+        self.finish(v);
+        Ok(())
+    }
+
+    /// Calls a closure that captures nothing.
+    pub fn bare(&mut self, i: usize) -> Result<(), String> {
+        let ret = self.cx.p.closures[i].ret.clone();
+        self.returns(&ret);
+        let mut args = take(&mut self.params);
+        args.insert(0, self.int(8));
+        let v = self.call(self.cx.closures[i], &args, &ret, self.ret);
+        self.finish(v);
+        Ok(())
+    }
+
+    /// What the runtime calls first.
+    pub fn start(&mut self, tests: &[usize]) -> Result<(), String> {
+        let main = self.cx.p.main;
+        if !tests.is_empty() {
+            self.returns(&Ty::Int(IntTy::I64));
+            let picked = self.rt("picked", &[]);
+            let zero = self.int(0);
+            for (i, t) in tests.iter().enumerate() {
+                let (this, next) = (self.b.create_block(), self.b.create_block());
+                let here = self.b.icmp_imm(IntCC::Equal, picked, i as i64);
+                self.b.brif(here, this, next);
+                self.b.switch_to_block(this);
+                let want = Want::Mem(self.slot_of(&Ty::unit()));
+                self.call(self.cx.fns[*t], &[], &Ty::unit(), want);
+                self.b.return_(Some(zero));
+                self.b.switch_to_block(next);
+            }
+            self.finish(Some(zero));
+            return Ok(());
+        }
+        let ty = self.cx.p.fns[main].body.ty.clone();
+        self.returns(&Ty::Int(IntTy::I64));
+        let want = match reg(&ty) {
+            Some(r) => Want::Reg(r),
+            None => Want::Mem(self.slot_of(&ty)),
+        };
+        let v = self.call(self.cx.fns[main], &[], &ty, want);
+        let v = match v {
+            Some(v) if self.b.type_of(v) != Type::I64 => { self.b.uextend(Type::I64, v) }
+            Some(v) => v,
+            None => self.int(0),
+        };
+        self.finish(Some(v));
+        Ok(())
+    }
+
+    /// Gives names to the arguments of a function.
+    pub fn enter(&mut self, params: &[Pat], values: &[Value]) {
+        for (p, v) in params.iter().zip(values) {
+            let at = match reg(&p.ty) {
+                Some(r) => self.var(r, *v),
+                None => {
+                    let at = At::Mem(*v, 0);
+                    self.register(at, &p.ty, End::Drop);
+                    at
+                }
+            };
+            match p.kind {
+                PatKind::Bind(id, Bind::Copy | Bind::Move, None) if !self.pinned(id, &p.ty) => {
+                    self.slots.insert(id, at);
+                }
+                _ => self.bind(p, at.place(), true),
+            }
+        }
+    }
+
+    // Memory
+
+    pub fn size(&self, ty: &Ty) -> u64 {
+        self.cx.layouts.of(ty).get().size
+    }
+
+    pub fn drops(&self, ty: &Ty) -> bool {
+        self.cx.layouts.of(ty).get().drops
+    }
+
+    pub fn int(&mut self, v: i64) -> Value {
+        self.b.iconst(Type::I64, v)
+    }
+
+    pub fn none(&mut self, r: Type) -> Value {
+        match r {
+            Type::F32 => self.b.f32const(0.0),
+            Type::F64 => self.b.f64const(0.0),
+            _ => self.b.iconst(r, 0),
+        }
+    }
+
+    pub fn raw_slot(&mut self, size: u64, align: u64) -> At {
+        self.bytes = self.bytes.saturating_add(size);
+        if size > LARGEST {
+            let slot = self.b.stack_slot(8, 8);
+            self.heap.push((slot, size.min(1 << 30), align));
+            return At::Heap(slot, 0);
+        }
+        At::Stack(self.b.stack_slot(size.max(1), align.max(1)), 0)
+    }
+
+    pub fn slot_of(&mut self, ty: &Ty) -> At {
+        let l = self.cx.layouts.of(ty);
+        self.raw_slot(l.get().size, l.get().align)
+    }
+
+    /// Memory whose value ends with the within around it.
+    pub fn temp(&mut self, ty: &Ty) -> At {
+        let at = self.slot_of(ty);
+        self.register(at, ty, End::Drop);
+        at
+    }
+
+    pub fn var(&mut self, r: Type, v: Value) -> At {
+        let var = self.b.declare_var(r);
+        self.b.def_var(var, v);
+        At::Var(var)
+    }
+
+    pub fn register(&mut self, at: At, ty: &Ty, end: End) {
+        if end == End::Drop && !self.drops(ty) {
+            return;
+        }
+        if (match at {
+                At::Stack(..) | At::Heap(..) => true,
+                _ => false,
+            }) {
+            let size = if end == End::Measure { 8 } else { self.size(ty) };
+            self.zeroed.push((at, size));
+        }
+        self.scopes.last_mut().unwrap().push((at, ty.clone(), end));
+        self.all.push((at, ty.clone(), end));
+    }
+
+    fn finish_value(&mut self, at: At, ty: &Ty, end: End, again: bool) {
+        if self.b.is_unreachable() {
+            return;
+        }
+        let a = self.addr(at);
+        match end {
+            End::Measure => drop(self.rt("loop_start", &[a])),
+            _ => {
+                let d = self.desc(ty);
+                self.rt(if end == End::Drop { "drop" } else { "release" }, &[d, a]);
+                if again {
+                    self.zero(at, self.size(ty));
+                }
+            }
+        }
+    }
+
+    pub fn drop_value(&mut self, at: At, ty: &Ty) {
+        if self.drops(ty) {
+            self.finish_value(at, ty, End::Drop, false);
+        }
+    }
+
+    pub fn push(&mut self) {
+        self.scopes.push(Vec::new());
+    }
+
+    pub fn depth(&self) -> usize {
+        self.scopes.len()
+    }
+
+    /// Ends the values of all scopes but the first ones, which stay open.
+    pub fn leave(&mut self, keep: usize) {
+        for i in (keep..self.scopes.len()).rev() {
+            for (at, ty, end) in self.scopes[i].clone().into_iter().rev() {
+                self.finish_value(at, &ty, end, true);
+            }
+        }
+    }
+
+    pub fn pop(&mut self) {
+        self.leave(self.scopes.len() - 1);
+        self.scopes.pop();
+    }
+
+    pub fn addr(&mut self, at: At) -> Value {
+        match at {
+            At::Stack(s, o) => self.b.stack_addr(s, o),
+            At::Heap(s, o) => {
+                let p = self.b.stack_load(Type::I64, s, 0);
+                self.addr(At::Mem(p, o))
+            }
+            At::Mem(v, 0) => v,
+            At::Mem(v, o) => self.b.iadd_imm(v, o as i64),
+            At::Var(v) => {
+                let v = self.b.use_var(v);
+                let r = self.b.type_of(v);
+                let at = self.raw_slot(r.bytes() as u64, r.bytes() as u64);
+                self.store(at, v);
+                self.addr(at)
+            }
+        }
+    }
+
+    pub fn load(&mut self, at: At, r: Type) -> Value {
+        match at {
+            At::Stack(s, o) => self.b.stack_load(r, s, o),
+            At::Heap(s, o) => {
+                let p = self.b.stack_load(Type::I64, s, 0);
+                self.load(At::Mem(p, o), r)
+            }
+            At::Mem(v, o) => self.b.load(r, v, o),
+            At::Var(v) => self.b.use_var(v),
+        }
+    }
+
+    pub fn store(&mut self, at: At, v: Value) {
+        match at {
+            At::Stack(s, o) => drop(self.b.stack_store(v, s, o)),
+            At::Heap(s, o) => {
+                let p = self.b.stack_load(Type::I64, s, 0);
+                self.store(At::Mem(p, o), v);
+            }
+            At::Mem(p, o) => drop(self.b.store(v, p, o)),
+            At::Var(var) => self.b.def_var(var, v),
+        }
+    }
+
+    /// The pieces that `size` bytes are moved in.
+    fn pieces(size: u64) -> Vec<(u64, Type)> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at < size {
+            let r = match size - at {
+                1 => Type::I8,
+                2..4 => Type::I16,
+                4..8 => Type::I32,
+                _ => Type::I64,
+            };
+            out.push((at, r));
+            at += r.bytes();
+        }
+        out
+    }
+
+    pub fn copy(&mut self, from: At, to: At, size: u64) {
+        if from == to {
+            return;
+        }
+        if size <= 64 {
+            // All of it is read first, because the two may overlap.
+            let all: Vec<
+                _,
+            > = Gen::pieces(size)
+                .into_iter()
+                .map(|(o, r)| (o, self.load(from.add(o), r)))
+                .collect();
+            all.into_iter().for_each(|(o, v)| self.store(to.add(o), v));
+            return;
+        }
+        let (to, from, n) = (self.addr(to), self.addr(from), self.int(size as i64));
+        self.rt("memmove", &[to, from, n]);
+    }
+
+    pub fn zero(&mut self, at: At, size: u64) {
+        if size <= 64 {
+            for (o, r) in Gen::pieces(size) {
+                let v = self.b.iconst(r, 0);
+                self.store(at.add(o), v);
+            }
+            return;
+        }
+        let (to, n) = (self.addr(at), self.int(size as i64));
+        let v = self.b.iconst(Type::I32, 0);
+        self.rt("memset", &[to, v, n]);
+    }
+
+    /// Takes a value out of its place, and leaves nothing there.
+    pub fn take(&mut self, from: At, to: At, ty: &Ty) {
+        self.copy(from, to, self.size(ty));
+        if self.drops(ty) {
+            self.zero(from, self.size(ty));
+        }
+    }
+
+    // Variables
+
+    /// What was found out about the variables here.
+    pub fn info(&self) -> &Info {
+        self.cx.infos.get(&self.frame).expect("it was scanned")
+    }
+
+    fn pinned(&self, id: LocalId, ty: &Ty) -> bool {
+        reg(ty).is_some() && self.info().pinned.contains(&id)
+    }
+
+    /// Where the variable lives. Its value ends with the within that is open now.
+    pub fn declare(&mut self, id: LocalId, ty: &Ty, tracked: bool) -> At {
+        if let Some(at) = self.slots.get(&id) {
+            let at = *at;
+            if tracked && !self.all.iter().any(|a| a.0 == at) {
+                self.register(at, ty, End::Drop);
+            }
+            return at;
+        }
+        let at = match reg(ty) {
+            Some(r) if !self.pinned(id, ty) => At::Var(self.b.declare_var(r)),
+            _ => self.slot_of(ty),
+        };
+        if tracked {
+            self.register(at, ty, End::Drop);
+        }
+        self.slots.insert(id, at);
+        at
+    }
+
+    // Control flow
+
+    pub fn jump(&mut self, to: Block, v: Option<Value>) {
+        self.b.jump(to, v);
+    }
+
+    /// A block where ways come together again, with the value that they give.
+    pub fn merge(&mut self, want: Want) -> Block {
+        let b = self.b.create_block();
+        if let Want::Reg(r) = want {
+            self.b.append_block_param(b, r);
+        }
+        b
+    }
+
+    pub fn at_merge(&mut self, b: Block) -> Option<Value> {
+        self.b.switch_to_block(b);
+        self.b.block_param(b)
+    }
+
+    /// Goes on after code that never gets here.
+    pub fn dead(&mut self, want: Want) -> Option<Value> {
+        let b = self.b.create_block();
+        self.b.switch_to_block(b);
+        self.b.never_reached(b);
+        match want {
+            Want::Reg(r) => Some(self.none(r)),
+            Want::Mem(_) => None,
+        }
+    }
+
+    /// Runs `bad` if a condition holds. It must not come back.
+    pub fn guard(&mut self, bad: Value, f: impl FnOnce(&mut Self)) {
+        let (no, ok) = (self.b.create_block(), self.b.create_block());
+        self.b.brif(bad, no, ok);
+        self.b.switch_to_block(no);
+        f(self);
+        self.unreachable();
+        self.b.switch_to_block(ok);
+    }
+
+    pub fn unreachable(&mut self) {
+        self.b.trap();
+    }
+
+    pub fn panic_if(&mut self, bad: Value, message: &str, span: Span) {
+        self.guard(bad, |g| g.panic(message, span));
+    }
+
+    pub fn panic(&mut self, message: &str, span: Span) {
+        let (p, n) = self.text(message);
+        let loc = self.loc(span);
+        self.rt("panic", &[p, n, loc]);
+    }
+
+    // Data
+
+    pub fn data(&mut self, id: DataId) -> Value {
+        self.b.symbol(id)
+    }
+
+    pub fn text(&mut self, s: &str) -> (Value, Value) {
+        let id = self.cx.text(s);
+        (self.data(id), self.int(s.len() as i64))
+    }
+
+    pub fn name(&mut self, s: &str) -> Value {
+        let id = self.cx.name(s);
+        self.data(id)
+    }
+
+    pub fn loc(&mut self, span: Span) -> Value {
+        let id = self.cx.loc(span);
+        self.data(id)
+    }
+
+    pub fn desc(&mut self, ty: &Ty) -> Value {
+        let id = self.cx.desc(ty);
+        self.data(id)
+    }
+
+    /// Where the record of this task is.
+    fn task(&mut self) -> Value {
+        if !self.cx.has_tasks {
+            return self.data(self.cx.globals.first);
+        }
+        if self.task.is_none() {
+            self.task = Some(self.b.stack_slot(8, 8));
+        }
+        self.b.stack_load(Type::I64, self.task.unwrap(), 0)
+    }
+
+    /// What the runtime knows about this task.
+    pub fn known(&mut self, k: Known) -> Value {
+        let p = self.task();
+        self.b.load(Type::I64, p, k as i32 * 8)
+    }
+
+    pub fn set_known(&mut self, k: Known, v: Value) {
+        let p = self.task();
+        self.b.store(v, p, k as i32 * 8);
+    }
+
+    pub fn global(&mut self, id: DataId) -> Value {
+        let p = self.data(id);
+        self.b.load(Type::I64, p, 0)
+    }
+
+    // Calls
+
+    /// Calls the runtime. Gives 0 if there is no result.
+    pub fn rt(&mut self, name: &str, args: &[Value]) -> Value {
+        let id = *self.cx.rt.get(&name.to_string()).expect("the runtime has it");
+        match self.b.call(id, self.cx.returns(id), args) {
+            Some(v) => v,
+            None => self.int(0),
+        }
+    }
+
+    /// Before a call: tells the function where it is called, and stops if the stack is full.
+    pub fn site(&mut self, span: Span, deep: bool) {
+        if self.cx.has_watched {
+            let loc = self.loc(span);
+            self.set_known(Known::Site, loc);
+        }
+        if deep {
+            let sp = self.b.stack_pointer();
+            let floor = self.known(Known::Floor);
+            let full = self.b.icmp(IntCC::UnsignedLessThan, sp, floor);
+            self.panic_if(full, "the stack is full; this recursion is too deep", span);
+        }
+    }
+
+    /// Before the runtime does something that may run functions of the program.
+    pub fn glue_site(&mut self, span: Span) {
+        if self.cx.has_glue {
+            self.site(span, true);
+        }
+    }
+
+    /// Calls a function with arguments that are ready.
+    pub fn call(&mut self, id: FuncId, args: &[Value], ret: &Ty, want: Want) -> Option<Value> {
+        let all = self.call_args(args, ret, want);
+        let v = self.b.call(id, self.cx.returns(id), &all);
+        self.called(v, ret, want)
+    }
+
+    pub fn call_address(
+        &mut self,
+        code: Value,
+        sig: Signature,
+        args: &[Value],
+        ret: &Ty,
+        want: Want,
+    ) -> Option<Value> {
+        let all = self.call_args(args, ret, want);
+        let v = self.b.call_indirect(sig, code, &all);
+        self.called(v, ret, want)
+    }
+
+    /// Adds the address for the result, if the function wants one.
+    fn call_args(&mut self, args: &[Value], ret: &Ty, want: Want) -> Vec<Value> {
+        let mut all: Vec<Value> = Vec::new();
+        if reg(ret).is_none() && !is_nothing(ret) {
+            let at = match want {
+                Want::Mem(at) => at,
+                Want::Reg(_) => self.slot_of(ret),
+            };
+            all.push(self.addr(at));
+        }
+        all.extend_from_slice(args);
+        all
+    }
+
+    /// Puts the result of a call where it is wanted.
+    fn called(&mut self, v: Option<Value>, ret: &Ty, want: Want) -> Option<Value> {
+        if *ret == Ty::Never {
+            self.unreachable();
+            return self.dead(want);
+        }
+        match (v, want) {
+            (Some(v), Want::Mem(at)) => {
+                self.store(at, v);
+                None
+            }
+            (v, _) => v,
+        }
+    }
+}

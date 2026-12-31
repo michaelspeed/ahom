@@ -323,19 +323,19 @@ impl Body {
         let span = e.span;
         match &mut e.kind {
             ExprKind::Int(v) => {
-                if let Ty::Int(t) = e.ty && *v as u128 > t.max() {
-                    self.too_big(*v as u128, false, t, span);
+                if let Ty::Int(t) = e.ty && super::without_sign(*v) > t.max() {
+                    self.too_big(super::without_sign(*v), false, t, span);
                 }
             }
             ExprKind::Unary(op, inner) => {
                 if let (UnOp::Neg, ExprKind::Int(v)) = (*op, &inner.kind) {
-                    let v = *v as u128;
+                    let v = super::without_sign(*v);
                     inner.ty = self.full(&inner.ty);
                     if let Ty::Int(t) = e.ty && t.signed() {
                         if v > t.max() + 1 {
                             self.too_big(v, true, t, span);
                         }
-                        e.kind = ExprKind::Int((v as i128).wrapping_neg());
+                        e.kind = ExprKind::Int(super::with_sign(v).wrapping_neg());
                     }
                     return;
                 }

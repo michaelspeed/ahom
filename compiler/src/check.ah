@@ -203,6 +203,16 @@ pub fn to_i128(n: u128) -> Option<i128> {
     if n <= i128::MAX as u128 { Some(n as i128) } else { None }
 }
 
+/// The same bits, for a number that has its sign in the first one.
+pub fn with_sign(n: u128) -> i128 {
+    if n <= i128::MAX as u128 { n as i128 } else { (n - (1 << 127)) as i128 + i128::MIN }
+}
+
+/// The same bits without a sign.
+pub fn without_sign(n: i128) -> u128 {
+    if n >= 0 { n as u128 } else { (n - i128::MIN) as u128 + (1 << 127) }
+}
+
 /// A list with `n` copies of `x`.
 pub fn repeat<T: Clone>(x: &T, n: usize) -> Vec<T> {
     (0..n).map(|_| x.clone()).collect()

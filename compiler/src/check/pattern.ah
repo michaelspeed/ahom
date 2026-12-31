@@ -435,7 +435,7 @@ impl Body {
                     Some(s) => Ty::Int(IntTy::from_name(s).unwrap()),
                     None => self.var(VarKind::Int, span),
                 };
-                let v = *v as i128;
+                let v = super::with_sign(*v);
                 (Lit::Int(if l.negative { 0i128.wrapping_sub(v) } else { v }), t)
             }
             LitKind::Float(text, suffix) => {

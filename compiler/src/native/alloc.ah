@@ -1,0 +1,398 @@
+//! Decides where each value of a function lives: in a register, or on the stack.
+//!
+//! The blocks are put in a row. Each value then has a stretch of this row from its first write to
+//! its last read. Two values can share a register if their stretches do not touch.
+
+use crate::check::repeat;
+use crate::native::code::{Block, Code, Op, Step, Value};
+
+/// The registers that values can have, in the order in which they are taken.
+pub struct Registers {
+    /// Those that a call may change.
+    pub ints: Vec<u8>,
+    pub floats: Vec<u8>,
+    /// Those that a function has to leave as they were.
+    pub kept_ints: Vec<u8>,
+    pub kept_floats: Vec<u8>,
+}
+
+#[derive(Copy, Clone, Eq, Debug)]
+pub enum Home {
+    /// Nothing reads or writes the value, or it is known.
+    Nowhere,
+    Int(u8),
+    Float(u8),
+    /// On the stack, by the number of its place, which has 8 bytes.
+    Spill(usize),
+}
+
+pub struct Homes {
+    /// The blocks that can be reached, in the order of their code.
+    pub order: Vec<Block>,
+    /// For each value.
+    pub at: Vec<Home>,
+    pub spills: usize,
+    /// The registers in use that have to be as before at the end.
+    pub kept: Vec<Home>,
+}
+
+fn next_blocks(steps: &[Step]) -> (Option<Block>, Option<Block>) {
+    match steps.last().map(|s| &s.op) {
+        Some(Op::Jump(b)) => (Some(*b), None),
+        Some(Op::Branch(_, yes, no)) => (Some(*yes), Some(*no)),
+        _ => (None, None),
+    }
+}
+
+/// Puts the blocks that can be reached in a row. What follows an `if` comes after both of its
+/// sides, and blocks that only stop the program come last.
+fn in_order(code: &Code) -> Vec<Block> {
+    let mut seen = repeat(&false, code.blocks.len());
+    let mut out: Vec<Block> = Vec::new();
+    let mut work: Vec<(Block, u8)> = Vec::from([(Block(0), 0 as u8)]);
+    seen[0] = true;
+    while let Some((b, turn)) = work.pop() {
+        let (yes, no) = next_blocks(&code.blocks[b.0 as usize]);
+        let next = match turn {
+            // The last one that is looked at comes first in the row.
+            0 => no,
+            1 => yes,
+            _ => {
+                out.push(b);
+                continue;
+            }
+        };
+        work.push((b, turn + 1));
+        if let Some(n) = next {
+            if !seen[n.0 as usize] {
+                seen[n.0 as usize] = true;
+                work.push((n, 0));
+            }
+        }
+    }
+    out.reverse();
+    let mut cold: Vec<Block> = Vec::new();
+    let mut warm: Vec<Block> = Vec::new();
+    for b in &out {
+        let stops = match code.blocks[b.0 as usize].last().map(|s| &s.op) {
+            Some(Op::Trap) => b.0 != 0,
+            _ => false,
+        };
+        if stops { cold.push(*b) } else { warm.push(*b) }
+    }
+    warm.extend(cold);
+    warm
+}
+
+/// A set of small numbers.
+fn has(set: &[u64], i: usize) -> bool {
+    set[i / 64] >> (i % 64) & 1 == 1
+}
+
+fn put(set: &mut [u64], i: usize) {
+    set[i / 64] |= 1 << (i % 64);
+}
+
+/// The part of the row where a value is needed. A step reads at an even position, and writes at
+/// the odd one after it.
+#[derive(Copy, Clone, Debug)]
+struct Stretch {
+    value: usize,
+    lo: usize,
+    hi: usize,
+    /// How much it costs to keep it on the stack.
+    weight: u64,
+}
+
+const NEVER: usize = usize::MAX;
+
+pub fn homes(code: &Code, regs: &Registers) -> Homes {
+    let order = in_order(code);
+    let count = code.types.len();
+    let places: Vec<usize> = {
+        let mut p = repeat(&NEVER, code.blocks.len());
+        for (i, b) in order.iter().enumerate() {
+            p[b.0 as usize] = i;
+        }
+        p
+    };
+
+    // Most values are only used in the block that makes them. The others get a small number.
+    let mut maker = repeat(&NEVER, count);
+    let mut wide = repeat(&NEVER, count);
+    let mut wides: Vec<usize> = Vec::new();
+    let mut calls: Vec<usize> = Vec::new();
+    let mut starts: Vec<usize> = Vec::new();
+    let mut at = 0;
+    for (i, b) in order.iter().enumerate() {
+        starts.push(at);
+        for s in &code.blocks[b.0 as usize] {
+            let mut note = |v: usize| {
+                if maker[v] == NEVER {
+                    maker[v] = i;
+                } else if maker[v] != i && wide[v] == NEVER {
+                    wide[v] = wides.len();
+                    wides.push(v);
+                }
+            };
+            s.reads(|v| {
+                if code.known(v).is_none() {
+                    note(v.0 as usize);
+                }
+            });
+            if let Some(v) = s.out {
+                note(v.0 as usize);
+            }
+            if s.is_call() {
+                calls.push(at);
+            }
+            at += 2;
+        }
+    }
+    starts.push(at);
+
+    // What each block reads before it writes it, and what it writes.
+    let words = (wides.len() + 63) / 64;
+    let empty: Vec<u64> = repeat(&(0 as u64), words);
+    let mut before: Vec<Vec<u64>> = Vec::new();
+    let mut writes: Vec<Vec<u64>> = Vec::new();
+    for b in &order {
+        let (mut reads, mut written) = (empty.clone(), empty.clone());
+        for s in &code.blocks[b.0 as usize] {
+            s.reads(|v| {
+                let n = wide[v.0 as usize];
+                if n != NEVER && !has(&written, n) {
+                    put(&mut reads, n);
+                }
+            });
+            if let Some(v) = s.out {
+                let n = wide[v.0 as usize];
+                if n != NEVER {
+                    put(&mut written, n);
+                }
+            }
+        }
+        before.push(reads);
+        writes.push(written);
+    }
+    // What is needed at the end of each block, and with that also at its start.
+    let mut after: Vec<Vec<u64>> = repeat(&empty, order.len());
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in (0..order.len()).rev() {
+            let (a, b) = next_blocks(&code.blocks[order[i].0 as usize]);
+            for next in [a, b] {
+                let Some(n) = next else { continue };
+                let n = places[n.0 as usize];
+                for w in 0..words {
+                    let more = before[n][w];
+                    let old = after[i][w];
+                    if more & !old != 0 {
+                        after[i][w] = old | more;
+                        let first = before[i][w] | (more & !writes[i][w]);
+                        if first != before[i][w] {
+                            before[i][w] = first;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // How many loops there are around each block.
+    let mut depth: Vec<u32> = repeat(&(0 as u32), order.len());
+    for i in 0..order.len() {
+        let (a, b) = next_blocks(&code.blocks[order[i].0 as usize]);
+        for next in [a, b] {
+            let Some(n) = next else { continue };
+            let from = places[n.0 as usize];
+            if from <= i {
+                for j in from..i + 1 {
+                    depth[j] += 1;
+                }
+            }
+        }
+    }
+
+    let mut all: Vec<
+        Stretch,
+    > = (0..count).map(|value| Stretch { value, lo: NEVER, hi: 0, weight: 0 }).collect();
+    for (i, b) in order.iter().enumerate() {
+        let cost = 8u64.pow(if depth[i] > 5 { 5 } else { depth[i] });
+        for (w, value) in wides.iter().enumerate() {
+            if has(&before[i], w) {
+                grow(&mut all[*value], starts[i]);
+            }
+            if has(&after[i], w) {
+                grow(&mut all[*value], starts[i + 1]);
+            }
+        }
+        let mut at = starts[i];
+        for s in &code.blocks[b.0 as usize] {
+            s.reads(|v| {
+                if code.known(v).is_none() {
+                    let x = &mut all[v.0 as usize];
+                    grow(x, at);
+                    x.weight += cost;
+                }
+            });
+            if let Some(v) = s.out {
+                let x = &mut all[v.0 as usize];
+                grow(x, at + 1);
+                x.weight += cost;
+            }
+            at += 2;
+        }
+    }
+    all.retain(|x| x.lo != NEVER);
+    for x in all.iter_mut() {
+        x.weight = x.weight * 1024 / (x.hi - x.lo + 8) as u64;
+    }
+    all.sort_by_key(|x| (x.lo, x.value));
+
+    let mut homes = repeat(&Home::Nowhere, count);
+    let mut spilled: Vec<Stretch> = Vec::new();
+    let hints = hints(code, &order, count);
+    for float in [false, true] {
+        let (
+            free,
+            kept,
+        ) = if float { (&regs.floats, &regs.kept_floats) } else { (&regs.ints, &regs.kept_ints) };
+        share(code, &all, &calls, &hints, (float, free, kept), &mut homes, &mut spilled);
+    }
+
+    // Values on the stack can share their places, too.
+    spilled.sort_by_key(|x| (x.lo, x.value));
+    let mut ends: Vec<usize> = Vec::new();
+    for x in &spilled {
+        let place = match ends.iter().position(|hi| *hi < x.lo) {
+            Some(i) => i,
+            None => {
+                ends.push(0);
+                ends.len() - 1
+            }
+        };
+        ends[place] = x.hi;
+        homes[x.value] = Home::Spill(place);
+    }
+    let mut kept: Vec<Home> = Vec::new();
+    for r in &regs.kept_ints {
+        if homes.contains(&Home::Int(*r)) {
+            kept.push(Home::Int(*r));
+        }
+    }
+    for r in &regs.kept_floats {
+        if homes.contains(&Home::Float(*r)) {
+            kept.push(Home::Float(*r));
+        }
+    }
+    Homes { order, at: homes, spills: ends.len(), kept }
+}
+
+fn grow(x: &mut Stretch, at: usize) {
+    if x.lo == NEVER || at < x.lo {
+        x.lo = at;
+    }
+    if at > x.hi {
+        x.hi = at;
+    }
+}
+
+/// For each value that is a copy, the value that it comes from. A copy costs nothing if both have
+/// the same register.
+fn hints(code: &Code, order: &[Block], count: usize) -> Vec<usize> {
+    let mut out = repeat(&NEVER, count);
+    for b in order {
+        for s in &code.blocks[b.0 as usize] {
+            if let (Op::One(_, from), Some(to)) = (&s.op, s.out) {
+                out[to.0 as usize] = from.0 as usize;
+                if out[from.0 as usize] == NEVER {
+                    out[from.0 as usize] = to.0 as usize;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether there is a call inside of the stretch.
+fn over_call(calls: &[usize], x: &Stretch) -> bool {
+    // The first call that is not before it.
+    let (mut lo, mut hi) = (0, calls.len());
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if calls[mid] < x.lo { lo = mid + 1 } else { hi = mid }
+    }
+    lo < calls.len() && calls[lo] < x.hi
+}
+
+/// Gives registers to all integers, or to all floats.
+fn share(
+    code: &Code,
+    all: &[Stretch],
+    calls: &[usize],
+    hints: &[usize],
+    regs: (bool, &[u8], &[u8]),
+    homes: &mut [Home],
+    spilled: &mut Vec<Stretch>,
+) {
+    let (float, free, kept) = regs;
+    // Who has each register now.
+    let mut now: Vec<Option<Stretch>> = repeat(&None, 32);
+    for x in all {
+        if code.types[x.value].is_float() != float {
+            continue;
+        }
+        for r in now.iter_mut() {
+            if r.is_some_and(|o| o.hi < x.lo) {
+                *r = None;
+            }
+        }
+        let over = over_call(calls, x);
+        let mut found: Option<u8> = None;
+        let hint = hints[x.value];
+        if hint != NEVER {
+            let r = match homes[hint] {
+                Home::Int(r) | Home::Float(r) => Some(r),
+                _ => None,
+            };
+            if let Some(r) = r {
+                let fits = kept.contains(&r) || !over;
+                if fits && now[r as usize].is_none() && code.types[hint].is_float() == float {
+                    found = Some(r);
+                }
+            }
+        }
+        if found.is_none() && !over {
+            found = free.iter().copied().find(|r| now[*r as usize].is_none());
+        }
+        if found.is_none() {
+            found = kept.iter().copied().find(|r| now[*r as usize].is_none());
+        }
+        if found.is_none() {
+            // The one that costs the least goes to the stack.
+            let mut least = x.weight;
+            let others = if over { 0 } else { free.len() };
+            for r in kept.iter().chain(free[..others].iter()) {
+                if let Some(o) = now[*r as usize] {
+                    if o.weight < least {
+                        least = o.weight;
+                        found = Some(*r);
+                    }
+                }
+            }
+            if let Some(r) = found {
+                spilled.push(now[r as usize].expect("it was looked at"));
+            }
+        }
+        match found {
+            Some(r) => {
+                now[r as usize] = Some(*x);
+                homes[x.value] = if float { Home::Float(r) } else { Home::Int(r) };
+            }
+            None => spilled.push(*x),
+        }
+    }
+}

@@ -1,0 +1,1006 @@
+//! Writes the instructions of ARM processors with 64 bits.
+//!
+//! Registers 0 to 7 pass arguments and results. 8, 16 and 17, and the last three for floats, only
+//! hold something within one step. `alloc.ah` gives the others to values.
+
+use crate::native::bits_of;
+use crate::native::layout::up;
+use crate::check::repeat;
+use crate::native::alloc::{Home, Homes, Registers, homes};
+use crate::native::code::{
+    Block,
+    Code,
+    FloatCC,
+    IntCC,
+    One,
+    Op,
+    Signature,
+    StackSlot,
+    Step,
+    Two,
+    Type,
+    Value,
+};
+use crate::native::object::{Fill, Module, Reloc, Target, push_u32};
+
+const T0: u32 = 16;
+const T1: u32 = 17;
+const T2: u32 = 8;
+const FP: u32 = 29;
+const SP: u32 = 31;
+/// The same number means zero where an instruction does not want an address.
+const ZERO: u32 = 31;
+const F0: u32 = 29;
+const F1: u32 = 30;
+
+pub fn registers() -> Registers {
+    Registers {
+        ints: Vec::from([9, 10, 11, 12, 13, 14, 15]),
+        floats: Vec::from([16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28]),
+        kept_ints: Vec::from([19, 20, 21, 22, 23, 24, 25, 26, 27, 28]),
+        kept_floats: Vec::from([8, 9, 10, 11, 12, 13, 14, 15]),
+    }
+}
+
+/// Where an argument of a function is.
+#[derive(Copy, Clone, Eq, Debug)]
+enum Arg {
+    Int(u32),
+    Float(u32),
+    /// How far into the arguments on the stack.
+    Stack(u64),
+}
+
+/// Where the arguments are, and how much stack they take. Those on the stack are packed.
+fn args_of(sig: &Signature) -> (Vec<Arg>, u64) {
+    let (mut ints, mut floats, mut stack) = (0 as u32, 0 as u32, 0 as u64);
+    let mut out: Vec<Arg> = Vec::new();
+    for p in &sig.params {
+        if p.ty.is_float() && floats < 8 {
+            out.push(Arg::Float(floats));
+            floats += 1;
+        } else if !p.ty.is_float() && ints < 8 {
+            out.push(Arg::Int(ints));
+            ints += 1;
+        } else {
+            let size = p.ty.bytes();
+            stack = up(stack, size);
+            out.push(Arg::Stack(stack));
+            stack += size;
+        }
+    }
+    (out, up(stack, 16))
+}
+
+/// A jump whose distance is not known yet.
+struct Jump {
+    /// The instruction, by its number.
+    at: usize,
+    to: Block,
+    /// Whether the distance has 19 bits, and not 26.
+    short: bool,
+}
+
+struct Asm {
+    m: &Module,
+    code: &Code,
+    homes: Homes,
+    words: Vec<u32>,
+    relocs: Vec<Reloc>,
+    jumps: Vec<Jump>,
+    /// Where each block starts.
+    starts: Vec<usize>,
+    /// Where each piece of the stack is, and the places for values.
+    slots: Vec<u64>,
+    spills: u64,
+    saved: u64,
+    frame: u64,
+    /// How often each value is read.
+    reads: Vec<u32>,
+    params: Vec<Arg>,
+    /// Whether the function is so long that a short jump may not reach its end.
+    long: bool,
+    /// The sum or difference whose flags are there.
+    flags: Option<Value>,
+}
+
+/// Writes a function. Gives its bytes, and the addresses that have to be filled in.
+pub fn write(m: &Module, sig: &Signature, code: &Code) -> (Vec<u8>, Vec<Reloc>) {
+    let homes = homes(code, &registers());
+    // The arguments of calls are at the bottom, then values, then the pieces of the stack.
+    let mut at = 0;
+    let mut reads = repeat(&(0 as u32), code.types.len());
+    let mut steps = 0;
+    for b in &homes.order {
+        for s in &code.blocks[b.0 as usize] {
+            steps += 1;
+            s.reads(|v| reads[v.0 as usize] += 1);
+            let size = match &s.op {
+                Op::Call(f, _) => args_of(&m.funcs[f.0].sig).1,
+                Op::CallPtr(sig, ..) => args_of(sig).1,
+                _ => 0,
+            };
+            if size > at {
+                at = size;
+            }
+        }
+    }
+    let spills = at;
+    at += homes.spills as u64 * 8;
+    let mut slots: Vec<u64> = Vec::new();
+    for (size, align) in &code.slots {
+        at = up(at, *align);
+        slots.push(at);
+        at += *size;
+    }
+    let saved = up(at, 8);
+    let frame = up(saved + homes.kept.len() as u64 * 8, 16);
+    let mut a = Asm {
+        m,
+        code,
+        homes,
+        words: Vec::new(),
+        relocs: Vec::new(),
+        jumps: Vec::new(),
+        starts: repeat(&0, code.blocks.len()),
+        slots,
+        spills,
+        saved,
+        frame,
+        reads,
+        params: args_of(sig).0,
+        long: steps > 20_000,
+        flags: None,
+    };
+    a.function();
+    let mut bytes: Vec<u8> = Vec::new();
+    for w in &a.words {
+        push_u32(&mut bytes, *w);
+    }
+    (bytes, a.relocs)
+}
+
+/// The number of a condition in an instruction.
+fn cond_int(cc: IntCC) -> u32 {
+    match cc {
+        IntCC::Equal => 0,
+        IntCC::NotEqual => 1,
+        IntCC::UnsignedGreaterThanOrEqual => 2,
+        IntCC::UnsignedLessThan => 3,
+        IntCC::UnsignedGreaterThan => 8,
+        IntCC::UnsignedLessThanOrEqual => 9,
+        IntCC::SignedGreaterThanOrEqual => 10,
+        IntCC::SignedLessThan => 11,
+        IntCC::SignedGreaterThan => 12,
+        IntCC::SignedLessThanOrEqual => 13,
+    }
+}
+
+fn is_signed(cc: IntCC) -> bool {
+    match cc {
+        IntCC::SignedLessThan | IntCC::SignedLessThanOrEqual => true,
+        IntCC::SignedGreaterThan | IntCC::SignedGreaterThanOrEqual => true,
+        _ => false,
+    }
+}
+
+/// All of these are false if one side is not a number, but for `NotEqual` and `Unordered`.
+fn cond_float(cc: FloatCC) -> u32 {
+    match cc {
+        FloatCC::Equal => 0,
+        FloatCC::NotEqual => 1,
+        FloatCC::LessThan => 4,
+        FloatCC::LessThanOrEqual => 9,
+        FloatCC::GreaterThan => 12,
+        FloatCC::GreaterThanOrEqual => 10,
+        FloatCC::Unordered => 6,
+    }
+}
+
+/// The bit that says that an instruction is for 64 bits.
+fn wide(t: Type) -> u32 {
+    if t == Type::I64 { 1 << 31 } else { 0 }
+}
+
+/// The bit that says that an instruction is for floats of 64 bits.
+fn double(t: Type) -> u32 {
+    if t == Type::F64 { 1 << 22 } else { 0 }
+}
+
+impl Asm {
+    fn put(&mut self, w: u32) {
+        self.words.push(w);
+    }
+
+    /// An instruction with up to three registers in the usual places.
+    fn op(&mut self, w: u32, d: u32, n: u32, m: u32) {
+        self.put(w | m << 16 | n << 5 | d);
+    }
+
+    // Numbers and addresses
+
+    fn number(&mut self, d: u32, v: u64) {
+        let part = |i: u32| (v >> (i * 16) & 0xffff) as u32;
+        let full = (0..4).filter(|i| part(*i as u32) == 0xffff).count();
+        let none = (0..4).filter(|i| part(*i as u32) == 0).count();
+        let inverted = full > none;
+        let skip: u32 = if inverted { 0xffff } else { 0 };
+        let mut first = true;
+        for i in 0..4 {
+            let i = i as u32;
+            let p = part(i);
+            if p == skip && !(first && i == 3) {
+                continue;
+            }
+            if first {
+                first = false;
+                if inverted {
+                    self.put(0x9280_0000 | i << 21 | (p ^ 0xffff) << 5 | d);
+                } else {
+                    self.put(0xd280_0000 | i << 21 | p << 5 | d);
+                }
+            } else {
+                self.put(0xf280_0000 | i << 21 | p << 5 | d);
+            }
+        }
+    }
+
+    fn mov(&mut self, d: u32, n: u32) {
+        if d != n {
+            self.op(0xaa00_0000, d, ZERO, n);
+        }
+    }
+
+    fn fmov(&mut self, d: u32, n: u32) {
+        if d != n {
+            self.op(0x1e60_4000, d, n, 0);
+        }
+    }
+
+    /// Adds a number to an address. `n` may be the stack pointer.
+    fn add(&mut self, d: u32, n: u32, v: i64) {
+        let (op, size) = if v < 0 { (0xd100_0000 as u32, 0 - v) } else { (0x9100_0000 as u32, v) };
+        if size >= 1 << 24 {
+            // `T2` is free here, because no step needs it and a far address.
+            self.number(T2, bits_of(v));
+            // This form takes the stack pointer.
+            self.op(0x8b20_6000, d, n, T2);
+            return;
+        }
+        let (high, low) = ((size >> 12) as u32, (size & 0xfff) as u32);
+        let mut from = n;
+        if high != 0 {
+            self.put(op | 1 << 22 | high << 10 | from << 5 | d);
+            from = d;
+        }
+        if low != 0 || (high == 0 && (d != n || d == SP)) {
+            self.put(op | low << 10 | from << 5 | d);
+        }
+    }
+
+    /// Reads or writes memory near the address in `n`. `r` is where the value goes or comes from.
+    fn memory(&mut self, write: bool, t: Type, r: u32, n: u32, at: i64) {
+        let size = t.bytes() as i64;
+        // The size, and whether it is a float.
+        let kind: u32 = match t {
+            Type::I8 => 0,
+            Type::I16 => 1 << 30,
+            Type::I32 => 2 << 30,
+            Type::I64 => 3 << 30,
+            Type::F32 => 2 << 30 | 1 << 26,
+            Type::F64 => 3 << 30 | 1 << 26,
+        };
+        let load: u32 = if write { 0 } else { 1 << 22 };
+        if at >= 0 && at % size == 0 && at / size < 4096 {
+            self.put(0x3900_0000 | kind | load | (at / size) as u32 << 10 | n << 5 | r);
+        } else if at >= -256 && at < 256 {
+            let bits = (bits_of(at) & 0x1ff) as u32;
+            self.put(0x3800_0000 | kind | load | bits << 12 | n << 5 | r);
+        } else {
+            // A value in a scratch register is in the first one, if there is one.
+            self.add(T1, n, at);
+            self.memory(write, t, r, T1, 0);
+        }
+    }
+
+    fn address(&mut self, d: u32, to: Target) {
+        let here = self.m.is_here(to);
+        let at = self.words.len() as u64 * 4;
+        let (
+            page,
+            offset,
+        ) = if here {
+            (Fill::Page, Fill::PageOffset)
+        } else {
+            (Fill::GotPage, Fill::GotPageOffset)
+        };
+        self.relocs.push(Reloc { at, fill: page, to });
+        self.relocs.push(Reloc { at: at + 4, fill: offset, to });
+        self.put(0x9000_0000 | d);
+        if here {
+            self.put(0x9100_0000 | d << 5 | d);
+        } else {
+            self.put(0xf940_0000 | d << 5 | d);
+        }
+    }
+
+    // Values
+
+    fn home(&self, v: Value) -> Home {
+        self.homes.at[v.0 as usize]
+    }
+
+    fn spill(&self, i: usize) -> i64 {
+        (self.spills + i as u64 * 8) as i64
+    }
+
+    /// Puts an integer into this register.
+    fn int_to(&mut self, d: u32, v: Value) {
+        if let Some(n) = self.code.known(v) {
+            return self.number(d, n);
+        }
+        match self.home(v) {
+            Home::Int(r) => self.mov(d, r as u32),
+            Home::Spill(i) => self.memory(false, Type::I64, d, SP, self.spill(i)),
+            h => panic("{v:?} is in {h:?}, not where integers are"),
+        }
+    }
+
+    fn float_to(&mut self, d: u32, v: Value) {
+        let t = self.code.type_of(v);
+        if let Some(n) = self.code.known(v) {
+            let r = if n == 0 {
+                ZERO
+            } else {
+                self.number(T0, n);
+                T0
+            };
+            self.op(if t == Type::F64 { 0x9e67_0000 } else { 0x1e27_0000 }, d, r, 0);
+            return;
+        }
+        match self.home(v) {
+            Home::Float(r) => self.fmov(d, r as u32),
+            Home::Spill(i) => self.memory(false, t, d, SP, self.spill(i)),
+            h => panic("{v:?} is in {h:?}, not where floats are"),
+        }
+    }
+
+    /// A register that holds the integer. If it has none, it is put into `spare`.
+    fn int(&mut self, v: Value, spare: u32) -> u32 {
+        if self.code.known(v) == Some(0) {
+            return ZERO;
+        }
+        if let Home::Int(r) = self.home(v) {
+            return r as u32;
+        }
+        self.int_to(spare, v);
+        spare
+    }
+
+    /// Like `int`, for instructions that see the stack pointer where others see zero.
+    fn base(&mut self, v: Value, spare: u32) -> u32 {
+        let r = self.int(v, spare);
+        if r == ZERO {
+            self.number(spare, 0);
+            return spare;
+        }
+        r
+    }
+
+    fn float(&mut self, v: Value, spare: u32) -> u32 {
+        if let Home::Float(r) = self.home(v) {
+            return r as u32;
+        }
+        self.float_to(spare, v);
+        spare
+    }
+
+    /// A register that holds the integer with its sign in all 64 bits.
+    fn signed(&mut self, v: Value, spare: u32) -> u32 {
+        let t = self.code.type_of(v);
+        let r = self.int(v, spare);
+        if t == Type::I64 || r == ZERO {
+            return r;
+        }
+        let bits = t.bytes() as u32 * 8;
+        self.op(0x9340_0000 | (bits - 1) << 10, spare, r, 0);
+        spare
+    }
+
+    /// Where a new value should be written. `done` has to follow.
+    fn target(&self, v: Value) -> u32 {
+        match self.home(v) {
+            Home::Int(r) | Home::Float(r) => r as u32,
+            _ => if self.code.type_of(v).is_float() { F0 } else { T0 },
+        }
+    }
+
+    /// Stores a new value if it has no register.
+    fn done(&mut self, v: Value) {
+        if let Home::Spill(i) = self.home(v) {
+            let t = self.code.type_of(v);
+            let (t, r) = if t.is_float() { (t, F0) } else { (Type::I64, T0) };
+            self.memory(true, t, r, SP, self.spill(i));
+        }
+    }
+
+    /// Removes the bits above a small integer.
+    fn trim(&mut self, t: Type, d: u32, n: u32) {
+        match t {
+            Type::I8 => self.op(0x5300_1c00, d, n, 0),
+            Type::I16 => self.op(0x5300_3c00, d, n, 0),
+            Type::I32 => self.op(0x2a00_0000, d, ZERO, n),
+            _ => self.mov(d, n),
+        }
+    }
+
+    // Functions
+
+    fn function(&mut self) {
+        self.put(0xa9bf_7bfd);
+        self.put(0x9100_03fd);
+        if self.frame > 0 {
+            self.add(SP, SP, 0 - self.frame as i64);
+        }
+        self.save(true);
+        for i in 0..self.homes.order.len() {
+            let b = self.homes.order[i];
+            self.starts[b.0 as usize] = self.words.len();
+            let next = self.homes.order.get(i + 1).copied();
+            let steps = &self.code.blocks[b.0 as usize];
+            for j in 0..steps.len() {
+                // A comparison that only the jump after it reads is a part of that.
+                let joined = j + 2 == steps.len() && self.joins(&steps[j], &steps[j + 1]);
+                if let Some(Op::Over(op, signed, a, b, _)) = steps.get(j + 1).map(|s| &s.op) {
+                    // Both are made in one go.
+                    let t = self.code.type_of(*a);
+                    if *op != Two::Mul && (t == Type::I64 || t == Type::I32) {
+                        let v = steps[j].out.expect("it gives the result");
+                        self.sum(*op, *signed, *a, *b, self.target(v));
+                        self.done(v);
+                        self.flags = Some(v);
+                        continue;
+                    }
+                }
+                if !joined {
+                    let before = if j > 0 && j + 1 == steps.len() {
+                        Some(&steps[j - 1])
+                    } else {
+                        None
+                    };
+                    self.step(&steps[j], before, next);
+                }
+            }
+        }
+        for j in &self.jumps {
+            let to = self.starts[j.to.0 as usize] as i64;
+            let far = to - j.at as i64;
+            let bits = bits_of(far);
+            if j.short {
+                assert(far >= -(1 << 18) && far < 1 << 18);
+                self.words[j.at] |= (bits & 0x7ffff) as u32 << 5;
+            } else {
+                assert(far >= -(1 << 25) && far < 1 << 25);
+                self.words[j.at] |= (bits & 0x3ff_ffff) as u32;
+            }
+        }
+    }
+
+    fn joins(&self, s: &Step, jump: &Step) -> bool {
+        let compares = match &s.op {
+            Op::Int(..) | Op::Float(..) | Op::Over(..) => true,
+            _ => false,
+        };
+        match (&jump.op, s.out) {
+            (
+                Op::Branch(v, ..),
+                Some(out),
+            ) => { compares && *v == out && self.reads[out.0 as usize] == 1 }
+            _ => false,
+        }
+    }
+
+    /// Saves the registers that have to stay as they are, or brings them back.
+    fn save(&mut self, write: bool) {
+        for i in 0..self.homes.kept.len() {
+            let at = (self.saved + i as u64 * 8) as i64;
+            match self.homes.kept[i] {
+                Home::Int(r) => self.memory(write, Type::I64, r as u32, SP, at),
+                Home::Float(r) => self.memory(write, Type::F64, r as u32, SP, at),
+                _ => {}
+            }
+        }
+    }
+
+    fn jump(&mut self, to: Block, next: Option<Block>) {
+        if Some(to) != next {
+            self.jumps.push(Jump { at: self.words.len(), to, short: false });
+            self.put(0x1400_0000);
+        }
+    }
+
+    /// Goes to `yes` with this instruction, and else to `no`. The instruction with `flip` changed
+    /// does so in all other cases.
+    fn branch(&mut self, w: u32, flip: u32, yes: Block, no: Block, next: Option<Block>) {
+        let (w, yes, no) = if Some(yes) == next { (w ^ flip, no, yes) } else { (w, yes, no) };
+        if self.long {
+            // Over a jump that reaches everything.
+            self.put(w ^ flip | 2 << 5);
+            self.jump(yes, None);
+        } else {
+            self.jumps.push(Jump { at: self.words.len(), to: yes, short: true });
+            self.put(w);
+        }
+        self.jump(no, next);
+    }
+
+    /// Compares two integers.
+    fn compare(&mut self, cc: IntCC, a: Value, b: Value) {
+        let t = self.code.type_of(a);
+        if let Some(n) = self.code.known(b) {
+            if t == Type::I64 || t == Type::I32 || !is_signed(cc) {
+                let n = if t == Type::I32 && n >> 31 == 1 { n | 0xffff_ffff_0000_0000 } else { n };
+                let less = n.wrapping_neg();
+                if n < 4096 {
+                    let x = self.base(a, T0);
+                    return self.put(0x7100_001f | wide(t) | (n as u32) << 10 | x << 5);
+                }
+                if less < 4096 && (t == Type::I64 || t == Type::I32) {
+                    let x = self.base(a, T0);
+                    return self.put(0x3100_001f | wide(t) | (less as u32) << 10 | x << 5);
+                }
+            }
+        }
+        if is_signed(cc) && t != Type::I64 && t != Type::I32 {
+            let (x, y) = (self.signed(a, T0), self.signed(b, T1));
+            return self.op(0xeb00_0000, ZERO, x, y);
+        }
+        let (x, y) = (self.int(a, T0), self.int(b, T1));
+        self.op(0x6b00_0000 | wide(t), ZERO, x, y);
+    }
+
+    fn compare_floats(&mut self, a: Value, b: Value) {
+        let t = self.code.type_of(a);
+        let (x, y) = (self.float(a, F0), self.float(b, F1));
+        self.op(0x1e20_2000 | double(t), 0, x, y);
+    }
+
+    fn two(&mut self, op: Two, a: Value, b: Value, out: Value) {
+        let t = self.code.type_of(a);
+        let d = self.target(out);
+        if t.is_float() {
+            let w: u32 = match op {
+                Two::FAdd => 0x1e20_2800,
+                Two::FSub => 0x1e20_3800,
+                Two::FMul => 0x1e20_0800,
+                _ => 0x1e20_1800,
+            };
+            let (x, y) = (self.float(a, F0), self.float(b, F1));
+            return self.op(w | double(t), d, x, y);
+        }
+        let big = wide(t);
+        let bits = t.bytes() as u32 * 8;
+        let small = t == Type::I8 || t == Type::I16;
+        if op == Two::Add || op == Two::Sub {
+            if let Some(n) = self.code.known(b) {
+                let less = n.wrapping_neg();
+                let (
+                    n,
+                    add,
+                ) = if t == Type::I64 && less < 4096 {
+                    (less, op == Two::Sub)
+                } else {
+                    (n, op == Two::Add)
+                };
+                if n < 4096 {
+                    let x = self.base(a, T0);
+                    let w: u32 = if add { 0x1100_0000 } else { 0x5100_0000 };
+                    self.put(w | big | (n as u32) << 10 | x << 5 | d);
+                    if small {
+                        self.trim(t, d, d);
+                    }
+                    return;
+                }
+            }
+        }
+        if op == Two::Shl || op == Two::UShr || op == Two::SShr {
+            if let Some(n) = self.code.known(b) {
+                let n = n as u32 % bits;
+                if op == Two::SShr {
+                    let x = self.signed(a, T0);
+                    self.op(0x9340_fc00 | n << 16, d, x, 0);
+                    if t != Type::I64 {
+                        self.trim(t, d, d);
+                    }
+                } else if op == Two::UShr {
+                    let x = self.int(a, T0);
+                    self.op(0xd340_fc00 | n << 16, d, x, 0);
+                } else {
+                    let x = self.int(a, T0);
+                    self.op(0xd340_0000 | (64 - n) % 64 << 16 | (63 - n) << 10, d, x, 0);
+                    if t != Type::I64 {
+                        self.trim(t, d, d);
+                    }
+                }
+                return;
+            }
+        }
+        match op {
+            Two::SDiv | Two::SRem => {
+                let (x, y) = (self.signed(a, T0), self.signed(b, T1));
+                if op == Two::SDiv {
+                    self.op(0x9ac0_0c00, d, x, y);
+                } else {
+                    self.op(0x9ac0_0c00, T2, x, y);
+                    self.op(0x9b00_8000 | x << 10, d, T2, y);
+                }
+                if t != Type::I64 {
+                    self.trim(t, d, d);
+                }
+            }
+            Two::URem => {
+                let (x, y) = (self.int(a, T0), self.int(b, T1));
+                self.op(0x1ac0_0800 | big, T2, x, y);
+                self.op(0x1b00_8000 | big | x << 10, d, T2, y);
+            }
+            Two::SShr => {
+                let x = self.signed(a, T0);
+                let y = self.distance(b, bits);
+                self.op(0x9ac0_2800, d, x, y);
+                if t != Type::I64 {
+                    self.trim(t, d, d);
+                }
+            }
+            Two::Shl | Two::UShr => {
+                let x = self.int(a, T0);
+                let y = self.distance(b, bits);
+                self.op(if op == Two::Shl { 0x9ac0_2000 } else { 0x9ac0_2400 }, d, x, y);
+                if t != Type::I64 {
+                    self.trim(t, d, d);
+                }
+            }
+            _ => {
+                let w: u32 = match op {
+                    Two::Add => 0x0b00_0000,
+                    Two::Sub => 0x4b00_0000,
+                    Two::Mul => 0x1b00_7c00,
+                    Two::UHigh => 0x9bc0_7c00,
+                    Two::UDiv => 0x1ac0_0800,
+                    Two::And => 0x0a00_0000,
+                    Two::Or => 0x2a00_0000,
+                    Two::Xor => 0x4a00_0000,
+                    _ => panic("{op:?} is only for floats"),
+                };
+                let (x, y) = (self.int(a, T0), self.int(b, T1));
+                self.op(w | big, d, x, y);
+                if small {
+                    self.trim(t, d, d);
+                }
+            }
+        }
+    }
+
+    /// Finds out whether a sum, a difference or a product does not fit. Gives the condition that
+    /// holds then.
+    fn over(&mut self, op: Two, signed: bool, a: Value, b: Value, v: Value) -> u32 {
+        let t = self.code.type_of(a);
+        let small = t == Type::I8 || t == Type::I16;
+        if op != Two::Mul && !small {
+            if self.flags != Some(v) {
+                self.sum(op, signed, a, b, ZERO);
+            }
+            return match (op, signed) {
+                (_, true) => 6,
+                (Two::Add, _) => 2,
+                _ => 3,
+            };
+        }
+        if t == Type::I64 {
+            let (x, y) = (self.int(a, T0), self.int(b, T1));
+            if signed {
+                // The upper half only repeats the sign.
+                self.op(0x9b40_7c00, T0, x, y);
+                let v = self.int(v, T1);
+                self.op(0xeb80_fc00, ZERO, T0, v);
+            } else {
+                self.op(0x9bc0_7c00, T0, x, y);
+                self.put(0xf100_001f | T0 << 5);
+            }
+            return 1;
+        }
+        // The result with all its bits, which should be the one that fits.
+        let (
+            x,
+            y,
+        ) = if signed {
+            (self.signed(a, T0), self.signed(b, T1))
+        } else {
+            (self.int(a, T0), self.int(b, T1))
+        };
+        let w: u32 = match op {
+            Two::Add => 0x8b00_0000,
+            Two::Sub => 0xcb00_0000,
+            _ => 0x9b00_7c00,
+        };
+        self.op(w, T0, x, y);
+        let v = if signed { self.signed(v, T1) } else { self.int(v, T1) };
+        self.op(0xeb00_0000, ZERO, T0, v);
+        1
+    }
+
+    /// Adds or subtracts, and leaves behind whether the result fits.
+    fn sum(&mut self, op: Two, signed: bool, a: Value, b: Value, d: u32) {
+        let t = self.code.type_of(a);
+        let mut add = op == Two::Add;
+        if let Some(n) = self.code.known(b) {
+            let less = if t == Type::I64 {
+                n.wrapping_neg()
+            } else {
+                (n as u32).wrapping_neg() as u64
+            };
+            // Without signs, a sum and a difference have other ideas of what fits.
+            let turn = signed && n >= 4096 && less < 4096;
+            if turn {
+                add = !add;
+            }
+            let n = if turn { less } else { n };
+            if n < 4096 {
+                let x = self.base(a, T0);
+                let w: u32 = if add { 0x3100_0000 } else { 0x7100_0000 };
+                return self.put(w | wide(t) | (n as u32) << 10 | x << 5 | d);
+            }
+        }
+        let (x, y) = (self.int(a, T0), self.int(b, T1));
+        self.op(if add { 0x2b00_0000 } else { 0x6b00_0000 } | wide(t), d, x, y);
+    }
+
+    /// The distance of a shift. Processors look at its lowest six bits.
+    fn distance(&mut self, v: Value, bits: u32) -> u32 {
+        let r = self.int(v, T1);
+        if bits == 64 {
+            return r;
+        }
+        // Only the bits that count for this size.
+        let last = if bits == 32 {
+            4
+        } else if bits == 16 {
+            3
+        } else {
+            2
+        };
+        self.op(0x5300_0000 | last << 10, T1, r, 0);
+        T1
+    }
+
+    fn one(&mut self, op: One, v: Value, out: Value) {
+        let (from, to) = (self.code.type_of(v), self.code.type_of(out));
+        let d = self.target(out);
+        match op {
+            One::Copy
+            | One::UExtend => {
+                if to.is_float() { self.float_to(d, v) } else { self.int_to(d, v) }
+            }
+            One::Reduce => {
+                let r = self.int(v, T0);
+                self.trim(to, d, r);
+            }
+            One::SExtend => {
+                let r = self.signed(v, T0);
+                self.trim(to, d, r);
+            }
+            One::Not => {
+                let r = self.int(v, T0);
+                self.op(0xaa20_0000, d, ZERO, r);
+                if to != Type::I64 {
+                    self.trim(to, d, d);
+                }
+            }
+            One::FConvert => {
+                let r = self.float(v, F0);
+                if from == to {
+                    self.fmov(d, r);
+                } else {
+                    self.op(if to == Type::F32 { 0x1e62_4000 } else { 0x1e22_c000 }, d, r, 0);
+                }
+            }
+            One::FromUInt => {
+                let r = self.int(v, T0);
+                self.op(0x9e23_0000 | double(to), d, r, 0);
+            }
+            One::FromSInt => {
+                let r = self.signed(v, T0);
+                self.op(0x9e22_0000 | double(to), d, r, 0);
+            }
+            _ => {
+                let w: u32 = match op {
+                    One::FNeg => 0x1e21_4000,
+                    One::FAbs => 0x1e20_c000,
+                    One::Sqrt => 0x1e21_c000,
+                    One::Floor => 0x1e25_4000,
+                    _ => 0x1e24_c000,
+                };
+                let r = self.float(v, F0);
+                self.op(w | double(to), d, r, 0);
+            }
+        }
+    }
+
+    fn slot(&self, s: StackSlot, at: i32) -> i64 {
+        self.slots[s.0 as usize] as i64 + at as i64
+    }
+
+    /// Puts the arguments of a call where the function looks for them.
+    fn pass(&mut self, sig: &Signature, args: &[Value]) {
+        let (places, _) = args_of(sig);
+        // Those on the stack go first, because they may pass through a register.
+        for (v, p) in args.iter().zip(&places) {
+            if let Arg::Stack(at) = p {
+                let t = self.code.type_of(*v);
+                let r = if t.is_float() { self.float(*v, F0) } else { self.int(*v, T0) };
+                self.memory(true, t, r, SP, *at as i64);
+            }
+        }
+        for (i, v) in args.iter().enumerate() {
+            match places[i] {
+                Arg::Int(r) => {
+                    if sig.params[i].signed {
+                        // C wants to see the sign in 32 bits.
+                        let x = self.signed(*v, T0);
+                        self.trim(Type::I32, r, x);
+                    } else {
+                        self.int_to(r, *v);
+                    }
+                }
+                Arg::Float(r) => self.float_to(r, *v),
+                Arg::Stack(_) => {}
+            }
+        }
+    }
+
+    fn result(&mut self, out: Option<Value>) {
+        let Some(v) = out else { return };
+        if self.reads[v.0 as usize] == 0 {
+            return;
+        }
+        let t = self.code.type_of(v);
+        let d = self.target(v);
+        // Nobody promises that there are zeros above small results.
+        if t.is_float() {
+            self.fmov(d, 0)
+        } else {
+            self.trim(t, d, 0)
+        }
+        self.done(v);
+    }
+
+    fn step(&mut self, s: &Step, before: Option<&Step>, next: Option<Block>) {
+        match &s.op {
+            Op::Jump(b) => return self.jump(*b, next),
+            Op::Branch(v, yes, no) => {
+                if let Some(c) = before {
+                    if self.joins(c, s) {
+                        let cond = match &c.op {
+                            Op::Int(cc, a, b) => {
+                                self.compare(*cc, *a, *b);
+                                cond_int(*cc)
+                            }
+                            Op::Float(cc, a, b) => {
+                                self.compare_floats(*a, *b);
+                                cond_float(*cc)
+                            }
+                            Op::Over(op, signed, a, b, v) => self.over(*op, *signed, *a, *b, *v),
+                            _ => panic("it compares nothing"),
+                        };
+                        return self.branch(0x5400_0000 | cond, 1, *yes, *no, next);
+                    }
+                }
+                let r = self.int(*v, T0);
+                return self.branch(0xb500_0000 | r, 1 << 24, *yes, *no, next);
+            }
+            Op::Return(v) => {
+                if let Some(v) = v {
+                    let float = self.code.type_of(*v).is_float();
+                    if float { self.float_to(0, *v) } else { self.int_to(0, *v) }
+                }
+                self.save(false);
+                self.put(0x9100_03bf);
+                self.put(0xa8c1_7bfd);
+                return self.put(0xd65f_03c0);
+            }
+            Op::Trap => return self.put(0x0000_c11f),
+            Op::StackStore(v, slot, at) => {
+                let t = self.code.type_of(*v);
+                let r = if t.is_float() { self.float(*v, F0) } else { self.int(*v, T0) };
+                return self.memory(true, t, r, SP, self.slot(*slot, *at));
+            }
+            Op::Store(v, p, at) => {
+                let t = self.code.type_of(*v);
+                let r = if t.is_float() { self.float(*v, F0) } else { self.int(*v, T0) };
+                let p = self.base(*p, T1);
+                return self.memory(true, t, r, p, *at as i64);
+            }
+            Op::AtomicStore(v, p) => {
+                let (r, p) = (self.int(*v, T0), self.base(*p, T1));
+                return self.op(0xc89f_fc00, r, p, 0);
+            }
+            Op::Call(f, args) => {
+                self.pass(&self.m.funcs[f.0].sig, args);
+                let at = self.words.len() as u64 * 4;
+                self.relocs.push(Reloc { at, fill: Fill::Call, to: Target::Func(*f) });
+                self.put(0x9400_0000);
+                return self.result(s.out);
+            }
+            Op::CallPtr(sig, p, args) => {
+                self.pass(sig, args);
+                let p = self.base(*p, T1);
+                self.op(0xd63f_0000, 0, p, 0);
+                return self.result(s.out);
+            }
+            _ => {}
+        }
+        let out = s.out.expect("all other steps give a value");
+        if self.reads[out.0 as usize] == 0 {
+            return;
+        }
+        let d = self.target(out);
+        let t = self.code.type_of(out);
+        match &s.op {
+            Op::Param(i) => match self.params[*i] {
+                Arg::Int(r) => self.trim(t, d, r),
+                Arg::Float(r) => self.fmov(d, r),
+                Arg::Stack(at) => self.memory(false, t, d, FP, 16 + at as i64),
+            },
+            Op::One(op, v) => self.one(*op, *v, out),
+            Op::Two(op, a, b) => self.two(*op, *a, *b, out),
+            Op::Int(cc, a, b) => {
+                self.compare(*cc, *a, *b);
+                // One that is added if the opposite does not hold.
+                self.put(0x9a9f_07e0 | (cond_int(*cc) ^ 1) << 12 | d);
+            }
+            Op::Float(cc, a, b) => {
+                self.compare_floats(*a, *b);
+                self.put(0x9a9f_07e0 | (cond_float(*cc) ^ 1) << 12 | d);
+            }
+            Op::Over(op, signed, a, b, v) => {
+                let cond = self.over(*op, *signed, *a, *b, *v);
+                self.put(0x9a9f_07e0 | (cond ^ 1) << 12 | d);
+            }
+            Op::Select(on, a, b) => {
+                let on = self.int(*on, T2);
+                if t.is_float() {
+                    let (x, y) = (self.float(*a, F0), self.float(*b, F1));
+                    self.put(0xf100_001f | self.not_stack(on) << 5);
+                    self.op(0x1e20_1c00 | double(t), d, x, y);
+                } else {
+                    let (x, y) = (self.int(*a, T0), self.int(*b, T1));
+                    self.put(0xf100_001f | self.not_stack(on) << 5);
+                    self.op(0x9a80_1000, d, x, y);
+                }
+            }
+            Op::StackAddr(slot, at) => self.add(d, SP, self.slot(*slot, *at)),
+            Op::StackLoad(slot, at) => self.memory(false, t, d, SP, self.slot(*slot, *at)),
+            Op::Load(p, at) => {
+                let p = self.base(*p, T1);
+                self.memory(false, t, d, p, *at as i64);
+            }
+            Op::AtomicLoad(p) => {
+                let p = self.base(*p, T1);
+                self.op(0xc8df_fc00, d, p, 0);
+            }
+            Op::StackPointer => self.put(0x9100_03e0 | d),
+            Op::Data(id) => self.address(d, Target::Data(*id)),
+            Op::Func(id) => self.address(d, Target::Func(*id)),
+            op => panic("{op:?} gives no value"),
+        }
+        self.done(out);
+    }
+
+    /// For a comparison with a number, which would see the stack pointer instead of zero.
+    fn not_stack(&mut self, r: u32) -> u32 {
+        if r == ZERO {
+            self.number(T2, 0);
+            return T2;
+        }
+        r
+    }
+}

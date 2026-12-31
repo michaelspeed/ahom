@@ -1,0 +1,703 @@
+//! The steps that a program is made of before it becomes machine code. A function has blocks, and a
+//! block has steps that each give a value. Later parts put the values into registers (`alloc.ah`)
+//! and write the instructions of a processor (`arm64.ah`).
+
+use crate::native::bits_of;
+
+/// The type of a value in a register. Integers have no sign here; the steps that care say so.
+#[derive(Copy, Clone, Eq, Debug)]
+pub enum Type {
+    I8,
+    I16,
+    I32,
+    I64,
+    F32,
+    F64,
+}
+
+impl Type {
+    /// The integer with this many bits.
+    pub fn int(bits: u64) -> Type {
+        match bits {
+            8 => Type::I8,
+            16 => Type::I16,
+            32 => Type::I32,
+            64 => Type::I64,
+            _ => panic("no register has {bits} bits"),
+        }
+    }
+
+    pub fn bytes(self) -> u64 {
+        match self {
+            Type::I8 => 1,
+            Type::I16 => 2,
+            Type::I32 | Type::F32 => 4,
+            Type::I64 | Type::F64 => 8,
+        }
+    }
+
+    pub fn is_float(self) -> bool {
+        match self {
+            Type::F32 | Type::F64 => true,
+            _ => false,
+        }
+    }
+}
+
+/// A value, or a variable. Each has a number, and lives in a register or on the stack.
+#[derive(Copy, Clone, Eq, Debug)]
+pub struct Value(pub u32);
+
+#[derive(Copy, Clone, Eq, Debug)]
+pub struct Block(pub u32);
+
+#[derive(Copy, Clone, Eq, Debug)]
+pub struct StackSlot(pub u32);
+
+#[derive(Copy, Clone, Eq, Debug)]
+pub struct Variable(pub Value);
+
+#[derive(Copy, Clone, Eq, Hash, Debug)]
+pub struct FuncId(pub usize);
+
+#[derive(Copy, Clone, Eq, Hash, Debug)]
+pub struct DataId(pub usize);
+
+/// How two integers are compared.
+#[derive(Copy, Clone, Eq, Debug)]
+pub enum IntCC {
+    Equal,
+    NotEqual,
+    SignedLessThan,
+    SignedLessThanOrEqual,
+    SignedGreaterThan,
+    SignedGreaterThanOrEqual,
+    UnsignedLessThan,
+    UnsignedLessThanOrEqual,
+    UnsignedGreaterThan,
+    UnsignedGreaterThanOrEqual,
+}
+
+impl IntCC {
+    /// The same question about numbers without signs.
+    pub fn unsigned(self) -> IntCC {
+        match self {
+            IntCC::SignedLessThan => IntCC::UnsignedLessThan,
+            IntCC::SignedLessThanOrEqual => IntCC::UnsignedLessThanOrEqual,
+            IntCC::SignedGreaterThan => IntCC::UnsignedGreaterThan,
+            IntCC::SignedGreaterThanOrEqual => IntCC::UnsignedGreaterThanOrEqual,
+            cc => cc,
+        }
+    }
+}
+
+/// Compares two known numbers.
+fn compare(cc: IntCC, a: u64, b: u64, bits: u64) -> bool {
+    // With the top bit changed, numbers with signs are in the right order.
+    let top = 1u64 << (bits - 1);
+    let (x, y) = (a ^ top, b ^ top);
+    match cc {
+        IntCC::Equal => a == b,
+        IntCC::NotEqual => a != b,
+        IntCC::SignedLessThan => x < y,
+        IntCC::SignedLessThanOrEqual => x <= y,
+        IntCC::SignedGreaterThan => x > y,
+        IntCC::SignedGreaterThanOrEqual => x >= y,
+        IntCC::UnsignedLessThan => a < b,
+        IntCC::UnsignedLessThanOrEqual => a <= b,
+        IntCC::UnsignedGreaterThan => a > b,
+        IntCC::UnsignedGreaterThanOrEqual => a >= b,
+    }
+}
+
+#[derive(Copy, Clone, Eq, Debug)]
+pub enum FloatCC {
+    Equal,
+    NotEqual,
+    LessThan,
+    LessThanOrEqual,
+    GreaterThan,
+    GreaterThanOrEqual,
+    Unordered,
+}
+
+/// A parameter of a function. C passes small numbers with a sign in another way.
+#[derive(Copy, Clone, Eq, Debug)]
+pub struct Param {
+    pub ty: Type,
+    pub signed: bool,
+}
+
+impl Param {
+    pub fn new(ty: Type) -> Param {
+        Param { ty, signed: false }
+    }
+
+    pub fn signed(ty: Type) -> Param {
+        Param { ty, signed: true }
+    }
+}
+
+#[derive(Clone, Eq, Debug)]
+pub struct Signature {
+    pub params: Vec<Param>,
+    pub returns: Option<Type>,
+}
+
+impl Signature {
+    pub fn new() -> Signature {
+        Signature { params: Vec::new(), returns: None }
+    }
+}
+
+#[derive(Copy, Clone, Eq, Debug)]
+pub enum Two {
+    Add,
+    Sub,
+    Mul,
+    UDiv,
+    URem,
+    SDiv,
+    SRem,
+    And,
+    Or,
+    Xor,
+    Shl,
+    UShr,
+    SShr,
+    /// The upper half of a product without signs.
+    UHigh,
+    FAdd,
+    FSub,
+    FMul,
+    FDiv,
+}
+
+#[derive(Copy, Clone, Eq, Debug)]
+pub enum One {
+    /// The same value.
+    Copy,
+    Not,
+    /// From a smaller integer.
+    UExtend,
+    SExtend,
+    /// To a smaller integer.
+    Reduce,
+    FNeg,
+    FAbs,
+    Sqrt,
+    Floor,
+    Ceil,
+    /// From one float to the other.
+    FConvert,
+    FromUInt,
+    FromSInt,
+}
+
+/// What a step does. Integers in registers have zeros above their own bits.
+#[derive(Clone, Debug)]
+pub enum Op {
+    /// The value of a parameter, by its position.
+    Param(usize),
+    /// The bits of an integer or a float.
+    Const(u64),
+    One(One, Value),
+    Two(Two, Value, Value),
+    Int(IntCC, Value, Value),
+    /// Whether a sum, a difference or a product does not fit. It follows the step that makes this,
+    /// whose value is the last one here. The flag says whether the numbers have signs.
+    Over(Two, bool, Value, Value, Value),
+    Float(FloatCC, Value, Value),
+    Select(Value, Value, Value),
+    StackAddr(StackSlot, i32),
+    StackLoad(StackSlot, i32),
+    StackStore(Value, StackSlot, i32),
+    Load(Value, i32),
+    Store(Value, Value, i32),
+    AtomicLoad(Value),
+    AtomicStore(Value, Value),
+    StackPointer,
+    Data(DataId),
+    Func(FuncId),
+    Call(FuncId, Vec<Value>),
+    /// A call of an address.
+    CallPtr(Signature, Value, Vec<Value>),
+    // The last step of a block
+    Jump(Block),
+    Branch(Value, Block, Block),
+    Return(Option<Value>),
+    Trap,
+}
+
+#[derive(Clone, Debug)]
+pub struct Step {
+    pub op: Op,
+    pub out: Option<Value>,
+}
+
+impl Step {
+    /// Calls `f` with each value that the step reads.
+    pub fn reads<F: FnMut(Value)>(&self, f: F) {
+        let mut f = f;
+        match &self.op {
+            Op::One(_, a) | Op::StackStore(a, ..) | Op::Load(a, _) | Op::AtomicLoad(a) => f(*a),
+            Op::Branch(a, ..) | Op::Return(Some(a)) => f(*a),
+            Op::Two(_, a, b) | Op::Int(_, a, b) | Op::Float(_, a, b) | Op::Store(a, b, _) => {
+                f(*a);
+                f(*b);
+            }
+            Op::AtomicStore(a, b) => {
+                f(*a);
+                f(*b);
+            }
+            Op::Select(a, b, c) | Op::Over(_, _, a, b, c) => {
+                f(*a);
+                f(*b);
+                f(*c);
+            }
+            Op::Call(_, args) => args.iter().for_each(|a| f(*a)),
+            Op::CallPtr(_, p, args) => {
+                f(*p);
+                args.iter().for_each(|a| f(*a));
+            }
+            _ => {}
+        }
+    }
+
+    pub fn is_call(&self) -> bool {
+        match &self.op {
+            Op::Call(..) | Op::CallPtr(..) => true,
+            _ => false,
+        }
+    }
+}
+
+/// The code of one function while it is made.
+pub struct Code {
+    /// The type of each value.
+    pub types: Vec<Type>,
+    /// The bits of the values that never change.
+    pub consts: Vec<Option<u64>>,
+    /// The size and the alignment of each piece of the stack.
+    pub slots: Vec<(u64, u64)>,
+    pub blocks: Vec<Vec<Step>>,
+    /// The value that each block gets from those that jump to it.
+    given: Vec<Option<Value>>,
+    /// The blocks that nothing jumps to.
+    dead: Vec<Block>,
+    now: Block,
+    params: Vec<Value>,
+}
+
+impl Code {
+    pub fn new(sig: &Signature) -> Code {
+        let mut out = Code {
+            types: Vec::new(),
+            consts: Vec::new(),
+            slots: Vec::new(),
+            blocks: Vec::new(),
+            given: Vec::new(),
+            dead: Vec::new(),
+            now: Block(0),
+            params: Vec::new(),
+        };
+        out.create_block();
+        for (i, p) in sig.params.iter().enumerate() {
+            let v = out.step(p.ty, Op::Param(i));
+            out.params.push(v);
+        }
+        out
+    }
+
+    pub fn params(&self) -> Vec<Value> {
+        self.params.clone()
+    }
+
+    pub fn type_of(&self, v: Value) -> Type {
+        self.types[v.0 as usize]
+    }
+
+    /// The bits of the value, if they are known.
+    pub fn known(&self, v: Value) -> Option<u64> {
+        self.consts[v.0 as usize]
+    }
+
+    fn fresh(&mut self, t: Type) -> Value {
+        self.types.push(t);
+        self.consts.push(None);
+        Value(self.types.len() as u32 - 1)
+    }
+
+    fn add(&mut self, op: Op, out: Option<Value>) {
+        self.blocks[self.now.0 as usize].push(Step { op, out });
+    }
+
+    /// A step that gives a value.
+    fn step(&mut self, t: Type, op: Op) -> Value {
+        let v = self.fresh(t);
+        self.add(op, Some(v));
+        v
+    }
+
+    fn act(&mut self, op: Op) {
+        self.add(op, None);
+    }
+
+    // Blocks
+
+    pub fn create_block(&mut self) -> Block {
+        self.blocks.push(Vec::new());
+        self.given.push(None);
+        Block(self.blocks.len() as u32 - 1)
+    }
+
+    pub fn append_block_param(&mut self, b: Block, t: Type) {
+        let v = self.fresh(t);
+        self.given[b.0 as usize] = Some(v);
+    }
+
+    pub fn block_param(&self, b: Block) -> Option<Value> {
+        self.given[b.0 as usize]
+    }
+
+    pub fn switch_to_block(&mut self, b: Block) {
+        self.now = b;
+    }
+
+    /// Says that nothing jumps to the block.
+    pub fn never_reached(&mut self, b: Block) {
+        self.dead.push(b);
+    }
+
+    pub fn is_unreachable(&self) -> bool {
+        self.dead.contains(&self.now)
+    }
+
+    pub fn jump(&mut self, to: Block, v: Option<Value>) {
+        if let (Some(p), Some(v)) = (self.block_param(to), v) {
+            self.add(Op::One(One::Copy, v), Some(p));
+        }
+        self.act(Op::Jump(to));
+    }
+
+    pub fn brif(&mut self, v: Value, yes: Block, no: Block) {
+        if let Some(n) = self.known(v) {
+            return self.act(Op::Jump(if n != 0 { yes } else { no }));
+        }
+        self.act(Op::Branch(v, yes, no));
+    }
+
+    pub fn return_(&mut self, v: Option<Value>) {
+        self.act(Op::Return(v));
+    }
+
+    pub fn trap(&mut self) {
+        self.act(Op::Trap);
+    }
+
+    // Numbers
+
+    /// Constants are no steps. The steps that read them know what they are.
+    fn constant(&mut self, t: Type, bits: u64) -> Value {
+        let v = self.fresh(t);
+        self.consts[v.0 as usize] = Some(bits);
+        v
+    }
+
+    pub fn iconst(&mut self, t: Type, v: i64) -> Value {
+        let bits = bits_of(v);
+        let mask = if t == Type::I64 { u64::MAX } else { (1u64 << (t.bytes() * 8)) - 1 };
+        self.constant(t, bits & mask)
+    }
+
+    pub fn f64const(&mut self, v: f64) -> Value {
+        self.constant(Type::F64, unsafe { *(&v as *const f64 as *const u64) })
+    }
+
+    pub fn f32const(&mut self, v: f32) -> Value {
+        self.constant(Type::F32, unsafe { *(&v as *const f32 as *const u32) } as u64)
+    }
+
+    fn two(&mut self, op: Two, a: Value, b: Value) -> Value {
+        let t = self.type_of(a);
+        if let (Some(x), Some(y)) = (self.known(a), self.known(b)) {
+            match op {
+                Two::And => return self.constant(t, x & y),
+                Two::Or => return self.constant(t, x | y),
+                Two::Xor => return self.constant(t, x ^ y),
+                _ => {}
+            }
+        }
+        if op == Two::Or {
+            if self.known(a) == Some(0) {
+                return b;
+            }
+            if self.known(b) == Some(0) {
+                return a;
+            }
+        }
+        if op == Two::And && (self.known(a) == Some(0) || self.known(b) == Some(0)) {
+            return self.constant(t, 0);
+        }
+        self.step(self.type_of(a), Op::Two(op, a, b))
+    }
+
+    fn with(&mut self, op: Two, a: Value, b: i64) -> Value {
+        let b = self.iconst(self.type_of(a), b);
+        self.two(op, a, b)
+    }
+
+    fn one(&mut self, op: One, v: Value) -> Value {
+        self.step(self.type_of(v), Op::One(op, v))
+    }
+
+    fn change(&mut self, op: One, t: Type, v: Value) -> Value {
+        self.step(t, Op::One(op, v))
+    }
+
+    pub fn iadd(&mut self, a: Value, b: Value) -> Value {
+        self.two(Two::Add, a, b)
+    }
+
+    pub fn isub(&mut self, a: Value, b: Value) -> Value {
+        self.two(Two::Sub, a, b)
+    }
+
+    pub fn imul(&mut self, a: Value, b: Value) -> Value {
+        self.two(Two::Mul, a, b)
+    }
+
+    pub fn udiv(&mut self, a: Value, b: Value) -> Value {
+        self.two(Two::UDiv, a, b)
+    }
+
+    pub fn urem(&mut self, a: Value, b: Value) -> Value {
+        self.two(Two::URem, a, b)
+    }
+
+    pub fn umulhi(&mut self, a: Value, b: Value) -> Value {
+        self.two(Two::UHigh, a, b)
+    }
+
+    /// The result, and whether it does not fit.
+    pub fn checked(&mut self, op: Two, signed: bool, a: Value, b: Value) -> (Value, Value) {
+        let v = self.step(self.type_of(a), Op::Two(op, a, b));
+        (v, self.step(Type::I8, Op::Over(op, signed, a, b, v)))
+    }
+
+    /// The second one is neither 0 nor -1.
+    pub fn sdiv(&mut self, a: Value, b: Value) -> Value {
+        self.two(Two::SDiv, a, b)
+    }
+
+    /// The second one is neither 0 nor -1.
+    pub fn srem(&mut self, a: Value, b: Value) -> Value {
+        self.two(Two::SRem, a, b)
+    }
+
+    pub fn band(&mut self, a: Value, b: Value) -> Value {
+        self.two(Two::And, a, b)
+    }
+
+    pub fn bor(&mut self, a: Value, b: Value) -> Value {
+        self.two(Two::Or, a, b)
+    }
+
+    pub fn bxor(&mut self, a: Value, b: Value) -> Value {
+        self.two(Two::Xor, a, b)
+    }
+
+    /// Only the lowest bits of the distance count.
+    pub fn ishl(&mut self, a: Value, b: Value) -> Value {
+        self.two(Two::Shl, a, b)
+    }
+
+    pub fn ushr(&mut self, a: Value, b: Value) -> Value {
+        self.two(Two::UShr, a, b)
+    }
+
+    pub fn sshr(&mut self, a: Value, b: Value) -> Value {
+        self.two(Two::SShr, a, b)
+    }
+
+    pub fn fadd(&mut self, a: Value, b: Value) -> Value {
+        self.two(Two::FAdd, a, b)
+    }
+
+    pub fn fsub(&mut self, a: Value, b: Value) -> Value {
+        self.two(Two::FSub, a, b)
+    }
+
+    pub fn fmul(&mut self, a: Value, b: Value) -> Value {
+        self.two(Two::FMul, a, b)
+    }
+
+    pub fn fdiv(&mut self, a: Value, b: Value) -> Value {
+        self.two(Two::FDiv, a, b)
+    }
+
+    pub fn iadd_imm(&mut self, a: Value, b: i64) -> Value {
+        self.with(Two::Add, a, b)
+    }
+
+    pub fn imul_imm(&mut self, a: Value, b: i64) -> Value {
+        self.with(Two::Mul, a, b)
+    }
+
+    pub fn bxor_imm(&mut self, a: Value, b: i64) -> Value {
+        self.with(Two::Xor, a, b)
+    }
+
+    pub fn sshr_imm(&mut self, a: Value, b: i64) -> Value {
+        self.with(Two::SShr, a, b)
+    }
+
+    pub fn bnot(&mut self, v: Value) -> Value {
+        self.one(One::Not, v)
+    }
+
+    pub fn fneg(&mut self, v: Value) -> Value {
+        self.one(One::FNeg, v)
+    }
+
+    pub fn fabs(&mut self, v: Value) -> Value {
+        self.one(One::FAbs, v)
+    }
+
+    pub fn sqrt(&mut self, v: Value) -> Value {
+        self.one(One::Sqrt, v)
+    }
+
+    pub fn floor(&mut self, v: Value) -> Value {
+        self.one(One::Floor, v)
+    }
+
+    pub fn ceil(&mut self, v: Value) -> Value {
+        self.one(One::Ceil, v)
+    }
+
+    pub fn uextend(&mut self, t: Type, v: Value) -> Value {
+        self.change(One::UExtend, t, v)
+    }
+
+    pub fn sextend(&mut self, t: Type, v: Value) -> Value {
+        self.change(One::SExtend, t, v)
+    }
+
+    pub fn ireduce(&mut self, t: Type, v: Value) -> Value {
+        self.change(One::Reduce, t, v)
+    }
+
+    pub fn fconvert(&mut self, t: Type, v: Value) -> Value {
+        self.change(One::FConvert, t, v)
+    }
+
+    pub fn fcvt_from_uint(&mut self, t: Type, v: Value) -> Value {
+        self.change(One::FromUInt, t, v)
+    }
+
+    pub fn fcvt_from_sint(&mut self, t: Type, v: Value) -> Value {
+        self.change(One::FromSInt, t, v)
+    }
+
+    pub fn select(&mut self, on: Value, a: Value, b: Value) -> Value {
+        if let Some(n) = self.known(on) {
+            return if n != 0 { a } else { b };
+        }
+        self.step(self.type_of(a), Op::Select(on, a, b))
+    }
+
+    pub fn icmp(&mut self, cc: IntCC, a: Value, b: Value) -> Value {
+        if let (Some(x), Some(y)) = (self.known(a), self.known(b)) {
+            let bits = self.type_of(a).bytes() * 8;
+            return self.iconst(Type::I8, compare(cc, x, y, bits) as i64);
+        }
+        self.step(Type::I8, Op::Int(cc, a, b))
+    }
+
+    pub fn icmp_imm(&mut self, cc: IntCC, a: Value, b: i64) -> Value {
+        let b = self.iconst(self.type_of(a), b);
+        self.icmp(cc, a, b)
+    }
+
+    pub fn fcmp(&mut self, cc: FloatCC, a: Value, b: Value) -> Value {
+        self.step(Type::I8, Op::Float(cc, a, b))
+    }
+
+    // Variables
+
+    pub fn declare_var(&mut self, t: Type) -> Variable {
+        Variable(self.fresh(t))
+    }
+
+    pub fn def_var(&mut self, x: Variable, v: Value) {
+        self.add(Op::One(One::Copy, v), Some(x.0));
+    }
+
+    /// What the variable holds now. It may change later, so this is a value of its own.
+    pub fn use_var(&mut self, x: Variable) -> Value {
+        self.one(One::Copy, x.0)
+    }
+
+    // Memory
+
+    pub fn stack_slot(&mut self, size: u64, align: u64) -> StackSlot {
+        self.slots.push((size, align));
+        StackSlot(self.slots.len() as u32 - 1)
+    }
+
+    pub fn stack_addr(&mut self, s: StackSlot, at: i32) -> Value {
+        self.step(Type::I64, Op::StackAddr(s, at))
+    }
+
+    pub fn stack_load(&mut self, t: Type, s: StackSlot, at: i32) -> Value {
+        self.step(t, Op::StackLoad(s, at))
+    }
+
+    pub fn stack_store(&mut self, v: Value, s: StackSlot, at: i32) {
+        self.act(Op::StackStore(v, s, at));
+    }
+
+    pub fn load(&mut self, t: Type, p: Value, at: i32) -> Value {
+        self.step(t, Op::Load(p, at))
+    }
+
+    pub fn store(&mut self, v: Value, p: Value, at: i32) {
+        self.act(Op::Store(v, p, at));
+    }
+
+    pub fn atomic_load(&mut self, p: Value) -> Value {
+        self.step(Type::I64, Op::AtomicLoad(p))
+    }
+
+    pub fn atomic_store(&mut self, v: Value, p: Value) {
+        self.act(Op::AtomicStore(v, p));
+    }
+
+    /// How far the stack reaches now.
+    pub fn stack_pointer(&mut self) -> Value {
+        self.step(Type::I64, Op::StackPointer)
+    }
+
+    // Functions and data
+
+    pub fn symbol(&mut self, id: DataId) -> Value {
+        self.step(Type::I64, Op::Data(id))
+    }
+
+    pub fn func_addr(&mut self, id: FuncId) -> Value {
+        self.step(Type::I64, Op::Func(id))
+    }
+
+    pub fn call(&mut self, id: FuncId, returns: Option<Type>, args: &[Value]) -> Option<Value> {
+        let out = returns.map(|t| self.fresh(t));
+        self.add(Op::Call(id, args.to_vec()), out);
+        out
+    }
+
+    pub fn call_indirect(&mut self, sig: Signature, f: Value, args: &[Value]) -> Option<Value> {
+        let out = sig.returns.map(|t| self.fresh(t));
+        self.add(Op::CallPtr(sig, f, args.to_vec()), out);
+        out
+    }
+}

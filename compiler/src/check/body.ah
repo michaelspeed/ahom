@@ -1958,7 +1958,7 @@ impl Body {
                     Some(s) => Ty::Int(IntTy::from_name(s).unwrap()),
                     None => self.var(VarKind::Int, l.span),
                 };
-                (ExprKind::Int(*v as i128), ty)
+                (ExprKind::Int(super::with_sign(*v)), ty)
             }
             LitKind::Float(text, suffix) => {
                 let ty = match suffix.as_deref() {

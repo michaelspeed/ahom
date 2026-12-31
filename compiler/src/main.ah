@@ -6,6 +6,7 @@ mod diag;
 mod format;
 mod lexer;
 mod loader;
+mod native;
 mod package;
 mod parser;
 mod source;
@@ -23,11 +24,16 @@ use std::random::Random;
 fn main() {
     let args = Env::args();
     if args.len() < 2 {
-        eprintln("usage: ahomc tokens|tree|format|load|check|found FILE..");
+        eprintln(
+            "usage: ahomc tokens|tree|format|load|check|found FILE.., or ahomc build FILE OUT",
+        );
         return;
     }
     if args[0] == "check" || args[0] == "found" {
         return check_files(&args[1..], args[0] == "found");
+    }
+    if args[0] == "build" && args.len() == 3 {
+        return build_file(&args[1], &args[2]);
     }
     if args[0] == "load" {
         return load_files(&args[1..]);
@@ -78,6 +84,31 @@ fn library() -> check::Library needs { Env, Files } fails { IoError } {
     }
     modules.sort();
     check::Library { prelude, modules }
+}
+
+/// Makes a native program.
+fn build_file(path: &str, out: &str) needs { Env, Files, Programs, Random, Stdio } {
+    let std = library() catch {
+        e: IoError => return eprintln("cannot read the standard library: {e:?}"),
+    };
+    let mut loaded = match loader::load(path) {
+        Ok(loaded) => loaded,
+        Err(e) => return eprintln("cannot read {path}: {e:?}"),
+    };
+    let mut diags = take(&mut loaded.diags);
+    if diags.is_empty() {
+        let how = check::Options::new();
+        let found = check::check(&std, &mut loaded.map, &loaded.root, how);
+        diags = found.diags;
+        if let Some(mut program) = found.program {
+            if let Err(e) = native::build(&mut program, &loaded.map, out) {
+                eprintln(&e);
+            }
+        }
+    }
+    for d in &diags {
+        eprint(&d.render(&loaded.map));
+    }
 }
 
 /// Reads programs with all their modules and packages, and prints them.

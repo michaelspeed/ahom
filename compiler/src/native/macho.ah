@@ -1,0 +1,237 @@
+//! Writes object files for macOS, in its format Mach-O.
+
+use crate::native::layout::up;
+use crate::native::object::{Fill, Module, Reloc, Target, Where, pad, push_u16, push_u32, push_u64};
+
+/// A name that takes up 16 bytes.
+fn name16(to: &mut Vec<u8>, name: &str) {
+    to.extend_from_slice(&name.bytes().collect());
+    for _ in name.len()..16 {
+        to.push(0);
+    }
+}
+
+struct Section {
+    name: &str,
+    segment: &str,
+    addr: u64,
+    size: u64,
+    offset: u64,
+    /// The alignment as a power of two.
+    align: u32,
+    relocs_at: u64,
+    relocs: u64,
+    flags: u32,
+}
+
+/// The parts of the header with fixed sizes.
+const HEADER: u64 = 32;
+const SEGMENT: u64 = 72;
+const SECTION: u64 = 80;
+const VERSION: u64 = 24;
+const SYMTAB: u64 = 24;
+const DYSYMTAB: u64 = 80;
+
+pub fn write(m: &Module) -> Vec<u8> {
+    // Symbols of this file come first, then those that others see, then those of others.
+    let mut order: Vec<(Target, Option<(u8, u64)>)> = Vec::new();
+    let text = m.text.len() as u64;
+    let consts_at = up(text, 16);
+    let room_at = up(consts_at + m.consts.len() as u64, 16);
+    let place = |w: Where| match w {
+        Where::Elsewhere => None,
+        Where::Code(at) => Some((1 as u8, at)),
+        Where::Const(at) => Some((2 as u8, consts_at + at)),
+        Where::Room(at) => Some((3 as u8, room_at + at)),
+    };
+    let mut func_index: Vec<u32> = Vec::new();
+    let mut data_index: Vec<u32> = Vec::new();
+    for _ in &m.funcs {
+        func_index.push(0);
+    }
+    for _ in &m.datas {
+        data_index.push(0);
+    }
+    let mut counts: Vec<u32> = Vec::new();
+    for group in 0..3 {
+        for (i, f) in m.funcs.iter().enumerate() {
+            let own = match f.at {
+                Where::Elsewhere => 2,
+                _ => if f.public { 1 } else { 0 },
+            };
+            if own == group {
+                func_index[i] = order.len() as u32;
+                order.push((Target::Func(crate::native::code::FuncId(i)), place(f.at)));
+            }
+        }
+        for (i, d) in m.datas.iter().enumerate() {
+            let own = if d.at == Where::Elsewhere { 2 } else { 0 };
+            if own == group {
+                data_index[i] = order.len() as u32;
+                order.push((Target::Data(crate::native::code::DataId(i)), place(d.at)));
+            }
+        }
+        counts.push(order.len() as u32);
+    }
+
+    let index = |to: Target| match to {
+        Target::Func(f) => func_index[f.0],
+        Target::Data(d) => data_index[d.0],
+    };
+    let mut relocs: Vec<u8> = Vec::new();
+    let mut write_relocs = |all: &[Reloc]| {
+        for r in all {
+            // The kind, whether it is relative, and the size as a power of two.
+            let (kind, relative, size) = match r.fill {
+                Fill::Whole => (0 as u32, 0 as u32, 3 as u32),
+                Fill::Call => (2, 1, 2),
+                Fill::Page => (3, 1, 2),
+                Fill::PageOffset => (4, 0, 2),
+                Fill::GotPage => (5, 1, 2),
+                Fill::GotPageOffset => (6, 0, 2),
+            };
+            push_u32(&mut relocs, r.at as u32);
+            push_u32(&mut relocs, index(r.to) | relative << 24 | size << 25 | 1 << 27 | kind << 28);
+        }
+    };
+    write_relocs(&m.text_relocs);
+    write_relocs(&m.const_relocs);
+
+    let commands = SEGMENT + 3 * SECTION + VERSION + SYMTAB + DYSYMTAB;
+    let start = up(HEADER + commands, 16);
+    let relocs_at = start + room_at;
+    let symbols_at = relocs_at + relocs.len() as u64;
+    let strings_at = symbols_at + 16 * order.len() as u64;
+    let text_relocs = m.text_relocs.len() as u64;
+    // Only instructions.
+    // Only zeros, which the file does not hold.
+    let sections = [
+        Section {
+            name: "__text",
+            segment: "__TEXT",
+            addr: 0,
+            size: text,
+            offset: start,
+            align: 4,
+            relocs_at,
+            relocs: text_relocs,
+            flags: 0x8000_0400,
+        },
+        Section {
+            name: "__const",
+            segment: "__DATA",
+            addr: consts_at,
+            size: m.consts.len() as u64,
+            offset: start + consts_at,
+            align: 4,
+            relocs_at: relocs_at + 8 * text_relocs,
+            relocs: m.const_relocs.len() as u64,
+            flags: 0,
+        },
+        Section {
+            name: "__bss",
+            segment: "__DATA",
+            addr: room_at,
+            size: m.room,
+            offset: 0,
+            align: 4,
+            relocs_at: 0,
+            relocs: 0,
+            flags: 1,
+        },
+    ];
+
+    // The names, each after a zero.
+    let mut strings: Vec<u8> = Vec::from([0 as u8]);
+    let mut symbols: Vec<u8> = Vec::new();
+    for (to, at) in &order {
+        let (name, public) = match to {
+            Target::Func(f) => (m.funcs[f.0].name.as_str(), m.funcs[f.0].public),
+            Target::Data(d) => (m.datas[d.0].name.as_str(), false),
+        };
+        push_u32(&mut symbols, strings.len() as u32);
+        strings.push('_' as u8);
+        strings.extend_from_slice(&name.bytes().collect());
+        strings.push(0);
+        let (section, value) = at.unwrap_or((0, 0));
+        // Whether it is here, and whether others know it.
+        symbols.push(if section == 0 { 1 } else { 14 | if public { 1 } else { 0 } });
+        symbols.push(section);
+        push_u16(&mut symbols, 0);
+        push_u64(&mut symbols, value);
+    }
+
+    let mut out: Vec<u8> = Vec::new();
+    push_u32(&mut out, 0xfeed_facf);
+    push_u32(&mut out, 0x0100_000c);
+    push_u32(&mut out, 0);
+    // An object file. The linker may leave out each symbol on its own.
+    push_u32(&mut out, 1);
+    push_u32(&mut out, 4);
+    push_u32(&mut out, commands as u32);
+    push_u32(&mut out, 0x2000);
+    push_u32(&mut out, 0);
+
+    push_u32(&mut out, 0x19);
+    push_u32(&mut out, (SEGMENT + 3 * SECTION) as u32);
+    name16(&mut out, "");
+    push_u64(&mut out, 0);
+    push_u64(&mut out, room_at + m.room);
+    push_u64(&mut out, start);
+    push_u64(&mut out, room_at);
+    push_u32(&mut out, 7);
+    push_u32(&mut out, 7);
+    push_u32(&mut out, 3);
+    push_u32(&mut out, 0);
+    for s in &sections {
+        name16(&mut out, s.name);
+        name16(&mut out, s.segment);
+        push_u64(&mut out, s.addr);
+        push_u64(&mut out, s.size);
+        push_u32(&mut out, s.offset as u32);
+        push_u32(&mut out, s.align);
+        push_u32(&mut out, s.relocs_at as u32);
+        push_u32(&mut out, s.relocs as u32);
+        push_u32(&mut out, s.flags);
+        push_u32(&mut out, 0);
+        push_u32(&mut out, 0);
+        push_u32(&mut out, 0);
+    }
+
+    // For macOS 11 and later.
+    push_u32(&mut out, 0x32);
+    push_u32(&mut out, VERSION as u32);
+    push_u32(&mut out, 1);
+    push_u32(&mut out, 11 << 16);
+    push_u32(&mut out, 11 << 16);
+    push_u32(&mut out, 0);
+
+    push_u32(&mut out, 2);
+    push_u32(&mut out, SYMTAB as u32);
+    push_u32(&mut out, symbols_at as u32);
+    push_u32(&mut out, order.len() as u32);
+    push_u32(&mut out, strings_at as u32);
+    push_u32(&mut out, strings.len() as u32);
+
+    push_u32(&mut out, 0xb);
+    push_u32(&mut out, DYSYMTAB as u32);
+    push_u32(&mut out, 0);
+    push_u32(&mut out, counts[0]);
+    push_u32(&mut out, counts[0]);
+    push_u32(&mut out, counts[1] - counts[0]);
+    push_u32(&mut out, counts[1]);
+    push_u32(&mut out, counts[2] - counts[1]);
+    for _ in 0..12 {
+        push_u32(&mut out, 0);
+    }
+
+    pad(&mut out, 16);
+    out.extend_from_slice(&m.text);
+    pad(&mut out, 16);
+    out.extend_from_slice(&m.consts);
+    pad(&mut out, 16);
+    out.extend_from_slice(&relocs);
+    out.extend_from_slice(&symbols);
+    out.extend_from_slice(&strings);
+    out
+}

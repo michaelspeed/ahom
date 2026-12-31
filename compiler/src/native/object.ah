@@ -1,0 +1,197 @@
+//! What goes into an object file: machine code, data, and the places where addresses have to be
+//! filled in.
+
+use crate::native::layout::up;
+use crate::native::code::{DataId, FuncId, Signature};
+
+/// What an address is of.
+#[derive(Copy, Clone, Eq, Debug)]
+pub enum Target {
+    Func(FuncId),
+    Data(DataId),
+}
+
+/// How an address is filled in.
+#[derive(Copy, Clone, Eq, Debug)]
+pub enum Fill {
+    /// All 64 bits.
+    Whole,
+    /// The distance to a function, in a call.
+    Call,
+    /// The page of an address, and what comes after that.
+    Page,
+    PageOffset,
+    /// The same for the place where the linker keeps the address of something that is elsewhere.
+    GotPage,
+    GotPageOffset,
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct Reloc {
+    /// How far from the start of the section.
+    pub at: u64,
+    pub fill: Fill,
+    pub to: Target,
+}
+
+#[derive(Copy, Clone, Eq, Debug)]
+pub enum Where {
+    /// Not in this file.
+    Elsewhere,
+    Code(u64),
+    /// Data that nothing changes.
+    Const(u64),
+    /// Memory that is all zeros at the start.
+    Room(u64),
+}
+
+pub struct Func {
+    pub name: String,
+    pub sig: Signature,
+    pub at: Where,
+    /// Whether other files can use it.
+    pub public: bool,
+}
+
+pub struct Data {
+    pub name: String,
+    pub at: Where,
+}
+
+/// A piece of data that is put together from bytes and addresses.
+pub struct Blob {
+    pub bytes: Vec<u8>,
+    relocs: Vec<(u64, Target)>,
+}
+
+impl Blob {
+    pub fn new() -> Blob {
+        Blob { bytes: Vec::new(), relocs: Vec::new() }
+    }
+
+    pub fn word(&mut self, v: u64) {
+        push_u64(&mut self.bytes, v);
+    }
+
+    fn address(&mut self, to: Target) {
+        self.relocs.push((self.bytes.len() as u64, to));
+        self.word(0);
+    }
+
+    pub fn data(&mut self, id: Option<DataId>) {
+        match id {
+            Some(id) => self.address(Target::Data(id)),
+            None => self.word(0),
+        }
+    }
+
+    pub fn func(&mut self, id: Option<FuncId>) {
+        match id {
+            Some(id) => self.address(Target::Func(id)),
+            None => self.word(0),
+        }
+    }
+}
+
+pub fn push_u16(to: &mut Vec<u8>, v: u16) {
+    to.push((v & 0xff) as u8);
+    to.push((v >> 8) as u8);
+}
+
+pub fn push_u32(to: &mut Vec<u8>, v: u32) {
+    push_u16(to, (v & 0xffff) as u16);
+    push_u16(to, (v >> 16) as u16);
+}
+
+pub fn push_u64(to: &mut Vec<u8>, v: u64) {
+    push_u32(to, (v & 0xffff_ffff) as u32);
+    push_u32(to, (v >> 32) as u32);
+}
+
+/// Adds zeros until the length can be divided by `align`.
+pub fn pad(to: &mut Vec<u8>, align: u64) {
+    while to.len() as u64 % align != 0 {
+        to.push(0);
+    }
+}
+
+pub struct Module {
+    pub funcs: Vec<Func>,
+    pub datas: Vec<Data>,
+    pub text: Vec<u8>,
+    pub text_relocs: Vec<Reloc>,
+    pub consts: Vec<u8>,
+    pub const_relocs: Vec<Reloc>,
+    pub room: u64,
+}
+
+impl Module {
+    pub fn new() -> Module {
+        Module {
+            funcs: Vec::new(),
+            datas: Vec::new(),
+            text: Vec::new(),
+            text_relocs: Vec::new(),
+            consts: Vec::new(),
+            const_relocs: Vec::new(),
+            room: 0,
+        }
+    }
+
+    /// A function whose code comes later, or from another file.
+    pub fn declare(&mut self, name: &str, sig: Signature, public: bool) -> FuncId {
+        self.funcs.push(Func { name: name.to_string(), sig, at: Where::Elsewhere, public });
+        FuncId(self.funcs.len() - 1)
+    }
+
+    pub fn define(&mut self, id: FuncId, code: &[u8], relocs: &[Reloc]) {
+        pad(&mut self.text, 16);
+        let at = self.text.len() as u64;
+        self.funcs[id.0].at = Where::Code(at);
+        self.text.extend_from_slice(code);
+        for r in relocs {
+            self.text_relocs.push(Reloc { at: r.at + at, fill: r.fill, to: r.to });
+        }
+    }
+
+    fn data(&mut self, name: String, at: Where) -> DataId {
+        self.datas.push(Data { name, at });
+        DataId(self.datas.len() - 1)
+    }
+
+    /// Something of another file.
+    pub fn import(&mut self, name: &str) -> DataId {
+        self.data(name.to_string(), Where::Elsewhere)
+    }
+
+    /// Data whose value comes later.
+    pub fn declare_data(&mut self) -> DataId {
+        self.data(".data.{self.datas.len()}", Where::Elsewhere)
+    }
+
+    pub fn put(&mut self, id: DataId, b: &Blob) {
+        pad(&mut self.consts, 8);
+        let at = self.consts.len() as u64;
+        self.datas[id.0].at = Where::Const(at);
+        self.consts.extend_from_slice(&b.bytes);
+        for (i, to) in &b.relocs {
+            self.const_relocs.push(Reloc { at: at + *i, fill: Fill::Whole, to: *to });
+        }
+    }
+
+    pub fn room(&mut self, size: u64, align: u64) -> DataId {
+        let at = up(self.room, align);
+        self.room = at + size;
+        self.data(".room.{self.datas.len()}", Where::Room(at))
+    }
+
+    pub fn is_here(&self, to: Target) -> bool {
+        match to {
+            // The code of a function may come later than its uses.
+            Target::Func(f) => { !self.funcs[f.0].public || self.funcs[f.0].at != Where::Elsewhere }
+            Target::Data(
+                d,
+            ) => { self.datas[d.0].at != Where::Elsewhere || self.datas[d.0].name.starts_with(".") }
+        }
+    }
+}

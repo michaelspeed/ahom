@@ -1,0 +1,95 @@
+//! Makes a native program from a checked one: machine code, in an object file that a linker puts
+//! together with the runtime.
+
+pub mod alloc;
+pub mod arm64;
+pub mod builtins;
+pub mod code;
+pub mod contract;
+pub mod data;
+pub mod expr;
+pub mod frame;
+pub mod layout;
+pub mod macho;
+pub mod object;
+pub mod pattern;
+pub mod scan;
+
+use crate::check::tir::Program;
+use crate::check::ty::Ty;
+use crate::source::SourceMap;
+use std::env::Env;
+use std::fs::Files;
+use std::process::{Command, Programs};
+
+/// Gives the bytes of an object file, whose function `start` runs the program. The program is only
+/// marked, not changed.
+pub fn object(program: &mut Program, map: &SourceMap, start: &str) -> Result<Vec<u8>, String> {
+    let scan = scan::scan(program);
+    let mut cx = data::Cx::new(program, map, object::Module::new(), scan);
+    cx.program(start, &[])?;
+    Ok(cx.finish())
+}
+
+/// Writes a program that can run on its own to `out`.
+pub fn build(
+    program: &mut Program,
+    map: &SourceMap,
+    out: &str,
+) -> Result<(), String> needs { Env, Files, Programs } {
+    let bytes = object(program, map, "ahom_start")?;
+    let file = "{out}.o";
+    Files::write(&file, &bytes) catch {
+        e => return Err("cannot write {file}: {e:?}"),
+    };
+    let done = link(&file, program, out);
+    Files::remove(&file) catch {
+        _ => {}
+    };
+    done
+}
+
+/// Puts an object file together with the runtime.
+fn link(file: &str, program: &Program, out: &str) -> Result<(), String> needs { Env, Programs } {
+    let runtime = Env::var("AHOM_RT").unwrap_or("libahom_rt.a".to_string());
+    let mut args: Vec<&str> = Vec::from([file, &runtime, "-o", out]);
+    let mut names: Vec<String> = Vec::new();
+    for l in &program.libraries {
+        if l.framework {
+            names.push("-framework".to_string());
+            names.push(l.name.clone());
+        } else {
+            names.push("-l{l.name}");
+        }
+    }
+    args.extend(names.iter().map(|n| n.as_str()));
+    // The first thread gets 512 MB of stack, which is the most that macOS allows.
+    args.extend(["-Wl,-dead_strip", "-Wl,-stack_size,0x20000000", "-arch", "arm64"]);
+    let done = Programs::run(&Command::new("cc", &args)) catch {
+        e => return Err("cannot run the linker `cc`: {e:?}"),
+    };
+    if done.is_ok() {
+        Ok(())
+    } else {
+        Err("the linker failed:\n{String::from_utf8(&done.errors).unwrap_or("?".to_string())}")
+    }
+}
+
+/// The same bits without a sign.
+pub fn bits_of(v: i64) -> u64 {
+    if v < 0 { (v as i128 + (1 << 64)) as u64 } else { v as u64 }
+}
+
+/// The lowest 64 bits.
+pub fn low(v: i128) -> i64 {
+    let low = (v & 0xffff_ffff_ffff_ffff) as u64;
+    if low >> 63 == 1 { (low as i128 - (1 << 64)) as i64 } else { low as i64 }
+}
+
+/// The type once references are left out.
+pub fn peeled(ty: &Ty) -> &Ty {
+    match ty {
+        Ty::Ref(_, to) => peeled(to),
+        _ => ty,
+    }
+}
