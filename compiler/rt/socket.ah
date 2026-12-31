@@ -13,6 +13,7 @@ extern "C" {
     fn getaddrinfo(host: *const u8, port: *const u8, how: *const Address, out: *mut usize) -> i32;
     fn freeaddrinfo(all: usize);
     fn gai_strerror(n: i32) -> *const u8;
+    fn socketpair(family: i32, kind: i32, protocol: i32, out: *mut i32) -> i32;
     fn socket(family: i32, kind: i32, protocol: i32) -> i32;
     #[link_name = "connect"]
     fn c_connect(s: i32, to: usize, len: u32) -> i32;
@@ -54,6 +55,8 @@ struct Address {
 pub struct Socket {
     file: i32,
     listens: bool,
+    /// The program on the other side, which ends together with this, or 0.
+    program: i32,
     /// How many calls use it. It is only closed when there are none.
     users: usize,
     /// Whether this place is taken, and whether the program closed it.
@@ -99,12 +102,12 @@ fn close_file(file: i32) {
     unsafe { c_close(file) };
 }
 
-fn keep(file: i32, listens: bool) -> i64 {
+fn keep(file: i32, listens: bool, program: i32) -> i64 {
     let w = world();
     w.sockets_lock.lock();
     let all = &mut w.sockets;
     let at = all.iter().position(|s| !s.used).unwrap_or(all.len());
-    let new = Socket { file, listens, users: 0, used: true, closed: false };
+    let new = Socket { file, listens, program, users: 0, used: true, closed: false };
     if at == all.len() {
         all.push(new);
     } else {
@@ -134,6 +137,9 @@ fn end_unused(at: usize) {
     let s = &mut world().sockets[at];
     if s.closed && s.users == 0 {
         close_file(s.file);
+        if s.program != 0 {
+            crate::os::stop_program(s.program);
+        }
         s.used = false;
         s.closed = false;
     }
@@ -165,16 +171,39 @@ pub fn close(at: i64) -> i64 {
     0
 }
 
-fn started(file: i32) -> i64 {
+/// Makes calls neither wait nor stop the program.
+fn calm(file: i32) {
     set_waits(file, false);
     let yes: i32 = 1;
+    // 0x1022 is `SO_NOSIGPIPE`: an error is enough if the other side is gone.
+    unsafe { setsockopt(file, 0xffff, 0x1022, &yes, 4) };
+}
+
+/// Two ends of one connection. The second one is for another program.
+pub fn pair() -> Result<(i32, i32), i64> {
+    let mut both = [0 as i32; 2];
+    if unsafe { socketpair(1, 1, 0, both.as_mut_ptr()) } != 0 {
+        return Err(failed());
+    }
+    for s in both {
+        unsafe { ahom_raw_fcntl(s as usize, 2, 1) };
+    }
+    calm(both[0]);
+    Ok((both[0], both[1]))
+}
+
+pub fn keep_program(file: i32, id: i32) -> i64 {
+    keep(file, false, id)
+}
+
+fn started(file: i32) -> i64 {
+    calm(file);
+    let yes: i32 = 1;
     unsafe {
-        // 0x1022 is `SO_NOSIGPIPE`: an error is enough if the other side is gone.
-        setsockopt(file, 0xffff, 0x1022, &yes, 4);
         // Answers are written at once, so waiting for more of them only costs time.
         setsockopt(file, 6, 1, &yes, 4);
     }
-    keep(file, false)
+    keep(file, false, 0)
 }
 
 /// Tries every address that a name such as `localhost:80` stands for.
@@ -278,7 +307,7 @@ pub fn connect(name: &str) -> Result<i64, i64> {
 pub fn listen(name: &str) -> Result<i64, i64> {
     let s = each(name, true)?;
     set_waits(s, false);
-    Ok(keep(s, true))
+    Ok(keep(s, true, 0))
 }
 
 pub fn port(at: i64) -> Result<i64, i64> {

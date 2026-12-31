@@ -34,6 +34,7 @@ extern "C" {
     #[link_name = "signal"]
     fn on_signal(number: i32, f: fn(i32)) -> usize;
     fn pipe(out: *mut i32) -> i32;
+    fn kill(id: i32, signal: i32) -> i32;
     fn waitpid(id: i32, status: *mut i32, options: i32) -> i32;
     fn _NSGetEnviron() -> *const *const *const u8;
     fn posix_spawnp(
@@ -274,10 +275,9 @@ fn addresses(all: &Vec<String>) -> Vec<*const u8> {
     out
 }
 
-/// Runs another program to its end. `a` holds its folder, how many variables follow, their names
-/// and values, its name and its arguments. It leaves the length of what the program wrote, that,
-/// and its errors. Gives its status.
-fn program(a: &str, input: &[u8]) -> Result<i64, i64> {
+/// Starts another program with its input, output and errors. `a` holds its folder, how many
+/// variables follow, their names and values, its name and its arguments. Gives its number.
+fn start(a: &str, input: i32, output: i32, errors: i32) -> Result<i32, i64> {
     let whole = "{a}\0";
     let parts = split(bytes_of(&whole));
     let folder = "{parts[0]}\0";
@@ -291,28 +291,67 @@ fn program(a: &str, input: &[u8]) -> Result<i64, i64> {
         variables.push("{name}={value}\0");
         names.push(start);
     }
-    let mut old: Vec<*const u8> = Vec::new();
+    let mut all: Vec<*const u8> = Vec::new();
     unsafe {
         let mut at = *_NSGetEnviron();
         while !(*at).is_null() {
             let one = c_text(*at);
             let one = text(one.as_ptr(), one.len());
             if !names.iter().any(|n| one.starts_with(n.as_str())) {
-                old.push(*at);
+                all.push(*at);
             }
             at = at.add(1);
         }
     }
     for v in addresses(&variables) {
-        old.push(v);
+        all.push(v);
     }
-    let first = 2 + count * 2;
     let mut arguments: Vec<String> = Vec::new();
-    for i in first..parts.len() {
+    for i in 2 + count * 2..parts.len() {
         arguments.push("{parts[i]}\0");
     }
     let given = addresses(&arguments);
     flush();
+    let mut id: i32 = 0;
+    let (mut how, mut files): (usize, usize) = (0, 0);
+    unsafe {
+        posix_spawnattr_init(&mut how);
+        // `POSIX_SPAWN_CLOEXEC_DEFAULT`: it gets no files but these three.
+        posix_spawnattr_setflags(&mut how, 0x4000);
+        posix_spawn_file_actions_init(&mut files);
+        posix_spawn_file_actions_adddup2(&mut files, input, 0);
+        posix_spawn_file_actions_adddup2(&mut files, output, 1);
+        posix_spawn_file_actions_adddup2(&mut files, errors, 2);
+        if folder.len() > 1 {
+            posix_spawn_file_actions_addchdir_np(&mut files, folder.as_ptr());
+        }
+        let name = arguments[0].as_ptr();
+        let status = posix_spawnp(&mut id, name, &files, &how, given.as_ptr(), all.as_ptr());
+        posix_spawn_file_actions_destroy(&mut files);
+        posix_spawnattr_destroy(&mut how);
+        if status != 0 {
+            return Err(failed_with(status));
+        }
+    }
+    Ok(id)
+}
+
+/// Waits for the end of a program.
+fn end_of(id: i32) -> i32 {
+    let mut status: i32 = 0;
+    while unsafe { waitpid(id, &mut status, 0) } != id && wrong() == 4 {}
+    status
+}
+
+/// Ends a program that still runs.
+pub fn stop_program(id: i32) {
+    unsafe { kill(id, 9) };
+    end_of(id);
+}
+
+/// Runs another program to its end. It leaves the length of what the program wrote, that, and its
+/// errors. Gives its status.
+fn program(a: &str, input: &[u8]) -> Result<i64, i64> {
     let mut ends = [0 as i32; 6];
     unsafe {
         let p = ends.as_mut_ptr();
@@ -325,38 +364,18 @@ fn program(a: &str, input: &[u8]) -> Result<i64, i64> {
                 return Err(e);
             }
         }
-        let (mut how, mut files): (usize, usize) = (0, 0);
-        posix_spawnattr_init(&mut how);
-        // `POSIX_SPAWN_CLOEXEC_DEFAULT`: it gets no files but these three.
-        posix_spawnattr_setflags(&mut how, 0x4000);
-        posix_spawn_file_actions_init(&mut files);
-        posix_spawn_file_actions_adddup2(&mut files, ends[0], 0);
-        posix_spawn_file_actions_adddup2(&mut files, ends[3], 1);
-        posix_spawn_file_actions_adddup2(&mut files, ends[5], 2);
-        if folder.len() > 1 {
-            posix_spawn_file_actions_addchdir_np(&mut files, folder.as_ptr());
-        }
-        let mut id: i32 = 0;
-        let name = arguments[0].as_ptr();
-        let status = posix_spawnp(&mut id, name, &files, &how, given.as_ptr(), old.as_ptr());
-        posix_spawn_file_actions_destroy(&mut files);
-        posix_spawnattr_destroy(&mut how);
+        let started = start(a, ends[0], ends[3], ends[5]);
         close(ends[0]);
         close(ends[3]);
         close(ends[5]);
-        if status != 0 {
+        if started.is_err() {
             close(ends[1]);
             close(ends[2]);
             close(ends[4]);
-            return Err(failed_with(status));
         }
+        let id = started?;
         let (out, errors) = socket::talk(ends[1], input, ends[2], ends[4]);
-        let mut status: i32 = 0;
-        while waitpid(id, &mut status, 0) != id {
-            if wrong() != 4 {
-                return Err(failed());
-            }
-        }
+        let status = end_of(id);
         let mut left: Vec<u8> = Vec::new();
         for i in 0..8 {
             left.push((out.len() >> (i * 8) & 0xff) as u8);
@@ -366,6 +385,28 @@ fn program(a: &str, input: &[u8]) -> Result<i64, i64> {
         me().left = left;
         // A program that was stopped by a signal has no status of its own.
         Ok(if status & 127 != 0 { 256 } else { (status >> 8 & 255) as i64 })
+    }
+}
+
+/// Starts another program. What it reads and writes goes through one connection.
+fn talk_to(a: &str, input: &[u8]) -> Result<i64, i64> {
+    let (here, there) = socket::pair()?;
+    let hidden = open("/dev/null", 1)?;
+    let started = start(a, there, there, hidden);
+    unsafe {
+        close(there);
+        close(hidden);
+        if started.is_err() {
+            close(here);
+        }
+    }
+    let at = socket::keep_program(here, started?);
+    match socket::write(at, "0 0", input) {
+        Ok(_) => Ok(at),
+        Err(e) => {
+            socket::close(at);
+            Err(e)
+        }
     }
 }
 
@@ -508,6 +549,7 @@ fn act(what: u32, a: &str, b: &[u8], n: i64) -> Result<i64, i64> {
         24 => socket::read(n, a),
         25 => socket::write(n, a, b),
         26 => Ok(socket::close(n)),
+        27 => talk_to(a, b),
         30 => {
             unsafe {
                 // SIGINT and SIGTERM

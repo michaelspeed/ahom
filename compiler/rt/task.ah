@@ -22,8 +22,8 @@ extern "C" {
     fn memset(p: P, byte: i32, n: usize) -> P;
 }
 
-/// Only the pages that a task touches take memory.
-const STACK: usize = 16 << 20;
+/// Only the pages that a task touches take memory. The prover of the compiler needs a lot.
+const STACK: usize = 256 << 20;
 
 const STUCK: &str = "every task waits for another one";
 
