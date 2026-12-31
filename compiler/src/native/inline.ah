@@ -4,7 +4,7 @@
 
 use crate::check::repeat;
 use std::collections::HashMap;
-use crate::native::code::{Block, Code, FuncId, Op, Signature};
+use crate::native::code::{Block, Code, FuncId, Op, Signature, Type};
 use crate::native::improve::improve;
 use crate::native::object::{Module, Symbol};
 
@@ -17,7 +17,7 @@ pub struct Body {
 /// Functions with at most this many steps are put into others.
 const SMALL: usize = 30;
 /// Those that are called from a single place can be larger.
-const ONLY: usize = 200;
+const ONLY: usize = 400;
 /// Functions do not grow beyond this.
 const LARGE: usize = 3000;
 
@@ -30,12 +30,13 @@ struct Shape {
 }
 
 /// Gives the functions that are still needed.
-pub fn inline(bodies: Vec<Body>, module: &Module) -> Vec<Body> {
+pub fn inline(bodies: Vec<Body>, module: &mut Module) -> Vec<Body> {
     let mut bodies = bodies;
     let mut places: HashMap<FuncId, usize> = HashMap::new();
     for (i, b) in bodies.iter().enumerate() {
         places.insert(b.id, i);
     }
+    in_registers(&mut bodies, module, &places);
     let calls: Vec<Vec<usize>> = bodies.iter().map(|b| called(&b.code, &places)).collect();
     let mut callers = repeat(&(0 as u32), bodies.len());
     for c in &calls {
@@ -93,6 +94,40 @@ pub fn inline(bodies: Vec<Body>, module: &Module) -> Vec<Body> {
         bodies[i].code = code;
     }
     needed(bodies, module, &places)
+}
+
+/// Lets functions give small results in registers. Those that something else than a call needs keep
+/// writing them to an address, because the runtime and values of functions rely on that.
+fn in_registers(bodies: &mut Vec<Body>, module: &mut Module, places: &HashMap<FuncId, usize>) {
+    let mut called: Vec<bool> = bodies.iter().map(|b| !b.sig.parts.is_empty()).collect();
+    taken(bodies, module, places).iter().for_each(|i| called[*i] = false);
+    for b in bodies.iter() {
+        for s in b.code.blocks.iter().flat_map(|b| b.iter()) {
+            if let Op::Func(id) = &s.op {
+                if let Some(i) = places.get(id) {
+                    called[*i] = false;
+                }
+            }
+        }
+    }
+    let mut parts: Vec<Vec<(i32, Type)>> = Vec::new();
+    for (i, b) in bodies.iter_mut().enumerate() {
+        if !called[i] {
+            parts.push(Vec::new());
+            continue;
+        }
+        let own = take(&mut b.sig.parts);
+        b.code.give_in_registers(&own);
+        b.sig.params.remove(0);
+        b.sig.returns = Some(own[0].1);
+        b.sig.second = own.get(1).map(|p| p.1);
+        module.funcs[b.id.0].sig = b.sig.clone();
+        parts.push(own);
+    }
+    let none: Vec<(i32, Type)> = Vec::new();
+    for b in bodies.iter_mut() {
+        b.code.take_from_registers(|id| places.get(&id).map_or(&none[..], |i| &parts[*i]));
+    }
 }
 
 /// The functions that the code calls, each time that it does.

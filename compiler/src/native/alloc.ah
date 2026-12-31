@@ -88,7 +88,7 @@ fn cold_last(code: &Code, order: &[Block], places: &[usize]) -> (Vec<Block>, Vec
             let (a, b) = next_blocks(steps);
             let on = |n: Option<Block>| n.is_some_and(|n| ends[places[n.0 as usize]]);
             let returns = match steps.last().map(|s| &s.op) {
-                Some(Op::Return(_)) => true,
+                Some(Op::Return(_) | Op::Both(..)) => true,
                 _ => false,
             };
             if returns || on(a) || on(b) {
@@ -286,6 +286,36 @@ pub fn homes(code: &Code, regs: &Registers, wishes: &[Option<u8>]) -> Homes {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // What is needed at the start of the function was not written on some way, where it does not
+    // matter. Nobody has to keep it before the first write.
+    if before[0].iter().any(|w| *w != 0) {
+        let early = before[0].clone();
+        let mut made: Vec<Vec<u64>> = repeat(&empty, order.len());
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for i in 0..order.len() {
+                let (a, b) = next_blocks(&code.blocks[order[i].0 as usize]);
+                for next in [a, b] {
+                    let Some(n) = next else { continue };
+                    let n = places[n.0 as usize];
+                    for w in 0..words {
+                        let new = made[n][w] | ((made[i][w] | writes[i][w]) & early[w]);
+                        if new != made[n][w] {
+                            made[n][w] = new;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..order.len() {
+            for w in 0..words {
+                after[i][w] &= !early[w] | made[i][w] | writes[i][w];
             }
         }
     }

@@ -159,11 +159,16 @@ impl Param {
 pub struct Signature {
     pub params: Vec<Param>,
     pub returns: Option<Type>,
+    /// What comes back in another register.
+    pub second: Option<Type>,
+    /// If the result goes to the address that comes first: the places and types of its parts, unless
+    /// there are more than two.
+    pub parts: Vec<(i32, Type)>,
 }
 
 impl Signature {
     pub fn new() -> Signature {
-        Signature { params: Vec::new(), returns: None }
+        Signature { params: Vec::new(), returns: None, second: None, parts: Vec::new() }
     }
 }
 
@@ -255,6 +260,10 @@ pub enum Op {
     Jump(Block),
     Branch(Value, Block, Block),
     Return(Option<Value>),
+    /// Gives two values back.
+    Both(Value, Value),
+    /// The second value that a function gives. It follows the call.
+    Second,
     Trap,
 }
 
@@ -276,7 +285,7 @@ impl Step {
                 f(*a);
                 f(*b);
             }
-            Op::AtomicStore(a, b) => {
+            Op::AtomicStore(a, b) | Op::Both(a, b) => {
                 f(*a);
                 f(*b);
             }
@@ -317,7 +326,7 @@ impl Step {
                 *a = f(*a);
                 *b = f(*b);
             }
-            Op::AtomicStore(a, b) | Op::Scaled(a, b, _) | Op::LoadAt(a, b, _) => {
+            Op::AtomicStore(a, b) | Op::Both(a, b) | Op::Scaled(a, b, _) | Op::LoadAt(a, b, _) => {
                 *a = f(*a);
                 *b = f(*b);
             }
@@ -444,6 +453,59 @@ impl Code {
         self.add(op, None);
     }
 
+    // Results in registers
+
+    /// Lets the function give its result in registers, and not write it to the address that comes
+    /// first.
+    pub fn give_in_registers(&mut self, parts: &[(i32, Type)]) {
+        let slot = self.stack_slot(16, 8);
+        for s in self.blocks[0].iter_mut() {
+            if let Op::Param(i) = &s.op {
+                s.op = if *i == 0 { Op::StackAddr(slot, 0) } else { Op::Param(*i - 1) };
+            }
+        }
+        for b in 0..self.blocks.len() {
+            let Some(Op::Return(_)) = self.blocks[b].last().map(|s| &s.op) else { continue };
+            self.blocks[b].pop();
+            self.now = Block(b as u32);
+            let first = self.stack_load(parts[0].1, slot, parts[0].0);
+            if parts.len() == 1 {
+                self.return_(Some(first));
+            } else {
+                let second = self.stack_load(parts[1].1, slot, parts[1].0);
+                self.act(Op::Both(first, second));
+            }
+        }
+    }
+
+    /// Stores the results of functions that give them in registers now. `parts` says which do.
+    pub fn take_from_registers(&mut self, parts: impl Fn(FuncId) -> &[(i32, Type)]) {
+        for b in 0..self.blocks.len() {
+            let some = self.blocks[b].iter().any(|s| match &s.op {
+                Op::Call(id, _) => !parts(*id).is_empty(),
+                _ => false,
+            });
+            if !some {
+                continue;
+            }
+            self.now = Block(b as u32);
+            for s in take(&mut self.blocks[b]) {
+                match s.op {
+                    Op::Call(id, args) if !parts(id).is_empty() => {
+                        let parts = parts(id);
+                        let first = self.step(parts[0].1, Op::Call(id, args[1..].to_vec()));
+                        let second = parts.get(1).map(|p| self.step(p.1, Op::Second));
+                        self.store(first, args[0], parts[0].0);
+                        if let Some(v) = second {
+                            self.store(v, args[0], parts[1].0);
+                        }
+                    }
+                    op => self.add(op, s.out),
+                }
+            }
+        }
+    }
+
     // Taking in others
 
     /// How many steps there are.
@@ -462,7 +524,7 @@ impl Code {
     /// Whether the function ever gives control back.
     pub fn returns(&self) -> bool {
         self.blocks.iter().any(|b| match b.last().map(|s| &s.op) {
-            Some(Op::Return(_)) => true,
+            Some(Op::Return(_) | Op::Both(..)) => true,
             _ => false,
         })
     }
@@ -473,6 +535,11 @@ impl Code {
         let after = self.blocks[b].split_off(at + 1);
         let call = self.blocks[b].pop().expect("the call is there");
         let Op::Call(_, args) = call.op else { panic("this step calls a function") };
+        let mut after = after;
+        let second = match after.first().map(|s| &s.op) {
+            Some(Op::Second) => after.remove(0).out,
+            _ => None,
+        };
         self.blocks.push(after);
         self.given.push(None);
         let rest = self.blocks.len() - 1;
@@ -511,6 +578,16 @@ impl Code {
                         out = None;
                         Op::Jump(Block(rest as u32))
                     }
+                    Op::Both(a, b) => {
+                        ends += 1;
+                        for (v, to) in [(a, call.out), (b, second)] {
+                            if to.is_some() {
+                                new.push(Step { op: Op::One(One::Copy, v), out: to });
+                            }
+                        }
+                        out = None;
+                        Op::Jump(Block(rest as u32))
+                    }
                     op => op,
                 };
                 new.push(Step { op, out });
@@ -518,8 +595,10 @@ impl Code {
             self.blocks.push(new);
             self.given.push(None);
         }
-        if let (Some(v), true) = (call.out, ends > 1) {
-            self.changes[v.0 as usize] = true;
+        for v in [call.out, second] {
+            if let (Some(v), true) = (v, ends > 1) {
+                self.changes[v.0 as usize] = true;
+            }
         }
         rest
     }
@@ -616,16 +695,30 @@ impl Code {
             for b in way {
                 let (last, first) = self.blocks[b].split_last()?;
                 self.copy_to(first, &mut out, &mut names);
-                if let Op::Return(v) = &last.op {
-                    let v = v.map(|v| self.name_in(v, &mut out, &mut names));
-                    out.return_(v);
+                match &last.op {
+                    Op::Return(v) => {
+                        let v = v.map(|v| self.name_in(v, &mut out, &mut names));
+                        out.return_(v);
+                    }
+                    Op::Both(a, b) => {
+                        let a = self.name_in(*a, &mut out, &mut names);
+                        let b = self.name_in(*b, &mut out, &mut names);
+                        out.act(Op::Both(a, b));
+                    }
+                    _ => {}
                 }
             }
             out.switch_to_block(long);
             let params = out.params();
             let result = sig.returns.map(|t| out.fresh(t));
             out.add(Op::Call(id, params), result);
-            out.return_(result);
+            match (result, sig.second) {
+                (Some(a), Some(t)) => {
+                    let b = out.step(t, Op::Second);
+                    out.act(Op::Both(a, b));
+                }
+                _ => out.return_(result),
+            }
             return Some(out);
         }
         None
@@ -644,7 +737,7 @@ impl Code {
             }
             match &last.op {
                 Op::Jump(to) => out.push(to.0 as usize),
-                Op::Return(_) => return Some(out),
+                Op::Return(_) | Op::Both(..) => return Some(out),
                 _ => return None,
             }
         }

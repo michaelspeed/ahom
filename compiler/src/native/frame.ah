@@ -298,6 +298,7 @@ impl Gen {
         let sig = Signature {
             params: params.iter().map(|t| Cx::c_abi(t)).collect(),
             returns: reg(ret),
+            ..Signature::new()
         };
         if let Some(id) = self.cx.own_symbols.get(&symbol.to_string()).copied() {
             return Ok(self.call(id, args, ret, self.ret));

@@ -165,6 +165,8 @@ struct Asm {
     /// How often each value is read.
     reads: Vec<u32>,
     params: Vec<Arg>,
+    /// Where the second result of the call that comes now goes.
+    second: Option<Value>,
     /// See `Written`.
     /// These also have how many jumps there are before.
     lines: Vec<(usize, usize, u32)>,
@@ -223,6 +225,7 @@ pub fn write(m: &Module, system: System, sig: &Signature, code: &Code) -> Writte
         frame: up(saved + size, 16),
         reads,
         params: args_of(&rules, sig).0,
+        second: None,
         rules,
         lines: Vec::new(),
         start: 0,
@@ -700,6 +703,10 @@ impl Asm {
                     } else {
                         None
                     };
+                    self.second = (match steps.get(j + 1) {
+                        Some(Step { op: Op::Second, out }) => *out,
+                        _ => None,
+                    });
                     self.step(&steps[j], before, next);
                 }
             }
@@ -1439,6 +1446,33 @@ impl Asm {
         self.branch(cond, yes, no, next);
     }
 
+    fn leave(&mut self) {
+        self.save(false);
+        // leave; ret
+        self.byte(0xc9);
+        self.ends.push((self.bytes.len(), self.jumps.len()));
+        self.byte(0xc3);
+    }
+
+    /// The second result comes first. If it goes to the stack, that leaves the first one alone.
+    fn results(&mut self, out: Option<Value>) {
+        if let Some(v) = self.second {
+            let t = self.code.type_of(v);
+            if t.is_float() || self.reads[v.0 as usize] == 0 {
+                self.result(Some(v));
+            } else {
+                match self.home(v) {
+                    Home::Spill(i) => {
+                        self.trim(t, T1, T1);
+                        self.store(Type::I64, T1, self.spill(i));
+                    }
+                    _ => self.trim(t, self.target(v), T1),
+                }
+            }
+        }
+        self.result(out);
+    }
+
     fn step(&mut self, s: &Step, before: Option<&Step>, next: Option<Block>) {
         match &s.op {
             Op::Param(_) => return,
@@ -1457,12 +1491,20 @@ impl Asm {
                     let float = self.code.type_of(*v).is_float();
                     if float { self.float_to(0, *v) } else { self.int_to(T0, *v) }
                 }
-                self.save(false);
-                // leave; ret
-                self.byte(0xc9);
-                self.ends.push((self.bytes.len(), self.jumps.len()));
-                return self.byte(0xc3);
+                return self.leave();
             }
+            Op::Both(a, b) => {
+                // Values are never in these two registers.
+                for (r, v) in [(T0, *a), (T1, *b)] {
+                    if self.code.type_of(v).is_float() {
+                        self.float_to(0, v)
+                    } else {
+                        self.int_to(r, v)
+                    }
+                }
+                return self.leave();
+            }
+            Op::Second => return,
             Op::Trap => {
                 self.byte(0x0f);
                 return self.byte(0x0b);
@@ -1488,12 +1530,12 @@ impl Asm {
                 let at = self.bytes.len() as u64;
                 self.relocs.push(Reloc { at, fill: Fill::Call, to: Symbol::Func(*f) });
                 push_u32(&mut self.bytes, 0);
-                return self.result(s.out);
+                return self.results(s.out);
             }
             Op::CallPtr(sig, p, args) => {
                 let r = self.pass(sig, args, Some(*p));
                 self.ins(0, false, false, 0xff, 2, Rm::Reg(r));
-                return self.result(s.out);
+                return self.results(s.out);
             }
             _ => {}
         }

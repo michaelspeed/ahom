@@ -249,9 +249,10 @@ impl Cx {
     /// function that is called takes the value from there. The result is written to an address
     /// that comes first.
     pub fn sig(&self, env: bool, params: &[Ty], ret: &Ty) -> Signature {
-        let mut s = Signature { params: Vec::new(), returns: reg(ret) };
+        let mut s = Signature { returns: reg(ret), ..Signature::new() };
         if s.returns.is_none() && !is_nothing(ret) {
             s.params.push(Param::new(Type::I64));
+            s.parts = self.layouts.parts(ret).unwrap_or_default();
         }
         if env {
             s.params.push(Param::new(Type::I64));
@@ -291,6 +292,7 @@ impl Cx {
             let s = Signature {
                 params: params.chars().map(|c| Param::new(ty(c))).collect(),
                 returns: ret.chars().next().map(|c| ty(c)),
+                ..Signature::new()
             };
             let full = if name.starts_with("mem") { name.to_string() } else { "ahom_{name}" };
             let id = match self.own_symbols.get(&full) {
@@ -427,7 +429,7 @@ impl Cx {
     pub fn finish(&mut self) -> Vec<u8> {
         let debug = self.debug.folder.is_some();
         let bodies = take(&mut self.bodies);
-        let bodies = if debug { bodies } else { inline(bodies, &self.module) };
+        let bodies = if debug { bodies } else { inline(bodies, &mut self.module) };
         let system = self.target.system;
         for mut b in bodies {
             // A debugger wants to find the steps of the others as they were written.
@@ -491,9 +493,12 @@ impl Cx {
     fn glue_sig(what: Glue) -> Signature {
         let p = || Param::new(Type::I64);
         match what {
-            Glue::End => Signature { params: Vec::from([p()]), returns: None },
-            Glue::Copy => Signature { params: Vec::from([p(), p()]), returns: None },
-            Glue::Equal => Signature { params: Vec::from([p(), p()]), returns: Some(Type::I8) },
+            Glue::End => Signature { params: Vec::from([p()]), ..Signature::new() },
+            Glue::Copy => Signature { params: Vec::from([p(), p()]), ..Signature::new() },
+            Glue::Equal => {
+                let params = Vec::from([p(), p()]);
+                Signature { params, returns: Some(Type::I8), ..Signature::new() }
+            }
         }
     }
 

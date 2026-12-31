@@ -101,6 +101,8 @@ struct Asm {
     /// How often each value is read.
     reads: Vec<u32>,
     params: Vec<Arg>,
+    /// Where the second result of the call that comes now goes.
+    second: Option<Value>,
     /// Whether the function is so long that a short jump may not reach its end.
     long: bool,
     /// See `Written`.
@@ -157,6 +159,7 @@ pub fn write(m: &Module, system: System, sig: &Signature, code: &Code) -> Writte
         frame,
         reads,
         params: args_of(system, sig).0,
+        second: None,
         long: steps > 20_000,
         lines: Vec::new(),
         start: 0,
@@ -518,6 +521,10 @@ impl Asm {
                     } else {
                         None
                     };
+                    self.second = (match steps.get(j + 1) {
+                        Some(Step { op: Op::Second, out }) => *out,
+                        _ => None,
+                    });
                     self.step(&steps[j], before, next);
                 }
             }
@@ -918,7 +925,7 @@ impl Asm {
         }
     }
 
-    fn result(&mut self, out: Option<Value>) {
+    fn result(&mut self, out: Option<Value>, from: u32) {
         let Some(v) = out else { return };
         if self.reads[v.0 as usize] == 0 {
             return;
@@ -929,9 +936,25 @@ impl Asm {
         if t.is_float() {
             self.fmov(d, 0)
         } else {
-            self.trim(t, d, 0)
+            self.trim(t, d, from)
         }
         self.done(v);
+    }
+
+    fn leave(&mut self) {
+        self.save(false);
+        self.put(0x9100_03bf);
+        self.put(0xa8c1_7bfd);
+        self.ends.push(self.here());
+        self.put(0xd65f_03c0);
+    }
+
+    /// The second result comes first, because the place for the first one may be its register.
+    fn results(&mut self, out: Option<Value>) {
+        if let Some(v) = self.second {
+            self.result(Some(v), 1);
+        }
+        self.result(out, 0);
     }
 
     fn step(&mut self, s: &Step, before: Option<&Step>, next: Option<Block>) {
@@ -963,12 +986,22 @@ impl Asm {
                     let float = self.code.type_of(*v).is_float();
                     if float { self.float_to(0, *v) } else { self.int_to(0, *v) }
                 }
-                self.save(false);
-                self.put(0x9100_03bf);
-                self.put(0xa8c1_7bfd);
-                self.ends.push(self.here());
-                return self.put(0xd65f_03c0);
+                self.leave();
+                return;
             }
+            Op::Both(a, b) => {
+                // Neither is in one of these registers, which only hold parameters and results.
+                for (r, v) in [(0 as u32, *a), (1 as u32, *b)] {
+                    if self.code.type_of(v).is_float() {
+                        self.float_to(0, v)
+                    } else {
+                        self.int_to(r, v)
+                    }
+                }
+                self.leave();
+                return;
+            }
+            Op::Second => return,
             Op::Trap => return self.put(0x0000_c11f),
             Op::StackStore(v, slot, at) => {
                 let t = self.code.type_of(*v);
@@ -996,13 +1029,13 @@ impl Asm {
                 let at = self.words.len() as u64 * 4;
                 self.relocs.push(Reloc { at, fill: Fill::Call, to: Symbol::Func(*f) });
                 self.put(0x9400_0000);
-                return self.result(s.out);
+                return self.results(s.out);
             }
             Op::CallPtr(sig, p, args) => {
                 self.pass(sig, args);
                 let p = self.base(*p, T1);
                 self.op(0xd63f_0000, 0, p, 0);
-                return self.result(s.out);
+                return self.results(s.out);
             }
             _ => {}
         }

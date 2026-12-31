@@ -86,6 +86,7 @@ pub fn define(m: &mut Module, target: Target) -> Vec<(String, FuncId)> {
     let sig = |n: u32| Signature {
         params: (0..n).map(|_| Param::new(Type::I64)).collect(),
         returns: Some(Type::I64),
+        ..Signature::new()
     };
     let arm = target.processor == Processor::Arm64;
     let all: Vec<&Raw> = match (target.processor, target.system) {

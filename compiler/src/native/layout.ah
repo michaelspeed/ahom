@@ -131,6 +131,68 @@ impl Layouts {
         }
     }
 
+    /// The places and types of the parts of a value in memory, if there are at most two that are the
+    /// same whatever the value is.
+    pub fn parts(&self, ty: &Ty) -> Option<Vec<(i32, Type)>> {
+        let mut out = Vec::new();
+        self.add_parts(ty, 0, &mut out)?;
+        out.sort_by_key(|p| p.0);
+        // A register for floats has no second one yet.
+        if out.iter().filter(|p| p.1.is_float()).count() > 1 { None } else { Some(out) }
+    }
+
+    fn add_parts(&self, ty: &Ty, at: u64, out: &mut Vec<(i32, Type)>) -> Option<()> {
+        let mut add = |at: u64, t: Type| {
+            let at = at as i32;
+            if out.contains(&(at, t)) {
+                return Some(());
+            }
+            let end = at + t.bytes() as i32;
+            if out.len() == 2 || out.iter().any(|p| p.0 < end && at < p.0 + p.1.bytes() as i32) {
+                return None;
+            }
+            out.push((at, t));
+            Some(())
+        };
+        if let Some(r) = reg(ty) {
+            return add(at, r);
+        }
+        match ty {
+            Ty::Ref(..) => {
+                add(at, Type::I64)?;
+                add(at + 8, Type::I64)
+            }
+            Ty::Box(to) => {
+                add(at, Type::I64)?;
+                if is_unsized(to) { add(at + 8, Type::I64) } else { Some(()) }
+            }
+            Ty::Tuple(tys) => {
+                let l = self.of(ty);
+                for (t, o) in tys.iter().zip(&l.get().fields[0]) {
+                    self.add_parts(t, at + *o, out)?;
+                }
+                Some(())
+            }
+            Ty::Adt(id, _) => {
+                let l = self.of(ty);
+                let adt = &self.adts[*id];
+                if l.get().alive.is_some() || l.get().size > 16 {
+                    return None;
+                }
+                if adt.is_enum {
+                    add(at, Type::I32)?;
+                }
+                for (v, places) in adt.variants.iter().zip(&l.get().fields) {
+                    for (f, o) in v.fields.iter().zip(places) {
+                        self.add_parts(&f.1, at + *o, out)?;
+                    }
+                }
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
     /// An enum starts with the number of its variant.
     fn variants(&self, variants: &[Vec<Ty>], tag: bool) -> Layout {
         let first = if tag { 4 } else { 0 };
