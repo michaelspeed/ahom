@@ -108,3 +108,17 @@ fn main() {
 //= Some(2) Some(1) Some(0) None
 //= Some(0) Some(2) Some(5) None
 //= [ a ß] [] [] [ß]
+
+//# letters_of_ascii: run
+fn main() {
+    for c in ['a', 'Z', '5', 'é', '_'] {
+        let (low, high) = (c.is_ascii_lowercase(), c.is_ascii_uppercase());
+        println("{low} {high} {c.is_ascii_alphabetic()} {c.is_ascii_alphanumeric()}");
+    }
+}
+
+//= true false true true
+//= false true true true
+//= false false false true
+//= false false false false
+//= false false false false
