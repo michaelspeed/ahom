@@ -1,6 +1,7 @@
 use crate::ast::BinOp;
+use std::collections::Hash;
 
-#[derive(Clone, Copy, Eq, Debug)]
+#[derive(Clone, Copy, Eq, Debug, Hash)]
 pub enum IntTy {
     I8,
     I16,
@@ -81,14 +82,14 @@ pub type AdtId = usize;
 pub type TraitId = usize;
 
 /// A trait with its arguments, leaving out the type that implements it.
-#[derive(Clone, Eq, Debug)]
+#[derive(Clone, Eq, Debug, Hash)]
 pub struct TraitRef {
     pub id: TraitId,
     pub args: Vec<Ty>,
 }
 
 /// `ty: Trait<args, Name = Type>`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Eq, Debug)]
 pub struct Pred {
     pub ty: Ty,
     pub tr: TraitRef,
@@ -111,7 +112,7 @@ impl TraitRef {
     }
 }
 
-#[derive(Clone, Eq, Debug)]
+#[derive(Clone, Eq, Debug, Hash)]
 pub enum Ty {
     Int(IntTy),
     /// `f32` if set to 32, else `f64`.
@@ -344,6 +345,12 @@ pub const FN_MUT: TraitId = FN + 1;
 pub const FN_ONCE: TraitId = FN + 2;
 pub const ITERATOR: TraitId = FN + 3;
 pub const DROP: TraitId = FN + 4;
+pub const INTO_ITERATOR: TraitId = FN + 5;
+
+/// Whether a trait is `Fn`, `FnMut` or `FnOnce`.
+pub fn is_call(id: TraitId) -> bool {
+    id >= FN && id <= FN_ONCE
+}
 
 /// The trait behind an arithmetic operator.
 pub fn op_trait(op: BinOp) -> TraitId {

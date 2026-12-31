@@ -1,5 +1,7 @@
 //! Finds out which types implement which traits.
 
+use super::least;
+use super::ty::is_call;
 use std::collections::{HashMap};
 use crate::check::repeat;
 use crate::check::defs::{Checker, Def, FnDef, Generic, ImplDef, ModId, Ns, PathError, TyScope};
@@ -23,6 +25,13 @@ pub struct TraitDef {
     pub assoc: Vec<(String, Vec<Pred>)>,
     pub fns: HashMap<String, FnId>,
     pub consts: HashMap<String, ConstId>,
+}
+
+impl TraitDef {
+    /// The function with this name, which has to be there.
+    pub fn function(&self, name: &str) -> FnId {
+        *self.fns.get(&name.to_string()).expect("a function of the trait")
+    }
 }
 
 /// Why a type implements a trait.
@@ -64,24 +73,24 @@ fn fit(pat: &Ty, ty: &Ty, binds: &mut [Option<Ty>]) -> Fit {
         (Ty::Infer(_), _) | (_, Ty::Infer(_)) => Fit::Maybe,
         (Ty::Error, _) | (_, Ty::Error) => Fit::Yes,
         (Ty::Adt(x, xs), Ty::Adt(y, ys)) if x == y => {
-            all(binds, &xs.iter().collect::<Vec<_>>(), &ys.iter().collect::<Vec<_>>())
+            each(binds, xs, ys)
         }
         (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => {
-            all(binds, &xs.iter().collect::<Vec<_>>(), &ys.iter().collect::<Vec<_>>())
+            each(binds, xs, ys)
         }
-        (Ty::Array(a, n), Ty::Array(b, m)) => all(binds, &[a, n], &[b, m]),
+        (Ty::Array(a, n), Ty::Array(b, m)) => all(binds, &[&**a, &**n], &[&**b, &**m]),
         (Ty::Ref(m, a), Ty::Ref(n, b)) | (Ty::Ptr(m, a), Ty::Ptr(n, b)) if m == n => {
-            all(binds, &[a], &[b])
+            fit(a, b, binds)
         }
         (Ty::Vec(a), Ty::Vec(b))
         | (Ty::Box(a), Ty::Box(b))
         | (Ty::Slice(a), Ty::Slice(b))
         | (Ty::Range(a), Ty::Range(b))
-        | (Ty::Iter(a), Ty::Iter(b)) => all(binds, &[a], &[b]),
+        | (Ty::Iter(a), Ty::Iter(b)) => fit(a, b, binds),
         (Ty::Closure(x, xs), Ty::Closure(y, ys)) | (Ty::Opaque(x, xs), Ty::Opaque(y, ys))
             if x == y =>
         {
-            all(binds, &xs.iter().collect::<Vec<_>>(), &ys.iter().collect::<Vec<_>>())
+            each(binds, xs, ys)
         }
         (Ty::Fn(xs, a), Ty::Fn(ys, b)) if xs.len() == ys.len() => {
             let xs: Vec<&Ty> = xs.iter().chain([&**a]).collect();
@@ -105,7 +114,11 @@ fn fit(pat: &Ty, ty: &Ty, binds: &mut [Option<Ty>]) -> Fit {
 
 /// Compares lists. Every part is visited, so that every parameter is bound.
 fn all(binds: &mut [Option<Ty>], xs: &[&Ty], ys: &[&Ty]) -> Fit {
-    xs.iter().zip(ys).map(|(x, y)| fit(x, y, binds)).fold(Fit::Yes, Fit::min)
+    xs.iter().zip(ys).map(|(x, y)| fit(x, y, binds)).fold(Fit::Yes, least)
+}
+
+fn each(binds: &mut [Option<Ty>], xs: &[Ty], ys: &[Ty]) -> Fit {
+    xs.iter().zip(ys).map(|(x, y)| fit(x, y, binds)).fold(Fit::Yes, least)
 }
 
 impl Checker {
@@ -125,7 +138,7 @@ impl Checker {
                 todo.push((next, depth));
             }
             let t = &self.traits[p.tr.id];
-            let args: Vec<Ty> = std::iter::once(p.ty.clone()).chain(p.tr.args.clone()).collect();
+            let args: Vec<Ty> = once(p.ty.clone()).chain(p.tr.args.clone()).collect();
             if depth < 4 {
                 // `T: Iterator<Item = u8>` makes a bound on `T::Item` one on `u8`.
                 let mut known = |t: &Ty| match t {
@@ -173,7 +186,7 @@ impl Checker {
             }
             Ty::Ref(_, t) | Ty::Box(t) => {
                 if let Ty::Dyn(tr, assoc) = &**t
-                    && (FN..=FN_ONCE).contains(&tr.id)
+                    && is_call(tr.id)
                     && let Ty::Tuple(params) = &tr.args[0]
                 {
                     return Some((params.clone(), assoc[0].1.clone()));
@@ -205,7 +218,7 @@ impl Checker {
         let own = self.own_bounds(ty);
         for p in self.env.iter().chain(&own).filter(|p| p.tr.id == tr.id) {
             let args = p.tr.args.iter().zip(&tr.args).map(|(a, b)| fit(a, b, &mut []));
-            match args.fold(fit(&p.ty, ty, &mut []), Fit::min) {
+            match args.fold(fit(&p.ty, ty, &mut []), least) {
                 Fit::Yes => return Answer::Yes(Source::Given(p.clone())),
                 Fit::Maybe => maybe.push(Source::Given(p.clone())),
                 Fit::No => {}
@@ -253,7 +266,7 @@ impl Checker {
         let of = def.of_trait.as_ref().unwrap();
         let mut best = fit(&def.ty, ty, &mut binds);
         for (a, b) in of.args.iter().zip(&tr.args) {
-            best = best.min(fit(a, b, &mut binds));
+            best = least(best, fit(a, b, &mut binds));
         }
         let open = binds.iter().any(Option::is_none);
         let args: Vec<Ty> = binds.into_iter().map(|b| b.unwrap_or(Ty::Error)).collect();
@@ -342,7 +355,7 @@ impl Checker {
                 (false, _) => Fit::No,
             };
         }
-        if (FN..=FN_ONCE).contains(&tr.id) {
+        if is_call(tr.id) {
             let Some((params, _)) = self.callable(ty) else { return Fit::No };
             // Whether a closure can be called this way is known once its body is checked.
             return fit(&Ty::Tuple(params), &tr.args[0], &mut []);
@@ -369,7 +382,7 @@ impl Checker {
             return t.clone();
         }
         match self.solve(ty, tr) {
-            Answer::Yes(Source::Impl(i, args)) => match self.trait_impls[i].assoc.get(name) {
+            Answer::Yes(Source::Impl(i, args)) => match self.trait_impls[i].assoc.get(&name.to_string()) {
                 Some(t) => self.normalize(&t.subst(&args)),
                 None => Ty::Error,
             },
@@ -409,7 +422,7 @@ impl Checker {
 
     pub fn show_trait(&self, tr: &TraitRef) -> String {
         let name = &self.traits[tr.id].name;
-        if let (true, [Ty::Tuple(ps)]) = ((FN..=FN_ONCE).contains(&tr.id), &tr.args[..]) {
+        if let (true, [Ty::Tuple(ps)]) = (is_call(tr.id), &tr.args[..]) {
             let ps: Vec<String> = ps.iter().map(|t| self.show(t)).collect();
             return "{name}({ps.join(", ")})";
         }
@@ -424,18 +437,18 @@ impl Checker {
 
     pub fn show_bound(&self, p: &Pred) -> String {
         let mut out = self.show_trait(&p.tr);
-        if (FN..=FN_ONCE).contains(&p.tr.id) {
+        if is_call(p.tr.id) {
             match p.assoc.first() {
-                Some((_, t)) if !t.is_unit() => out += &" -> {self.show(t)}",
+                Some((_, t)) if !t.is_unit() => out.push_str(&" -> {self.show(t)}"),
                 _ => {}
             }
             return out;
         }
         for (n, t) in &p.assoc {
             let more = "{n} = {self.show(t)}";
-            match out.strip_suffix('>') {
+            match out.strip_suffix(">") {
                 Some(rest) => out = "{rest}, {more}>",
-                None => out += &"<{more}>",
+                None => out.push_str(&"<{more}>"),
             }
         }
         out
@@ -454,9 +467,9 @@ impl Checker {
 
     pub fn bound(&mut self, on: &Ty, b: &Type, within: &mut TyScope) -> Option<Pred> {
         let TypeKind::Path(p) = &b.kind else {
-            match b.kind {
+            match &b.kind {
                 TypeKind::Known(id) => {
-                    let tr = TraitRef { id, args: Vec::new() };
+                    let tr = TraitRef { id: *id, args: Vec::new() };
                     return Some(Pred { ty: on.clone(), tr, assoc: Vec::new() });
                 }
                 TypeKind::FnTrait(name, params, ret) => {
@@ -525,7 +538,7 @@ impl Checker {
             let this = Ty::Param(0, "Self".to_string());
             let mut inner = TyScope::new(module, &generics);
             inner.self_ty = Some(&this);
-            let all: Vec<Ty> = std::iter::once(on.clone()).chain(args.iter().cloned()).collect();
+            let all: Vec<Ty> = once(on.clone()).chain(args.iter().cloned()).collect();
             args.push(self.ty(d, &mut inner).subst(&all));
         }
         if args.len() != params.len() {
@@ -711,9 +724,9 @@ impl Checker {
             }
         }
         let outer = self.enter(&preds);
-        let full: Vec<Ty> = std::iter::once(ty.clone()).chain(tr.args.clone()).collect();
+        let full: Vec<Ty> = once(ty.clone()).chain(tr.args.clone()).collect();
         let supers = self.traits[tr.id].supers.clone();
-        let bounds = self.traits[tr.id].assoc.iter().flat_map(|a| a.1.clone()).collect::<Vec<_>>();
+        let bounds = self.traits[tr.id].assoc.iter().flat_map(|a| a.1.clone()).collect();
         for p in supers.iter().chain(&bounds) {
             let p = self.normalize_pred(&p.subst(&full));
             if self.solve(&p.ty, &p.tr) == Answer::No {
@@ -803,9 +816,8 @@ impl Checker {
                 "a linear value has to be used up, so it never ends by itself"
             }
             Ty::Adt(_, args) => {
-                let apart = args.iter().enumerate();
+                let mut apart = args.iter().enumerate();
                 let general = apart
-                    .clone()
                     .all(|(i, t)| (match t { Ty::Param(..) => true, _ => false }) && !args[..i].contains(t));
                 if !general || !def.preds.is_empty() {
                     "a destructor must fit every type that the parameters can stand for"

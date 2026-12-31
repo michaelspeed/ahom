@@ -1,12 +1,15 @@
 //! Collects items, resolves paths, and works out the types in item headers.
 
+use super::dedup_by;
+use super::last_position;
 use std::collections::{Hash, HashMap, HashSet};
-use crate::Checked;
+use super::Checked;
 use crate::check::body;
 use crate::check::choices::marked;
 use crate::check::consteval::Val;
 use crate::check::contract;
-use crate::check::derive::{self, Arena};
+use crate::check::derive;
+use super::Library;
 use crate::check::service::{LayerDef, ServiceDef};
 use crate::check::tir::{self, Builtin, ConstId, FnId, Shape};
 use crate::check::traits::{Answer, Source, TraitDef, header_span};
@@ -283,7 +286,7 @@ pub struct Checker {
     allow: bool,
     /// Whether to check all of `std`, even what the program does not use.
     pub whole: bool,
-    pub prove: crate::Prove,
+    pub prove: super::Prove,
     /// Whether to list what is public, in `std` or else in the program.
     pub offer: Option<bool>,
     /// The attributes of functions, by the places of their names.
@@ -308,7 +311,8 @@ pub struct Checker {
     /// The functions that tasks turn into.
     pub tasks: Vec<FnId>,
     pub notes: crate::check::notes::Collector,
-    pub arena: &Arena,
+    /// The source of the standard library.
+    pub std: &Library,
     /// Types that asked for a trait of the program.
     derives: Vec<(AdtId, Path)>,
 }
@@ -364,7 +368,7 @@ impl AdtDef {
 }
 
 impl Checker {
-    pub fn new(map: &SourceMap, arena: &Arena) -> Checker {
+    pub fn new(std: &Library, map: &SourceMap) -> Checker {
         let module =
             || Module { parent: None, block: false, items: HashMap::new(), uses: Vec::new() };
         Checker {
@@ -390,10 +394,10 @@ impl Checker {
             dyn_checks: Vec::new(),
             env: Vec::new(),
             notes: None,
-            arena,
+            std,
             derives: Vec::new(),
             whole: false,
-            prove: Default::default(),
+            prove: super::Prove::Marked,
             offer: None,
             marks: HashMap::new(),
             services: Vec::new(),
@@ -431,10 +435,10 @@ impl Checker {
             let may = [p.may_unsafe, p.may_system];
             self.packages.push(Home { root: id, name: &p.name, uses: HashMap::new(), may });
         }
-        let uses = std::iter::once(&root.uses).chain(root.packages.iter().map(|p| &p.uses));
+        let uses = once(&root.uses).chain(root.packages.iter().map(|p| &p.uses));
         for (i, uses) in uses.enumerate() {
             let to = |u: &(String, usize)| (u.0.as_str(), self.packages[u.1 + 1].root);
-            let uses = uses.iter().map(to).collect();
+            let uses = HashMap::from(uses.iter().map(to));
             self.packages[i].uses = uses;
         }
         self.declare(ROOT, &root.items);
@@ -479,7 +483,7 @@ impl Checker {
         let main = self.find_main(root);
         self.diags.sort_by_key(|d| (d.span.file.0, d.span.lo));
         // A refined type is checked again wherever it is used.
-        self.diags.dedup_by(|a, b| a.code == b.code && a.span == b.span && a.message == b.message);
+        dedup_by(&mut self.diags, |a, b| a.code == b.code && a.span == b.span && a.message == b.message);
         let failed = self.diags.iter().any(Diagnostic::is_error);
         self.env.clear();
         let mut program = None;
@@ -506,15 +510,10 @@ impl Checker {
         }
         self.note_items();
         // What other packages do well enough is not up to this program.
-        let others: std::collections::HashSet<_> = root
-            .packages
-            .iter()
-            .skip(1)
-            .filter_map(|p| p.items.first())
-            .map(|i| i.span.file)
-            .collect();
+        let others = root.packages.iter().skip(1).filter_map(|p| p.items.first());
+        let others = HashSet::from(others.map(|i| i.span.file));
         self.diags.retain(|d| d.is_error() || !others.contains(&d.span.file));
-        let notes = self.notes.take().map(|n| n.into_inner()).unwrap_or_default();
+        let notes = self.notes.take().unwrap_or_default();
         let public = self.offer.map_or(Vec::new(), |std| self.public(std));
         Checked { program, diags: self.diags, notes, public }
     }
@@ -587,7 +586,7 @@ impl Checker {
     /// The text at `span`, on one line.
     pub fn source(&self, span: Span) -> String {
         let text = &self.map.file(span.file).text[span.lo as usize..span.hi as usize];
-        text.split_whitespace().collect::<Vec<_>>().join(" ")
+        text.split_whitespace().collect().join(" ")
     }
 
     pub fn tir_adts(&self) -> Vec<tir::Adt> {
@@ -760,7 +759,7 @@ impl Checker {
                         };
                         let library =
                             tir::Library { name: name.clone(), framework: kind == "framework" };
-                        if name.is_empty() || name.starts_with('-') {
+                        if name.is_empty() || name.starts_with("-") {
                             self.error("E0002", a.span, "this is not the name of a library");
                         } else if !self.libraries.contains(&library) {
                             self.libraries.push(library);
@@ -770,7 +769,8 @@ impl Checker {
                 ("total" | "verified", AttrArgs::None) if (match &item.kind { ItemKind::Fn(f) if f.body.is_some() => true, _ => false }) =>
                 {
                     let ItemKind::Fn(f) = &item.kind else { panic("unreachable") };
-                    let marks = self.marks.entry(f.name.span).or_default();
+                    let new = || tir::Marks { verified: false, total: false };
+                    let marks = self.marks.get_or_insert_with(f.name.span, new);
                     marks.verified = true;
                     marks.total |= name == "total";
                 }
@@ -791,7 +791,7 @@ impl Checker {
         for a in &item.attrs {
             match (&a.path.segments[0].ident.name[..], &a.args) {
                 ("link_name", AttrArgs::Value(Lit { kind: LitKind::Str(s), .. }))
-                    if !s.is_empty() && !s.contains('\0') =>
+                    if !s.is_empty() && !s.contains("\0") =>
                 {
                     symbol = s.clone();
                 }
@@ -1137,8 +1137,8 @@ impl Checker {
         };
         let mut d = Diagnostic::error(code, name.span, "`{name.name}` {what}{place}");
         if let PathError::Private(_) = error {
-            let from = crate::check::choices::in_std(&name.name).next();
-            d = d.help(match from.filter(|_| path[0].name == "std") {
+            let from = crate::check::choices::in_std(self.std, &name.name);
+            d = d.help(match from.first().filter(|_| path[0].name == "std") {
                 Some(m) => "it comes from `std::{m}`",
                 None => "mark it `pub` to use it from here".to_string(),
             });
@@ -1157,7 +1157,7 @@ impl Checker {
         let mut out = Vec::new();
         let mut todo = Vec::from([(ROOT, String::new())]);
         while let Some((m, path)) = todo.pop() {
-            for ((ns, n), (def, visible, _)) in &self.mods[m].items {
+            for ((ns, n), (def, visible, _)) in self.mods[m].items.iter() {
                 if !self.can_see(*visible, ROOT) {
                     continue;
                 }
@@ -1288,7 +1288,7 @@ impl Checker {
     /// The names in a module, and what they stand for.
     pub fn names_in(&self, m: ModId, from: ModId) -> Vec<(String, Def)> {
         let mut out = Vec::new();
-        for ((_, name), (def, visible, _)) in &self.mods[m].items {
+        for ((_, name), (def, visible, _)) in self.mods[m].items.iter() {
             if self.can_see(*visible, from) {
                 out.push((name.clone(), *def));
             }
@@ -1309,7 +1309,7 @@ impl Checker {
         let mut out: Vec<(String, u8, Def)> = Vec::new();
         self.add_exports(m, &mut out, &mut Vec::new());
         out.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
-        out.dedup_by(|a, b| a.0 == b.0 && (a.1 == b.1 || a.2 == b.2));
+        dedup_by(&mut out, |a, b| a.0 == b.0 && (a.1 == b.1 || a.2 == b.2));
         out.into_iter().map(|(name, _, def)| (name, def)).collect()
     }
 
@@ -1319,7 +1319,7 @@ impl Checker {
         }
         seen.push(m);
         let space = |ns| if ns == Ns::Type { 0 } else { 1 };
-        for ((ns, name), (def, visible, _)) in &self.mods[m].items {
+        for ((ns, name), (def, visible, _)) in self.mods[m].items.iter() {
             // A struct of a tuple is also the function that makes it.
             let maker = *ns == Ns::Value && (match def { Def::Variant(..) => true, _ => false });
             if visible.is_none() && !maker {
@@ -1347,7 +1347,7 @@ impl Checker {
     }
 
     /// The file of a module that has one of its own.
-    pub fn file_of(&self, m: ModId) -> Option<crate::ast::FileId> {
+    pub fn file_of(&self, m: ModId) -> Option<crate::source::FileId> {
         let first = |m: ModId| {
             self.mods[m]
                 .items
@@ -1483,7 +1483,7 @@ impl Checker {
         let mut i = 0;
         let mut at = self.real(m);
         let mut def = None;
-        let package = || self.home(m).uses.get(path[0]).map(|p| Def::Mod(*p));
+        let package = || self.home(m).uses.get(&path[0]).map(|p| Def::Mod(*p));
         if global {
             // `::std` works even if something else has the name.
             let std = || self.mods[PRELUDE].items.get(&(Ns::Type, "std".to_string())).map(|i| i.0);
@@ -1655,7 +1655,7 @@ impl Checker {
             }
             let kind = ItemKind::Impl(made.made);
             let made = Item { attrs: Vec::new(), vis: Vis::Private, kind, span: path.span };
-            let ItemKind::Impl(made) = &self.arena.add(made).kind else { panic("unreachable") };
+            let ItemKind::Impl(made) = &derive::keep(made).kind else { panic("unreachable") };
             self.headers.push(Header::Impl(made, module, None));
         }
     }
@@ -2157,7 +2157,7 @@ impl Checker {
             }
         }
         if let Some(tr) = &of_trait {
-            let full: Vec<Ty> = std::iter::once(ty.clone()).chain(tr.args.clone()).collect();
+            let full: Vec<Ty> = once(ty.clone()).chain(tr.args.clone()).collect();
             let (ast, module) = (self.traits[tr.id].ast, self.traits[tr.id].module);
             let generics = self.traits[tr.id].generics.clone();
             let this = Ty::Param(0, "Self".to_string());
@@ -2198,7 +2198,7 @@ impl Checker {
                 }
             };
             let near =
-                self.impls.get(&adt).into_iter().flatten().filter(|_| def.of_trait.is_none());
+                self.impls_of(adt).iter().filter(|_| def.of_trait.is_none());
             let taken = near.chain([&def]).any(|d| {
                 let has = d.fns.contains_key(&name.name) || d.consts.contains_key(&name.name);
                 has && overlaps(&d.ty, &ty)
@@ -2233,7 +2233,15 @@ impl Checker {
         if def.of_trait.is_some() {
             self.trait_impls.push(def);
         } else {
-            self.impls.entry(adt).or_default().push(def);
+            self.impls.get_or_insert_with(adt, || Vec::new()).push(def);
+        }
+    }
+
+    /// The `impl`s without a trait for the types with this home.
+    pub fn impls_of(&self, home: AdtId) -> &[ImplDef] {
+        match self.impls.get(&home) {
+            Some(is) => &is[..],
+            None => &[],
         }
     }
 
@@ -2244,10 +2252,11 @@ impl Checker {
             let mut todo = self.consts[id].uses.clone();
             while let Some(d) = todo.pop() {
                 if seen.insert(d) {
-                    todo.extend(match d {
+                    let uses = match d {
                         Dep::Const(c) => &self.consts[c].uses,
                         Dep::Fn(f) => &self.fns[f].uses,
-                    });
+                    };
+                    todo.extend_from_slice(uses);
                 }
             }
             // A cycle is reported once, at its first constant.
@@ -2401,7 +2410,7 @@ impl Checker {
         if let [on, name] = &p.segments[..]
             && !p.global
         {
-            let generic = within.generics.iter().rposition(|g| g.name == on.ident.name);
+            let generic = last_position(&within.generics, |g| g.name == on.ident.name);
             let base = match generic {
                 _ if on.ident.name == "Self" => within.self_ty.cloned(),
                 Some(i) => Some(Ty::Param(i, on.ident.name.clone())),
@@ -2422,7 +2431,7 @@ impl Checker {
                 self.error("E0101", p.span, "`Self` has a meaning only inside an `impl` or a type");
                 return Ty::Error;
             }
-            if let Some(i) = within.generics.iter().rposition(|g| g.name == *name) {
+            if let Some(i) = last_position(&within.generics, |g| g.name == *name) {
                 if !one.args.is_empty() {
                     self.error("E0204", p.span, "a type parameter takes no arguments");
                 }
@@ -2521,7 +2530,10 @@ impl Checker {
             let s = if wanted == 1 { "" } else { "s" };
             let message = "expected {wanted} type argument{s}, found {tys.len()}";
             self.error("E0204", span, message);
-            tys.resize(wanted, Ty::Error);
+            while tys.len() < wanted {
+                tys.push(Ty::Error);
+            }
+            tys.truncate(wanted);
         }
         Some(match def {
             Def::Int(t) => Ty::Int(t),
@@ -2566,7 +2578,7 @@ impl Checker {
     }
 
     pub fn show(&self, ty: &Ty) -> String {
-        let list = |ts: &[Ty]| ts.iter().map(|t| self.show(t)).collect::<Vec<_>>().join(", ");
+        let list = |ts: &[Ty]| ts.iter().map(|t| self.show(t)).collect().join(", ");
         match ty {
             Ty::Int(t) => t.name().to_string(),
             Ty::Float(b) => "f{b}",

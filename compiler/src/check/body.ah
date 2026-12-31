@@ -1,5 +1,8 @@
 //! Checks one body: infers types, and makes borrows, dereferences and conversions explicit.
 
+use super::least;
+use super::ty::is_call;
+use super::last_position;
 use std::collections::{HashMap};
 use crate::check::repeat;
 use crate::check::builtins::TRIED;
@@ -127,7 +130,7 @@ pub struct Old {
     pub id: LocalId,
     pub expr: Expr,
     /// Variables that belong to the expression itself.
-    pub inside: std::ops::Range<LocalId>,
+    pub inside: Range<LocalId>,
 }
 
 #[derive(Clone, Copy, Eq)]
@@ -157,7 +160,9 @@ pub fn check_fn(ck: &mut Checker, id: FnId) -> tir::Fn {
     let is_main = module == crate::check::defs::ROOT && f.name == "main" && f.self_ty.is_none();
     let layer = f.layer;
     let mut allowed = f.needs.clone();
-    allowed.extend(layer.iter().flat_map(|l| &ck.layers[*l].needs));
+    if let Some(l) = layer {
+        allowed.extend_from_slice(&ck.layers[l].needs);
+    }
     let needs = if is_main { None } else { Some(allowed) };
     let given = if is_main { Vec::new() } else { f.needs.clone() };
     let (generics, self_ty) = (f.generics.clone(), f.self_ty.clone());
@@ -234,7 +239,7 @@ pub fn check_fn(ck: &mut Checker, id: FnId) -> tir::Fn {
             let mut e = b.coerce(e, &ret);
             if !stmts.is_empty() {
                 let e_ty = e.ty.clone();
-                let value = b.run_defers(Some(e), 0, false, &mut stmts).map(Box::new);
+                let value = b.run_defers(Some(e), 0, false, &mut stmts).map(|e| Box::new(e));
                 e = mk(ExprKind::Block(stmts, value), e_ty, block.span);
             }
             match whole {
@@ -307,7 +312,12 @@ pub fn check_const(ck: &mut Checker, id: usize) -> tir::Body {
 fn settle(ck: &mut Checker, id: usize, e: &mut Expr) {
     fn alone(e: &mut Expr) -> bool {
         use ExprKind::*;
-        !(match e.kind { Local(_) | Closure { .. } | Return(_) | Break(..) | Continue(_) | Error => true, _ => false })
+        let bound = match &e.kind {
+            ExprKind::Local(_) | Closure { .. } | Return(_) => true,
+            Break(..) | Continue(_) | ExprKind::Error => true,
+            _ => false,
+        };
+        !bound
             && e.children().into_iter().all(alone)
     }
     for c in e.children() {
@@ -639,7 +649,7 @@ impl Body {
             Answer::Yes(s) => s,
             Answer::Maybe(found) => {
                 // With one candidate left, its shape is what the open types must be.
-                let open = tr.args.iter().any(Ty::is_open) || (FN..=FN_ONCE).contains(&tr.id);
+                let open = tr.args.iter().any(Ty::is_open) || is_call(tr.id);
                 match &found[..] {
                     [s] if open && !(match ty { Ty::Infer(_) => true, _ => false }) => self.commit(s, &ty, &tr, span),
                     _ => {}
@@ -658,14 +668,14 @@ impl Body {
             }
         };
         self.commit(&source, &ty, &tr, span);
-        if (FN..=FN_ONCE).contains(&tr.id) {
+        if is_call(tr.id) {
             self.sync_closures();
             let mut kind = [FnKind::Fn, FnKind::Mut, FnKind::Once][tr.id - FN];
             let mut at = &ty;
             while let Ty::Ref(..) | Ty::Box(_) = at {
                 (kind, at) = match at {
                     Ty::Ref(false, t) => (FnKind::Fn, t),
-                    Ty::Ref(true, t) => (kind.min(FnKind::Mut), t),
+                    Ty::Ref(true, t) => (least(kind, FnKind::Mut), t),
                     Ty::Box(t) => (kind, t),
                     _ => panic("unreachable"),
                 };
@@ -717,7 +727,7 @@ impl Body {
                 }
                 return;
             }
-            Source::Builtin if (FN..=FN_ONCE).contains(&tr.id) => match self.ck.callable(ty) {
+            Source::Builtin if is_call(tr.id) => match self.ck.callable(ty) {
                 Some((params, _)) => Vec::from([Ty::Tuple(params)]),
                 None => return,
             },
@@ -985,7 +995,7 @@ impl Body {
             let ty = if diverges && tail.is_none() { Ty::Never } else { ty };
             let tail = match s.at(&ty) {
                 Ty::Never => tail,
-                _ => s.run_defers(tail.map(|e| *e), first, false, &mut stmts).map(Box::new),
+                _ => s.run_defers(tail.map(|e| *e), first, false, &mut stmts).map(|e| Box::new(e)),
             };
             s.defers.truncate(first);
             mk(ExprKind::Block(stmts, tail), ty, b.span)
@@ -1184,7 +1194,7 @@ impl Body {
         }
         if let [one] = &p.segments[..]
             && !p.global
-            && let Some(i) = self.generics.iter().rposition(|g| g.name == one.ident.name)
+            && let Some(i) = last_position(&self.generics, |g| g.name == one.ident.name)
             && let Some(of) = self.generics[i].of
         {
             return Value::Param(i, of);
@@ -1215,7 +1225,7 @@ impl Body {
         if let [on, name] = &p.segments[..]
             && !p.global
             && let Some(i) =
-                self.generics.iter().rposition(|g| g.name == on.ident.name && g.of.is_none())
+                last_position(&self.generics, |g| g.name == on.ident.name && g.of.is_none())
         {
             return self.associated(&Ty::Param(i, on.ident.name.clone()), name, p.span);
         }
@@ -1310,7 +1320,7 @@ impl Body {
                     return Value::Error;
                 }
                 self.ck.path_error(&e, &names(p));
-                let known = self.scopes.iter().flatten().map(|s| s.0.as_str());
+                let known = self.scopes.iter().flat_map(|s| s).map(|s| s.0.as_str());
                 let name = names(p)[0].name.as_str();
                 if let (PathError::Missing(0), Some(near)) = (e, similar(name, known))
                     && !marked(name)
@@ -1358,8 +1368,8 @@ impl Body {
             .get(&home(ty)?)?
             .iter()
             .filter_map(|i| {
-                let f = i.fns.get(name).map(|f| (true, *f));
-                let (is_fn, id) = f.or_else(|| i.consts.get(name).map(|c| (false, *c)))?;
+                let f = i.fns.get(&name.to_string()).map(|f| (true, *f));
+                let (is_fn, id) = f.or_else(|| i.consts.get(&name.to_string()).map(|c| (false, *c)))?;
                 Some((i.ty.clone(), i.generics, is_fn, id))
             })
             .collect();
@@ -1417,9 +1427,9 @@ impl Body {
         let ty = self.ck.normalize(&self.full(ty));
         let has = |s: &Self, id: usize| {
             let t = &s.ck.traits[id];
-            match t.fns.get(name) {
+            match t.fns.get(&name.to_string()) {
                 Some(f) => !method || s.ck.fns[*f].self_kind.is_some(),
-                None => !method && t.consts.contains_key(name),
+                None => !method && t.consts.contains_key(&name.to_string()),
             }
         };
         let mut out: Vec<TraitRef> = Vec::new();
@@ -1457,11 +1467,14 @@ impl Body {
         }
         // Traits that this module knows by name go first, and `std` comes last. So a new trait
         // there never gets in the way of a program.
-        for closer in
-            [(|s, tr| s.ck.has_in_scope(s.module, tr)) as fn(&Self, usize) -> bool, |s, tr| {
-                !s.ck.is_std(s.ck.traits[tr].module)
-            }]
-        {
+        for by_name in [true, false] {
+            let closer = |s: &Self, tr: usize| {
+                if by_name {
+                    s.ck.has_in_scope(s.module, tr)
+                } else {
+                    !s.ck.is_std(s.ck.traits[tr].module)
+                }
+            };
             if out.len() > 1 && out.iter().any(|t| closer(self, t.id)) {
                 out.retain(|t| closer(self, t.id));
             }
@@ -1488,7 +1501,7 @@ impl Body {
         span: Span,
     ) -> Value {
         let mut args = match on {
-            Some((ty, tr)) => std::iter::once(ty).chain(tr.args).collect(),
+            Some((ty, tr)) => once(ty).chain(tr.args).collect(),
             None => Vec::new(),
         };
         for _ in args.len()..self.ck.traits[id].generics.len() {
@@ -1963,7 +1976,7 @@ impl Body {
             }
             return Some(self.loops.len() - 1);
         };
-        let at = self.loops.iter().rposition(|c| c.label.as_ref() == Some(&l.name));
+        let at = last_position(&self.loops, |c| c.label.as_ref() == Some(&l.name));
         if at.is_none() {
             self.error("E0101", l.span, "no loop here has the label `'{l.name}`");
         }
@@ -1997,7 +2010,7 @@ impl Body {
         let out = Ty::Assoc(Box::new(ty.clone()), tr.clone(), "Iter".to_string());
         self.require(&[Pred { ty: ty.clone(), tr, assoc: Vec::new() }], &[], span);
         let out = self.inst(&out, &[], span);
-        let into = self.ck.traits[INTO_ITERATOR].fns["into_iter"];
+        let into = self.ck.traits[INTO_ITERATOR].function("into_iter");
         mk(ExprKind::Call(into, Vec::from([ty]), Vec::from([iter])), out, span)
     }
 
@@ -2029,7 +2042,7 @@ impl Body {
         let bind = tir::Pat { kind, ty: ty.clone(), span: at };
         let place = mk(ExprKind::Local(items), ty.clone(), at);
         let place = self.borrow(place, true);
-        let next = self.ck.traits[ITERATOR].fns["next"];
+        let next = self.ck.traits[ITERATOR].function("next");
         let option = Ty::Adt(crate::check::builtins::OPTION, Vec::from([pat.ty.clone()]));
         let next = mk(ExprKind::Call(next, Vec::from([ty]), Vec::from([place])), option.clone(), at);
         let arm = |pat, body| tir::Arm { pat, guard: None, body };
@@ -2249,7 +2262,12 @@ impl Body {
             ast::ExprKind::Paren(e) => return self.assign_parts(e, sets),
             ast::ExprKind::Tuple(parts) => {
                 let parts = parts.iter().map(|p| self.assign_parts(p, sets));
-                let (pats, tys): (Vec<_>, Vec<_>) = parts.unzip();
+                let mut pats = Vec::new();
+                let mut tys = Vec::new();
+                for (p, t) in parts {
+                    pats.push(p);
+                    tys.push(t);
+                }
                 let ty = Ty::Tuple(tys);
                 return (pat(tir::PatKind::Tuple(pats), &ty), ty);
             }
@@ -2734,7 +2752,7 @@ impl Body {
         let base = self.deref_until(base, |_| false);
         match base.ty.clone() {
             Ty::Tuple(ts) => {
-                if let Ok(i) = name.name.parse::<usize>()
+                if let Some(i) = name.name.parse::<usize>()
                     && let Some(t) = ts.get(i)
                 {
                     return mk(ExprKind::Field(Box::new(base), i), t.clone(), span);
@@ -2803,7 +2821,7 @@ impl Body {
         let arms = values.into_iter().enumerate().map(|(i, v)| {
             let kind = tir::PatKind::Variant(id, i, Vec::new());
             let pat = tir::Pat { kind, ty: e.ty.clone(), span };
-            let size = v.checked_abs().unwrap_or(i128::MAX);
+            let size = if v == i128::MIN { i128::MAX } else { v.abs() };
             let mut body = mk(ExprKind::Int(size), wide.clone(), span);
             if v < 0 {
                 body = mk(ExprKind::Unary(UnOp::Neg, Box::new(body)), wide.clone(), span);
@@ -2839,7 +2857,7 @@ impl Body {
 
     pub fn check_needs(&mut self, needs: &[usize], name: &str, span: Span) {
         // A constant cannot call such a function anyway.
-        for n in if self.fixed { &[] } else { needs } {
+        for n in if self.fixed { &needs[..0] } else { needs } {
             let service = self.ck.services[*n].name.clone();
             if self.pure {
                 let message = "`{name}` needs `{service}`, and a contract has no services";
@@ -2948,7 +2966,7 @@ impl Body {
             let bounds = self.ck.env.iter().cloned().chain(self.ck.own_bounds(&ty));
             // `Fn` comes first, and asks the least of `f`.
             let bound = bounds
-                .filter(|p| p.ty == ty && (FN..=FN_ONCE).contains(&p.tr.id))
+                .filter(|p| p.ty == ty && is_call(p.tr.id))
                 .min_by_key(|p| p.tr.id);
             if let Some(p) = bound {
                 let Ty::Tuple(params) = p.tr.args[0].clone() else { return self.err(span) };
@@ -2984,7 +3002,7 @@ impl Body {
         let wanted = self.at(wanted?);
         match &wanted {
             Ty::Fn(params, ret) => return Some((params.clone(), (**ret).clone())),
-            Ty::Dyn(tr, assoc) if (FN..=FN_ONCE).contains(&tr.id) => {
+            Ty::Dyn(tr, assoc) if is_call(tr.id) => {
                 let Ty::Tuple(params) = self.at(&tr.args[0]) else { return None };
                 return Some((params, assoc[0].1.clone()));
             }
@@ -2992,7 +3010,7 @@ impl Body {
             _ => return None,
         }
         self.goals.iter().find_map(|g| match g {
-            Goal::Holds(p, _) if self.at(&p.ty) == wanted && (FN..=FN_ONCE).contains(&p.tr.id) => {
+            Goal::Holds(p, _) if self.at(&p.ty) == wanted && is_call(p.tr.id) => {
                 let Ty::Tuple(params) = self.at(&p.tr.args[0]) else { return None };
                 Some((params, p.assoc.first()?.1.clone()))
             }
@@ -3042,7 +3060,6 @@ impl Body {
         self.make_closure(takes, tys, ret, pats, body, first, span)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn make_closure(
         &mut self,
         takes: bool,
@@ -3164,7 +3181,7 @@ impl Body {
             let mut found = self.find_trait(&ty, &name.name, true, span);
             if let (Ty::Ref(_, inner), [tr]) = (&ty, &found[..]) {
                 // `x.next()` with `x: &mut I` is about `I`, although `&mut I` has `next` as well.
-                let id = self.ck.traits[tr.id].fns[&name.name];
+                let id = self.ck.traits[tr.id].function(&name.name);
                 self.close_number(inner);
                 let by_ref = (match self.ck.fns[id].self_kind { Some(SelfKind::Ref(_)) => true, _ => false });
                 if by_ref && !self.find_trait(inner, &name.name, true, span).is_empty() {
@@ -3174,8 +3191,8 @@ impl Body {
             match &found[..] {
                 [] => {}
                 [tr] => {
-                    let id = self.ck.traits[tr.id].fns[&name.name];
-                    let all = std::iter::once(ty).chain(tr.args.iter().cloned()).collect();
+                    let id = self.ck.traits[tr.id].function(&name.name);
+                    let all = once(ty).chain(tr.args.iter().cloned()).collect();
                     return self.user_method(id, all, place, name, targs, args, span);
                 }
                 several => {
@@ -3232,7 +3249,7 @@ impl Body {
             names.dedup();
             if let Some(near) = similar(&name.name, names.iter().copied()) {
                 d = d.help("did you mean `{near}`?");
-            } else if (1..=16).contains(&names.len()) {
+            } else if !names.is_empty() && names.len() <= 16 {
                 d = d.help("it has `{names.join("`, `")}`");
             }
         }
@@ -3240,7 +3257,6 @@ impl Body {
         self.err(span)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn user_method(
         &mut self,
         id: FnId,

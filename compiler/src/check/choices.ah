@@ -3,6 +3,8 @@
 //! The editor's server puts a name that contains `MARK` there. When the checker looks that name
 //! up, it lists what it would have accepted.
 
+use super::Library;
+use super::dedup_by;
 use std::collections::{BTreeSet};
 use crate::check::body::Body;
 use crate::check::defs::{Checker, Def, ModId, Ns, PRELUDE};
@@ -73,11 +75,11 @@ pub fn similar(name: &str, all: impl IntoIterator<Item = &str>) -> Option<&str> 
 /// How many letters have to be added, removed, changed or swapped with the next one.
 fn distance(a: &str, b: &str) -> usize {
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
-    let mut rows = Vec::from([(0..=b.len()).collect::<Vec<usize>>()]);
+    let mut rows = Vec::from([(0..=b.len()).collect()]);
     for i in 1..=a.len() {
         let mut row = Vec::from([i]);
         for j in 1..=b.len() {
-            let same = usize::from(a[i - 1] != b[j - 1]);
+            let same = if a[i - 1] != b[j - 1] { 1 } else { 0 };
             let mut d = (rows[i - 1][j - 1] + same).min(rows[i - 1][j] + 1).min(row[j - 1] + 1);
             if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
                 d = d.min(rows[i - 2][j - 2] + 1);
@@ -89,16 +91,27 @@ fn distance(a: &str, b: &str) -> usize {
     rows[a.len()][b.len()]
 }
 
+/// Whether a line of source declares something with this name.
+fn declares(line: &str, name: &str) -> bool {
+    let kinds = ["fn", "struct", "enum", "trait", "type", "const", "service"];
+    let mut words: Vec<String> = Vec::from([String::new()]);
+    for c in line.chars() {
+        if c.is_alphanumeric() || c == '_' {
+            words.last_mut().unwrap().push(c);
+        } else {
+            words.push(String::new());
+        }
+    }
+    let kind = words.iter().take(3).position(|w| kinds.contains(&w.as_str()));
+    kind.is_some_and(|i| words.get(i + 1).is_some_and(|w| w == name))
+}
+
 /// The modules of `std` that have something public with this name.
-pub fn in_std(name: &str) -> impl Iterator<Item = &str> {
-    let has = move |text: &str| {
-        text.lines().filter_map(|l| l.strip_prefix("pub ")).any(|l| {
-            let mut words = l.split(|c: char| !c.is_alphanumeric() && c != '_');
-            let kinds = ["fn", "struct", "enum", "trait", "type", "const", "service"];
-            words.by_ref().take(3).any(|w| kinds.contains(&w)) && words.next() == Some(name)
-        })
+pub fn in_std(std: &Library, name: &str) -> Vec<&str> from std {
+    let has = |text: &str| {
+        text.lines().filter_map(|l| l.strip_prefix("pub ")).any(|l| declares(l, name))
     };
-    crate::STD.iter().filter(move |(_, text)| has(text)).map(|s| s.0)
+    std.modules.iter().filter(|m| has(&m.1)).map(|m| m.0.as_str()).collect()
 }
 
 impl Checker {
@@ -107,7 +120,7 @@ impl Checker {
         if marked(name) {
             return None;
         }
-        let mut found: Vec<String> = in_std(name).map(|m| "std::{m}::{name}").collect();
+        let mut found: Vec<String> = in_std(self.std, name).iter().map(|m| "std::{m}::{name}").collect();
         found.extend(self.own_paths(name).into_iter().map(|p| "crate::{p}"));
         if !found.is_empty() {
             let all: Vec<String> = found.iter().map(|f| "`use {f};`").collect();
@@ -127,13 +140,13 @@ impl Checker {
         if n.choices.is_empty() {
             n.choices = new;
             n.choices.sort();
-            n.choices.dedup_by(|a, b| a.name == b.name && a.kind == b.kind);
+            dedup_by(&mut n.choices, |a, b| a.name == b.name && a.kind == b.kind);
         }
     }
 
     fn fn_choice(&self, id: usize, kind: Kind) -> Choice {
         let f = &self.fns[id];
-        let skip = usize::from(f.self_kind.is_some());
+        let skip = if f.self_kind.is_some() { 1 } else { 0 };
         let params: Vec<String> = f.params.iter().skip(skip).map(|t| self.show(t)).collect();
         let ret = if f.fails.is_empty() { f.ret.clone() } else { self.value_of(&f.ret) };
         let ret = if ret.is_unit() { String::new() } else { " -> {self.show(&ret)}" };
@@ -189,7 +202,7 @@ impl Checker {
     /// Functions and constants that are used with the type's name in front.
     fn on_type(&self, id: AdtId, from: ModId, out: &mut Vec<Choice>) {
         self.variants(id, out);
-        for i in self.impls.get(&id).into_iter().flatten() {
+        for i in self.impls_of(id) {
             for f in i.fns.values().filter(|f| self.can_see(self.fns[**f].visible, from)) {
                 out.push(self.fn_choice(*f, Kind::Function));
             }
@@ -337,8 +350,11 @@ impl Body {
                 _ => None,
             };
             for ty in [Some(&ty), view.as_ref()].into_iter().flatten() {
-                let all = home(ty).and_then(|h| self.ck.impls.get(&h)).into_iter().flatten();
-                let all = all.filter(|i| !(match i.ty { Ty::Int(_) => true, _ => false }) || i.ty == *ty);
+                let all = match home(ty) {
+                    Some(h) => self.ck.impls_of(h),
+                    None => &[],
+                };
+                let all = all.iter().filter(|i| !(match i.ty { Ty::Int(_) => true, _ => false }) || i.ty == *ty);
                 for f in all.flat_map(|i| i.fns.values()) {
                     let def = &self.ck.fns[*f];
                     if def.self_kind.is_some() && self.ck.can_see(def.visible, self.module) {
@@ -359,7 +375,7 @@ impl Body {
                 self.ck.traits.iter().flat_map(|t| t.fns.keys().cloned()).collect();
             for name in names {
                 for tr in self.find_trait(&ty, &name, true, base.span) {
-                    let f = self.ck.traits[tr.id].fns[&name];
+                    let f = self.ck.traits[tr.id].function(&name);
                     out.push(self.ck.fn_choice(f, Kind::Method));
                 }
             }

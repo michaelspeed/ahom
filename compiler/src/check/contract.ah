@@ -388,7 +388,7 @@ impl Body {
         let bind = tir::Stmt::Let { pat: tir::Pat { kind, ty, span }, init: place, els: None };
         let at = c.expr.span;
         c.expr = mk(ExprKind::Block(Vec::from([bind]), Some(Box::new(c.expr))), Ty::Bool, at);
-        c.locals.start = first;
+        c.locals = first..self.locals.len();
         c.refined = Some((ast.name.name.clone(), name.to_string()));
         c
     }
@@ -590,7 +590,7 @@ impl Body {
     fn seen_places(
         &self,
         e: &mut Expr,
-        own: &std::ops::Range<LocalId>,
+        own: &Range<LocalId>,
         olds: &[LocalId],
         out: &mut Vec<(String, Expr)>,
     ) {

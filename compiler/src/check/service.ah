@@ -5,6 +5,7 @@
 //! when it was made. The parameters of a layer are its state. A call takes the state out, uses it
 //! like variables of its own, and puts it back.
 
+use super::derive;
 use crate::check::body::{Body, mk};
 use crate::check::builtins::OPTION;
 use crate::check::defs::{
@@ -100,7 +101,7 @@ impl Checker {
         };
         let made =
             Item { attrs: Vec::new(), vis: item.vis, kind: ItemKind::Trait(of), span: item.span };
-        let ItemKind::Trait(ast) = &self.arena.add(made).kind else { panic("unreachable") };
+        let ItemKind::Trait(ast) = &derive::keep(made).kind else { panic("unreachable") };
         let id = self.add_trait(module, ast);
         self.dyn_checks.push((id, Vec::new(), s.name.span));
         let (name, span) = (s.name.name.clone(), s.name.span);
@@ -165,7 +166,7 @@ impl Checker {
             };
             let made =
                 Item { attrs: Vec::new(), vis: Vis::Private, kind: ItemKind::Impl(made), span };
-            let ItemKind::Impl(made) = &self.arena.add(made).kind else { panic("unreachable") };
+            let ItemKind::Impl(made) = &derive::keep(made).kind else { panic("unreachable") };
             self.headers.push(Header::Impl(made, module, Some(id)));
         }
     }
@@ -215,7 +216,7 @@ impl Checker {
         }
         let needs = self.needs(&l.clauses, module);
         let mut state = Vec::new();
-        for p in l.params.iter().flatten() {
+        for p in l.params.iter().flat_map(|ps| ps) {
             let ParamKind::Typed(pat, t) = &p.kind else {
                 self.error("E0002", p.span, "a layer has no `self`");
                 continue;
@@ -264,7 +265,7 @@ impl Checker {
     /// The function of a service, or a layer that belongs to it.
     fn in_service(&self, service: usize, name: &str) -> Option<Def> {
         let s = &self.services[service];
-        let of = self.traits[s.of].fns.get(name);
+        let of = self.traits[s.of].fns.get(&name.to_string());
         let layer = s.layers.iter().find(|l| l.0 == name);
         of.map(|f| Def::Fn(*f)).or(layer.map(|l| Def::Layer(l.1)))
     }
@@ -450,7 +451,7 @@ impl Body {
         if tys.is_empty() {
             return;
         }
-        let params = ast.params.iter().flatten().filter_map(|p| match &p.kind {
+        let params = ast.params.iter().flat_map(|ps| ps).filter_map(|p| match &p.kind {
             ParamKind::Typed(pat, _) => Some(pat),
             _ => None,
         });
@@ -635,5 +636,5 @@ fn fields_ty(state: &Ty) -> Ty {
 }
 
 fn path_text(p: &Path) -> String {
-    p.segments.iter().map(|s| s.ident.name.as_str()).collect::<Vec<_>>().join("::")
+    p.segments.iter().map(|s| s.ident.name.as_str()).collect().join("::")
 }

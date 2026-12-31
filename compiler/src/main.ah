@@ -7,6 +7,7 @@ mod format;
 mod lexer;
 mod parser;
 mod source;
+mod walk;
 
 use diag::Diagnostic;
 use source::SourceMap;

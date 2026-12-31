@@ -28,7 +28,7 @@ pub struct Program {
     pub main: FnId,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Eq, Debug)]
 pub struct Library {
     pub name: String,
     /// One of the frameworks of macOS.

@@ -12,19 +12,19 @@ use crate::check::ty::AdtId;
 use crate::ast::*;
 use crate::diag::Diagnostic;
 use crate::source::Span;
-use crate::ast::walk;
+use crate::walk;
 
-/// Keeps the code that the compiler makes for as long as the checker runs.
-#[derive(Default)]
-pub struct Arena(OnceCell<Box<(Item, Arena)>>);
+extern "C" {
+    fn malloc(size: usize) -> *mut u8;
+}
 
-impl Arena {
-    pub fn add(&self, i: Item) -> &Item {
-        let mut at = self;
-        while let Some(next) = at.0.get() {
-            at = &next.1;
-        }
-        &at.0.get_or_init(|| Box::new((i, Arena::default()))).0
+/// Keeps code that the compiler makes, and never ends it: everything can refer to it.
+pub fn keep(made: Item) -> &Item {
+    let place = unsafe { malloc(size_of::<Item>()) } as *mut Item;
+    assert(place as usize != 0);
+    unsafe {
+        place.write(made);
+        &*place
     }
 }
 
@@ -92,7 +92,7 @@ pub fn expand(item: &Item, id: AdtId, of: &TraitItem, code: &[Item], span: Span)
         }
     }
     // Every type parameter has to have the trait as well, as with the built-in derives.
-    let bound = Type { kind: TypeKind::Path(path(&[&of.name.name], span)), span };
+    let bound = Type { kind: TypeKind::Path(path(&[of.name.name.as_str()], span)), span };
     let params = generics.params.iter().map(|p| {
         let bounds = if p.const_ty.is_some() { Vec::new() } else { Vec::from([bound.clone()]) };
         GenericParam { bounds, ..p.clone() }
@@ -265,7 +265,7 @@ impl Template {
         }
         let by_ref = self.by_ref;
         let place = |i: usize, _: &str| {
-            let x = at(ExprKind::Path(path(&[&bound_name(i)], span)), span);
+            let x = at(ExprKind::Path(path(&[bound_name(i).as_str()], span)), span);
             if by_ref { at(ExprKind::Unary(UnOp::Deref, Box::new(x)), span) } else { x }
         };
         let mut arms = Vec::new();

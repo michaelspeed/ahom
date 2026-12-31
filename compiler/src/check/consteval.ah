@@ -2,6 +2,8 @@
 //! needed before any function is checked, so this works on the syntax tree. It knows whole
 //! numbers, `bool`, constants, and calls of `const fn` that stay within that.
 
+use super::to_i128;
+use super::last_position;
 use crate::check::defs::{Checker, Def, Generic, ModId, Ns};
 use crate::check::ty::{IntTy, Ty};
 use crate::ast::*;
@@ -27,9 +29,9 @@ enum Stop {
     Return(Val),
 }
 
-type Res<T = Val> = Result<T, Stop>;
+type Res<T> = Result<T, Stop>;
 
-fn fail_expr<T>(span: Span, message: impl Display) -> Res<T> {
+fn refuse<T>(span: Span, message: impl Display) -> Res<T> {
     Err(Stop::Failed(Some(Box::new(Diagnostic::error("E0411", span, message)))))
 }
 
@@ -73,7 +75,7 @@ impl Checker {
         if let ExprKind::Path(p) = &inner.kind
             && let [one] = &p.segments[..]
             && !p.global
-            && let Some(i) = generics.iter().rposition(|g| g.name == one.ident.name)
+            && let Some(i) = last_position(&generics, |g| g.name == one.ident.name)
         {
             let name = &one.ident.name;
             return match generics[i].of {
@@ -133,7 +135,7 @@ impl Checker {
 
 impl Eval {
     /// Gives a value the type that belongs in a place.
-    fn typed(&mut self, v: Val, of: Option<IntTy>, span: Span) -> Res {
+    fn typed(&mut self, v: Val, of: Option<IntTy>, span: Span) -> Res<Val> {
         match (v, of) {
             (Val::Bool(_), None) => Ok(v),
             (Val::Int(v, t), Some(of)) => {
@@ -179,14 +181,14 @@ impl Eval {
         Ok(())
     }
 
-    fn expr(&mut self, e: &Expr) -> Res {
+    fn expr(&mut self, e: &Expr) -> Res<Val> {
         self.step(e.span)?;
         match &e.kind {
             ExprKind::Paren(e) => self.expr(e),
             ExprKind::Lit(l) => match &l.kind {
                 LitKind::Int(v, suffix) => {
                     let of = suffix.as_deref().and_then(IntTy::from_name);
-                    let Ok(v) = i128::try_from(*v) else { return unsupported(e.span) };
+                    let Some(v) = to_i128(*v) else { return unsupported(e.span) };
                     match of {
                         Some(_) => self.typed(Val::Int(v, of), of, e.span),
                         None if suffix.is_some() => unsupported(e.span),
@@ -199,7 +201,7 @@ impl Eval {
             ExprKind::Path(p) => self.path(p, e.span),
             ExprKind::Unary(UnOp::Neg, inner) => {
                 let (v, t) = self.int(inner)?;
-                self.fit(v.checked_neg(), t, e.span)
+                self.fit(0i128.checked_sub(v), t, e.span)
             }
             ExprKind::Unary(UnOp::Not, inner) => match self.expr(inner)? {
                 Val::Bool(b) => Ok(Val::Bool(!b)),
@@ -301,7 +303,7 @@ impl Eval {
                     Some(op) => self.binary(*op, place, value, e.span)?,
                     None => self.expr(value)?,
                 };
-                let Some(at) = self.vars.iter().rposition(|x| x.0 == one.ident.name) else {
+                let Some(at) = last_position(&self.vars, |x| x.0 == one.ident.name) else {
                     return unsupported(place.span);
                 };
                 let v = match self.vars[at].2 {
@@ -333,14 +335,14 @@ impl Eval {
         }
     }
 
-    fn block(&mut self, b: &Block) -> Res {
+    fn block(&mut self, b: &Block) -> Res<Val> {
         let depth = self.vars.len();
         let v = self.stmts(b);
         self.vars.truncate(depth);
         v
     }
 
-    fn stmts(&mut self, b: &Block) -> Res {
+    fn stmts(&mut self, b: &Block) -> Res<Val> {
         let mut last = Val::Unit;
         for s in &b.stmts {
             last = Val::Unit;
@@ -374,8 +376,8 @@ impl Eval {
 
     fn matches(&mut self, p: &Pat, v: Val) -> Res<bool> {
         let int = |l: &PatLit| match (&l.lit.kind, l.negative) {
-            (LitKind::Int(v, _), false) => i128::try_from(*v).ok(),
-            (LitKind::Int(v, _), true) => i128::try_from(*v).ok().map(|v| -v),
+            (LitKind::Int(v, _), false) => to_i128(*v),
+            (LitKind::Int(v, _), true) => to_i128(*v).map(|v| -v),
             _ => None,
         };
         match (&p.kind, v) {
@@ -416,7 +418,7 @@ impl Eval {
         self.ck.resolve(self.module, &p, Ns::Value).map_err(|_| ())
     }
 
-    fn fit(&mut self, v: Option<i128>, t: Option<IntTy>, span: Span) -> Res {
+    fn fit(&mut self, v: Option<i128>, t: Option<IntTy>, span: Span) -> Res<Val> {
         match (v, t) {
             (Some(v), Some(t)) if fits(v, t) => Ok(Val::Int(v, Some(t))),
             (Some(v), None) => Ok(Val::Int(v, None)),
@@ -425,7 +427,7 @@ impl Eval {
         }
     }
 
-    fn binary(&mut self, op: BinOp, a: &Expr, b: &Expr, span: Span) -> Res {
+    fn binary(&mut self, op: BinOp, a: &Expr, b: &Expr, span: Span) -> Res<Val> {
         match op {
             BinOp::And => return Ok(Val::Bool(self.bool(a)? && self.bool(b)?)),
             BinOp::Or => return Ok(Val::Bool(self.bool(a)? || self.bool(b)?)),
@@ -495,7 +497,7 @@ impl Eval {
         }
     }
 
-    fn path(&mut self, p: &Path, span: Span) -> Res {
+    fn path(&mut self, p: &Path, span: Span) -> Res<Val> {
         if let [one] = &p.segments[..]
             && !p.global
         {
@@ -529,8 +531,8 @@ impl Eval {
         module: ModId,
         vars: Vec<(String, Val, Option<IntTy>)>,
         span: Span,
-        f: impl FnOnce(&mut Self) -> Res,
-    ) -> Res {
+        f: impl FnOnce(&mut Self) -> Res<Val>,
+    ) -> Res<Val> {
         if self.depth == MAX_DEPTH {
             return refuse(span, "this goes too deep, or depends on itself");
         }
@@ -545,7 +547,7 @@ impl Eval {
         v
     }
 
-    fn call(&mut self, p: &Path, args: &[Expr], span: Span) -> Res {
+    fn call(&mut self, p: &Path, args: &[Expr], span: Span) -> Res<Val> {
         let Def::Fn(id) = self.resolve(p)? else { return unsupported(span) };
         let (ast, module) = (self.ck.fns[id].ast, self.ck.fns[id].module);
         let name = &ast.name.name;

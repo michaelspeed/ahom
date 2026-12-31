@@ -412,7 +412,7 @@ impl Body {
                     None => self.var(VarKind::Int, span),
                 };
                 let v = *v as i128;
-                (Lit::Int(if l.negative { v.wrapping_neg() } else { v }), t)
+                (Lit::Int(if l.negative { 0i128.wrapping_sub(v) } else { v }), t)
             }
             LitKind::Float(text, suffix) => {
                 let t = match suffix.as_deref() {

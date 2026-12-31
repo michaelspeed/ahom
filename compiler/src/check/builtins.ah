@@ -46,7 +46,7 @@ impl Body {
             items = self.walked(items);
             let item = self.iterated(&items);
             if self.by_next(&items.ty) && item != Ty::Error {
-                let collect = self.ck.traits[ITERATOR].fns["collect"];
+                let collect = self.ck.traits[ITERATOR].function("collect");
                 let (ty, at) = (items.ty.clone(), items.span);
                 let call = ExprKind::Call(collect, Vec::from([ty]), Vec::from([items]));
                 items = mk(call, Ty::Vec(Box::new(item.clone())), at);
@@ -289,7 +289,7 @@ impl Body {
 }
 
 fn op(name: &str) -> BinOp {
-    match name.rsplit('_').next().unwrap() {
+    match name.rsplit_once("_").map_or(name, |p| p.1) {
         "add" => BinOp::Add,
         "sub" => BinOp::Sub,
         "mul" => BinOp::Mul,
