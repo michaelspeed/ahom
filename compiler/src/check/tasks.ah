@@ -1,7 +1,7 @@
-//! `within`, `spawn` and `race`, which turn into calls of `std::sync`.
+//! `scope`, `spawn` and `race`, which turn into calls of `std::sync`.
 //!
-//! The tasks of a within can use everything that lives longer than the within. The borrow check sees
-//! this because the within holds what its tasks borrow, and is still in use when it ends.
+//! The tasks of a scope can use everything that lives longer than the scope. The borrow check sees
+//! this because the scope holds what its tasks borrow, and is still in use when it ends.
 
 use crate::check::body::{Body, mk};
 use crate::check::defs::{Checker, Def};
@@ -21,7 +21,7 @@ impl Checker {
         }
     }
 
-    /// Whether what the last argument of this function borrows stays in use as long as the within
+    /// Whether what the last argument of this function borrows stays in use as long as the scope
     /// that the first one refers to.
     pub fn joins_scope(&self, id: FnId) -> bool {
         id == self.tasks[1] || id == self.tasks[3]
@@ -69,7 +69,7 @@ impl Body {
         }
         let mut stmts = Vec::new();
         let made = self.std_call(0, Vec::new(), None, span);
-        let id = self.put("within", made, &mut stmts);
+        let id = self.put("scope", made, &mut stmts);
         self.tasks.push(id);
         let body = self.block(b, wanted);
         self.tasks.pop();
@@ -80,8 +80,8 @@ impl Body {
     /// `spawn(f)`
     pub fn spawn(&mut self, targs: Vec<Ty>, args: &[ast::Expr], span: Span) -> Expr {
         let Some(&within) = self.tasks.last() else {
-            let d = Diagnostic::error("E0503", span, "`spawn` belongs in a `within`")
-                .help("the end of `within {{ .. }}` waits for the tasks that were started in it");
+            let d = Diagnostic::error("E0503", span, "`spawn` belongs in a `scope`")
+                .help("the end of `scope {{ .. }}` waits for the tasks that were started in it");
             self.ck.diags.push(d);
             args.iter().for_each(|a| drop(self.expr(a, None)));
             return self.err(span);
@@ -107,7 +107,7 @@ impl Body {
         let made = self.std_call(2, Vec::new(), None, span);
         let first = self.put("first", made, &mut stmts);
         let made = self.std_call(0, Vec::new(), None, span);
-        let within = self.put("within", made, &mut stmts);
+        let within = self.put("scope", made, &mut stmts);
         let mut result = None;
         for w in ways {
             let id = self.ck.tasks[3];

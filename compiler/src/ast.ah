@@ -106,7 +106,7 @@ pub enum ItemKind {
     Test(TestItem),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct Generics {
     pub params: Vec<GenericParam>,
     pub wheres: Vec<(Type, Vec<Type>)>,

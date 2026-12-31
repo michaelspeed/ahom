@@ -115,7 +115,7 @@ pub fn in_std(std: &Library, name: &str) -> Vec<&str> from std {
 }
 
 impl Checker {
-    /// What to write to get at a name that is not in within, or the name that was meant.
+    /// What to write to get at a name that is not in scope, or the name that was meant.
     pub fn suggest(&self, name: &str, more: &[&str]) -> Option<String> {
         if marked(name) {
             return None;
