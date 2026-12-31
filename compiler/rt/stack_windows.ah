@@ -43,19 +43,21 @@ pub fn switch(_: *mut usize, to: usize) {
     unsafe { SwitchToFiber(to) };
 }
 
-fn start(_: P) {
-    let t = me();
-    t.floor = unsafe { ahom_raw_stack() } - t.stack_size + REST;
+fn start(of: P) {
+    // Another task can go on this stack first, and it may have one of another size.
+    let size = unsafe { (*(of as *mut Local)).stack_size };
+    me().floor = unsafe { ahom_raw_stack() } - size + REST;
     live();
 }
 
 /// Prepares the stack of a task, so that `switch` starts `live` on it. Gives `false` if there is no
 /// room for one.
 pub fn make(t: &mut Local) -> bool {
+    let of = &mut *t as *mut Local as P;
     let mut size = SIZE;
     while size >= LEAST {
         t.stack_size = size;
-        t.sp = unsafe { CreateFiberEx(1 << 14, size, FLOATS, start, none()) };
+        t.sp = unsafe { CreateFiberEx(1 << 14, size, FLOATS, start, of) };
         if t.sp != 0 {
             return true;
         }

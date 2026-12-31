@@ -750,16 +750,34 @@ fn main() {
 }
 "#;
 
+/// The first task goes to other stacks, although there are no other tasks.
+const FIRST_LENDS: &str = r#"
+fn sum(n: i32) -> i32 {
+    if n == 0 { 0 } else { n + sum(n - 1) }
+}
+
+fn main() {
+    let r = std::sync::catch_panic(|| sum(4));
+    let it = gen {
+        yield 1;
+        yield 2;
+        yield sum(3);
+    };
+    println("{r:?} {it.collect::<Vec<i32>>():?}");
+}
+"#;
+
 /// This also passes with `AHOM_WORKERS=1`, which lets one thread run all tasks but the first.
 #[test]
 fn many_tasks_can_wait() {
     if !OWN_CODE {
         return;
     }
-    let sources = [(0, MANY_SLEEP), (1, MANY_TALK), (2, MANY_TURNS)];
+    let sources = [(0, MANY_SLEEP), (1, MANY_TALK), (2, MANY_TURNS), (3, FIRST_LENDS)];
     let check = |target: &str, got: Vec<Outcome>| {
-        assert_eq!(got.len(), 3);
-        for (got, wanted) in got.iter().zip(["in time\n", "done\n", "done\n"]) {
+        let all = ["in time\n", "done\n", "done\n", "Ok(10) [1, 2, 6]\n"];
+        assert_eq!(got.len(), all.len());
+        for (got, wanted) in got.iter().zip(all) {
             assert_eq!(*got, (wanted.to_string(), 0, String::new()), "{target}");
         }
     };
