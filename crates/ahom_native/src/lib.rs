@@ -212,6 +212,9 @@ fn run_linker(files: Vec<PathBuf>, libraries: &[Library], out: &Path) -> Result<
     if cfg!(target_os = "macos") {
         // The first thread gets 512 MB of stack, which is the most that macOS allows.
         cc.args(["-Wl,-dead_strip", "-Wl,-stack_size,0x20000000"]);
+        // An `ahom` for the other kind of Mac also runs here, and `cc` would not know.
+        let arch = if cfg!(target_arch = "x86_64") { "x86_64" } else { "arm64" };
+        cc.args(["-arch", arch]);
     } else {
         cc.args(["-Wl,--gc-sections", "-lpthread", "-ldl", "-lm"]);
     }

@@ -1,0 +1,32 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ${{ matrix.os }}-${{ hashFiles('Cargo.lock') }}
+      - name: Start PostgreSQL
+        if: runner.os == 'Linux'
+        run: |
+          docker run -d --name db -p 54329:5432 -e POSTGRES_USER=ahom -e POSTGRES_PASSWORD=pw postgres:17
+          for i in $(seq 30); do docker exec db pg_isready -h 127.0.0.1 -U ahom && break; sleep 1; done
+          echo "AHOM_TEST_DB=postgres://ahom:pw@127.0.0.1:54329/ahom" >> "$GITHUB_ENV"
+      - run: cargo test --workspace
+      - run: cargo build --release
+      - run: target/release/ahom test examples/tasks

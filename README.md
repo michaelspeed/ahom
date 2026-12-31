@@ -27,12 +27,12 @@ fn main() {
 
 ## Status
 
-Ahom is at an early stage, and nothing is stable yet. `ahom run` interprets a program, and `ahom build` turns it into a native one. The [plan](docs/plan.md) has eight steps, and the first three are done:
+Ahom is at an early stage, and nothing is stable yet. `ahom run` interprets a program, and `ahom build` turns it into a native one. The [plan](docs/plan.md) has eight steps, and the first four are done:
 
 1. **Core (done):** the specification, parser, formatter, type checker and interpreter.
 2. **Native and safe (done):** traits, closures, iterators, move and borrow checking, destructors, linear structs, `const fn`, constant type parameters, derives, native code, `unsafe`, C calls and a language server.
 3. **Effects and tests (done):** typed failures, `defer`, services with `provide`, contracts, `ahom test`, tasks, locks, channels, and the core of the standard library.
-4. **Backend:** the application layer, HTTP, JSON, PostgreSQL.
+4. **Backend (done):** the application layer, HTTP, JSON, PostgreSQL. Connections are not encrypted yet, so put a proxy in front of a service.
 5. **UI:** one GPU-drawn interface for macOS, Windows and Linux.
 6. **Proofs:** proving contracts with the Z3 solver, so that they hold for every input.
 7. **Toolchain 1.0:** packages, API checks, documentation, debugging.
@@ -114,7 +114,11 @@ It is written in Ahom, in [`crates/ahom_check/src/std`](crates/ahom_check/src/st
 | `std::text`, `std::list` | splitting, joining, reading numbers, sorting, searching |
 | `std::io` | `Stdio` with `println`, and `Stdin` |
 | `std::fs` | `Files`, `read_text`, `write_text` |
-| `std::net` | `Net` with TCP connections |
+| `std::net`, `std::http` | `Net` with TCP connections, an HTTP server and client |
+| `std::json` | `#[derive(ToJson, FromJson)]`, and errors that say where they are |
+| `std::db` | `Db` with a pool, transactions and migrations for PostgreSQL |
+| `std::app`, `std::log` | orderly shutdown, settings, `Log` |
+| `std::crypto` | digests, passwords, tokens; the library of the system does the work |
 | `std::time`, `std::random`, `std::env` | `Clock`, `Random`, `Env` |
 | `std::sync` | tasks, `Lock`, `Shared`, channels |
 
@@ -135,6 +139,20 @@ test "saves the name" {
     }
 }
 ```
+
+## Services
+
+[`examples/tasks`](examples/tasks) is a service with accounts and a database. This is its main part:
+
+```rust
+provide { Db::postgres(Pool::new(&database, 10)?), Store::database } {
+    store::prepare()?;
+    let listener = Net::listen(&"127.0.0.1:{port}")?;
+    app::run(|| http::serve(&*listener, &Limits::usual(), |r| api::answer(r)));
+}
+```
+
+A handler is a function from a request to a response, so its tests call it with `Store::memory` and need neither a network nor a database. [`notes.ah`](examples/notes.ah) is a smaller service in one file.
 
 ## What differs from Rust
 

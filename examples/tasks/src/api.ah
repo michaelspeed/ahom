@@ -1,0 +1,181 @@
+//! What each request does.
+
+use crate::model::{Login, NewTask, Refusal, TaskChange, check_login, check_title};
+use crate::store::{self, Store};
+use std::crypto::{check_password, hash_password};
+use std::db::DbError;
+use std::http::{Request, Response};
+use std::json::{FromJson, JsonError, ToJson};
+use std::log::{Level, Log};
+use std::random::Random;
+
+#[derive(ToJson, FromJson)]
+struct Session {
+    token: String,
+}
+
+pub fn answer(r: &Request) -> Response needs { Store, Random, Log } {
+    let out = route(r) catch {
+        e: JsonError => Response::error(400, &"{e}"),
+        e: Refusal => match e {
+            Refusal::NameTaken => Response::error(409, "this name is taken"),
+            Refusal::WrongPassword => Response::error(401, "the name or the password is wrong"),
+            Refusal::NoSuchTask => Response::error(404, "there is no such task"),
+            Refusal::NotSignedIn => Response::error(401, "sign in first"),
+            Refusal::Invalid(why) => Response::error(422, &why),
+        },
+        e: DbError => {
+            Log::write(Level::Error, "the database failed", &[("error", "{e}")]);
+            Response::error(500, "something went wrong here")
+        }
+    };
+    let fields = [
+        ("method", r.method.clone()),
+        ("path", r.path.clone()),
+        ("status", "{out.status}"),
+    ];
+    Log::write(Level::Info, "answered", &fields);
+    out
+}
+
+fn route(r: &Request) -> Response needs { Store, Random } fails { JsonError, Refusal, DbError } {
+    match (r.method.as_str(), &r.parts()[..]) {
+        ("GET", ["health"]) => Response::text("fine"),
+        ("POST", ["accounts"]) => {
+            let login: Login = r.json()?;
+            check_login(&login)?;
+            Store::add_account(&login.name, &hash_password(&login.password))?;
+            Response::new(201)
+        }
+        ("POST", ["sessions"]) => {
+            let login: Login = r.json()?;
+            match Store::account(&login.name)? {
+                Some(
+                    (id, hash),
+                ) if check_password(
+                    &login.password,
+                    &hash,
+                ) => {
+                    Response::json(&Session { token: Store::start_session(id)? }).with_status(201)
+                }
+                _ => fail Refusal::WrongPassword,
+            }
+        }
+        ("GET", ["tasks"]) => Response::json(&Store::tasks(account(r)?)?),
+        ("POST", ["tasks"]) => {
+            let who = account(r)?;
+            let new: NewTask = r.json()?;
+            check_title(&new.title)?;
+            Response::json(&Store::add_task(who, &new.title)?).with_status(201)
+        }
+        ("PATCH", ["tasks", id]) => {
+            let who = account(r)?;
+            let change: TaskChange = r.json()?;
+            if let Some(title) = &change.title {
+                check_title(title)?;
+            }
+            Response::json(&Store::change_task(who, number(id)?, &change)?)
+        }
+        ("DELETE", ["tasks", id]) => {
+            Store::remove_task(account(r)?, number(id)?)?;
+            Response::new(204)
+        }
+        _ => Response::error(404, "nothing here"),
+    }
+}
+
+/// Who sent a request.
+fn account(r: &Request) -> i64 needs { Store } fails { Refusal, DbError } {
+    let token = r.headers.get("Authorization").and_then(|h| h.strip_prefix("Bearer "));
+    let Some(token) = token else { fail Refusal::NotSignedIn };
+    match Store::session(token)? {
+        Some(id) => id,
+        None => fail Refusal::NotSignedIn,
+    }
+}
+
+fn number(id: &str) -> i64 fails { Refusal } {
+    match id.parse() {
+        Some(id) => id,
+        None => fail Refusal::NoSuchTask,
+    }
+}
+
+// Tests
+
+fn login(name: &str, password: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    out.insert("name".to_string(), name.to_string());
+    out.insert("password".to_string(), password.to_string());
+    out
+}
+
+/// Signs someone up and in, and gives the header for requests.
+fn sign_in(name: &str) -> String needs { Store, Random, Log } {
+    let body = login(name, "correct horse");
+    assert(answer(&Request::new("POST", "/accounts").with_json(&body)).status == 201);
+    let r = answer(&Request::new("POST", "/sessions").with_json(&body));
+    let session = r.read::<Session>() catch {
+        e => panic("{e}"),
+    };
+    "Bearer {session.token}"
+}
+
+fn title(text: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    out.insert("title".to_string(), text.to_string());
+    out
+}
+
+test "tasks belong to an account" {
+    provide { Store::memory(store::nothing(), 0), Log::into(&mut Vec::new()) } {
+        let ada = sign_in("ada");
+        let bob = sign_in("bob");
+        let new = Request::new("POST", "/tasks").with_json(&title("Buy tea"));
+        let made = answer(&new.with_header("Authorization", &ada));
+        assert(made.status == 201);
+        assert(
+            made.body_text()
+                == Some("{{\"id\":3,\"title\":\"Buy tea\",\"done\":false}}".to_string()),
+        );
+
+        let list = |who: &str| {
+            answer(&Request::get("/tasks").with_header("Authorization", who)).body_text().unwrap()
+        };
+        assert(list(&ada).contains("Buy tea"));
+        assert(list(&bob) == "[]");
+
+        let change = Request::new("PATCH", "/tasks/3").with_json(&title("Buy coffee"));
+        assert(answer(&change.clone().with_header("Authorization", &bob)).status == 404);
+        assert(answer(&change.with_header("Authorization", &ada)).status == 200);
+        assert(list(&ada).contains("Buy coffee"));
+
+        let remove = Request::new("DELETE", "/tasks/3").with_header("Authorization", &ada);
+        assert(answer(&remove).status == 204);
+        assert(answer(&remove).status == 404);
+    }
+}
+
+test "wrong requests are refused" {
+    let mut log = Vec::new();
+    provide { Store::memory(store::nothing(), 0), Log::into(&mut log) } {
+        let ada = sign_in("ada");
+        let post = |path: &str, body: &HashMap<
+            String,
+            String,
+        >| {
+            answer(&Request::new("POST", path).with_json(body).with_header("Authorization", &ada))
+        };
+        assert(post("/accounts", &login("ada", "another one")).status == 409);
+        assert(post("/accounts", &login("eve", "short")).status == 422);
+        assert(post("/sessions", &login("ada", "wrong horse")).status == 401);
+        assert(post("/sessions", &login("eve", "correct horse")).status == 401);
+        assert(post("/tasks", &title(" ")).status == 422);
+        assert(post("/tasks", &login("a", "b")).status == 400);
+        assert(answer(&Request::get("/tasks")).status == 401);
+        assert(
+            answer(&Request::get("/tasks").with_header("Authorization", "Bearer x")).status == 401,
+        );
+    }
+    assert(!log.iter().any(|l| l.contains("horse")));
+}

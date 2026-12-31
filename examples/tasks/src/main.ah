@@ -1,0 +1,36 @@
+//! A service where people sign up and keep a list of tasks. It needs a PostgreSQL database:
+//!
+//!     TASKS_DATABASE=postgres://user:password@localhost/tasks ahom run examples/tasks
+//!
+//!     curl localhost:8080/accounts -d '{"name": "ada", "password": "correct horse"}'
+//!     curl localhost:8080/sessions -d '{"name": "ada", "password": "correct horse"}'
+//!     curl localhost:8080/tasks -H "Authorization: Bearer TOKEN" -d '{"title": "Buy tea"}'
+//!     curl localhost:8080/tasks -H "Authorization: Bearer TOKEN"
+//!     curl -X PATCH localhost:8080/tasks/1 -H "Authorization: Bearer TOKEN" -d '{"done": true}'
+
+mod api;
+mod model;
+mod store;
+
+use std::app::{self, App};
+use std::db::{Db, DbError, Pool};
+use std::env::Env;
+use std::http::{self, Limits};
+use std::log::{Log, info};
+use std::net::Net;
+use std::os::IoError;
+use store::Store;
+
+fn main() fails { DbError, IoError } {
+    let Some(database) = Env::var("TASKS_DATABASE") else {
+        eprintln("TASKS_DATABASE has to name a database");
+        return;
+    };
+    let port = Env::var("TASKS_PORT").unwrap_or("8080".to_string());
+    provide { Db::postgres(Pool::new(&database, 10)?), Store::database } {
+        store::prepare()?;
+        let listener = Net::listen(&"127.0.0.1:{port}")?;
+        info(&"listening on http://localhost:{listener.port()}");
+        app::run(|| http::serve(&*listener, &Limits::usual(), |r| api::answer(r)));
+    }
+}

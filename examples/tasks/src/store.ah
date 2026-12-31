@@ -1,0 +1,197 @@
+//! Where accounts and tasks are kept: in a database, or in memory for tests.
+
+use crate::model::{Refusal, Task, TaskChange};
+use std::crypto::{hex, random_token, sha256};
+use std::db::{self, Db, DbError, ToSql};
+use std::random::Random;
+
+pub service Store {
+    fn add_account(name: &str, password_hash: &str) fails { Refusal, DbError };
+
+    /// The number of an account and what `hash_password` made of its password.
+    fn account(name: &str) -> Option<(i64, String)> fails { DbError };
+
+    /// Starts a session, and gives its token.
+    fn start_session(account: i64) -> String fails { DbError };
+
+    /// Whose session a token is for.
+    fn session(token: &str) -> Option<i64> fails { DbError };
+
+    fn tasks(account: i64) -> Vec<Task> fails { DbError };
+    fn add_task(account: i64, title: &str) -> Task fails { DbError };
+    fn change_task(account: i64, id: i64, change: &TaskChange) -> Task fails { Refusal, DbError };
+    fn remove_task(account: i64, id: i64) fails { Refusal, DbError };
+}
+
+/// Makes the tables.
+pub fn prepare() needs { Db } fails { DbError } {
+    db::migrate(&[("accounts", "create table accounts (
+                id bigserial primary key,
+                name text not null unique,
+                password text not null
+            );
+            create table sessions (
+                token text primary key,
+                account bigint not null references accounts on delete cascade,
+                ends timestamptz not null default now() + interval '30 days'
+            )"), ("tasks", "create table tasks (
+                id bigserial primary key,
+                account bigint not null references accounts on delete cascade,
+                title text not null,
+                done boolean not null default false
+            );
+            create index on tasks (account)")])?;
+}
+
+/// Someone who reads the database should not be able to use the sessions in it.
+fn digest(token: &str) -> String {
+    hex(&sha256(&token.bytes().collect()))
+}
+
+pub layer Store::database needs { Db, Random } {
+    fn add_account(name: &str, password_hash: &str) fails { Refusal, DbError } {
+        let sql = "insert into accounts (name, password) values ($1, $2) on conflict do nothing";
+        if Db::execute(sql, &[name.to_sql(), password_hash.to_sql()])? == 0 {
+            fail Refusal::NameTaken;
+        }
+    }
+
+    fn account(name: &str) -> Option<(i64, String)> fails { DbError } {
+        let rows = Db::query(
+            "select id, password from accounts where name = $1",
+            &[name.to_sql()],
+        )?;
+        match rows.first() {
+            Some(row) => Some((row.get("id")?, row.get("password")?)),
+            None => None,
+        }
+    }
+
+    fn start_session(account: i64) -> String fails { DbError } {
+        let token = random_token();
+        let sql = "insert into sessions (token, account) values ($1, $2)";
+        Db::execute(sql, &[digest(&token).to_sql(), account.to_sql()])?;
+        token
+    }
+
+    fn session(token: &str) -> Option<i64> fails { DbError } {
+        let sql = "select account from sessions where token = $1 and ends > now()";
+        match Db::query(sql, &[digest(token).to_sql()])?.first() {
+            Some(row) => Some(row.get("account")?),
+            None => None,
+        }
+    }
+
+    fn tasks(account: i64) -> Vec<Task> fails { DbError } {
+        let sql = "select id, title, done from tasks where account = $1 order by id";
+        db::all(sql, &[account.to_sql()])?
+    }
+
+    fn add_task(account: i64, title: &str) -> Task fails { DbError } {
+        let sql = "insert into tasks (account, title) values ($1, $2) returning id, title, done";
+        db::first::<Task>(sql, &[account.to_sql(), title.to_sql()])?.unwrap()
+    }
+
+    fn change_task(account: i64, id: i64, change: &TaskChange) -> Task fails { Refusal, DbError } {
+        let sql = "update tasks set title = coalesce($3, title), done = coalesce($4, done)
+            where account = $1 and id = $2 returning id, title, done";
+        let args = [account.to_sql(), id.to_sql(), change.title.to_sql(), change.done.to_sql()];
+        match db::first::<Task>(sql, &args)? {
+            Some(task) => task,
+            None => fail Refusal::NoSuchTask,
+        }
+    }
+
+    fn remove_task(account: i64, id: i64) fails { Refusal, DbError } {
+        let sql = "delete from tasks where account = $1 and id = $2";
+        if Db::execute(sql, &[account.to_sql(), id.to_sql()])? == 0 {
+            fail Refusal::NoSuchTask;
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Account {
+    name: String,
+    password: String,
+    sessions: Vec<String>,
+    tasks: Vec<Task>,
+}
+
+/// Accounts are counted from 0 here, and tasks from 1.
+pub layer Store::memory(mut accounts: Vec<Account>, mut last: i64) {
+    fn add_account(name: &str, password_hash: &str) fails { Refusal, DbError } {
+        if accounts.iter().any(|a| a.name == name) {
+            fail Refusal::NameTaken;
+        }
+        accounts.push(Account {
+            name: name.to_string(),
+            password: password_hash.to_string(),
+            sessions: Vec::new(),
+            tasks: Vec::new(),
+        });
+    }
+
+    fn account(name: &str) -> Option<(i64, String)> fails { DbError } {
+        for (i, a) in accounts.iter().enumerate() {
+            if a.name == name {
+                return Some((i as i64, a.password.clone()));
+            }
+        }
+        None
+    }
+
+    fn start_session(account: i64) -> String fails { DbError } {
+        last += 1;
+        let token = "token{last}";
+        accounts[account as usize].sessions.push(token.clone());
+        token
+    }
+
+    fn session(token: &str) -> Option<i64> fails { DbError } {
+        for (i, a) in accounts.iter().enumerate() {
+            if a.sessions.iter().any(|t| t == token) {
+                return Some(i as i64);
+            }
+        }
+        None
+    }
+
+    fn tasks(account: i64) -> Vec<Task> fails { DbError } {
+        accounts[account as usize].tasks.clone()
+    }
+
+    fn add_task(account: i64, title: &str) -> Task fails { DbError } {
+        last += 1;
+        let task = Task { id: last, title: title.to_string(), done: false };
+        accounts[account as usize].tasks.push(task.clone());
+        task
+    }
+
+    fn change_task(account: i64, id: i64, change: &TaskChange) -> Task fails { Refusal, DbError } {
+        for t in &mut accounts[account as usize].tasks {
+            if t.id == id {
+                if let Some(title) = &change.title {
+                    t.title = title.clone();
+                }
+                t.done = change.done.unwrap_or(t.done);
+                return t.clone();
+            }
+        }
+        fail Refusal::NoSuchTask
+    }
+
+    fn remove_task(account: i64, id: i64) fails { Refusal, DbError } {
+        let tasks = &mut accounts[account as usize].tasks;
+        let before = tasks.len();
+        tasks.retain(|t| t.id != id);
+        if tasks.len() == before {
+            fail Refusal::NoSuchTask;
+        }
+    }
+}
+
+/// An empty store in memory.
+pub fn nothing() -> Vec<Account> {
+    Vec::new()
+}

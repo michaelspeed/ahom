@@ -166,6 +166,7 @@ fn native(exe: &Path, number: usize) -> Outcome {
         // Freed memory is overwritten, and what is never freed is reported.
         .envs([("AHOM_COUNT", "1"), ("MallocScribble", "1"), ("MallocNanoZone", "0")])
         .env("AHOM_PROGRAM", number.to_string())
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -564,4 +565,12 @@ fn the_database_client_works() {
     let wanted = std::fs::read_to_string(folder.join("postgres.out")).unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), wanted);
     assert!(out.status.success());
+}
+
+#[test]
+fn the_tests_of_the_examples_pass() {
+    for path in ["examples/notes.ah", "examples/tasks", "examples/contracts.ah"] {
+        let (status, out, err) = ahom(&["test", path]);
+        assert_eq!(status, 0, "{path}: {out}{err}");
+    }
 }

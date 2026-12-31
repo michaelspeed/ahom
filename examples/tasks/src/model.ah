@@ -1,0 +1,57 @@
+//! What the service is about. Nothing here knows of HTTP or of a database.
+
+use std::db::FromRow;
+use std::json::{FromJson, ToJson};
+
+#[derive(ToJson, FromJson, FromRow, Clone, Eq, Debug)]
+pub struct Task {
+    pub id: i64,
+    pub title: String,
+    pub done: bool,
+}
+
+#[derive(FromJson)]
+pub struct NewTask {
+    pub title: String,
+}
+
+/// Only what is there changes.
+#[derive(FromJson)]
+pub struct TaskChange {
+    pub title: Option<String>,
+    pub done: Option<bool>,
+}
+
+#[derive(FromJson)]
+pub struct Login {
+    pub name: String,
+    pub password: String,
+}
+
+/// Why something cannot be done.
+#[derive(Clone, Eq, Debug)]
+pub enum Refusal {
+    NameTaken,
+    WrongPassword,
+    NoSuchTask,
+    NotSignedIn,
+    Invalid(String),
+}
+
+pub fn check_title(title: &str) fails { Refusal } {
+    if title.trim().is_empty() {
+        fail Refusal::Invalid("a task needs a title".to_string());
+    }
+    if title.len() > 500 {
+        fail Refusal::Invalid("this title is too long".to_string());
+    }
+}
+
+pub fn check_login(login: &Login) fails { Refusal } {
+    if login.name.trim().is_empty() || login.name.len() > 100 {
+        fail Refusal::Invalid("a name has between 1 and 100 bytes".to_string());
+    }
+    if login.password.len() < 8 {
+        fail Refusal::Invalid("a password has at least 8 bytes".to_string());
+    }
+}
