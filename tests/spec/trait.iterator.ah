@@ -248,3 +248,114 @@ fn main() {
 //= true false true
 //= Ok(3) Err("3 is odd")
 //= Err(8) 8
+
+//# lists_as_items: run
+fn pairs(n: usize) -> Vec<usize> { Vec::from([n, n + 1]) }
+fn total<I: IntoIterator<Item = usize>>(items: I) -> usize {
+    let mut sum = 0;
+    for x in items { sum += x; }
+    sum
+}
+fn main() {
+    let v = Vec::from([1usize, 2, 3]);
+    let w: Vec<usize> = v.iter().chain(&v).map(|x| *x).collect();
+    println("{w:?}");
+    println("{v.iter().flat_map(|x| pairs(*x)).collect():?}");
+    println("{v.iter().zip(["a", "b"]).collect():?}");
+    println("{(0..2usize).chain([7]).collect():?}");
+    let mut o = Vec::new();
+    o.extend(v.clone()); o.extend([9]); o.extend(0..2);
+    println("{o:?} {total(o.clone())} {total(0..4)} {total([4, 5])}");
+    let mut a = Vec::from([1]); let mut b = Vec::from([2]);
+    for x in a.iter_mut().chain(&mut b) { *x += 10; }
+    println("{a:?} {b:?} {v.iter().flat_map(|x| [*x; 2]).count()}");
+    let e = Vec::from([Vec::from([1]), Vec::from([2, 3])]);
+    println("{e.iter().flat_map(|x| x).collect():?} {(0..3).flat_map(|n| 0..n).collect():?}");
+}
+//= [1, 2, 3, 1, 2, 3]
+//= [1, 2, 2, 3, 3, 4]
+//= [(1, "a"), (2, "b")]
+//= [0, 1, 7]
+//= [1, 2, 3, 9, 0, 1] 16 6 9
+//= [11] [12] 6
+//= [1, 2, 3] [0, 0, 1]
+
+//# own_list: run
+struct Bag {
+    a: i32,
+    b: i32,
+}
+
+impl IntoIterator for Bag {
+    type Item = i32;
+    type Iter = Items<i32>;
+
+    fn into_iter(self) -> Items<i32> {
+        Vec::from([self.a, self.b]).into_iter()
+    }
+}
+
+fn main() {
+    for x in (Bag { a: 3, b: 4 }) {
+        println("{x}");
+    }
+    let mut all = Vec::from([0]);
+    all.extend(Bag { a: 1, b: 2 });
+    println("{all:?}");
+}
+//= 3
+//= 4
+//= [0, 1, 2]
+
+//# items_stay_borrowed: error E0407
+fn main() {
+    let mut v = Vec::from([1]);
+    let it = v.iter().chain(&v);
+    v.push(2);
+    println("{it.count()}");
+}
+
+//# a_reference_as_self: error E0408
+trait Give {
+    type Out;
+    fn give(self) -> Self::Out;
+}
+
+impl Give for &Vec<i32> {
+    type Out = &i32;
+
+    fn give(self) -> &i32 {
+        &self[0]
+    }
+}
+
+fn main() {
+    let r;
+    {
+        let v = Vec::from([1]);
+        r = (&v).give();
+    }
+    println("{r}");
+}
+
+//# implemented_for_all_iterators: error E0102
+struct One {}
+
+impl Iterator for One {
+    type Item = i32;
+
+    fn next(&mut self) -> Option<i32> {
+        None
+    }
+}
+
+impl IntoIterator for One {
+    type Item = i32;
+    type Iter = One;
+
+    fn into_iter(self) -> One {
+        self
+    }
+}
+
+fn main() {}

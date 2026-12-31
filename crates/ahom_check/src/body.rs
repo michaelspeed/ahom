@@ -10,8 +10,8 @@ use crate::fail::Handler;
 use crate::tir::{self, Builtin, Expr, ExprKind, FnId, FnKind, LocalId, LoopId, Shape};
 use crate::traits::{Answer, Source};
 use crate::ty::{
-    AdtId, Cap, DROP, FN, FN_ONCE, ITERATOR, IntTy, NEG, NOT, Pred, TraitRef, Ty, home, op_trait,
-    trait_op,
+    AdtId, Cap, DROP, FN, FN_ONCE, INTO_ITERATOR, ITERATOR, IntTy, NEG, NOT, Pred, TraitRef, Ty,
+    home, op_trait, trait_op,
 };
 use ahom_syntax::ast::{self, BinOp, Block, Cond, Ident, LitKind, StmtKind, UnOp};
 use ahom_syntax::{Diagnostic, Span};
@@ -1723,6 +1723,7 @@ impl<'c, 'a> Body<'c, 'a> {
                     }
                     _ => iter,
                 };
+                let iter = self.walked(iter);
                 let item = self.iterated(&iter);
                 let by_next = self.by_next(&iter.ty) && item != Ty::Error;
                 self.scoped(|s| {
@@ -1979,6 +1980,28 @@ impl<'c, 'a> Body<'c, 'a> {
             Ty::Ref(_, t) => !matches!(self.at(&t), Ty::Vec(_) | Ty::Array(..) | Ty::Slice(_)),
             _ => true,
         }
+    }
+
+    /// Makes an iterator from a value of a type that implements only `IntoIterator`.
+    pub fn walked(&mut self, iter: Expr) -> Expr {
+        let ty = self.ck.normalize(&self.full(&iter.ty));
+        let has = |s: &Self, id| {
+            let tr = TraitRef { id, args: Vec::new() };
+            !matches!(s.ck.solve(&ty, &tr), Answer::No)
+        };
+        if matches!(ty, Ty::Infer(_)) || !self.by_next(&ty) {
+            return iter;
+        }
+        if has(self, ITERATOR) || !has(self, INTO_ITERATOR) {
+            return iter;
+        }
+        let span = iter.span;
+        let tr = TraitRef { id: INTO_ITERATOR, args: Vec::new() };
+        let out = Ty::Assoc(Box::new(ty.clone()), tr.clone(), "Iter".into());
+        self.require(&[Pred { ty: ty.clone(), tr, assoc: Vec::new() }], &[], span);
+        let out = self.inst(&out, &[], span);
+        let into = self.ck.traits[INTO_ITERATOR].fns["into_iter"];
+        mk(ExprKind::Call(into, vec![ty], vec![iter]), out, span)
     }
 
     /// The items of a type that implements `Iterator` in Ahom.

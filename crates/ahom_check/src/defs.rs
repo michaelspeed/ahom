@@ -39,6 +39,8 @@ pub enum Def {
     Vec,
     Box,
     Range,
+    /// What the methods that walk lists and texts return.
+    Items,
     /// A host service.
     Service(usize),
     Layer(usize),
@@ -1276,6 +1278,7 @@ impl<'a> Checker<'a> {
             "Vec" => Def::Vec,
             "Box" => Def::Box,
             "Range" => Def::Range,
+            "Items" => Def::Items,
             _ => return None,
         })
     }
@@ -2490,7 +2493,7 @@ impl<'a> Checker<'a> {
     ) -> Option<Ty> {
         let allow = std::mem::take(&mut self.allow);
         let kinds: Vec<Option<IntTy>> = match def {
-            Def::Vec | Def::Box | Def::Range => vec![None],
+            Def::Vec | Def::Box | Def::Range | Def::Items => vec![None],
             Def::Adt(id) => self.adts[id].generics.iter().map(|g| g.of).collect(),
             Def::Alias(id) => {
                 self.names_only(&self.aliases[id].ast.generics).iter().map(|g| g.of).collect()
@@ -2534,6 +2537,7 @@ impl<'a> Checker<'a> {
             Def::Vec => Ty::Vec(Box::new(tys.remove(0))),
             Def::Range => Ty::Range(Box::new(tys.remove(0))),
             Def::Box => Ty::Box(Box::new(tys.remove(0))),
+            Def::Items => Ty::Iter(Box::new(tys.remove(0))),
             Def::Adt(id) => Ty::Adt(id, tys),
             Def::Alias(id) => {
                 let alias = &mut self.aliases[id];
@@ -2583,7 +2587,7 @@ impl<'a> Checker<'a> {
             Ty::Vec(t) => format!("Vec<{}>", self.show(t)),
             Ty::Box(t) => format!("Box<{}>", self.show(t)),
             Ty::Range(t) => format!("Range<{}>", self.show(t)),
-            Ty::Iter(t) => format!("iterator of {}", self.show(t)),
+            Ty::Iter(t) => format!("Items<{}>", self.show(t)),
             Ty::Ref(true, t) => format!("&mut {}", self.show(t)),
             Ty::Ref(false, t) => format!("&{}", self.show(t)),
             Ty::Ptr(true, t) => format!("*mut {}", self.show(t)),

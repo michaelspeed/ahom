@@ -43,6 +43,7 @@ impl<'a> Body<'_, 'a> {
         }
         if let (Builtin::ForAll | Builtin::Exists, [items, holds]) = (b, args) {
             let mut items = self.expr(items, None);
+            items = self.walked(items);
             let item = self.iterated(&items);
             if self.by_next(&items.ty) && item != Ty::Error {
                 let collect = self.ck.traits[ITERATOR].fns["collect"];

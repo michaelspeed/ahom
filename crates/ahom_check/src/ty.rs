@@ -122,7 +122,7 @@ pub enum Ty {
     Vec(Box<Ty>),
     Box(Box<Ty>),
     Range(Box<Ty>),
-    /// What `chars()`, `iter()` and the like return. It gets a real name along with traits.
+    /// `Items<T>`: what `chars()`, `iter()` and the like return.
     Iter(Box<Ty>),
     Ref(bool, Box<Ty>),
     /// `*mut T` or `*const T`.
@@ -304,6 +304,7 @@ pub const FN_MUT: TraitId = FN + 1;
 pub const FN_ONCE: TraitId = FN + 2;
 pub const ITERATOR: TraitId = FN + 3;
 pub const DROP: TraitId = FN + 4;
+pub const INTO_ITERATOR: TraitId = FN + 5;
 
 /// The trait behind an arithmetic operator.
 pub fn op_trait(op: BinOp) -> TraitId {

@@ -829,7 +829,10 @@ impl<'c, 'a> Flow<'c, 'a> {
         };
         for i in sources {
             let Some(regs) = out.get(i) else { continue };
-            let skip = usize::from(matches!(params[i], Ty::Ref(..))).min(regs.len());
+            // With `self` by value, the reference is a part of the type and not a borrow of it.
+            let whole = fixed && ck.fns[id].self_kind == Some(SelfKind::Value);
+            let borrow = matches!(params[i], Ty::Ref(..)) && !whole;
+            let skip = usize::from(borrow).min(regs.len());
             all.extend(&regs[if fixed { skip } else { 0 }..]);
             inner.extend(&regs[skip..]);
         }

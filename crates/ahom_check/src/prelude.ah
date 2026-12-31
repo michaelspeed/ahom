@@ -130,8 +130,8 @@ pub trait Iterator {
         Filter { items: self, f }
     }
 
-    /// Joins the items of the iterators that `f` makes.
-    fn flat_map<J: Iterator, F: FnMut(Self::Item) -> J>(self, f: F) -> FlatMap<Self, F, J> {
+    /// Joins the items of the lists or iterators that `f` makes.
+    fn flat_map<J: IntoIterator, F: FnMut(Self::Item) -> J>(self, f: F) -> FlatMap<Self, F, J> {
         FlatMap { items: self, f, now: None }
     }
 
@@ -141,12 +141,12 @@ pub trait Iterator {
     }
 
     /// Ends as soon as one of the two does.
-    fn zip<J: Iterator>(self, other: J) -> Zip<Self, J> {
-        Zip { a: self, b: other }
+    fn zip<J: IntoIterator>(self, other: J) -> Zip<Self, J::Iter> {
+        Zip { a: self, b: other.into_iter() }
     }
 
-    fn chain<J: Iterator<Item = Self::Item>>(self, other: J) -> Chain<Self, J> {
-        Chain { a: Some(self), b: other }
+    fn chain<J: IntoIterator<Item = Self::Item>>(self, other: J) -> Chain<Self, J::Iter> {
+        Chain { a: Some(self), b: other.into_iter() }
     }
 
     fn take(self, n: usize) -> Take<Self> {
@@ -354,6 +354,14 @@ pub trait Iterator {
 /// What happens when a value ends. Its fields end after that.
 pub trait Drop {
     fn drop(&mut self);
+}
+
+/// What `for` can walk, and what can be given where items are wanted: iterators and lists.
+pub trait IntoIterator {
+    type Item;
+    type Iter: Iterator<Item = Self::Item>;
+
+    fn into_iter(self) -> Self::Iter;
 }
 
 /// Ends a value now, instead of at the end of its block.
@@ -598,6 +606,78 @@ pub enum Ordering {
     Greater,
 }
 
+impl<I: Iterator> IntoIterator for I {
+    type Item = I::Item;
+    type Iter = I;
+
+    fn into_iter(self) -> I {
+        self
+    }
+}
+
+impl<T> IntoIterator for Vec<T> {
+    type Item = T;
+    type Iter = Items<T>;
+
+    fn into_iter(self) -> Items<T> {
+        self.into_iter()
+    }
+}
+
+impl<T, const N: usize> IntoIterator for [T; N] {
+    type Item = T;
+    type Iter = Items<T>;
+
+    fn into_iter(self) -> Items<T> {
+        Vec::from(self).into_iter()
+    }
+}
+
+impl<T> IntoIterator for &Vec<T> {
+    type Item = &T;
+    type Iter = Items<&T>;
+
+    fn into_iter(self) -> Items<&T> {
+        self.iter()
+    }
+}
+
+impl<T> IntoIterator for &[T] {
+    type Item = &T;
+    type Iter = Items<&T>;
+
+    fn into_iter(self) -> Items<&T> {
+        self.iter()
+    }
+}
+
+impl<T, const N: usize> IntoIterator for &[T; N] {
+    type Item = &T;
+    type Iter = Items<&T>;
+
+    fn into_iter(self) -> Items<&T> {
+        self.iter()
+    }
+}
+
+impl<T> IntoIterator for &mut Vec<T> {
+    type Item = &mut T;
+    type Iter = Items<&mut T>;
+
+    fn into_iter(self) -> Items<&mut T> {
+        self.iter_mut()
+    }
+}
+
+impl<T> IntoIterator for &mut [T] {
+    type Item = &mut T;
+    type Iter = Items<&mut T>;
+
+    fn into_iter(self) -> Items<&mut T> {
+        self.iter_mut()
+    }
+}
+
 impl<I: Iterator> Iterator for &mut I {
     type Item = I::Item;
 
@@ -678,13 +758,13 @@ impl<I: Iterator, F: FnMut(&I::Item) -> bool> Iterator for Filter<I, F> {
     }
 }
 
-pub struct FlatMap<I, F, J> {
+pub struct FlatMap<I, F, J: IntoIterator> {
     items: I,
     f: F,
-    now: Option<J>,
+    now: Option<J::Iter>,
 }
 
-impl<I: Iterator, J: Iterator, F: FnMut(I::Item) -> J> Iterator for FlatMap<I, F, J> {
+impl<I: Iterator, J: IntoIterator, F: FnMut(I::Item) -> J> Iterator for FlatMap<I, F, J> {
     type Item = J::Item;
 
     fn next(&mut self) -> Option<J::Item> {
@@ -695,7 +775,7 @@ impl<I: Iterator, J: Iterator, F: FnMut(I::Item) -> J> Iterator for FlatMap<I, F
                 }
             }
             match self.items.next() {
-                Some(x) => self.now = Some((self.f)(x)),
+                Some(x) => self.now = Some((self.f)(x).into_iter()),
                 None => return None,
             }
         }

@@ -125,15 +125,18 @@ impl<'a> Checker<'a> {
             let t = &self.traits[p.tr.id];
             let args: Vec<Ty> = std::iter::once(p.ty.clone()).chain(p.tr.args.clone()).collect();
             if depth < 4 {
+                // `T: Iterator<Item = u8>` makes a bound on `T::Item` one on `u8`.
+                let mut known = |t: &Ty| match t {
+                    Ty::Assoc(on, tr, name) if **on == p.ty && *tr == p.tr => {
+                        p.assoc.iter().find(|(n, _)| n == name).map(|(_, t)| t.clone())
+                    }
+                    _ => None,
+                };
                 for s in t.supers.iter().chain(t.assoc.iter().flat_map(|(_, bounds)| bounds)) {
                     let mut s = s.subst(&args);
-                    // `T: Iterator<Item = u8>` makes a bound on `T::Item` one on `u8`.
-                    if let Ty::Assoc(on, tr, name) = &s.ty
-                        && **on == p.ty
-                        && *tr == p.tr
-                        && let Some((_, t)) = p.assoc.iter().find(|(n, _)| n == name)
-                    {
-                        s.ty = t.clone();
+                    s.ty = s.ty.map(&mut known);
+                    for t in s.tr.args.iter_mut().chain(s.assoc.iter_mut().map(|a| &mut a.1)) {
+                        *t = t.map(&mut known);
                     }
                     todo.push((s, depth + 1));
                 }
@@ -663,6 +666,16 @@ impl<'a> Checker<'a> {
         self.error("E0102", name.span, format!("`{}` is defined twice", name.name));
     }
 
+    /// Whether an `impl` for every type with some trait leaves out `ty`, which lacks that trait.
+    fn apart(&self, def: &ImplDef, ty: &Ty) -> bool {
+        let Ty::Param(i, _) = &def.ty else { return false };
+        let lacks = |p: &Pred| {
+            let on = matches!(&p.ty, Ty::Param(j, _) if i == j);
+            on && p.tr.args.is_empty() && matches!(self.solve(ty, &p.tr), Answer::No)
+        };
+        !matches!(ty, Ty::Param(..)) && def.preds.iter().any(lacks)
+    }
+
     /// Checks an `impl` of a trait once every header is known.
     pub fn check_impl(&mut self, at: usize) {
         let def = &self.trait_impls[at];
@@ -674,6 +687,8 @@ impl<'a> Checker<'a> {
             // The parameters of the two are unrelated.
             let same = o.id == tr.id
                 && crate::defs::overlaps(&other.ty, &ty)
+                && !self.apart(other, &ty)
+                && !self.apart(def, &other.ty)
                 && o.args.iter().zip(&tr.args).all(|(a, b)| crate::defs::overlaps(a, b));
             if same {
                 let message = format!("`{name}` is implemented twice for `{}`", self.show(&ty));

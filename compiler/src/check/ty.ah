@@ -72,6 +72,11 @@ impl IntTy {
     }
 }
 
+/// Types of the prelude, by their numbers.
+pub const OPTION: AdtId = 0;
+pub const RESULT: AdtId = 1;
+pub const TRIED: AdtId = 2;
+
 pub type AdtId = usize;
 pub type TraitId = usize;
 

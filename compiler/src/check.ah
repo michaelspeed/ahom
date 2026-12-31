@@ -1,4 +1,5 @@
 //! Finds out what a program means: names, types, and what is wrong with it.
 
+pub mod exhaust;
 pub mod tir;
 pub mod ty;

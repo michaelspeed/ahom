@@ -122,7 +122,7 @@ impl<T: Display> [T] {
 
 impl<T> Vec<T> {
     /// Adds all items of an iterator.
-    pub fn extend<I: Iterator<Item = T>>(&mut self, items: I) {
+    pub fn extend<I: IntoIterator<Item = T>>(&mut self, items: I) {
         for x in items {
             self.push(x);
         }
