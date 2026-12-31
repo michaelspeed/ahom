@@ -1,0 +1,687 @@
+//! The typed tree that checking produces. Names are resolved, and every borrow, dereference and
+//! conversion that the source leaves out is explicit.
+
+use super::ty::{AdtId, Cap, IntTy, Ty};
+use crate::source::Span;
+pub use crate::ast::{BinOp, UnOp};
+
+pub type FnId = usize;
+pub type ConstId = usize;
+pub type LocalId = usize;
+pub type LoopId = usize;
+
+pub struct Program {
+    pub adts: Vec<Adt>,
+    pub fns: Vec<Fn>,
+    pub consts: Vec<Body>,
+    pub closures: Vec<ClosureCode>,
+    /// The functions behind each `dyn Trait`, for each type used as one.
+    pub tables: Vec<Vec<FnId>>,
+    pub examples: Vec<Example>,
+    pub subjects: Vec<Subject>,
+    /// What `ahom_verify` has to prove.
+    pub proofs: Vec<Proof>,
+    /// What a native program is linked with.
+    pub libraries: Vec<Library>,
+    /// Whether it uses raw pointers or functions of C, which the interpreter cannot do.
+    pub native: bool,
+    pub main: FnId,
+}
+
+#[derive(Clone, Debug)]
+pub struct Library {
+    pub name: String,
+    /// One of the frameworks of macOS.
+    pub framework: bool,
+}
+
+pub struct Adt {
+    pub name: String,
+    pub is_enum: bool,
+    pub generics: usize,
+    pub caps: Vec<Cap>,
+    /// Functions from an `impl` of the traits in `Cap`, by their position there.
+    pub glue: [Option<FnId>; 6],
+    /// Runs when a value ends.
+    pub destructor: Option<FnId>,
+    pub variants: Vec<Variant>,
+    pub invariant: Option<Contract>,
+    /// A type of `std` with private fields, which nobody can fill in from outside.
+    pub closed: bool,
+}
+
+pub struct Variant {
+    pub name: String,
+    pub shape: Shape,
+    pub fields: Vec<(String, Ty)>,
+}
+
+#[derive(Clone, Copy, Eq, Debug)]
+pub enum Shape {
+    Unit,
+    Tuple,
+    Named,
+}
+
+#[derive(Clone)]
+pub struct Fn {
+    pub name: String,
+    pub params: Vec<Pat>,
+    pub body: Body,
+    /// What `old(..)` in the contracts of loops stands for, computed at the start.
+    pub olds: Vec<(LocalId, Expr)>,
+    /// Its own contract, after the one of the trait that it implements.
+    pub contracts: Vec<Contract>,
+    /// The struct with invariants that its `impl` belongs to.
+    pub own: Option<AdtId>,
+    /// The parameters that are `&mut` references to that struct.
+    pub keeps: Vec<usize>,
+    /// The name that C knows it by. Then `body` holds nothing.
+    pub foreign: Option<String>,
+    /// Whether it belongs to `std`.
+    pub std: bool,
+    /// Whether it comes with the names that every program has.
+    pub prelude: bool,
+    pub marks: Marks,
+}
+
+/// The attributes of a function that ask for a proof.
+#[derive(Clone, Copy, Eq, Debug)]
+pub struct Marks {
+    pub verified: bool,
+    /// It also comes to an end, which includes `verified`.
+    pub total: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Proof {
+    /// `None` if no types are known that its type parameters allow.
+    pub id: Option<FnId>,
+    pub name: String,
+    pub span: Span,
+    pub marks: Marks,
+    /// Its parameters, as they are written.
+    pub names: Vec<String>,
+    /// The type arguments that it is proved for, as text. Empty if it has no type parameters.
+    pub args: String,
+}
+
+#[derive(Clone)]
+pub struct Body {
+    pub locals: usize,
+    /// The type it was declared with. The one of `expr` may be `!`.
+    pub ty: Ty,
+    pub expr: Expr,
+}
+
+#[derive(Clone, Debug)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub ty: Ty,
+    pub span: Span,
+    /// For a place that is read: the value leaves the place instead of being copied.
+    pub moves: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum TextPart {
+    Text(String),
+    Value { expr: Expr, debug: bool },
+}
+
+#[derive(Clone, Debug)]
+pub struct Base {
+    pub expr: Box<Expr>,
+    /// The fields taken from it, and whether each one is moved.
+    pub fields: Vec<(usize, Ty, bool)>,
+}
+
+#[derive(Clone, Debug)]
+pub enum ExprKind {
+    /// The bits of a `u128` are kept as they are.
+    Int(i128),
+    Float(f64),
+    Bool(bool),
+    Char(char),
+    Str(String),
+    Text(Vec<TextPart>),
+    Const(ConstId, Vec<Ty>),
+    /// A reference to the one value of a `static`.
+    Static(ConstId),
+    Tuple(Vec<Expr>),
+    Array(Vec<Expr>),
+    /// The type says how often.
+    Repeat(Box<Expr>),
+    /// The value of a constant parameter. It is a number once `mono` has run.
+    Param(usize),
+    /// Fields are in the order they were written, each with its position.
+    Adt { adt: AdtId, variant: usize, fields: Vec<(usize, Expr)>, base: Option<Base> },
+    Unary(UnOp, Box<Expr>),
+    Binary(BinOp, Box<Expr>, Box<Expr>),
+    /// The value is computed before the place.
+    Assign(Option<BinOp>, Box<Expr>, Box<Expr>),
+    Range { lo: Option<Box<Expr>>, hi: Option<Box<Expr>>, inclusive: bool },
+    Cast(Box<Expr>),
+    /// The type arguments are gone once `mono` has run, and so are calls of trait functions.
+    Call(FnId, Vec<Ty>, Vec<Expr>),
+    Builtin(Builtin, Vec<Expr>),
+    /// A function as a value.
+    FnValue(FnId, Vec<Ty>),
+    /// Calls a value: a function pointer, a closure, or a reference to either.
+    CallValue(Box<Expr>, Vec<Expr>),
+    /// Calls entry `slot` of the table that belongs to the first argument, a `&dyn Trait`.
+    CallDyn(usize, Vec<Expr>),
+    /// The code is there until `mono` moves it to `Program::closures`.
+    Closure { id: usize, captures: Vec<Capture>, code: Option<Box<ClosureCode>> },
+    // Places
+    Local(LocalId),
+    Field(Box<Expr>, usize),
+    Index(Box<Expr>, Box<Expr>),
+    /// Part of a sequence or string, picked by a range.
+    Slice(Box<Expr>, Box<Expr>),
+    Deref(Box<Expr>),
+    // End of places
+    Ref(bool, Box<Expr>),
+    /// `&Vec<T>` or `&[T; N]` to `&[T]`, or `&String` to `&str`.
+    Unsize(Box<Expr>),
+    /// Makes a `&dyn Trait` or `Box<dyn Trait>`, with a table from `Program::tables`.
+    ToDyn(Box<Expr>, usize),
+    Block(Vec<Stmt>, Option<Box<Expr>>),
+    /// Tests a pattern, and binds its names when it matches.
+    Let(Pat, Box<Expr>),
+    If(Box<Expr>, Box<Expr>, Option<Box<Expr>>),
+    Match(Box<Expr>, Vec<Arm>),
+    Loop(LoopId, Box<Expr>),
+    While(LoopId, Box<Expr>, Box<Expr>),
+    For { id: LoopId, pat: Pat, iter: Box<Expr>, body: Box<Expr> },
+    /// Starts counting the turns of a loop that has a `decreases`.
+    LoopStart(LocalId),
+    LoopCheck(Box<LoopCheck>),
+    Assert(Box<Clause>),
+    Break(LoopId, Option<Box<Expr>>),
+    Continue(LoopId),
+    Return(Option<Box<Expr>>),
+    Error,
+}
+
+impl ExprKind {
+    pub fn is_place(&self) -> bool {
+        (match self {
+            ExprKind::Local(_)
+            | ExprKind::Field(..)
+            | ExprKind::Index(..)
+            | ExprKind::Slice(..)
+            | ExprKind::Deref(_) => true,
+            _ => false,
+        })
+    }
+}
+
+/// A condition that is checked while running, with what its message needs.
+#[derive(Clone, Debug)]
+pub struct Clause {
+    pub expr: Expr,
+    /// As it was written.
+    pub text: String,
+    /// The variables that belong to it.
+    pub locals: Range<LocalId>,
+    /// It only looks at values. Reading one copies it, whatever its type is.
+    pub pure: bool,
+    /// For a refined type: its name, and what the value is called.
+    pub refined: Option<(String, String)>,
+    /// Places whose values help to see why it is false.
+    pub shown: Vec<(String, Expr)>,
+}
+
+/// An `example` clause or a `test` block.
+#[derive(Clone, Debug)]
+pub struct Example {
+    pub name: String,
+    pub span: Span,
+    pub locals: usize,
+    /// For an `example`: what has to be true.
+    pub clause: Option<Clause>,
+    pub body: Option<Expr>,
+    /// Values that a test asks for.
+    pub params: Vec<Pat>,
+    /// It runs in every order that its tasks can have.
+    pub orders: bool,
+    /// Whether `ahom bench` measures it.
+    pub bench: bool,
+    pub names: Vec<String>,
+}
+
+/// A function with a contract, which `ahom test` can call with made-up arguments.
+#[derive(Clone, Debug)]
+pub struct Subject {
+    pub id: FnId,
+    pub names: Vec<String>,
+}
+
+/// Checked before each turn of a loop.
+#[derive(Clone, Debug)]
+pub struct LoopCheck {
+    pub invariants: Vec<Clause>,
+    pub decreases: Option<Clause>,
+    /// Holds what `decreases` gave in the turn before.
+    pub last: LocalId,
+}
+
+/// The contract of a function, or the invariants of a struct, whose only parameter is `&self`. It
+/// has its own variables, and its parameters keep the values from the start of the call.
+#[derive(Clone, Debug)]
+pub struct Contract {
+    pub name: String,
+    pub params: Vec<Pat>,
+    pub locals: usize,
+    pub requires: Vec<Clause>,
+    pub olds: Vec<(LocalId, Expr)>,
+    pub result: Option<LocalId>,
+    pub ensures: Vec<Clause>,
+    pub modifies: Option<Modifies>,
+    pub decreases: Option<Clause>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Modifies {
+    pub span: Span,
+    pub places: Vec<Expr>,
+    /// Every `&mut` parameter: its position and its name.
+    pub params: Vec<(usize, String)>,
+}
+
+impl Clause {
+    pub fn exprs(&mut self) -> Vec<&mut Expr> {
+        let mut out: Vec<&mut Expr> = Vec::from([&mut self.expr]);
+        out.extend(self.shown.iter_mut().map(|s| &mut s.1));
+        out
+    }
+}
+
+impl Contract {
+    pub fn exprs(&mut self) -> Vec<&mut Expr> {
+        let mut out: Vec<&mut Expr> = Vec::new();
+        for c in self.requires.iter_mut() {
+            out.append(&mut c.exprs());
+        }
+        for c in self.ensures.iter_mut() {
+            out.append(&mut c.exprs());
+        }
+        if let Some(c) = &mut self.decreases {
+            out.append(&mut c.exprs());
+        }
+        out.extend(self.olds.iter_mut().map(|o| &mut o.1));
+        if let Some(m) = &mut self.modifies {
+            out.extend(m.places.iter_mut());
+        }
+        out
+    }
+}
+
+/// How a call uses the closure or function that it calls.
+#[derive(Clone, Copy, Eq, Ord, Debug)]
+pub enum FnKind {
+    Fn,
+    Mut,
+    Once,
+}
+
+#[derive(Clone, Debug)]
+pub struct Capture {
+    /// The variable, by its number outside. The closure's code uses the same number.
+    pub local: LocalId,
+    pub how: Bind,
+    pub ty: Ty,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClosureCode {
+    pub params: Vec<Pat>,
+    /// Known once `mono` has run, like the types of its variables.
+    pub ret: Ty,
+    pub body: Expr,
+    /// The variables that belong to the closure are the ones in this range.
+    pub locals: Range<LocalId>,
+    /// Given by `move`: takes every captured variable by value.
+    pub takes: bool,
+    pub kind: FnKind,
+}
+
+#[derive(Clone, Debug)]
+pub enum Stmt {
+    Let { pat: Pat, init: Expr, els: Option<Expr> },
+    /// A `let` without a value.
+    Declare { local: LocalId, mutable: bool, span: Span },
+    Expr(Expr),
+    /// Code that runs when the block is left. It and `RunDefers` are gone after `fail::expand`.
+    Defer(usize, Expr),
+    /// Such code, in the order it runs.
+    RunDefers(Vec<usize>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Arm {
+    pub pat: Pat,
+    pub guard: Option<Expr>,
+    pub body: Expr,
+}
+
+#[derive(Clone, Debug)]
+pub struct Pat {
+    pub kind: PatKind,
+    pub ty: Ty,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Eq, Debug)]
+pub enum Bind {
+    Copy,
+    Move,
+    Ref(bool),
+}
+
+#[derive(Clone, Debug)]
+pub enum Lit {
+    Int(i128),
+    Float(f64),
+    Bool(bool),
+    Char(char),
+    Str(String),
+}
+
+#[derive(Clone, Debug)]
+pub enum PatKind {
+    Wild,
+    Bind(LocalId, Bind, Option<Box<Pat>>),
+    Lit(Lit),
+    Range(Lit, Lit, bool),
+    /// Looks through a reference.
+    Deref(Box<Pat>),
+    Tuple(Vec<Pat>),
+    Variant(AdtId, usize, Vec<Pat>),
+    /// Patterns for the first items, and for the last ones if anything may stand between.
+    Slice(Vec<Pat>, Option<(Option<Box<Pat>>, Vec<Pat>)>),
+    Or(Vec<Pat>),
+}
+
+#[derive(Clone, Copy, Eq, Debug)]
+pub enum Builtin {
+    Print,
+    Eprint,
+    /// What `std` needs: reads a number, checks that bytes are text, and mixes a text into a hash.
+    HostFloat,
+    HostText,
+    /// Takes the last number out of a range.
+    HostBack,
+    HostHash,
+    /// A number that is another one each time that a native program runs.
+    HostSeed,
+    Panic,
+    /// Turned into its own expression as soon as it is called.
+    Assert,
+    /// Whether a function holds for every item, or for one.
+    ForAll,
+    Exists,
+    Clone,
+    ToString,
+    Wrapping(BinOp),
+    Checked(BinOp),
+    Pow,
+    Abs,
+    /// Compares two references, and gives an `Ordering`.
+    Cmp,
+    Min,
+    Max,
+    Sqrt,
+    Floor,
+    Ceil,
+    Round,
+    IsNan,
+    IsAlphabetic,
+    IsNumeric,
+    IsWhitespace,
+    Len,
+    IsEmpty,
+    StringNew,
+    Push,
+    PushStr,
+    Chars,
+    Bytes,
+    Lines,
+    Words,
+    Contains,
+    StartsWith,
+    EndsWith,
+    Trim,
+    Find,
+    AsStr,
+    VecNew,
+    VecFrom,
+    VecPush,
+    Pop,
+    Clear,
+    Insert,
+    Remove,
+    Truncate,
+    Items,
+    Has,
+    First,
+    Last,
+    Get,
+    Swap,
+    Sort,
+    Reverse,
+    ToVec,
+    BoxNew,
+    /// Before and after a call of a layer: other tasks wait. They do nothing where none exist.
+    Enter,
+    Leave,
+    /// Puts a value where a reference points and returns the old one.
+    Replace,
+    /// The next item of an iterator or range that the compiler knows.
+    Next,
+    /// The items of a `Vec` by value, or as `&mut`.
+    IntoItems,
+    ItemsMut,
+    Rev,
+    /// The largest or smallest value of an integer type.
+    IntMax(IntTy),
+    IntMin(IntTy),
+    /// The rest exists only in native programs. This one is about the type of its operand.
+    SizeOf,
+    /// The address of the first item, or of the first byte of a text.
+    AsPtr,
+    IsNull,
+    /// Moves a pointer by a number of values.
+    PtrAdd,
+    PtrRead,
+    /// Does not look at the value that was there.
+    PtrWrite,
+}
+
+impl Builtin {
+    /// Whether only `std` may use it.
+    pub fn is_host(self) -> bool {
+        use Builtin::*;
+        (match self {
+            Print | Eprint | HostFloat | HostBack | HostText | HostHash | HostSeed => true,
+            _ => false,
+        })
+    }
+
+    pub fn only_native(self) -> bool {
+        use Builtin::*;
+        (match self {
+            SizeOf | AsPtr | IsNull | PtrAdd | PtrRead | PtrWrite => true,
+            _ => false,
+        })
+    }
+}
+
+impl Expr {
+    /// The expressions directly inside this one, in the order they are evaluated.
+    pub fn children(&mut self) -> Vec<&mut Expr> {
+        let mut out: Vec<&mut Expr> = Vec::new();
+        match &mut self.kind {
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Char(_) => {}
+            ExprKind::Str(_) | ExprKind::Const(..) | ExprKind::Static(_) => {}
+            ExprKind::Param(_) | ExprKind::FnValue(..) | ExprKind::Local(_) => {}
+            ExprKind::LoopStart(_) | ExprKind::Continue(_) | ExprKind::Error => {}
+            ExprKind::Assert(c) => out.append(&mut c.exprs()),
+            ExprKind::LoopCheck(c) => {
+                for c in c.invariants.iter_mut() {
+                    out.append(&mut c.exprs());
+                }
+                if let Some(c) = &mut c.decreases {
+                    out.append(&mut c.exprs());
+                }
+            }
+            ExprKind::Closure { code, .. } => {
+                if let Some(c) = code {
+                    out.push(&mut c.body);
+                }
+            }
+            ExprKind::CallValue(f, es) => {
+                out.push(f);
+                out.extend(es.iter_mut());
+            }
+            ExprKind::Text(parts) => {
+                for p in parts.iter_mut() {
+                    if let TextPart::Value { expr, .. } = p {
+                        out.push(expr);
+                    }
+                }
+            }
+            ExprKind::Tuple(es) | ExprKind::Array(es) => out.extend(es.iter_mut()),
+            ExprKind::Call(_, _, es) => out.extend(es.iter_mut()),
+            ExprKind::Builtin(_, es) | ExprKind::CallDyn(_, es) => out.extend(es.iter_mut()),
+            ExprKind::Adt { fields, base, .. } => {
+                for f in fields.iter_mut() {
+                    out.push(&mut f.1);
+                }
+                if let Some(b) = base {
+                    out.push(&mut b.expr);
+                }
+            }
+            ExprKind::Repeat(e) | ExprKind::Unary(_, e) | ExprKind::Cast(e) => out.push(e),
+            ExprKind::Field(e, _) | ExprKind::Deref(e) | ExprKind::Ref(_, e) => out.push(e),
+            ExprKind::Unsize(e) | ExprKind::ToDyn(e, _) => out.push(e),
+            ExprKind::Let(_, e) | ExprKind::Loop(_, e) => out.push(e),
+            ExprKind::Assign(_, place, value) => {
+                out.push(value);
+                out.push(place);
+            }
+            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+                out.push(a);
+                out.push(b);
+            }
+            ExprKind::Slice(a, b) | ExprKind::While(_, a, b) => {
+                out.push(a);
+                out.push(b);
+            }
+            ExprKind::For { iter, body, .. } => {
+                out.push(iter);
+                out.push(body);
+            }
+            ExprKind::Range { lo, hi, .. } => {
+                if let Some(e) = lo {
+                    out.push(e);
+                }
+                if let Some(e) = hi {
+                    out.push(e);
+                }
+            }
+            ExprKind::Break(_, e) | ExprKind::Return(e) => {
+                if let Some(e) = e {
+                    out.push(e);
+                }
+            }
+            ExprKind::If(c, a, b) => {
+                out.push(c);
+                out.push(a);
+                if let Some(e) = b {
+                    out.push(e);
+                }
+            }
+            ExprKind::Match(e, arms) => {
+                out.push(e);
+                for a in arms.iter_mut() {
+                    if let Some(g) = &mut a.guard {
+                        out.push(g);
+                    }
+                    out.push(&mut a.body);
+                }
+            }
+            ExprKind::Block(stmts, tail) => {
+                for s in stmts.iter_mut() {
+                    match s {
+                        Stmt::Declare { .. } | Stmt::RunDefers(_) => {}
+                        Stmt::Expr(e) | Stmt::Defer(_, e) => out.push(e),
+                        Stmt::Let { init, els, .. } => {
+                            out.push(init);
+                            if let Some(e) = els {
+                                out.push(e);
+                            }
+                        }
+                    }
+                }
+                if let Some(e) = tail {
+                    out.push(e);
+                }
+            }
+        }
+        out
+    }
+
+    /// The patterns directly inside this expression.
+    pub fn pats(&mut self) -> Vec<&mut Pat> {
+        let mut out: Vec<&mut Pat> = Vec::new();
+        match &mut self.kind {
+            ExprKind::Let(p, _) | ExprKind::For { pat: p, .. } => out.push(p),
+            ExprKind::Match(_, arms) => {
+                for a in arms.iter_mut() {
+                    out.push(&mut a.pat);
+                }
+            }
+            ExprKind::Closure { code: Some(c), .. } => out.extend(c.params.iter_mut()),
+            ExprKind::Block(stmts, _) => {
+                for s in stmts.iter_mut() {
+                    if let Stmt::Let { pat, .. } = s {
+                        out.push(pat);
+                    }
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+}
+
+impl Pat {
+    pub fn children(&mut self) -> Vec<&mut Pat> {
+        let mut out: Vec<&mut Pat> = Vec::new();
+        match &mut self.kind {
+            PatKind::Wild | PatKind::Lit(_) | PatKind::Range(..) => {}
+            PatKind::Bind(_, _, sub) => {
+                if let Some(p) = sub {
+                    out.push(p);
+                }
+            }
+            PatKind::Deref(p) => out.push(p),
+            PatKind::Tuple(ps) | PatKind::Variant(_, _, ps) | PatKind::Or(ps) => {
+                out.extend(ps.iter_mut());
+            }
+            PatKind::Slice(front, back) => {
+                out.extend(front.iter_mut());
+                if let Some((middle, back)) = back {
+                    if let Some(p) = middle {
+                        out.push(p);
+                    }
+                    out.extend(back.iter_mut());
+                }
+            }
+        }
+        out
+    }
+}

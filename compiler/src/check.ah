@@ -1,0 +1,4 @@
+//! Finds out what a program means: names, types, and what is wrong with it.
+
+pub mod tir;
+pub mod ty;

@@ -1,6 +1,7 @@
 //! The compiler of Ahom, written in Ahom.
 
 mod ast;
+mod check;
 mod diag;
 mod format;
 mod lexer;
