@@ -1,0 +1,541 @@
+//! Packages: a folder with a file `ahom.toml`, which names other packages that it uses.
+
+use crate::diag::Diagnostic;
+use crate::source::{SourceMap, Span};
+use std::env::{Env, system};
+use std::fs::{Files, read_text, write_text};
+use std::os::IoError;
+use std::path;
+use std::process::{Command, Programs};
+use std::random::Random;
+
+pub const MANIFEST: &str = "ahom.toml";
+pub const LOCK: &str = "ahom.lock";
+/// The edition of the language that this compiler knows.
+pub const EDITION: &str = "1";
+/// What a package may be allowed to do.
+pub const RIGHTS: [&str; 2] = ["unsafe", "system"];
+
+#[derive(Clone, Debug, Eq)]
+pub enum Origin {
+    Path(String),
+    /// An address and a tag, branch or commit there.
+    Git(String, String),
+}
+
+#[derive(Clone, Debug)]
+pub struct Dependency {
+    pub name: String,
+    pub span: Span,
+    pub origin: Origin,
+    pub allow: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Manifest {
+    pub dir: String,
+    pub name: String,
+    pub version: String,
+    pub dependencies: Vec<Dependency>,
+}
+
+enum Value {
+    Text(String),
+    List(Vec<String>),
+    Table(Vec<(String, Span, Value)>),
+}
+
+/// The part of TOML that manifests need: tables, texts, lists of texts, and tables on one line.
+struct Reader {
+    text: &str,
+    at: usize,
+    whole: Span,
+}
+
+type Read<T> = Result<T, (Span, String)>;
+
+impl Reader {
+    fn span(&self, lo: usize) -> Span {
+        Span::new(self.whole.file, lo, self.at.max(lo + 1).min(self.text.len()))
+    }
+
+    fn wrong<T>(&self, message: &str) -> Read<T> {
+        Err((self.span(self.at), message.to_string()))
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.text[self.at..].chars().next()
+    }
+
+    fn eat(&mut self, c: char) -> bool {
+        let found = self.peek() == Some(c);
+        self.at += if found { c.len_utf8() } else { 0 };
+        found
+    }
+
+    /// Skips spaces and comments, and with `lines` also ends of lines.
+    fn space(&mut self, lines: bool) {
+        while let Some(c) = self.peek() {
+            if c == '#' {
+                self.at += self.text[self.at..].find("\n").unwrap_or(self.text.len() - self.at);
+            } else if c.is_whitespace() && (lines || c != '\n') {
+                self.at += c.len_utf8();
+            } else {
+                return;
+            }
+        }
+    }
+
+    fn key(&mut self) -> Read<(String, Span)> {
+        let start = self.at;
+        while self.peek().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            self.at += 1;
+        }
+        if start == self.at {
+            return self.wrong("expected a name here");
+        }
+        Ok((self.text[start..self.at].to_string(), self.span(start)))
+    }
+
+    fn string(&mut self) -> Read<String> {
+        if !self.eat('"') {
+            return self.wrong("expected a text in quotes");
+        }
+        let mut out = String::new();
+        loop {
+            let Some(c) = self.peek().filter(|c| *c != '\n') else {
+                return self.wrong("this text has no end");
+            };
+            self.at += c.len_utf8();
+            match c {
+                '"' => return Ok(out),
+                '\\' => match self.peek() {
+                    Some(c @ ('"' | '\\')) => {
+                        self.at += 1;
+                        out.push(c);
+                    }
+                    _ => return self.wrong("only `\\\"` and `\\\\` are known here"),
+                },
+                c => out.push(c),
+            }
+        }
+    }
+
+    fn value(&mut self) -> Read<Value> {
+        if self.eat('[') {
+            let mut out = Vec::new();
+            loop {
+                self.space(true);
+                if self.eat(']') {
+                    return Ok(Value::List(out));
+                }
+                out.push(self.string()?);
+                self.space(true);
+                if !self.eat(',') && self.peek() != Some(']') {
+                    return self.wrong("expected `,` or `]`");
+                }
+            }
+        }
+        if self.eat('{') {
+            let mut out = Vec::new();
+            loop {
+                self.space(false);
+                if self.eat('}') {
+                    return Ok(Value::Table(out));
+                }
+                out.push(self.pair()?);
+                self.space(false);
+                if !self.eat(',') && self.peek() != Some('}') {
+                    return self.wrong("expected `,` or `}}`");
+                }
+            }
+        }
+        Ok(Value::Text(self.string()?))
+    }
+
+    fn pair(&mut self) -> Read<(String, Span, Value)> {
+        let (name, span) = self.key()?;
+        self.space(false);
+        if !self.eat('=') {
+            return self.wrong("expected `=`");
+        }
+        self.space(false);
+        Ok((name, span, self.value()?))
+    }
+
+    fn manifest(&mut self, dir: &str) -> Read<Manifest> {
+        let mut out = Manifest { dir: dir.to_string(), ..Manifest::default() };
+        let mut table = String::new();
+        let mut edition = None;
+        loop {
+            self.space(true);
+            if self.peek().is_none() {
+                break;
+            }
+            if self.eat('[') {
+                let (name, span) = self.key()?;
+                if !["package", "dependencies"].contains(&name.as_str()) {
+                    return Err((span, "there is no table `{name}`"));
+                }
+                if !self.eat(']') {
+                    return self.wrong("expected `]`");
+                }
+                table = name;
+            } else {
+                let (name, span, value) = self.pair()?;
+                match (table.as_str(), name.as_str(), value) {
+                    ("package", "name", Value::Text(t)) => {
+                        if !is_name(&t) {
+                            let message = "a package is named with small letters, digits and `_`";
+                            return Err((span, message.to_string()));
+                        }
+                        out.name = t;
+                    }
+                    ("package", "version", Value::Text(t)) => out.version = t,
+                    ("package", "edition", Value::Text(t)) => edition = Some((t, span)),
+                    ("dependencies", _, Value::Table(parts)) => {
+                        out.dependencies.push(dependency(dir, name, span, parts)?);
+                    }
+                    ("dependencies", ..) => {
+                        let message = "a dependency is `{{ path = \"..\" }}` or `{{ git = \"..\", \
+                                       rev = \"..\" }}`";
+                        return Err((span, message.to_string()));
+                    }
+                    ("", ..) => return Err((span, "this belongs under `[package]`".to_string())),
+                    _ => return Err((span, "`{name}` has no meaning here")),
+                }
+            }
+            self.space(false);
+            if self.peek().is_some_and(|c| c != '\n') {
+                return self.wrong("expected the end of the line");
+            }
+        }
+        if out.name.is_empty() {
+            return Err((self.whole, "the `[package]` has no `name`".to_string()));
+        }
+        if out.version.is_empty() {
+            out.version = "0.0.0".to_string();
+        }
+        if let Some((e, span)) = edition
+            && e != EDITION
+        {
+            let message = "this `ahom` only knows edition {EDITION}, and not {e}";
+            return Err((span, message));
+        }
+        Ok(out)
+    }
+}
+
+/// Whether something can be the name of a package.
+pub fn is_name(t: &str) -> bool {
+    let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
+    t.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+        && t.chars().all(plain)
+        && !crate::lexer::RESERVED.contains(&t)
+        && t != "std"
+}
+
+fn dependency(
+    dir: &str,
+    name: String,
+    span: Span,
+    parts: Vec<(String, Span, Value)>,
+) -> Read<Dependency> {
+    if !is_name(&name) {
+        return Err((span, "`{name}` cannot be the name of a package"));
+    }
+    let (mut path, mut git, mut rev, mut allow) = (None, None, None, Vec::new());
+    for (key, span, value) in parts {
+        match (key.as_str(), value) {
+            ("path", Value::Text(t)) => path = Some(t),
+            ("git", Value::Text(t)) => {
+                let known = ["https://", "ssh://", "file://"].iter().any(|s| t.starts_with(s));
+                // `git@host:path` is short for `ssh`.
+                let short = t.starts_with("git@") && t.contains(":");
+                if !known && !short || t.chars().any(|c| c.is_whitespace()) {
+                    let message = "an address starts with `https://`, `ssh://` or `git@`";
+                    return Err((span, message.to_string()));
+                }
+                git = Some(t);
+            }
+            ("rev", Value::Text(t)) => {
+                let plain = |c: char| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' || c == '/';
+                if t.is_empty() || t.starts_with("-") || !t.chars().all(plain) {
+                    return Err((span, "this is not a tag, branch or commit".to_string()));
+                }
+                rev = Some(t);
+            }
+            ("allow", Value::List(all)) => {
+                if let Some(a) = all.iter().find(|a| !RIGHTS.contains(&a.as_str())) {
+                    let message =
+                        "`{a}` cannot be allowed; there are `unsafe` and `system`";
+                    return Err((span, message));
+                }
+                allow = all;
+            }
+            _ => return Err((span, "`{key}` has no meaning here")),
+        }
+    }
+    let origin = match (path, git, rev) {
+        (Some(p), None, None) => Origin::Path(path::join(dir, &p)),
+        (None, Some(g), Some(r)) => Origin::Git(g, r),
+        (None, Some(_), None) => {
+            let message = "`rev` has to name a tag, branch or commit";
+            return Err((span, message.to_string()));
+        }
+        _ => return Err((span, "this needs either `path`, or `git` and `rev`".to_string())),
+    };
+    Ok(Dependency { name, span, origin, allow })
+}
+
+/// Reads a manifest. What is wrong with it goes to `diags`.
+pub fn read(
+    path: &str,
+    text: String,
+    map: &mut SourceMap,
+    diags: &mut Vec<Diagnostic>,
+) -> Option<Manifest> {
+    let file = map.add(path.to_string(), text.clone());
+    let whole = Span::new(file, 0, text.len().min(1));
+    let dir = path::parent(path).unwrap_or("");
+    match (Reader { text: &text, at: 0, whole }).manifest(dir) {
+        Ok(m) => Some(m),
+        Err((span, message)) => {
+            diags.push(Diagnostic::error("E0011", span, message));
+            None
+        }
+    }
+}
+
+/// Whether there is a file, and not a folder, at a path.
+pub fn is_file(path: &str) -> bool needs { Files } {
+    Files::exists(path) && !Files::is_folder(path)
+}
+
+/// The path of a file without any detours, if it is there.
+pub fn real(path: &str) -> Option<String> needs { Files } {
+    try { Files::real(path)? }.ok()
+}
+
+/// Where programs of this user keep what they can make again.
+pub fn caches() -> Option<String> needs { Env } {
+    if system() == "windows" {
+        return Env::var("LOCALAPPDATA");
+    }
+    let home = Env::var("HOME")?;
+    if system() == "macos" {
+        return Some(path::join(&home, "Library/Caches"));
+    }
+    Some(Env::var("XDG_CACHE_HOME").unwrap_or(path::join(&home, ".cache")))
+}
+
+/// The closest folder around a file that has a manifest.
+fn above(file: &str) -> Option<String> needs { Files } {
+    let mut at = path::parent(file);
+    while let Some(dir) = at {
+        if is_file(&path::join(dir, MANIFEST)) {
+            return Some(dir.to_string());
+        }
+        at = path::parent(dir);
+    }
+    None
+}
+
+/// The folder of the package that a file belongs to.
+pub fn home(file: &str) -> Option<String> needs { Files } {
+    // Short paths read better in messages.
+    if let Some(dir) = above(file) {
+        return Some(dir);
+    }
+    if path::is_absolute(file) {
+        return None;
+    }
+    above(&path::join(&real(".")?, file))
+}
+
+/// The commits that the packages of a program come from, by address and name there.
+#[derive(Default, Clone, Eq)]
+pub struct Lock(Vec<[String; 3]>);
+
+impl Lock {
+    pub fn open(dir: &str) -> Lock needs { Files } {
+        let text = try { read_text(&path::join(dir, LOCK))? }.unwrap_or(String::new());
+        let mut all = Vec::new();
+        for line in text.lines() {
+            let words: Vec<String> = line.split_whitespace().map(|w| w.to_string()).collect();
+            if let [url, rev, commit] = &words[..] && is_commit(commit) {
+                all.push([url.clone(), rev.clone(), commit.clone()]);
+            }
+        }
+        Lock(all)
+    }
+
+    fn get(&self, url: &str, rev: &str) -> Option<&str> from self {
+        self.0.iter().find(|l| l[0] == url && l[1] == rev).map(|l| l[2].as_str())
+    }
+
+    fn text(&self) -> String {
+        let mut lines: Vec<String> = self.0.iter().map(|l| "{l.join(" ")}\n").collect();
+        lines.sort();
+        let head = "# Written by `ahom`: where the packages come from, and their commits.\n";
+        "{head}{lines.join("")}"
+    }
+}
+
+fn is_commit(t: &str) -> bool {
+    t.len() >= 40 && t.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Where packages from elsewhere are kept.
+fn cache() -> Option<String> needs { Env } {
+    if let Some(d) = Env::var("AHOM_CACHE") {
+        return Some(path::join(&d, "packages"));
+    }
+    Some(path::join(&path::join(&caches()?, "ahom"), "packages"))
+}
+
+/// Finds the folders of packages, and fetches those that are missing.
+pub struct Store {
+    /// The package whose lock file counts.
+    root: String,
+    lock: Lock,
+    used: Lock,
+    fetch: bool,
+}
+
+impl Store {
+    /// With `fetch`, packages that are missing are fetched.
+    pub fn new(root: &str, fetch: bool) -> Store needs { Files } {
+        Store { root: root.to_string(), lock: Lock::open(root), used: Lock::default(), fetch }
+    }
+
+    pub fn folder(&mut self, d: &Dependency) -> Result<String, String>
+        needs { Files, Env, Programs, Random, Stdio }
+    {
+        let (url, rev) = match &d.origin {
+            Origin::Path(p) => return real(p).ok_or("there is no folder {p}"),
+            Origin::Git(url, rev) => (url, rev),
+        };
+        let Some(cache) = cache() else {
+            return Err("there is no place for packages; set `AHOM_CACHE`".to_string());
+        };
+        let known = self.lock.get(url, rev).or(self.used.get(url, rev)).map(|c| c.to_string());
+        if let Some(commit) = &known {
+            let dir = path::join(&cache, commit);
+            if Files::is_folder(&dir) {
+                self.keep(url, rev, commit);
+                return Ok(dir);
+            }
+        }
+        if !self.fetch {
+            return Err("this package is not here yet; `ahom check` fetches it".to_string());
+        }
+        let commit = fetch(url, rev, known.as_deref(), &cache)?;
+        self.keep(url, rev, &commit);
+        Ok(path::join(&cache, &commit))
+    }
+
+    fn keep(&mut self, url: &str, rev: &str, commit: &str) {
+        if self.used.get(url, rev).is_none() {
+            self.used.0.push([url.to_string(), rev.to_string(), commit.to_string()]);
+        }
+    }
+
+    /// Writes the lock file, if it changed.
+    pub fn finish(self) needs { Files } fails { IoError } {
+        if !self.fetch || self.used == self.lock || self.used.0.is_empty() && self.lock.0.is_empty() {
+            return;
+        }
+        let text = self.used.text();
+        let path = path::join(&self.root, LOCK);
+        if (try { read_text(&path)? }.ok()) == Some(text.clone()) {
+            return;
+        }
+        write_text(&path, &text)?;
+    }
+}
+
+/// Runs `git` in a folder, and gives what it wrote.
+fn git(dir: &str, args: &[&str]) -> Result<String, String> needs { Programs } {
+    // Hooks and other settings of the user have no say in this, and nothing asks for passwords.
+    let mut all = Vec::from(["-C", dir, "-c", "core.hooksPath=/dev/null"]);
+    all.extend_from_slice(args);
+    let command = Command::new("git", &all)
+        .var("GIT_TERMINAL_PROMPT", "0")
+        .var("GIT_ALLOW_PROTOCOL", "https:ssh:file");
+    let done = Programs::run(&command) catch {
+        e: IoError => return Err("cannot run `git`: {e}"),
+    };
+    if done.is_ok() {
+        return Ok(lossy(&done.out).trim().to_string());
+    }
+    Err(lossy(&done.errors).lines().last().unwrap_or("`git` failed").to_string())
+}
+
+/// Bytes as text, without what is no text.
+fn lossy(bytes: &[u8]) -> String {
+    match String::from_utf8(bytes) {
+        Some(t) => t,
+        None => String::from_chars(
+            bytes.iter().filter(|b| **b < 128).filter_map(|b| char::from_u32(*b as u32)),
+        ),
+    }
+}
+
+/// Fetches a commit into a folder of its name, and says which it is.
+fn fetch(url: &str, rev: &str, known: Option<&str>, cache: &str) -> Result<String, String>
+    needs { Files, Programs, Random, Stdio }
+{
+    Files::make_folder(cache) catch {
+        e: IoError => return Err("cannot make {cache}: {e}"),
+    };
+    // Several programs may fetch at the same time.
+    let dir = path::join(cache, ".new-{Random::next()}");
+    clear(&dir);
+    eprintln("fetching {url} at {rev}");
+    let out = fetch_into(&dir, url, rev, known, cache);
+    clear(&dir);
+    out
+}
+
+fn clear(dir: &str) needs { Files } {
+    Files::remove_all(dir) catch {
+        _: IoError => {}
+    };
+}
+
+fn fetch_into(dir: &str, url: &str, rev: &str, known: Option<&str>, cache: &str)
+    -> Result<String, String>
+    needs { Files, Programs }
+{
+    Files::make_folder(dir) catch {
+        e: IoError => return Err("cannot make {dir}: {e}"),
+    };
+    git(dir, &["init", "-q"])?;
+    // Not every server gives a commit by its number.
+    let by_number = match known {
+        Some(k) => git(dir, &["fetch", "-q", "--depth=1", "--", url, k]).is_ok(),
+        None => false,
+    };
+    if !by_number {
+        git(dir, &["fetch", "-q", "--depth=1", "--", url, rev])?;
+    }
+    let commit = git(dir, &["rev-parse", "FETCH_HEAD^{{commit}}"])?;
+    if known.is_some_and(|k| k != commit) {
+        return Err(
+            "`{rev}` is another commit now than the one in {LOCK}; `ahom update` accepts it",
+        );
+    }
+    git(dir, &["checkout", "-q", "--detach", &commit])?;
+    // Only the files count from here on.
+    Files::remove_all(&path::join(dir, ".git")) catch {
+        e: IoError => return Err(e.to_string()),
+    };
+    let to = path::join(cache, &commit);
+    if !Files::is_folder(&to) {
+        Files::rename(dir, &to) catch {
+            e: IoError => return Err("cannot make {to}: {e}"),
+        };
+    }
+    Ok(commit)
+}

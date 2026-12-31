@@ -93,6 +93,8 @@ pub(crate) const STD: &[(&str, &str)] = &[
     ("net", include_str!("std/net.ah")),
     ("number", include_str!("std/number.ah")),
     ("os", include_str!("std/os.ah")),
+    ("path", include_str!("std/path.ah")),
+    ("process", include_str!("std/process.ah")),
     ("random", include_str!("std/random.ah")),
     ("sync", include_str!("std/sync.ah")),
     ("text", include_str!("std/text.ah")),

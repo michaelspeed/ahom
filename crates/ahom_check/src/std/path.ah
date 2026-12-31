@@ -1,0 +1,66 @@
+//! The parts of paths. A path is a text, and nothing here looks at the disk.
+
+use super::env::system;
+
+fn parts_at(c: char) -> bool {
+    c == '/' || c == '\\' && system() == "windows"
+}
+
+/// Whether a path does not depend on the folder that the program runs in.
+pub fn is_absolute(path: &str) -> bool {
+    let from = if system() == "windows" && path[..path.len().min(2)].ends_with(":") {
+        2
+    } else {
+        0
+    };
+    path[from..].chars().next().is_some_and(|c| parts_at(c))
+}
+
+/// The path `more` as seen from the folder `path`.
+pub fn join(path: &str, more: &str) -> String {
+    if path.is_empty() || is_absolute(more) {
+        return more.to_string();
+    }
+    if path.chars().last().is_some_and(|c| parts_at(c)) {
+        return "{path}{more}";
+    }
+    if system() == "windows" { "{path}\\{more}" } else { "{path}/{more}" }
+}
+
+/// The places in a path before and after its last name.
+fn last_name(path: &str) -> (usize, usize) {
+    let mut start = 0;
+    let mut end = 0;
+    let mut inside = false;
+    for (i, c) in path.char_indices() {
+        if parts_at(c) {
+            inside = false;
+        } else {
+            if !inside {
+                start = i;
+            }
+            inside = true;
+            end = i + c.len_utf8();
+        }
+    }
+    (start, end)
+}
+
+/// The last name in a path, which is that of the file.
+pub fn name(path: &str) -> Option<&str> {
+    let (start, end) = last_name(path);
+    let name = &path[start..end];
+    if name.is_empty() || name == ".." { None } else { Some(name) }
+}
+
+/// The path of the folder around, which is empty for a lone name. The root has none.
+pub fn parent(path: &str) -> Option<&str> {
+    let (start, end) = last_name(path);
+    if end == 0 {
+        return None;
+    }
+    let before = &path[..start];
+    let (_, end) = last_name(before);
+    // What is left without a name is the root.
+    Some(if end == 0 { before } else { &before[..end] })
+}

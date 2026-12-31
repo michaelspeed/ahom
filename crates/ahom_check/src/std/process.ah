@@ -1,0 +1,83 @@
+//! Other programs.
+
+use super::os::{IoError, call, taken};
+
+/// What to run, and how.
+#[derive(Clone, Eq, Debug)]
+pub struct Command {
+    pub program: String,
+    pub args: Vec<String>,
+    /// Where it runs, if not in the folder of this program.
+    pub folder: Option<String>,
+    /// Environment variables that it gets besides those of this program.
+    pub vars: Vec<(String, String)>,
+    /// What it can read.
+    pub input: Vec<u8>,
+}
+
+impl Command {
+    pub fn new(program: &str, args: &[&str]) -> Command {
+        Command {
+            program: program.to_string(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            folder: None,
+            vars: Vec::new(),
+            input: Vec::new(),
+        }
+    }
+
+    pub fn within(mut self, folder: &str) -> Command {
+        self.folder = Some(folder.to_string());
+        self
+    }
+
+    pub fn var(mut self, name: &str, value: &str) -> Command {
+        self.vars.push((name.to_string(), value.to_string()));
+        self
+    }
+}
+
+/// What came of it.
+#[derive(Clone, Eq, Debug)]
+pub struct Finished {
+    /// 0 if everything went well.
+    pub status: i64,
+    pub out: Vec<u8>,
+    pub errors: Vec<u8>,
+}
+
+impl Finished {
+    pub fn is_ok(&self) -> bool {
+        self.status == 0
+    }
+}
+
+pub service Programs {
+    /// Runs a program, and waits for its end.
+    fn run(command: &Command) -> Finished fails { IoError };
+}
+
+pub layer Programs::host {
+    fn run(command: &Command) -> Finished fails { IoError } {
+        let mut words = Vec::from([
+            command.folder.clone().unwrap_or(String::new()),
+            command.vars.len().to_string(),
+        ]);
+        for (name, value) in &command.vars {
+            words.push(name.clone());
+            words.push(value.clone());
+        }
+        words.push(command.program.clone());
+        words.extend(command.args.clone());
+        if words.iter().any(|w| w.contains("\0")) {
+            fail IoError::Other("a zero character cannot be given to a program".to_string());
+        }
+        let status = call(18, &words.join("\0"), &command.input, 0)?;
+        let all = taken();
+        let mut n = 0;
+        for i in 0..8 {
+            n += (all[i] as usize) << (i * 8);
+        }
+        Finished { status, out: all[8..8 + n].to_vec(), errors: all[8 + n..].to_vec() }
+    }
+}
