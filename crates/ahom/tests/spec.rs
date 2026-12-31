@@ -331,11 +331,25 @@ fn compare(programs: &[(String, String)], fuel: Option<u64>, debug: bool) -> usi
     ready.len()
 }
 
-/// Whether the compiler in Ahom can write machine code for this system.
-const OWN_CODE: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+/// The name that the compiler in Ahom has for this machine, or nothing if it writes no code for it.
+const OWN: &str = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    "arm64-macos"
+} else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+    "x86_64-macos"
+} else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+    "arm64-linux"
+} else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    "x86_64-linux"
+} else if cfg!(all(windows, target_arch = "x86_64")) {
+    "x86_64-windows"
+} else {
+    ""
+};
 
-/// The name that it has for this machine.
-const OWN: &str = "arm64-macos";
+const OWN_CODE: bool = !OWN.is_empty();
+
+/// This one can also run programs for the others.
+const RUNS_OTHERS: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
 
 /// Puts programs into one file, and runs each.
 fn run_all(objects: &[(usize, Vec<u8>)], runtime: Option<&[u8]>) -> Vec<Outcome> {
@@ -521,10 +535,15 @@ fn make_the_same_programs(debug: bool) {
         }
         assert!(got.len() > 350);
     };
+    // Debuggers on Windows get nothing yet.
+    if debug && cfg!(windows) {
+        return;
+    }
     let own = own_objects(&sources, OWN, debug);
     compare(OWN, run_all(&own, Some(&own_runtime(true, OWN))));
     for target in ["x86_64-macos", "arm64-linux", "x86_64-linux", "x86_64-windows"] {
-        if target.starts_with("x86") && !has_rosetta()
+        if !RUNS_OTHERS
+            || target.starts_with("x86") && !has_rosetta()
             || !target.contains("macos") && linker().is_none()
             || target.contains("windows") && debug
         {
@@ -629,7 +648,7 @@ fn the_compiler_makes_itself() {
 /// Programs with windows use a library in Ahom, which draws this picture.
 #[test]
 fn windows_need_no_rust() {
-    if !OWN_CODE {
+    if !RUNS_OTHERS {
         return;
     }
     let f = Folder::new("windows");
