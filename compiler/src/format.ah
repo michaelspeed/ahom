@@ -5,10 +5,11 @@
 
 mod doc;
 
-use ahom_syntax::ast::*;
-use ahom_syntax::lexer::Comment;
-use ahom_syntax::parser::{Parsed, parse};
-use ahom_syntax::{Diagnostic, FileId, Span};
+use crate::ast::*;
+use crate::diag::Diagnostic;
+use crate::lexer::Comment;
+use crate::parser::{Parsed, parse};
+use crate::source::{FileId, Span};
 use doc::{Doc, text};
 
 pub enum Error {
@@ -23,11 +24,8 @@ pub fn format(file: FileId, source: &str) -> Result<String, Error> {
     if before.diags.iter().any(Diagnostic::is_error) {
         return Err(Error::Syntax(before.diags));
     }
-    let mut f = Formatter {
-        src: source,
-        comments: &before.comments,
-        used: [false; before.comments.len()].to_vec(),
-    };
+    let used = before.comments.iter().map(|_| false).collect();
+    let mut f = Formatter { src: source, comments: &before.comments, used };
     let doc = f.file(&before.file);
     let mut out = doc::print(&doc);
     let kept = out.trim_end().len();
@@ -44,9 +42,7 @@ fn same(a: &Parsed, b: &Parsed) -> bool {
         v.sort();
         v
     };
-    b.diags.is_empty()
-        && comments(a) == comments(b)
-        && "{a.file:?}" == "{b.file:?}"
+    b.diags.is_empty() && comments(a) == comments(b) && "{a.file:?}" == "{b.file:?}"
 }
 
 struct Formatter {
@@ -84,7 +80,7 @@ fn commas(open: &str, items: Vec<Doc>, close: &str, space: bool) -> Doc {
         }
         inner.push(d);
     }
-    inner.push(Doc::IfBroken(","));
+    inner.push(Doc::LastComma);
     Doc::Group(Vec::from([text(open), Doc::Indent(inner), edge, text(close)]))
 }
 
@@ -92,9 +88,10 @@ fn commas(open: &str, items: Vec<Doc>, close: &str, space: bool) -> Doc {
 fn hugs(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Closure { body, .. } => body.kind.is_block_like(),
-        ExprKind::Struct { .. } | ExprKind::Array(_) | ExprKind::Block(_) | ExprKind::Match(..) => {
-            true
-        }
+        ExprKind::Struct { .. }
+        | ExprKind::Array(_)
+        | ExprKind::Block(_)
+        | ExprKind::Match(..) => { true }
         _ => false,
     }
 }
@@ -125,7 +122,7 @@ impl Formatter {
 
     /// The source as it was written, for literals.
     fn verbatim(&mut self, s: Span) -> Doc {
-        for (c, used) in self.comments.iter().zip(&mut self.used) {
+        for (c, used) in self.comments.iter().zip(self.used.iter_mut()) {
             *used |= c.span.lo >= s.lo && c.span.hi <= s.hi;
         }
         text(self.slice(s))
@@ -133,11 +130,13 @@ impl Formatter {
 
     fn blank_before(&self, pos: u32) -> bool {
         let before = &self.src[..pos as usize];
-        before[before.trim_end().len()..].matches('\n').count() >= 2
+        before[before.trim_end().len()..].split("\n").count() > 2
     }
 
     /// Lays out things that each get their own line, along with the comments around them.
-    fn lines<T>(
+    fn lines<
+        T,
+    >(
         &mut self,
         items: &[T],
         end: u32,
@@ -171,7 +170,7 @@ impl Formatter {
                 inside.push(Doc::Hard);
             }
             gap(&mut out, blank);
-            out.extend(inside);
+            out.append(&mut inside);
             out.push(d);
             if let Some(c) = self.take_same_line(s.hi, end) {
                 out.push(text(" {c.text}"));
@@ -186,43 +185,48 @@ impl Formatter {
         out
     }
 
-    fn take(&mut self, before: u32) -> Vec<&Comment> {
+    fn take(&mut self, before: u32) -> Vec<Comment> {
         let mut out = Vec::new();
         for (i, c) in self.comments.iter().enumerate() {
             if c.span.lo < before && !self.used[i] {
                 self.used[i] = true;
-                out.push(c);
+                out.push(c.clone());
             }
         }
         out
     }
 
-    fn take_same_line(&mut self, after: u32, end: u32) -> Option<&Comment> {
+    fn take_same_line(&mut self, after: u32, end: u32) -> Option<Comment> {
         let i = self.comments.iter().position(|c| c.span.lo >= after)?;
         let c = &self.comments[i];
         let between = &self.src[after as usize..c.span.lo as usize];
-        let near = between.chars().all(|c| (match c { ' ' | '\t' | ',' | ';' => true, _ => false }));
+        let near = between.chars().all(
+            |c| (match c {
+                ' ' | '\t' | ',' | ';' => true,
+                _ => false,
+            }),
+        );
         if self.used[i] || c.span.lo >= end || !near {
             return None;
         }
         self.used[i] = true;
-        Some(c)
+        Some(c.clone())
     }
 
     fn has_comments(&self, s: Span) -> bool {
         self.comments
             .iter()
-            .zip(&self.used)
+            .zip(self.used.iter())
             .any(|(c, used)| !used && c.span.lo >= s.lo && c.span.hi <= s.hi)
     }
 
     /// `{ .. }` around things on their own lines.
-    fn braces(&self, inner: Vec<Doc>) -> Doc {
+    fn braces(&self, mut inner: Vec<Doc>) -> Doc {
         if inner.is_empty() {
             return text("{{}}");
         }
         let mut body = Vec::from([Doc::Hard]);
-        body.extend(inner);
+        body.append(&mut inner);
         cat(Vec::from([text("{{"), Doc::Indent(body), Doc::Hard, text("}}")]))
     }
 
@@ -311,7 +315,9 @@ impl Formatter {
                             Field(&Field),
                             Invariant(&Expr),
                         }
-                        let rows: Vec<Row> = fs
+                        let rows: Vec<
+                            Row,
+                        > = fs
                             .iter()
                             .map(Row::Field)
                             .chain(s.invariants.iter().map(Row::Invariant))
@@ -320,25 +326,23 @@ impl Formatter {
                             Row::Field(f) => f.span,
                             Row::Invariant(e) => e.span,
                         };
-                        let rows = self.lines(
-                            &rows,
-                            end,
-                            span,
-                            |_, _| false,
-                            |s, r| match r {
-                                Row::Field(f) => cat(Vec::from([s.field(f, true), text(",")])),
-                                Row::Invariant(e) => {
-                                    cat(Vec::from([text("invariant "), s.expr(e), text(",")]))
-                                }
-                            },
-                        );
+                        let rows = self.lines(&rows, end, span, |_, _| false, |s, r| match r {
+                            Row::Field(f) => cat(Vec::from([s.field(f, true), text(",")])),
+                            Row::Invariant(
+                                e,
+                            ) => { cat(Vec::from([text("invariant "), s.expr(e), text(",")])) }
+                        });
                         d.push(self.braces(rows));
                     }
                 }
                 cat(d)
             }
             ItemKind::Enum(e) => {
-                let mut d = Vec::from([text("enum "), self.name(&e.name), self.generics(&e.generics)]);
+                let mut d = Vec::from([
+                    text("enum "),
+                    self.name(&e.name),
+                    self.generics(&e.generics),
+                ]);
                 let wide = self.wheres(&e.generics, &mut d);
                 d.push(if wide { Doc::Hard } else { text(" ") });
                 let rows = self.lines(&e.variants, end, |v| v.span, |_, _| false, Self::variant);
@@ -346,7 +350,11 @@ impl Formatter {
                 cat(d)
             }
             ItemKind::Trait(t) => {
-                let mut d = Vec::from([text("trait "), self.name(&t.name), self.generics(&t.generics)]);
+                let mut d = Vec::from([
+                    text("trait "),
+                    self.name(&t.name),
+                    self.generics(&t.generics),
+                ]);
                 if !t.supers.is_empty() {
                     d.push(text(": "));
                     d.push(self.bounds(&t.supers));
@@ -370,7 +378,11 @@ impl Formatter {
                 cat(d)
             }
             ItemKind::TypeAlias(t) => {
-                let mut d = Vec::from([text("type "), self.name(&t.name), self.generics(&t.generics)]);
+                let mut d = Vec::from([
+                    text("type "),
+                    self.name(&t.name),
+                    self.generics(&t.generics),
+                ]);
                 if !t.bounds.is_empty() {
                     d.push(text(": "));
                     d.push(self.bounds(&t.bounds));
@@ -405,7 +417,17 @@ impl Formatter {
                 let abi = self.verbatim(e.abi.span);
                 cat(Vec::from([text(word), abi, text(" "), self.members(&e.fns, end)]))
             }
-            ItemKind::Service(s) => cat(Vec::from([text("service "), self.name(&s.name), self.generics(&s.generics), text(" "), self.members(&s.fns, end)])),
+            ItemKind::Service(
+                s,
+            ) => cat(
+                Vec::from([
+                    text("service "),
+                    self.name(&s.name),
+                    self.generics(&s.generics),
+                    text(" "),
+                    self.members(&s.fns, end),
+                ]),
+            ),
             ItemKind::Layer(l) => {
                 let mut d = Vec::from([text("layer "), self.path(&l.path)]);
                 if let Some(s) = &l.service {
@@ -437,9 +459,9 @@ impl Formatter {
     fn trait_members(&mut self, t: &TraitItem, end: u32) -> Doc {
         let Some(d) = &t.derive else { return self.members(&t.members, end) };
         let mut inner = self.items(&t.members, d.span.lo);
-        let last = std::slice::from_ref(d);
-        let rest = self.lines(
-            last,
+        let last = [d];
+        let mut rest = self.lines(
+            &last,
             end,
             |d| d.span,
             |_, _| false,
@@ -448,7 +470,7 @@ impl Formatter {
         if !inner.is_empty() {
             inner.push(Doc::Blank);
         }
-        inner.extend(rest);
+        inner.append(&mut rest);
         self.braces(inner)
     }
 
@@ -507,8 +529,12 @@ impl Formatter {
 
     /// Returns what goes between the header and its `{`.
     fn clauses(&mut self, clauses: &[Clause], d: &mut Vec<Doc>) -> Doc {
-        let contract =
-            clauses.iter().any(|c| !(match c.kind { ClauseKind::Needs(_) | ClauseKind::Fails(_) => true, _ => false }));
+        let contract = clauses.iter().any(
+            |c| !(match c.kind {
+                ClauseKind::Needs(_) | ClauseKind::Fails(_) => true,
+                _ => false,
+            }),
+        );
         let mut rows = Vec::new();
         for c in clauses {
             let (word, body, own_line) = match &c.kind {
@@ -554,13 +580,14 @@ impl Formatter {
         if g.params.is_empty() {
             return text("");
         }
-        let ps = g
-            .params
+        let ps = g.params
             .iter()
             .map(|p| {
                 let mut d = Vec::new();
                 if let Some(t) = &p.const_ty {
-                    return cat(Vec::from([text("const "), self.name(&p.name), text(": "), self.ty(t)]));
+                    return cat(
+                        Vec::from([text("const "), self.name(&p.name), text(": "), self.ty(t)]),
+                    );
                 }
                 d.push(self.name(&p.name));
                 if !p.bounds.is_empty() {
@@ -676,9 +703,10 @@ impl Formatter {
                 GenericArg::Type(t) => self.ty(t),
                 GenericArg::Value(e) => match &e.kind {
                     ExprKind::Lit(_) => self.expr(e),
-                    ExprKind::Unary(_, inner) if (match inner.kind { ExprKind::Lit(_) => true, _ => false }) => {
-                        self.expr(e)
-                    }
+                    ExprKind::Unary(_, inner) if (match inner.kind {
+                        ExprKind::Lit(_) => true,
+                        _ => false,
+                    }) => { self.expr(e) }
                     _ => cat(Vec::from([text("{{"), self.expr(e), text("}}")])),
                 },
                 GenericArg::Assoc(n, t) => cat(Vec::from([self.name(n), text(" = "), self.ty(t)])),
@@ -700,14 +728,19 @@ impl Formatter {
     fn ty(&mut self, t: &Type) -> Doc {
         match &t.kind {
             TypeKind::Path(p) => self.path_with(p, "<"),
-            TypeKind::Ref(m, t) => cat(Vec::from([text(if *m { "&mut " } else { "&" }), self.ty(t)])),
-            TypeKind::Ptr(m, t) => {
-                cat(Vec::from([text(if *m { "*mut " } else { "*const " }), self.ty(t)]))
-            }
+            TypeKind::Ref(
+                m,
+                t,
+            ) => cat(Vec::from([text(if *m { "&mut " } else { "&" }), self.ty(t)])),
+            TypeKind::Ptr(
+                m,
+                t,
+            ) => { cat(Vec::from([text(if *m { "*mut " } else { "*const " }), self.ty(t)])) }
             TypeKind::Slice(t) => cat(Vec::from([text("["), self.ty(t), text("]")])),
-            TypeKind::Array(t, n) => {
-                cat(Vec::from([text("["), self.ty(t), text("; "), self.expr(n), text("]")]))
-            }
+            TypeKind::Array(
+                t,
+                n,
+            ) => { cat(Vec::from([text("["), self.ty(t), text("; "), self.expr(n), text("]")])) }
             TypeKind::Tuple(ts) => self.tuple(ts, Self::ty),
             TypeKind::Fn(ps, r) => self.fn_type(text("fn"), ps, r),
             TypeKind::FnTrait(n, ps, r) => {
@@ -747,11 +780,25 @@ impl Formatter {
                 cat(d)
             }
             PatKind::Lit(l) => self.pat_lit(l),
-            PatKind::Range { lo, hi, inclusive } => cat(Vec::from([self.pat_lit(lo), text(if *inclusive { "..=" } else { ".." }), self.pat_lit(hi)])),
-            PatKind::Ref(m, p) => cat(Vec::from([text(if *m { "&mut " } else { "&" }), self.pat(p)])),
-            PatKind::Tuple(ps) if (match &ps[..] { [Pat { kind: PatKind::Rest, .. }] => true, _ => false }) => {
-                text("(..)")
-            }
+            PatKind::Range {
+                lo,
+                hi,
+                inclusive,
+            } => cat(
+                Vec::from([
+                    self.pat_lit(lo),
+                    text(if *inclusive { "..=" } else { ".." }),
+                    self.pat_lit(hi),
+                ]),
+            ),
+            PatKind::Ref(
+                m,
+                p,
+            ) => cat(Vec::from([text(if *m { "&mut " } else { "&" }), self.pat(p)])),
+            PatKind::Tuple(ps) if (match &ps[..] {
+                [Pat { kind: PatKind::Rest, .. }] => true,
+                _ => false,
+            }) => { text("(..)") }
             PatKind::Tuple(ps) => self.tuple(ps, Self::pat),
             PatKind::Slice(ps) => {
                 let ps = ps.iter().map(|p| self.pat(p)).collect();
@@ -802,31 +849,33 @@ impl Formatter {
     /// `open` puts the block on several lines even if it would fit on one.
     fn block(&mut self, b: &Block, open: bool) -> Doc {
         if let (false, [], Some(tail)) = (open, &b.stmts[..], &b.tail)
-            && !self.has_comments(b.span)
-        {
+            && !self.has_comments(b.span) {
             let tail = self.expr(tail);
-            return cat(Vec::from([text("{{"), Doc::Indent(Vec::from([Doc::Line, tail])), Doc::Line, text("}}")]));
+            return cat(
+                Vec::from([
+                    text("{{"),
+                    Doc::Indent(Vec::from([Doc::Line, tail])),
+                    Doc::Line,
+                    text("}}"),
+                ]),
+            );
         }
         enum Row {
             Stmt(&Stmt),
             Tail(&Expr),
         }
         let mut rows: Vec<Row> = b.stmts.iter().map(Row::Stmt).collect();
-        rows.extend(b.tail.as_deref().map(Row::Tail));
+        if let Some(e) = &b.tail {
+            rows.push(Row::Tail(e));
+        }
         let span = |r: &Row| match r {
             Row::Stmt(s) => s.span,
             Row::Tail(e) => e.span,
         };
-        let rows = self.lines(
-            &rows,
-            b.span.hi,
-            span,
-            |_, _| false,
-            |f, r| match r {
-                Row::Stmt(s) => f.stmt(s),
-                Row::Tail(e) => f.expr(e),
-            },
-        );
+        let rows = self.lines(&rows, b.span.hi, span, |_, _| false, |f, r| match r {
+            Row::Stmt(s) => f.stmt(s),
+            Row::Tail(e) => f.expr(e),
+        });
         self.braces(rows)
     }
 
@@ -852,8 +901,11 @@ impl Formatter {
             }
             StmtKind::Item(i) => self.item(i),
             StmtKind::Expr { expr, semi } => {
-                let d =
-                    if expr.kind.is_block_like() { self.open_expr(expr) } else { self.expr(expr) };
+                let d = if expr.kind.is_block_like() {
+                    self.open_expr(expr)
+                } else {
+                    self.expr(expr)
+                };
                 cat(Vec::from([d, text(if *semi { ";" } else { "" })]))
             }
             StmtKind::Defer { on_failure, expr } => {
@@ -898,7 +950,9 @@ impl Formatter {
             }
             match c {
                 Cond::Let(p, e) => {
-                    d.extend([text("let "), self.pat(p), text(" = "), self.expr(e)]);
+                    d.append(
+                        &mut Vec::from([text("let "), self.pat(p), text(" = "), self.expr(e)]),
+                    );
                 }
                 Cond::Expr(e) => d.push(self.expr(e)),
             }
@@ -907,10 +961,7 @@ impl Formatter {
     }
 
     fn args(&mut self, args: &[Expr]) -> Doc {
-        if let Some((last, first)) = args.split_last()
-            && hugs(last)
-            && !first.iter().any(hugs)
-        {
+        if let Some((last, first)) = args.split_last() && hugs(last) && !first.iter().any(hugs) {
             let args = args.iter().map(|a| self.expr(a)).collect();
             return cat(Vec::from([text("("), sep(args, ", "), text(")")]));
         }
@@ -919,44 +970,39 @@ impl Formatter {
     }
 
     fn arms(&mut self, arms: &[Arm], end: u32) -> Doc {
-        let rows = self.lines(
-            arms,
-            end,
-            |a| a.span,
-            |_, _| false,
-            |f, a| {
-                let mut d = Vec::from([f.pat(&a.pat)]);
-                if let Some(t) = &a.ty {
-                    d.extend([text(": "), f.ty(t)]);
+        let rows = self.lines(arms, end, |a| a.span, |_, _| false, |f, a| {
+            let mut d = Vec::from([f.pat(&a.pat)]);
+            if let Some(t) = &a.ty {
+                d.append(&mut Vec::from([text(": "), f.ty(t)]));
+            }
+            if let Some(g) = &a.guard {
+                d.push(text(" if "));
+                d.push(f.expr(g));
+            }
+            d.push(text(" => "));
+            match &a.body.kind {
+                ExprKind::Block(b) => {
+                    let b = f.block(b, false);
+                    d.push(Doc::Group(Vec::from([b])));
                 }
-                if let Some(g) = &a.guard {
-                    d.push(text(" if "));
-                    d.push(f.expr(g));
+                _ => {
+                    d.push(f.expr(&a.body));
+                    d.push(text(","));
                 }
-                d.push(text(" => "));
-                match &a.body.kind {
-                    ExprKind::Block(b) => {
-                        let b = f.block(b, false);
-                        d.push(Doc::Group(Vec::from([b])));
-                    }
-                    _ => {
-                        d.push(f.expr(&a.body));
-                        d.push(text(","));
-                    }
-                }
-                cat(d)
-            },
-        );
+            }
+            cat(d)
+        });
         self.braces(rows)
     }
 
-    fn operands(&self, op: BinOp, e: &Expr, out: &mut Vec<(BinOp, &Expr)>) {
+    fn operands(&self, op: BinOp, e: &Expr) -> Vec<(BinOp, &Expr)> from e {
         match &e.kind {
             ExprKind::Binary(o, a, b) if level(*o) == level(op) => {
-                self.operands(op, a, out);
+                let mut out = self.operands(op, a);
                 out.push((*o, b));
+                out
             }
-            _ => out.push((op, e)),
+            _ => Vec::from([(op, e)]),
         }
     }
 
@@ -971,14 +1017,14 @@ impl Formatter {
                 }
                 d.push(self.args(args));
                 links.push(Doc::Soft);
-                links.extend(d);
+                links.append(&mut d);
                 return base;
             }
             ExprKind::Field(inner, name) => (inner, cat(Vec::from([text("."), self.name(name)]))),
             ExprKind::Question(inner) => (inner, text("?")),
             ExprKind::Index(inner, i) => {
                 let base = self.chain(inner, links, calls);
-                links.extend([text("["), self.expr(i), text("]")]);
+                links.append(&mut Vec::from([text("["), self.expr(i), text("]")]));
                 return base;
             }
             ExprKind::Call(inner, args) => {
@@ -998,7 +1044,7 @@ impl Formatter {
     }
 
     fn label(&self, label: &Option<Ident>) -> Doc {
-        text(label.as_ref().map(|l| "'{l.name}: ").unwrap_or_default())
+        text(&label.as_ref().map_or(String::new(), |l| "'{l.name}: "))
     }
 
     fn expr(&mut self, e: &Expr) -> Doc {
@@ -1025,8 +1071,7 @@ impl Formatter {
                 let mut list = commas("{{", rows, "}}", true);
                 if has_base
                     && let Doc::Group(ds) = &mut list
-                    && let Doc::Indent(inner) = &mut ds[1]
-                {
+                    && let Doc::Indent(inner) = &mut ds[1] {
                     // No comma may follow the base.
                     inner.pop();
                 }
@@ -1038,9 +1083,10 @@ impl Formatter {
                 let es = es.iter().map(|e| self.expr(e)).collect();
                 commas("[", es, "]", false)
             }
-            ExprKind::Repeat(e, n) => {
-                cat(Vec::from([text("["), self.expr(e), text("; "), self.expr(n), text("]")]))
-            }
+            ExprKind::Repeat(
+                e,
+                n,
+            ) => { cat(Vec::from([text("["), self.expr(e), text("; "), self.expr(n), text("]")])) }
             ExprKind::Unary(op, e) => {
                 let op = match op {
                     UnOp::Neg => "-",
@@ -1049,10 +1095,12 @@ impl Formatter {
                 };
                 cat(Vec::from([text(op), self.expr(e)]))
             }
-            ExprKind::Ref(m, e) => cat(Vec::from([text(if *m { "&mut " } else { "&" }), self.expr(e)])),
+            ExprKind::Ref(
+                m,
+                e,
+            ) => cat(Vec::from([text(if *m { "&mut " } else { "&" }), self.expr(e)])),
             ExprKind::Binary(op, ..) => {
-                let mut parts = Vec::new();
-                self.operands(*op, e, &mut parts);
+                let parts = self.operands(*op, e);
                 let mut rest = Vec::new();
                 let first = self.expr(parts[0].1);
                 for (op, e) in &parts[1..] {
@@ -1089,13 +1137,19 @@ impl Formatter {
                 if calls >= 3 {
                     return Doc::Group(Vec::from([base, Doc::Indent(links)]));
                 }
-                links.retain(|d| !(match d { Doc::Soft => true, _ => false }));
+                links.retain(
+                    |d| !(match d {
+                        Doc::Soft => true,
+                        _ => false,
+                    }),
+                );
                 links.insert(0, base);
                 cat(links)
             }
-            ExprKind::Catch(e, arms) => {
-                cat(Vec::from([self.expr(e), text(" catch "), self.arms(arms, end)]))
-            }
+            ExprKind::Catch(
+                e,
+                arms,
+            ) => { cat(Vec::from([self.expr(e), text(" catch "), self.arms(arms, end)])) }
             ExprKind::Block(b) => {
                 let b = self.block(b, false);
                 Doc::Group(Vec::from([b]))
@@ -1104,18 +1158,51 @@ impl Formatter {
             ExprKind::Try(b) => self.word_block("try ", b),
             ExprKind::Scope(b) => self.word_block("scope ", b),
             ExprKind::If { cond, then, els } => {
-                let chained =
-                    (match els.as_deref() { Some(Expr { kind: ExprKind::If { .. }, .. }) => true, _ => false });
+                let chained = els.as_ref().is_some_and(
+                    |e| (match &e.kind {
+                        ExprKind::If { .. } => true,
+                        _ => false,
+                    }),
+                );
                 Doc::Group(Vec::from([self.if_expr(cond, then, els, chained)]))
             }
-            ExprKind::Match(e, arms) => {
-                cat(Vec::from([text("match "), self.expr(e), text(" "), self.arms(arms, end)]))
-            }
-            ExprKind::Loop { label, body } => {
-                cat(Vec::from([self.label(label), text("loop "), self.block(body, true)]))
-            }
-            ExprKind::While { label, cond, body } => cat(Vec::from([self.label(label), text("while "), self.cond(cond), text(" "), self.block(body, true)])),
-            ExprKind::For { label, pat, iter, body } => cat(Vec::from([self.label(label), text("for "), self.pat(pat), text(" in "), self.expr(iter), text(" "), self.block(body, true)])),
+            ExprKind::Match(
+                e,
+                arms,
+            ) => { cat(Vec::from([text("match "), self.expr(e), text(" "), self.arms(arms, end)])) }
+            ExprKind::Loop {
+                label,
+                body,
+            } => { cat(Vec::from([self.label(label), text("loop "), self.block(body, true)])) }
+            ExprKind::While {
+                label,
+                cond,
+                body,
+            } => cat(
+                Vec::from([
+                    self.label(label),
+                    text("while "),
+                    self.cond(cond),
+                    text(" "),
+                    self.block(body, true),
+                ]),
+            ),
+            ExprKind::For {
+                label,
+                pat,
+                iter,
+                body,
+            } => cat(
+                Vec::from([
+                    self.label(label),
+                    text("for "),
+                    self.pat(pat),
+                    text(" in "),
+                    self.expr(iter),
+                    text(" "),
+                    self.block(body, true),
+                ]),
+            ),
             ExprKind::Break(label, e) => {
                 let mut d = Vec::from([text("break")]);
                 if let Some(l) = label {
@@ -1124,9 +1211,9 @@ impl Formatter {
                 self.operand(&mut d, e);
                 cat(d)
             }
-            ExprKind::Continue(label) => {
-                text(label.as_ref().map_or("continue".to_string(), |l| "continue '{l.name}"))
-            }
+            ExprKind::Continue(
+                label,
+            ) => { text(&label.as_ref().map_or("continue".to_string(), |l| "continue '{l.name}")) }
             ExprKind::Return(e) => {
                 let mut d = Vec::from([text("return")]);
                 self.operand(&mut d, e);

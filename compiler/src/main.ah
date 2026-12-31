@@ -2,6 +2,7 @@
 
 mod ast;
 mod diag;
+mod format;
 mod lexer;
 mod parser;
 mod source;
@@ -15,7 +16,7 @@ use std::os::IoError;
 fn main() {
     let args = Env::args();
     if args.len() < 2 {
-        eprintln("usage: ahomc tokens|tree FILE");
+        eprintln("usage: ahomc tokens|tree|format FILE..");
         return;
     }
     let mut map = SourceMap::new();
@@ -33,6 +34,12 @@ fn main() {
             println("{lexed.tokens:?}");
             println("{lexed.comments:?}");
             diags = lexed.diags;
+        } else if args[0] == "format" {
+            match format::format(id, &text) {
+                Ok(out) => print(&out),
+                Err(format::Error::Syntax(all)) => diags = all,
+                Err(format::Error::Internal) => eprintln("{path} would change its meaning"),
+            }
         } else {
             let parsed = parser::parse(id, &text);
             println("{parsed.file:?}");

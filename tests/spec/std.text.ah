@@ -84,3 +84,27 @@ fn main() {
 //= ['€', 'ß', 'a'] [159, 195, 97]
 //= Some("one") Some("four") ["two", "three"]
 //= ["2", "3"] 0 0
+
+//# cut: panic byte 2 is inside a character
+fn main() {
+    println("{"a/b/c".rsplit_once("/"):?} {"abc".rsplit_once("/"):?}");
+    let mut s = "aß€".to_string();
+    s.truncate(9);
+    s.truncate(3);
+    println("{s}");
+    s.truncate(2);
+}
+
+//= Some(("a/b", "c")) None
+//= aß
+
+//# from_the_end: run
+fn main() {
+    println("{"abab".rfind("ab"):?} {"aaa".rfind("aa"):?} {"abc".rfind("a"):?} {"abc".rfind("x"):?}");
+    println("{"".rfind(""):?} {"ab".rfind(""):?} {"ß€ß".rfind("ß"):?} {"a".rfind("aa"):?}");
+    println("[{" a ß \n\t".trim_end()}] [{" \n ".trim_end()}] [{"".trim_end()}] [{"ß".trim_end()}]");
+}
+
+//= Some(2) Some(1) Some(0) None
+//= Some(0) Some(2) Some(5) None
+//= [ a ß] [] [] [ß]

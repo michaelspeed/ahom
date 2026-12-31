@@ -87,3 +87,11 @@ fn main() {
     let v = Vec::from([2, 1]);
     v.sort_by(|a, b| a.cmp(b));
 }
+
+//# ends: run
+fn main() {
+    let v = Vec::from([1, 2, 3]);
+    println("{v.split_first():?} {v.split_last():?} {v[..1].split_last():?} {v[3..].split_first():?}");
+}
+
+//= Some((1, [2, 3])) Some((3, [1, 2])) Some((1, [])) None

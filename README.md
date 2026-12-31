@@ -36,7 +36,7 @@ Ahom is at an early stage, and nothing is stable yet. `ahom run` interprets a pr
 5. **UI (done):** windows with one look everywhere, drawn on the GPU, for macOS, Linux and Windows.
 6. **Proofs (done):** proving contracts with the Z3 solver, so that they hold for every input, and running tests in every order of their tasks.
 7. **Toolchain 1.0 (done):** packages with permissions, API checks, documentation, debugging, benchmarks, and fixes in the editor.
-8. **Self-hosting:** the compiler rewritten in Ahom.
+8. **Self-hosting (begun):** the compiler rewritten in Ahom, in [`compiler`](compiler). Its lexer, parser and formatter are there, and the tests compare them with the ones in Rust. The type checker and native code are still to come.
 
 The parser already accepts the syntax of later steps. The checker refuses it with error `E0900`, which names the step that adds it.
 
@@ -443,6 +443,7 @@ language-servers = ["ahom"]
 | `crates/ahom_ui` | windows, drawing, text, clipboard and screen readers for `std::ui` |
 | `crates/ahom_lsp` | language server |
 | `crates/ahom` | the `ahom` command |
+| `compiler` | the compiler in Ahom, so far its first parts |
 | `tests/spec/` | programs that test each rule of the specification |
 
 Run the tests with `cargo test`. They fail if a rule marked as working has no test program.

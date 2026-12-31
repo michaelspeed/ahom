@@ -66,6 +66,17 @@ impl<T> [T] {
         low
     }
 
+    /// The first item and the others.
+    pub fn split_first(&self) -> Option<(&T, &[T])> {
+        if self.is_empty() { None } else { Some((&self[0], &self[1..])) }
+    }
+
+    /// The last item and the others.
+    pub fn split_last(&self) -> Option<(&T, &[T])> {
+        let n = self.len();
+        if n == 0 { None } else { Some((&self[n - 1], &self[..n - 1])) }
+    }
+
     /// The first item, if there is one, to change it.
     pub fn first_mut(&mut self) -> Option<&mut T> {
         self.get_mut(0)

@@ -680,6 +680,7 @@ fn both_compilers_agree() {
     assert_eq!((status, err.as_str()), (0, ""));
     let mut files = Vec::new();
     let places = [
+        "compiler/src/format",
         "compiler/src",
         "examples",
         "tests/spec",
@@ -697,10 +698,19 @@ fn both_compilers_agree() {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8(out.stdout).unwrap()
     };
-    for what in ["tokens", "tree"] {
+    for what in ["tokens", "tree", "format"] {
         let ours = |path: &PathBuf| {
             let (mut map, text) = (SourceMap::default(), std::fs::read_to_string(path).unwrap());
             let id = map.add(path.display().to_string(), text.clone());
+            if what == "format" {
+                return match ahom_fmt::format(id, &text) {
+                    Ok(out) => out,
+                    Err(ahom_fmt::Error::Syntax(all)) => {
+                        all.iter().map(|d| d.render(&map)).collect()
+                    }
+                    Err(ahom_fmt::Error::Internal) => panic!("{path:?} would change its meaning"),
+                };
+            }
             let (mut out, diags) = if what == "tokens" {
                 let l = ahom_syntax::lexer::lex(id, &text);
                 (format!("{:?}\n{:?}\n", l.tokens, l.comments), l.diags)
