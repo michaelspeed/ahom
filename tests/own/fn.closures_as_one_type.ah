@@ -1,0 +1,26 @@
+//# they_become_functions: run
+fn twice(x: i32) -> i32 {
+    x * 2
+}
+
+fn main() {
+    let fs = [|x: i32| x + 1, |x: i32| x * 10, twice];
+    println("{fs.iter().map(|f| f(3)).collect::<Vec<_>>():?}");
+    let f = if fs.len() > 1 { |x: i32| x - 1 } else { |x: i32| x };
+    println("{f(1)}");
+    let g = match fs.len() {
+        0 => twice,
+        _ => |x: i32| x / 2,
+    };
+    println("{g(8)}");
+}
+
+//= [4, 30, 6]
+//= 0
+//= 4
+
+//# one_uses_variables: error E0205 this closure uses variables from outside
+fn main() {
+    let n = 5;
+    let fs = [|x: i32| x + n, |x: i32| x];
+}

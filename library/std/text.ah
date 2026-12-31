@@ -1048,3 +1048,119 @@ impl<T: Piece> FromIterator<T> for String {
         out
     }
 }
+
+/// What `'a'..='z'` gives: the characters in between, which can be walked from both ends.
+#[derive(Clone, Eq, Debug)]
+pub struct Between {
+    // Numbers of characters. The numbers from 0xd800 to 0xdfff do not belong to any.
+    from: u32,
+    to: u32,
+}
+
+/// The characters from `lo` to `hi`, which itself only belongs to them if `whole`.
+pub fn between(lo: char, hi: char, whole: bool) -> Between {
+    Between { from: lo as u32, to: hi as u32 + if whole { 1 } else { 0 } }
+}
+
+impl Between {
+    pub fn contains(&self, c: &char) -> bool {
+        let n = *c as u32;
+        self.from <= n && n < self.to
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.from >= self.to
+    }
+
+    /// The same characters, from the last to the first.
+    pub fn rev(self) -> BetweenBack {
+        BetweenBack { all: self }
+    }
+}
+
+impl Iterator for Between {
+    type Item = char;
+
+    fn next(&mut self) -> Option<char> {
+        if self.from == 0xd800 && self.to > 0xe000 {
+            self.from = 0xe000;
+        }
+        if self.is_empty() {
+            return None;
+        }
+        self.from += 1;
+        char::from_u32(self.from - 1)
+    }
+}
+
+pub struct BetweenBack {
+    all: Between,
+}
+
+impl Iterator for BetweenBack {
+    type Item = char;
+
+    fn next(&mut self) -> Option<char> {
+        if self.all.to == 0xe000 {
+            self.all.to = 0xd800;
+        }
+        if self.all.is_empty() {
+            return None;
+        }
+        self.all.to -= 1;
+        char::from_u32(self.all.to)
+    }
+}
+
+/// Bytes that stand for characters of ASCII, as in `b'a'`.
+impl u8 {
+    pub fn is_ascii(self) -> bool {
+        self < 128
+    }
+
+    pub fn is_ascii_digit(self) -> bool {
+        self >= 48 && self <= 57
+    }
+
+    pub fn is_ascii_hexdigit(self) -> bool {
+        let low = self | 32;
+        self.is_ascii_digit() || low >= 97 && low <= 102
+    }
+
+    pub fn is_ascii_lowercase(self) -> bool {
+        self >= 97 && self <= 122
+    }
+
+    pub fn is_ascii_uppercase(self) -> bool {
+        self >= 65 && self <= 90
+    }
+
+    pub fn is_ascii_alphabetic(self) -> bool {
+        self.is_ascii_lowercase() || self.is_ascii_uppercase()
+    }
+
+    pub fn is_ascii_alphanumeric(self) -> bool {
+        self.is_ascii_alphabetic() || self.is_ascii_digit()
+    }
+
+    /// A space, a tab, or the end of a line or page.
+    pub fn is_ascii_whitespace(self) -> bool {
+        self == 32 || self == 9 || self == 10 || self == 12 || self == 13
+    }
+
+    pub fn is_ascii_punctuation(self) -> bool {
+        self > 32 && self < 127 && !self.is_ascii_alphanumeric()
+    }
+
+    pub fn is_ascii_control(self) -> bool {
+        self < 32 || self == 127
+    }
+
+    pub fn to_ascii_lowercase(self) -> u8 {
+        if self.is_ascii_uppercase() { self + 32 } else { self }
+    }
+
+    pub fn to_ascii_uppercase(self) -> u8 {
+        if self.is_ascii_lowercase() { self - 32 } else { self }
+    }
+}

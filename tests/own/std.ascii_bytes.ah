@@ -1,0 +1,29 @@
+//# kinds: run
+fn main() {
+    let all: [(
+        &str,
+        fn(u8) -> bool,
+    ); 7] = [
+        ("digit", |b: u8| b.is_ascii_digit()),
+        ("hex", |b: u8| b.is_ascii_hexdigit()),
+        ("letter", |b: u8| b.is_ascii_alphabetic()),
+        ("space", |b: u8| b.is_ascii_whitespace()),
+        ("mark", |b: u8| b.is_ascii_punctuation()),
+        ("control", |b: u8| b.is_ascii_control()),
+        ("ascii", |b: u8| b.is_ascii()),
+    ];
+    for (name, f) in all {
+        println("{name} {(0..=255u8).filter(|b| f(*b)).count()}");
+    }
+    let up: Vec<u8> = b"az{{[1".iter().map(|b| b.to_ascii_uppercase()).collect();
+    println("{String::from_utf8(&up):?} {b'Z'.to_ascii_lowercase() == b'z'}");
+}
+
+//= digit 10
+//= hex 22
+//= letter 52
+//= space 5
+//= mark 32
+//= control 33
+//= ascii 128
+//= Some("AZ{{[1") true

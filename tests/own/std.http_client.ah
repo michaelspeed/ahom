@@ -1,0 +1,75 @@
+//# kept_connections_and_redirects: run
+use std::http::{self, Body, Client, HttpError, Limits, Request, Response};
+use std::net::Net;
+
+fn answer(r: &Request) -> Response {
+    match r.path.as_str() {
+        "/a" => Response::text("a"),
+        "/to" => Response::new(302).with_header("Location", "a"),
+        "/form" => Response::new(303).with_header("Location", "/echo?x=1"),
+        "/same" => Response::new(307).with_header("Location", "/echo"),
+        "/round" => Response::new(301).with_header("Location", "/round"),
+        "/echo" => Response::text(&"{r.method} {r.text():?} {r.headers.get("Content-Type"):?}"),
+        "/none" => Response::new(204),
+        "/events" => Response::events(|b| {
+            b.event("", "one\ntwo");
+            b.event("tick", "3");
+        }),
+        "/parts" => Response::stream(|b| {
+            for i in 0..3 {
+                b.send("part {i}\nand ");
+            }
+        }),
+        _ => Response::error(404, "no"),
+    }
+}
+
+fn main() {
+    let server = Net::listen("127.0.0.1:0") catch {
+        e => panic("{e}"),
+    };
+    let at = "http://127.0.0.1:{server.port()}";
+    let limits = Limits::usual();
+    race { http::serve(&*server, &limits, answer), show(try { asks(&at)? }) }
+}
+
+fn show(r: Result<(), HttpError>) needs { Stdio } {
+    println("{r:?}");
+}
+
+fn asks(at: &str) needs { Net, Stdio } fails { HttpError } {
+    let c = Client::new();
+    for path in ["/a", "/to", "/none", "/b", "/parts", "/a"] {
+        let r = c.get(&"{at}{path}")?;
+        println("{path} {r.status} {r.body_text():?}");
+    }
+    let post = Request::new("POST", "/").with_json(&5);
+    println("{c.send(&"{at}/form", &post)?.body_text():?}");
+    println("{c.send(&"{at}/same", &post)?.body_text():?}");
+    println("{c.get(&"{at}/round")?.status}");
+    let mut r = c.open(&"{at}/events", &Request::get("/"))?;
+    while let Some(e) = r.event()? {
+        println("{e:?}");
+    }
+    let mut r = c.open(&"{at}/parts", &Request::get("/"))?;
+    while let Some(line) = r.line()? {
+        println("{line:?}");
+    }
+}
+
+//= /a 200 Some("a")
+//= /to 200 Some("a")
+//= /none 204 Some("")
+//= /b 404 Some("{\"error\":\"no\"}")
+//= /parts 200 Some("part 0\nand part 1\nand part 2\nand ")
+//= /a 200 Some("a")
+//= Some("GET Some(\"\") None")
+//= Some("POST Some(\"5\") Some(\"application/json\")")
+//= 301
+//= Event { name: "message", data: "one\ntwo", id: None }
+//= Event { name: "tick", data: "3", id: None }
+//= "part 0"
+//= "and part 1"
+//= "and part 2"
+//= "and "
+//= Ok(())

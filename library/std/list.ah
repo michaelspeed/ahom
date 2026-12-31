@@ -577,3 +577,20 @@ impl bool {
         if self { Some(x) } else { None }
     }
 }
+
+impl<T: Ord> [T] {
+    /// The same as `sort`, for those who are used to this name.
+    pub fn sort_unstable(&mut self) {
+        self.sort();
+    }
+}
+
+impl<T> [T] {
+    pub fn sort_unstable_by<F: FnMut(&T, &T) -> Ordering>(&mut self, f: F) {
+        self.sort_by(f);
+    }
+
+    pub fn sort_unstable_by_key<K: Ord, F: FnMut(&T) -> K>(&mut self, mut f: F) {
+        self.sort_by(|a, b| f(a).cmp(&f(b)));
+    }
+}

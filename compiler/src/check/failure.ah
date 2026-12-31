@@ -235,6 +235,11 @@ impl Body {
             self.ck.diags.push(d);
             return self.err(span);
         }
+        if let Ty::Infer(_) = self.at(&ret) {
+            // A closure whose result nobody said yet.
+            let of = self.any(span);
+            self.unify(&ret, &Ty::Adt(OPTION, Vec::from([of])));
+        }
         match self.at(&ret) {
             Ty::Adt(OPTION, _) => {}
             Ty::Error => return self.err(span),

@@ -795,7 +795,10 @@ impl Lexer {
             tokens.push(t);
         }
         if tokens.len() == 1 {
-            self.error(lo, "empty insertion; write `{{{{}}}}` for plain braces");
+            self.error(
+                lo,
+                "empty insertion; the value goes inside, as in `{{x}}`, and `{{{{}}}}` are plain braces",
+            );
             return None;
         }
         Some(StrTok::Expr { tokens, debug, form })

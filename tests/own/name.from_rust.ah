@@ -1,0 +1,14 @@
+//# macros: error E0002 `vec!` is not a macro
+fn main() {
+    let v = vec![1, 2];
+}
+
+//# other_names: error E0101 `Mutex` is not found in `sync`
+use std::sync::Mutex;
+
+fn main() {}
+
+//# other_functions: error E0207 `u8` has nothing named `try_from`
+fn main() {
+    let x = u8::try_from(300);
+}

@@ -1574,7 +1574,18 @@ impl Parser {
                 let lo = p.span();
                 let pat = p.pat()?;
                 let ty = if typed && p.eat(":") { Some(p.ty()?) } else { None };
-                let guard = if p.eat_word("if") { Some(p.expr()?) } else { None };
+                let guard = if p.eat_word("if") {
+                    if p.at_word("let") {
+                        let message = "expected an expression, found `let`";
+                        let help = "write `if x is Some(y) && ..`, which gives the names as well";
+                        let d = Diagnostic::error("E0002", p.span(), message).help(help);
+                        p.diags.push(d);
+                        return Err(Failed);
+                    }
+                    Some(p.expr()?)
+                } else {
+                    None
+                };
                 p.expect("=>")?;
                 let body = p.stmt_expr()?;
                 let block = body.kind.is_block_like();
@@ -1850,6 +1861,9 @@ impl Parser {
                     return Ok(ExprKind::Fail(Box::new(self.expr()?)));
                 }
                 w if !RESERVED.contains(&w) || ["self", "Self", "super", "crate"].contains(&w) => {
+                    if is(self.nth(1), "!") && ["(", "[", "{{"].iter().any(|p| is(self.nth(2), p)) {
+                        return self.no_macro(w);
+                    }
                     return self.path_expr();
                 }
                 _ => {}
@@ -1858,6 +1872,37 @@ impl Parser {
             _ => {}
         }
         self.unexpected("an expression")
+    }
+
+    /// Someone who knows Rust wrote a macro. There are none, and most are functions here.
+    fn no_macro(&mut self, name: &str) -> Res<ExprKind> {
+        let span = self.span();
+        let help = match name {
+            "vec" => "write `Vec::from([a, b])`, or `Vec::new()`",
+            "format" => "a text can hold values by itself: `\"{{a}} and {{b}}\"`",
+            "matches" => "write `x is Some(1..=5)`",
+            "print"
+            | "println"
+            | "eprint"
+            | "eprintln"
+            | "panic"
+            | "dbg" => {
+                "it is a function, with the values inside of the text, as in `println(\"{{a}}\")`"
+            }
+            "write" | "writeln" => "add to a text with `out.push_str(\"{{a}}\")`",
+            _ => "macros of Rust do not exist here; an attribute or a function may do",
+        };
+        let help = match name {
+            "assert"
+            | "assert_eq"
+            | "assert_ne"
+            | "todo"
+            | "unreachable" => { "it is a function, so leave out the `!`" }
+            _ => help,
+        };
+        let d = Diagnostic::error("E0002", span, "`{name}!` is not a macro").help(help);
+        self.diags.push(d);
+        Err(Failed)
     }
 
     fn path_expr(&mut self) -> Res<ExprKind> {

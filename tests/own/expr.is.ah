@@ -14,11 +14,3 @@ fn main() {
 
 //= true false true four
 //= 2
-
-//# it_gives_no_names: error E0101 `x` is not found
-fn main() {
-    let v = Some(4);
-    if v is Some(x) {
-        println("{x}");
-    }
-}

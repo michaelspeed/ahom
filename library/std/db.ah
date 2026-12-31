@@ -6,6 +6,7 @@ use super::net::{Net, Stream};
 use super::os::{IoError, call};
 use super::random::Random;
 use super::sync::{Lock, Shared};
+use super::tls;
 use super::url;
 
 #[derive(Clone, Eq, Debug)]
@@ -309,6 +310,8 @@ impl Drop for Lease {
 impl Pool {
     /// A pool with up to `most` connections to a server, whose address is like
     /// `postgres://user:password@localhost:5432/database`. The first one opens when it is needed.
+    /// With `?sslmode=require` at its end, connections are encrypted, and the server has to show a
+    /// certificate for its name.
     pub fn new(address: &str, most: usize) -> Pool fails { DbError }
         requires most > 0
     {
@@ -356,6 +359,8 @@ struct Address {
     password: String,
     host: String,
     database: String,
+    /// Whether nobody on the way may read what is said.
+    safe: bool,
 }
 
 impl Address {
@@ -365,14 +370,12 @@ impl Address {
             rest,
         ) = rest else { fail DbError::Address("it has to start with `postgres://`".to_string()) };
         let (rest, options) = rest.split_once("?").unwrap_or((rest, ""));
+        let mut safe = false;
         for o in options.split("&") {
-            let fine = [
-                "sslmode=disable",
-                "sslmode=allow",
-                "sslmode=prefer",
-            ].iter().any(|f| *f == o);
-            if o.starts_with("sslmode=") && !fine {
-                fail DbError::Address("connections are not encrypted yet, so `{o}` cannot work");
+            match o.strip_prefix("sslmode=") {
+                None | Some("disable" | "allow" | "prefer") => {}
+                Some("require" | "verify-ca" | "verify-full") => safe = true,
+                Some(_) => fail DbError::Address("`{o}` is not known"),
             }
         }
         let (server, database) = rest.split_once("/").unwrap_or((rest, ""));
@@ -389,7 +392,7 @@ impl Address {
         }
         let host = if host.is_empty() { "localhost" } else { host };
         let port = if host.ends_with("]") || !host.contains(":") { ":5432" } else { "" };
-        Address { user, password: url::decode(password), host: "{host}{port}", database }
+        Address { user, password: url::decode(password), host: "{host}{port}", database, safe }
     }
 }
 
@@ -512,12 +515,38 @@ fn now() -> i64 {
     }
 }
 
+/// Asks the server for TLS before anything else is said.
+fn encrypted(stream: Box<dyn Stream>, host: &str) -> Box<dyn Stream> fails { DbError } {
+    let mut stream = stream;
+    let mut w = Writer::new();
+    w.int(8);
+    w.int(80877103);
+    // Only one byte: whatever came after it would not be from the server for sure.
+    let answer = try {
+        stream.write(&w.bytes)?;
+        stream.read(1)?
+    };
+    let answer = answer catch {
+        e => fail DbError::Io(e),
+    };
+    if answer.first() != Some(&83) {
+        fail DbError::Address("the server cannot encrypt connections".to_string());
+    }
+    let name = &host[..host.rfind(":").unwrap_or(host.len())];
+    tls::over(stream, name.trim_matches(['[', ']'])) catch {
+        e => fail DbError::Io(e),
+    }
+}
+
 impl Conn {
     fn open(a: &Address) -> Conn needs { Net } fails { DbError } {
         let mut stream = Net::connect(&a.host) catch {
             e => fail DbError::Io(e),
         };
         stream.set_patience(60000);
+        if a.safe {
+            stream = encrypted(stream, &a.host)?;
+        }
         let mut c = Conn { stream, bytes: Vec::new(), at: 0, usable: false, last: 0 };
         let mut inner = Writer::new();
         inner.int(196608);
@@ -561,6 +590,12 @@ impl Conn {
                             found = name == "SCRAM-SHA-256";
                         }
                         self.scram(&a.password)?;
+                    }
+                    // Nobody else can read it, and the server has shown who it is.
+                    3 if a.safe => {
+                        let mut w = Writer::new();
+                        w.message('p', |w| w.text(&a.password));
+                        self.send(&w)?;
                     }
                     3 | 5 => {
                         let message = "a wish for a password that others could read; the server should use `scram-sha-256`";

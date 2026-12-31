@@ -1,0 +1,58 @@
+//# durations_and_dates: run
+use std::time::{Clock, DateTime, Duration, Instant, days_in};
+
+fn main() {
+    let d = Duration::from_millis(1500);
+    println(
+        "{d} {d * 2} {d / 1000} {Duration::from_nanos(12)} {Duration::from_micros(20)} {d.as_secs_f64()}",
+    );
+    println("{d > Duration::from_secs(1)} {d - Duration::from_millis(499):?} {Duration::ZERO}");
+    let t = Instant::now();
+    println("{t.elapsed() < Duration::from_secs(5)}");
+    provide { Clock::fixed(1798705800250, 1000) } {
+        let now = DateTime::now();
+        println("{now} {now.weekday()} {now + Duration::from_secs(86400)}");
+        println("{Instant::now().elapsed()}");
+    }
+    for text in [
+        "2026-12-31T08:30:00Z",
+        "2026-12-31T08:30:00.25+05:30",
+        "2024-02-29",
+        "2023-02-29",
+        "1969-12-31T23:59:59.999999Z",
+        "2000-01-01 00:00-01:00",
+        "2026-1-1",
+        "2026-12-31T08:30:00",
+        "2026-12-31T24:00:00Z",
+        "0000-03-01",
+        "",
+    ] {
+        println("{DateTime::parse(text).map(|t| t.to_string()):?}");
+    }
+    let mut fine = true;
+    let mut ms = -70000000000000;
+    while ms < 200000000000000 {
+        let t = DateTime::from_ms(ms);
+        fine = fine && t.to_ms() == ms && t.day <= days_in(t.year, t.month);
+        ms += 86399999 * 13;
+    }
+    println("{fine}");
+}
+
+//= 1.5s 3s 1.5ms 12ns 20µs 1.5
+//= true 1.001s 0ns
+//= true
+//= 2026-12-31T08:30:00.250Z 4 2027-01-01T08:30:00.250Z
+//= 1s
+//= Some("2026-12-31T08:30:00.000Z")
+//= Some("2026-12-31T03:00:00.250Z")
+//= Some("2024-02-29T00:00:00.000Z")
+//= None
+//= Some("1969-12-31T23:59:59.999Z")
+//= Some("2000-01-01T01:00:00.000Z")
+//= None
+//= None
+//= None
+//= Some("0000-03-01T00:00:00.000Z")
+//= None
+//= true

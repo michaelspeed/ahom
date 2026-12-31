@@ -3,7 +3,7 @@
 use super::format::digits;
 use super::json::{self, FromJson, Json, JsonError, ToJson};
 use super::net::{Listener, Net, Stream};
-use super::os::{IoError, text};
+use super::os::{IoError, call, text};
 use super::sync::{Lock, Shared, catch_panic};
 use super::time::sleep;
 use super::tls;
@@ -62,6 +62,11 @@ impl Headers {
     /// Keeps what the name had, as `Set-Cookie` needs.
     pub fn add(&mut self, name: &str, value: &str) {
         self.all.push((one_line(name), one_line(value)));
+    }
+
+    pub fn remove(&mut self, name: &str) {
+        let low = name.to_ascii_lowercase();
+        self.all.retain(|h| h.0.to_ascii_lowercase() != low);
     }
 
     pub fn iter(&self) -> HeaderIter {
@@ -524,6 +529,24 @@ impl Reader {
         }
     }
 
+    /// The length of the next part of a body that comes in parts.
+    fn chunk(&mut self) -> usize fails { HttpError } {
+        let mut left = 1000;
+        let Some(line) = self.line(&mut left)? else { fail HttpError::Io(IoError::Closed) };
+        let digits = line.split(";").next().unwrap_or("").trim();
+        let mut n: usize = 0;
+        if digits.is_empty() || digits.len() > 8 {
+            fail HttpError::Malformed("a bad chunk".to_string());
+        }
+        for c in digits.chars() {
+            match c.to_digit(16) {
+                Some(d) => n = n * 16 + d as usize,
+                None => fail HttpError::Malformed("a bad chunk".to_string()),
+            }
+        }
+        n
+    }
+
     /// The body that the headers announce. `None` if they say nothing about it.
     fn body(&mut self, headers: &Headers, most: usize) -> Option<Vec<u8>> fails { HttpError } {
         let mut out = Vec::new();
@@ -534,19 +557,7 @@ impl Reader {
                 fail HttpError::Malformed("a body of unclear length".to_string());
             }
             loop {
-                let mut left = 1000;
-                let Some(line) = self.line(&mut left)? else { fail HttpError::Io(IoError::Closed) };
-                let digits = line.split(";").next().unwrap_or("").trim();
-                let mut n: usize = 0;
-                if digits.is_empty() || digits.len() > 8 {
-                    fail HttpError::Malformed("a bad chunk".to_string());
-                }
-                for c in digits.chars() {
-                    match c.to_digit(16) {
-                        Some(d) => n = n * 16 + d as usize,
-                        None => fail HttpError::Malformed("a bad chunk".to_string()),
-                    }
-                }
+                let n = self.chunk()?;
                 if n == 0 {
                     self.headers(&mut 65536)?;
                     return Some(out);
@@ -555,7 +566,7 @@ impl Reader {
                     fail HttpError::TooLarge;
                 }
                 self.exactly(n, &mut out)?;
-                if self.line(&mut left)? != Some(String::new()) {
+                if self.line(&mut 2)? != Some(String::new()) {
                     fail HttpError::Malformed("a bad chunk".to_string());
                 }
             }
@@ -717,102 +728,500 @@ pub fn serve<F: Fn(&Request) -> Response>(listener: &dyn Listener, limits: &Limi
 
 // Requests to others
 
+/// What an address such as `https://example.com:8000/a?b=c` says.
+#[derive(Clone)]
+struct Place {
+    safe: bool,
+    /// `example.com:8000`
+    host: String,
+    /// `/a?b=c`, or nothing.
+    target: String,
+}
+
+impl Place {
+    /// `plain` and `safe` are the two ways in which an address can start.
+    fn parse(address: &str, plain: &str, safe: &str) -> Place fails { HttpError } {
+        let is_safe = address.starts_with(safe);
+        let start = if is_safe { safe } else { plain };
+        let Some(rest) = address.strip_prefix(start) else { fail HttpError::BadAddress };
+        let end = rest.chars().take_while(|c| *c != '/' && *c != '?').map(char::len_utf8).sum();
+        let (host, target) = (&rest[..end], &rest[end..]);
+        let odd = |c: char| c.is_whitespace() || c.is_control() || c == '@' || c == '#';
+        if host.is_empty() || rest.chars().any(odd) {
+            fail HttpError::BadAddress;
+        }
+        Place { safe: is_safe, host: host.to_string(), target: target.to_string() }
+    }
+
+    fn connect(&self, patience: u64) -> Box<dyn Stream> needs { Net } fails { HttpError } {
+        let host = self.host.as_str();
+        // The colons of an IPv6 address stand between brackets.
+        let port = host.rfind(":").filter(|at| !host[*at..].contains("]"));
+        let name = &host[..port.unwrap_or(host.len())];
+        let usual = if self.safe { ":443" } else { ":80" };
+        let full = if port.is_some() { host.to_string() } else { "{host}{usual}" };
+        let mut stream = Net::connect(&full) catch {
+            e => fail HttpError::Io(e),
+        };
+        stream.set_patience(patience);
+        if self.safe {
+            stream = tls::over(stream, name.trim_matches(['[', ']'])) catch {
+                e => fail HttpError::Io(e),
+            };
+        }
+        stream
+    }
+
+    /// Where an answer sends the one who asked.
+    fn follow(&self, to: &str) -> Place fails { HttpError } {
+        // What follows `#` is only for browsers.
+        let to = to.split("#").next().unwrap_or("");
+        if to.starts_with("http://") || to.starts_with("https://") {
+            return Place::parse(to, "http://", "https://")?;
+        }
+        let start = if self.safe { "https:" } else { "http:" };
+        if to.starts_with("//") {
+            return Place::parse(&"{start}{to}", "http://", "https://")?;
+        }
+        let path = self.target.split("?").next().unwrap_or("");
+        let base = if to.starts_with("/") {
+            ""
+        } else if to.starts_with("?") {
+            path
+        } else {
+            &path[..path.rfind("/").map_or(0, |i| i + 1)]
+        };
+        let slash = if base.is_empty() && !to.starts_with("/") { "/" } else { "" };
+        Place::parse(&"{start}//{self.host}{base}{slash}{to}", "http://", "https://")?
+    }
+}
+
 /// Connects to the server of an address. Gives the connection, the name of the server, and what
-/// follows it. `plain` and `safe` are the two ways in which an address can start.
+/// follows it.
 pub(super) fn reach(
     address: &str,
     plain: &str,
     safe: &str,
 ) -> (Box<dyn Stream>, String, String) needs { Net } fails { HttpError } {
-    let is_safe = address.starts_with(safe);
-    let start = if is_safe { safe } else { plain };
-    let Some(rest) = address.strip_prefix(start) else { fail HttpError::BadAddress };
-    let end = rest.find("/").or_else(|| rest.find("?")).unwrap_or(rest.len());
-    let (host, target) = (&rest[..end], &rest[end..]);
-    let odd = |c: char| c.is_whitespace() || c.is_control() || c == '@' || c == '#';
-    if host.is_empty() || rest.chars().any(odd) {
-        fail HttpError::BadAddress;
-    }
-    // The colons of an IPv6 address stand between brackets.
-    let port = host.rfind(":").filter(|at| !host[*at..].contains("]"));
-    let name = &host[..port.unwrap_or(host.len())];
-    let full = if port.is_some() {
-        host.to_string()
-    } else {
-        "{host}{if is_safe { ":443" } else { ":80" }}"
-    };
-    let mut stream = Net::connect(&full) catch {
-        e => fail HttpError::Io(e),
-    };
-    stream.set_patience(30000);
-    if is_safe {
-        stream = tls::over(stream, name.trim_matches(['[', ']'])) catch {
-            e => fail HttpError::Io(e),
-        };
-    }
-    (stream, host.to_string(), target.to_string())
+    let place = Place::parse(address, plain, safe)?;
+    (place.connect(30000)?, place.host, place.target)
 }
 
-/// Sends a request to a server such as `https://example.com`. If the address has a path, as in
-/// `http://example.com/a?b=c`, that one counts instead of the request's own.
-pub fn send(address: &str, request: &Request) -> Response needs { Net } fails { HttpError } {
+/// The bytes of a request.
+fn written(place: &Place, request: &Request, stays: bool) -> Vec<u8> fails { HttpError } {
     let own = request.target();
-    if own.contains(" ") || own.contains("\r") || own.contains("\n") {
+    if own.chars().any(|c| c == ' ' || c == '\r' || c == '\n') {
         fail HttpError::BadAddress;
     }
-    let (stream, host, path) = reach(address, "http://", "https://")?;
-    let target = if path.is_empty() { own } else { path };
+    let target = if place.target.is_empty() { own } else { place.target.clone() };
     let slash = if target.starts_with("/") { "" } else { "/" };
-    let mut head = "{one_line(&request.method)} {slash}{target} HTTP/1.1\r\nHost: {host}\r\n";
+    let method = one_line(&request.method);
+    let mut head = "{method} {slash}{target} HTTP/1.1\r\nHost: {place.host}\r\n";
     for (name, value) in request.headers.iter() {
         head.push_str("{name}: {value}\r\n");
     }
-    head.push_str("Content-Length: {request.body.len()}\r\nConnection: close\r\n\r\n");
+    if request.headers.get("User-Agent").is_none() {
+        // Some servers refuse those who do not say what they are.
+        head.push_str("User-Agent: ahom\r\n");
+    }
+    head.push_str("Content-Length: {request.body.len()}\r\n");
+    head.push_str(if stays { "\r\n" } else { "Connection: close\r\n\r\n" });
     let mut bytes = head.into_bytes();
     bytes.extend_from_slice(&request.body);
-    let mut r = Reader { stream, bytes: Vec::new(), at: 0 };
+    bytes
+}
+
+/// Sends a request to a server such as `https://example.com`. If the address has a path, as in
+/// `http://example.com/a?b=c`, that one counts instead of the request's own. For more than a few
+/// requests, use a `Client`.
+pub fn send(address: &str, request: &Request) -> Response needs { Net } fails { HttpError } {
+    let place = Place::parse(address, "http://", "https://")?;
+    let bytes = written(&place, request, false)?;
+    let mut r = Reader { stream: place.connect(30000)?, bytes: Vec::new(), at: 0 };
     r.send(&bytes)?;
-    loop {
-        let mut left = 65536;
-        let Some(first) = r.line(&mut left)? else { fail HttpError::Io(IoError::Closed) };
-        let status = if first.starts_with("HTTP/1.") {
-            first.split(" ").skip(1).next()
-        } else {
-            None
-        };
-        let Some(
-            status,
-        ) = status.and_then(
-            |s| s.parse::<u16>(),
-        ) else { fail HttpError::Malformed("a bad first line".to_string()) };
-        let mut out = Response::new(status);
-        out.headers = r.headers(&mut left)?;
-        if status >= 100 && status < 200 {
-            continue;
-        }
-        if request.method == "HEAD" || status == 204 || status == 304 {
-            return out;
-        }
-        let most = 1 << 30;
-        out.body = match r.body(&out.headers, most)? {
-            Some(body) => body,
-            None => {
-                // Without a length, the body goes on until the connection ends.
-                let mut all = Vec::new();
-                loop {
-                    all.extend_from_slice(&r.bytes[r.at..]);
-                    r.at = r.bytes.len();
-                    if !r.more()? {
-                        break;
-                    }
-                }
-                all
-            }
-        };
-        return out;
-    }
+    r.answer(&request.method, None)?.whole()?
 }
 
 pub fn get(address: &str) -> Response needs { Net } fails { HttpError } {
     send(address, &Request::get("/"))?
+}
+
+/// Sends requests to other servers, and keeps connections open for the next ones. It can be copied
+/// and used by many tasks at the same time.
+#[derive(Clone)]
+pub struct Client {
+    kept: Shared<Lock<Vec<Kept>>>,
+    /// How often an answer may send it to another address. Then the last answer counts.
+    pub redirects: usize,
+    /// How many milliseconds it waits for each part of an answer.
+    pub patience: u64,
+}
+
+/// A connection that nobody uses now.
+struct Kept {
+    /// The start of the address, with the name of the server.
+    of: String,
+    reader: Reader,
+    since: i64,
+}
+
+/// Most servers end a connection that was not used for longer than that, in milliseconds.
+const KEEPS: u64 = 30000;
+
+fn now() -> i64 {
+    call(12, "", &[], 0) catch {
+        _ => 0,
+    }
+}
+
+/// How many connections are kept.
+const MOST_KEPT: usize = 100;
+
+impl Client {
+    pub fn new() -> Client {
+        Client { kept: Shared::new(Lock::new(Vec::new())), redirects: 5, patience: 30000 }
+    }
+
+    pub fn get(&self, address: &str) -> Response needs { Net } fails { HttpError } {
+        self.send(address, &Request::get("/"))?
+    }
+
+    /// Sends a request and waits for the whole answer.
+    pub fn send(
+        &self,
+        address: &str,
+        request: &Request,
+    ) -> Response needs { Net } fails { HttpError } {
+        self.open(address, request)?.whole()?
+    }
+
+    /// Sends a request and waits until the answer begins. Its body can be read while it comes.
+    pub fn open(
+        &self,
+        address: &str,
+        request: &Request,
+    ) -> Incoming needs { Net } fails { HttpError } {
+        let mut place = Place::parse(address, "http://", "https://")?;
+        let mut request = request.clone();
+        let mut left = self.redirects;
+        loop {
+            let got = self.ask(&place, &request)?;
+            let to = match got.status {
+                301 | 302 | 303 | 307 | 308 => got.headers.get("Location").map(str::to_string),
+                _ => None,
+            };
+            let Some(to) = to else { return got };
+            if left == 0 {
+                return got;
+            }
+            left -= 1;
+            let next = place.follow(&to)?;
+            if place.safe && !next.safe {
+                // Others could read what was meant to be safe.
+                return got;
+            }
+            if next.host != place.host || next.safe != place.safe {
+                // These are secrets between two sides.
+                for name in ["Authorization", "Cookie", "Proxy-Authorization"] {
+                    request.headers.remove(name);
+                }
+            }
+            if got.status == 303 && request.method != "HEAD"
+                    || got.status < 303 && request.method == "POST" {
+                request.method = "GET".to_string();
+                request.body = Vec::new();
+                request.headers.remove("Content-Type");
+            }
+            // What is left of the answer is short, and then the connection can be used again.
+            let _ = try { got.whole()? };
+            place = next;
+        }
+    }
+
+    fn ask(&self, place: &Place, request: &Request) -> Incoming needs { Net } fails { HttpError } {
+        let bytes = written(place, request, true)?;
+        let of = "{if place.safe { "https" } else { "http" }}://{place.host}";
+        let again = ["GET", "HEAD", "PUT", "DELETE", "OPTIONS"].contains(&request.method.as_str());
+        // The server may have ended a connection in the meantime. What can be asked twice is asked
+        // again then. Other requests only use a connection that was in use just now.
+        let most = if again { KEEPS } else { 1000 };
+        while let Some(old) = self.take(&of, most) {
+            let mut r = old;
+            r.stream.set_patience(self.patience);
+            let got = try {
+                r.send(&bytes)?;
+                r.answer(&request.method, Some((self.kept.clone(), of.clone())))?
+            };
+            match got {
+                Ok(got) => return got,
+                Err(HttpError::Io(e)) if again && e != IoError::TimedOut => {}
+                Err(e) => fail e,
+            }
+        }
+        let mut r = Reader { stream: place.connect(self.patience)?, bytes: Vec::new(), at: 0 };
+        r.send(&bytes)?;
+        r.answer(&request.method, Some((self.kept.clone(), of)))?
+    }
+
+    /// The connection to this server that was used last, if it is not older than `most`.
+    fn take(&self, of: &str, most: u64) -> Option<Reader> {
+        let now = now();
+        self.kept.get().with(|all| {
+            all.retain(|k| now - k.since < KEEPS as i64);
+            let i = (0..all.len()).rev().find(
+                |i| all[*i].of == *of && now - all[*i].since < most as i64,
+            );
+            i.map(|i| all.remove(i).reader)
+        })
+    }
+}
+
+/// How the end of a body is known.
+#[derive(Clone, Copy, Eq)]
+enum Left {
+    /// Nothing comes any more.
+    Nothing,
+    Sized(usize),
+    /// What is left of this part. Others follow.
+    Parts(usize),
+    UntilEnd,
+}
+
+/// An answer whose body may still be on its way.
+pub struct Incoming {
+    pub status: u16,
+    pub headers: Headers,
+    reader: Option<Reader>,
+    left: Left,
+    /// Where the connection goes when all of the body was read.
+    home: Option<(Shared<Lock<Vec<Kept>>>, String)>,
+    /// What came and is not a whole line yet.
+    rest: Vec<u8>,
+}
+
+/// Something that a server tells with `Content-Type: text/event-stream`.
+#[derive(Clone, Eq, Debug)]
+pub struct Event {
+    /// `message`, if the server gives it no name.
+    pub name: String,
+    pub data: String,
+    pub id: Option<String>,
+}
+
+impl Incoming {
+    /// Waits for the next part of the body. Gives `None` when that was all.
+    pub fn part(&mut self) -> Option<Vec<u8>> fails { HttpError } {
+        if !self.rest.is_empty() {
+            return Some(replace(&mut self.rest, Vec::new()));
+        }
+        self.next()?
+    }
+
+    fn next(&mut self) -> Option<Vec<u8>> fails { HttpError } {
+        let Some(r) = &mut self.reader else { return None };
+        if self.left == Left::Parts(0) {
+            let n = r.chunk()?;
+            if n == 0 {
+                r.headers(&mut 65536)?;
+                self.left = Left::Nothing;
+            } else {
+                self.left = Left::Parts(n);
+            }
+        }
+        let most = match self.left {
+            Left::Nothing | Left::Sized(0) => {
+                self.finish();
+                return None;
+            }
+            Left::Sized(n) | Left::Parts(n) => n,
+            Left::UntilEnd => usize::MAX,
+        };
+        if r.at == r.bytes.len() && !r.more()? {
+            if self.left != Left::UntilEnd {
+                fail HttpError::Io(IoError::Closed);
+            }
+            self.left = Left::Nothing;
+            self.home = None;
+            self.finish();
+            return None;
+        }
+        let n = most.min(r.bytes.len() - r.at);
+        let out = r.bytes[r.at..r.at + n].to_vec();
+        r.at += n;
+        self.left = match self.left {
+            Left::Sized(m) => Left::Sized(m - n),
+            Left::Parts(m) if m == n => {
+                if r.line(&mut 2)? != Some(String::new()) {
+                    fail HttpError::Malformed("a bad chunk".to_string());
+                }
+                Left::Parts(0)
+            }
+            Left::Parts(m) => Left::Parts(m - n),
+            other => other,
+        };
+        if self.left == Left::Sized(0) {
+            self.finish();
+        }
+        Some(out)
+    }
+
+    /// Everything was read, so the next request can use the connection.
+    fn finish(&mut self) {
+        let Some(reader) = self.reader.take() else { return };
+        let Some((all, of)) = self.home.take() else { return };
+        if reader.at < reader.bytes.len() {
+            // It said more than it was asked.
+            return;
+        }
+        all.get().with(|all| {
+            if all.len() >= MOST_KEPT {
+                all.remove(0);
+            }
+            all.push(Kept { of, reader, since: now() });
+        });
+    }
+
+    /// Waits for the next line of the body, and gives it without its end.
+    pub fn line(&mut self) -> Option<String> fails { HttpError } {
+        let mut seen = 0;
+        loop {
+            if let Some(i) = self.rest[seen..].iter().position(|b| *b == 10) {
+                let rest = self.rest.split_off(seen + i + 1);
+                let mut line = replace(&mut self.rest, rest);
+                line.pop();
+                if line.last() == Some(&13) {
+                    line.pop();
+                }
+                return Some(text_of(&line)?);
+            }
+            seen = self.rest.len();
+            if seen > 1 << 26 {
+                fail HttpError::TooLarge;
+            }
+            match self.next()? {
+                Some(part) => self.rest.extend_from_slice(&part),
+                None if seen == 0 => return None,
+                None => return Some(text_of(&replace(&mut self.rest, Vec::new()))?),
+            }
+        }
+    }
+
+    /// Waits for the next event of a server that sends them with `Content-Type: text/event-stream`.
+    pub fn event(&mut self) -> Option<Event> fails { HttpError } {
+        let mut out = Event { name: String::new(), data: String::new(), id: None };
+        let mut any = false;
+        // An event that was not finished does not count.
+        while let Some(line) = self.line()? {
+            if line.is_empty() {
+                if any {
+                    if out.name.is_empty() {
+                        out.name = "message".to_string();
+                    }
+                    return Some(out);
+                }
+                out.name.clear();
+                continue;
+            }
+            let (name, value) = line.split_once(":").unwrap_or((&line, ""));
+            let value = value.strip_prefix(" ").unwrap_or(value);
+            match name {
+                "data" => {
+                    if any {
+                        out.data.push('\n');
+                    }
+                    out.data.push_str(value);
+                    any = true;
+                }
+                "event" => out.name = value.to_string(),
+                "id" => out.id = Some(value.to_string()),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Waits for all of the body.
+    pub fn whole(self) -> Response fails { HttpError } {
+        let mut all = self;
+        let mut out = Response::new(all.status);
+        while let Some(part) = all.part()? {
+            if out.body.is_empty() {
+                out.body = part;
+            } else {
+                out.body.extend_from_slice(&part);
+            }
+            if out.body.len() > 1 << 30 {
+                fail HttpError::TooLarge;
+            }
+        }
+        out.headers = replace(&mut all.headers, Headers::new());
+        out
+    }
+}
+
+fn text_of(bytes: &[u8]) -> String fails { HttpError } {
+    match String::from_utf8(bytes) {
+        Some(s) => s,
+        None => fail HttpError::Malformed("a line that is not text".to_string()),
+    }
+}
+
+impl Reader {
+    /// Waits for the start of the answer to a request.
+    fn answer(
+        self,
+        method: &str,
+        home: Option<(Shared<Lock<Vec<Kept>>>, String)>,
+    ) -> Incoming fails { HttpError } {
+        let mut r = self;
+        loop {
+            let mut left = 65536;
+            let Some(first) = r.line(&mut left)? else { fail HttpError::Io(IoError::Closed) };
+            let status = if first.starts_with("HTTP/1.") {
+                first.split(" ").skip(1).next()
+            } else {
+                None
+            };
+            let Some(
+                status,
+            ) = status.and_then(
+                |s| s.parse::<u16>(),
+            ) else { fail HttpError::Malformed("a bad first line".to_string()) };
+            let headers = r.headers(&mut left)?;
+            if status >= 100 && status < 200 {
+                continue;
+            }
+            let sized = headers.count("content-length");
+            let left = if method == "HEAD" || status == 204 || status == 304 {
+                Left::Nothing
+            } else if headers.get("Transfer-Encoding").is_some() {
+                if sized > 0 || !headers.lists("Transfer-Encoding", "chunked") {
+                    fail HttpError::Malformed("a body of unclear length".to_string());
+                }
+                Left::Parts(0)
+            } else if sized > 0 {
+                let n = headers.get("Content-Length").and_then(|n| n.parse::<usize>());
+                match n {
+                    Some(n) if sized == 1 => Left::Sized(n),
+                    _ => fail HttpError::Malformed("a bad length".to_string()),
+                }
+            } else {
+                Left::UntilEnd
+            };
+            let ends = first.starts_with("HTTP/1.0") || headers.lists("Connection", "close");
+            let home = if ends { None } else { home };
+            let mut out = Incoming {
+                status,
+                headers,
+                reader: Some(r),
+                left,
+                home,
+                rest: Vec::new(),
+            };
+            if left == Left::Nothing || left == Left::Sized(0) {
+                out.finish();
+            }
+            return out;
+        }
+    }
 }

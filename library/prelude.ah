@@ -1884,6 +1884,16 @@ pub mod std {
     pub mod cmp {
         pub use super::super::{Eq, Ord, Ordering};
         pub use super::collections::Reverse;
+
+        /// The larger of two values, or `b` if they are equal.
+        pub fn max<T: Ord>(a: T, b: T) -> T {
+            if a > b { a } else { b }
+        }
+
+        /// The smaller of two values, or `a` if they are equal.
+        pub fn min<T: Ord>(a: T, b: T) -> T {
+            if b < a { b } else { a }
+        }
     }
 
     pub mod collections;

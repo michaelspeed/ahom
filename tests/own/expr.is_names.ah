@@ -1,0 +1,97 @@
+//# in_conditions: run
+struct P {
+    name: String,
+    age: Option<u32>,
+}
+
+fn old(p: &P) -> bool {
+    p.age is Some(a) && a > 60
+}
+
+fn first(v: &[i32]) -> i32 {
+    if v is [x, ..] && *x > 3 { *x } else { 0 }
+}
+
+fn main() {
+    let p = P { name: "a".to_string(), age: Some(70) };
+    if p.age is Some(a) && a > 60 && !p.name.is_empty() {
+        println("{p.name} {a}");
+    }
+    let q = P { name: "b".to_string(), age: None };
+    println("{old(&p)} {old(&q)} {first(&[4, 5])} {first(&[1])} {first(&[])}");
+    let mut v = Vec::from([1, 2, 3]);
+    while v.pop() is Some(n) && n > 1 {
+        println("{n}");
+    }
+    let fits = v.first() is Some(x) && *x == 1 || q.age is Some(3);
+    println("{v.len()} {fits}");
+}
+
+//= a 70
+//= true false 4 0 0
+//= 3
+//= 2
+//= 0 false
+
+//# in_guards: run
+fn half(n: i32) -> Option<i32> {
+    if n % 2 == 0 { Some(n / 2) } else { None }
+}
+
+fn name(n: Option<i32>) -> String {
+    match n {
+        Some(n) if half(n) is Some(h) && h > 1 => "twice {h}",
+        Some(n) if half(n) is Some(h) => "small {h}",
+        Some(n) => "odd {n}",
+        None => "none".to_string(),
+    }
+}
+
+struct Loud(String);
+
+impl Drop for Loud {
+    fn drop(&mut self) {
+        self.0.push('!');
+    }
+}
+
+fn owned(n: i32) -> Option<Loud> {
+    if n > 0 { Some(Loud("got {n}")) } else { None }
+}
+
+fn main() {
+    for n in [Some(6), Some(2), Some(3), None] {
+        println(&name(n));
+    }
+    for n in [0, 1, 2] {
+        let s = match n {
+            1 if owned(n) is Some(l) && l.0.len() > 100 => l.0.clone(),
+            n if owned(n) is Some(l) => l.0.clone(),
+            _ => "nothing".to_string(),
+        };
+        println(&s);
+    }
+}
+
+//= twice 3
+//= small 1
+//= odd 3
+//= none
+//= nothing
+//= got 1
+//= got 2
+
+//# a_guard_with_let: error E0002 expected an expression, found `let`
+fn main() {
+    match Some(1) {
+        Some(x) if let 1 = x => {}
+        _ => {}
+    }
+}
+
+//# names_end_with_the_condition: error E0101 `x` is not found
+fn main() {
+    let v = Some(4);
+    let big = v is Some(x) && x > 3;
+    println("{big} {x}");
+}

@@ -42,7 +42,7 @@ fn main() fails { DbError } {
     let row = Row::new(&[("a", 300.to_sql()), ("b", Value::Null)]);
     println("{try { row.get::<u8>("a")? }:?} {try { row.get::<i32>("a")? }:?}");
     println("{try { row.get::<i32>("b")? }:?} {try { row.get::<i32>("c")? }:?}");
-    for a in ["mysql://a@b", "postgres://b/c", "postgres://a@b/c?sslmode=require"] {
+    for a in ["mysql://a@b", "postgres://b/c", "postgres://a@b/c?sslmode=no"] {
         match try { Pool::new(a, 1)? } {
             Ok(_) => println("fine"),
             Err(e) => println(&"{e}"),
@@ -56,7 +56,7 @@ fn main() fails { DbError } {
 //= Err(Mismatch("column `b` has null, which does not fit")) Err(Mismatch("there is no column `c`"))
 //= wrong address: it has to start with `postgres://`
 //= wrong address: it has to name a user
-//= wrong address: connections are not encrypted yet, so `sslmode=require` cannot work
+//= wrong address: `sslmode=no` is not known
 
 //# server: run
 use std::db::{self, Db, DbError, FromRow, Pool, Row, ToSql, Value};

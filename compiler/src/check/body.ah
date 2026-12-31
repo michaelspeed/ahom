@@ -1547,7 +1547,11 @@ impl Body {
         }
         if *ty != Ty::Error {
             let message = "`{self.show(ty)}` has nothing named `{text}`";
-            self.error("E0207", name.ident.span, message);
+            let mut d = Diagnostic::error("E0207", name.ident.span, message);
+            if let Some(help) = crate::check::choices::from_rust(text) {
+                d = d.help(help);
+            }
+            self.ck.diags.push(d);
         }
         Value::Error
     }
@@ -1721,6 +1725,9 @@ impl Body {
             A::Paren(e) => self.expr(e, wanted),
             A::Array(es) => {
                 let item = self.item_type(wanted, span);
+                if let Some(f) = self.same_closures(&es.iter().collect(), Some(&item), span) {
+                    self.unify(&item, &f);
+                }
                 let es: Vec<Expr> = es.iter().map(|e| self.check(e, &item)).collect();
                 let n = es.len() as u64;
                 mk(ExprKind::Array(es), Ty::array(item, n), span)
@@ -1759,6 +1766,18 @@ impl Body {
                     Box<ast::Expr>,
                 >| { e.as_ref().map(|e| Box::new(s.check(e, &item))) };
                 let (lo, hi) = (end(self, lo), end(self, hi));
+                if self.at(&item) == Ty::Char && let (Some(lo), Some(hi)) = (&lo, &hi) {
+                    // The numbers of characters have a gap, so these have a type of their own.
+                    let Some(
+                        Def::Fn(f),
+                    ) = self.ck.std_def("text", "between") else { panic("unreachable") };
+                    let Some(
+                        Def::Adt(all),
+                    ) = self.ck.std_def("text", "Between") else { panic("unreachable") };
+                    let whole = mk(ExprKind::Bool(*inclusive), Ty::Bool, span);
+                    let args = Vec::from([(**lo).clone(), (**hi).clone(), whole]);
+                    return mk(ExprKind::Call(f, Vec::new(), args), Ty::Adt(all, Vec::new()), span);
+                }
                 if lo.is_some() || hi.is_some() {
                     self.later.push(Later::Int(item.clone(), span));
                 }
@@ -1837,6 +1856,11 @@ impl Body {
                     let kind = ExprKind::If(Box::new(cond), Box::new(then), None);
                     return mk(kind, Ty::unit(), span);
                 };
+                let tails: Vec<
+                    &ast::Expr,
+                > = then.tail.iter().map(|e| &**e).chain([&**els].into_iter()).collect();
+                let same = s.same_closures(&tails, wanted, span);
+                let wanted = same.as_ref().or(wanted);
                 let then = s.block(then, wanted);
                 // The names of an `if let` end here.
                 s.scopes.last_mut().unwrap().clear();
@@ -2064,11 +2088,25 @@ impl Body {
     }
 
     fn cond(&mut self, conds: &[Cond], span: Span) -> Expr {
-        let mut out: Option<Expr> = None;
+        let mut all = Vec::new();
         for c in conds {
-            let e = match c {
-                Cond::Expr(e) => self.check(e, &Ty::Bool),
-                Cond::Let(p, e) => {
+            match c {
+                Cond::Expr(e) => {
+                    let parts = joined(e);
+                    if parts.iter().any(|(p, _)| p.is_some_and(names_something)) {
+                        all.extend(parts);
+                    } else {
+                        all.push((None, e));
+                    }
+                }
+                Cond::Let(p, e) => all.push((Some(p), e)),
+            }
+        }
+        let mut out: Option<Expr> = None;
+        for (pat, e) in all {
+            let e = match pat {
+                None => self.check(e, &Ty::Bool),
+                Some(p) => {
                     let e = self.expr(e, None);
                     let ty = e.ty.clone();
                     let mut names = Vec::new();
@@ -2101,6 +2139,40 @@ impl Body {
         (a, b, if never { Ty::Never } else { ty })
     }
 
+    /// Each closure has a type of its own. Where several of them have to have the same one, and
+    /// nobody said which, they become plain functions.
+    fn same_closures(
+        &mut self,
+        parts: &Vec<&ast::Expr>,
+        wanted: Option<&Ty>,
+        span: Span,
+    ) -> Option<Ty> {
+        if let Some(t) = wanted
+            && !(match self.at(t) {
+                Ty::Infer(_) => true,
+                _ => false,
+            }) {
+            return None;
+        }
+        let mut count = None;
+        for e in parts {
+            match &last_part(e).kind {
+                ast::ExprKind::Closure { params, .. } if count.is_none_or(
+                    |n| n == params.len(),
+                ) => {
+                    count = Some(params.len());
+                }
+                ast::ExprKind::Path(_) => {}
+                _ => return None,
+            }
+        }
+        if parts.len() < 2 {
+            return None;
+        }
+        let params = (0..count?).map(|_| self.any(span)).collect();
+        Some(Ty::Fn(params, Box::new(self.any(span))))
+    }
+
     fn match_expr(
         &mut self,
         subject: &ast::Expr,
@@ -2110,7 +2182,8 @@ impl Body {
     ) -> Expr {
         let subject = self.expr(subject, None);
         let ty = subject.ty.clone();
-        let mut result = wanted.cloned();
+        let bodies: Vec<&ast::Expr> = arms.iter().map(|a| &a.body).collect();
+        let mut result = self.same_closures(&bodies, wanted, span).or(wanted.cloned());
         let mut out = Vec::new();
         for arm in arms {
             let arm = self.arm(arm, &ty, &mut result, |p| p);
@@ -2136,7 +2209,7 @@ impl Body {
             let mut names = Vec::new();
             let pat = wrap(s.pattern(&arm.pat, ty, &mut names));
             s.bind_names(names);
-            let guard = arm.guard.as_ref().map(|g| s.check(g, &Ty::Bool));
+            let guard = arm.guard.as_ref().map(|g| s.cond(&[Cond::Expr(g.clone())], g.span));
             let mut body = s.expr(&arm.body, result.as_ref());
             if s.at(&body.ty) != Ty::Never {
                 match result {
@@ -2381,6 +2454,21 @@ impl Body {
                 BinOp::And | BinOp::Or | BinOp::Implies => true,
                 _ => false,
             }) {
+            let mut parts = if op == BinOp::And { joined(a) } else { Vec::new() };
+            if op == BinOp::And {
+                parts.extend(joined(b));
+            }
+            if parts.iter().any(|(p, _)| p.is_some_and(names_something)) {
+                // The names can be used in what follows, as in the condition of an `if`.
+                let yes = |b: bool| {
+                    let kind = ast::LitKind::Bool(b);
+                    ast::Expr { kind: ast::ExprKind::Lit(ast::Lit { kind, span }), span }
+                };
+                let cond = Vec::from([Cond::Expr(a.clone()), Cond::Expr(b.clone())]);
+                let then = ast::Block { stmts: Vec::new(), tail: Some(Box::new(yes(true))), span };
+                let kind = ast::ExprKind::If { cond, then, els: Some(Box::new(yes(false))) };
+                return self.expr(&ast::Expr { kind, span }, Some(&Ty::Bool));
+            }
             let (a, b) = (self.check(a, &Ty::Bool), self.check(b, &Ty::Bool));
             return mk(ExprKind::Binary(op, Box::new(a), Box::new(b)), Ty::Bool, span);
         }
@@ -3929,7 +4017,9 @@ impl Body {
             > = all.iter().filter(|c| c.kind != Kind::Field).map(|c| c.name.as_str()).collect();
             names.sort();
             names.dedup();
-            if let Some(near) = similar(&name.name, names.iter().copied()) {
+            if let Some(help) = crate::check::choices::from_rust(&name.name) {
+                d = d.help(help);
+            } else if let Some(near) = similar(&name.name, names.iter().copied()) {
                 d = d.help("did you mean `{near}`?");
             } else if !names.is_empty() && names.len() <= 16 {
                 d = d.help("it has `{names.join("`, `")}`");
@@ -4027,4 +4117,45 @@ fn checked(check: tir::LoopCheck, inner: Expr) -> (tir::Stmt, Expr) {
     let check = unit(ExprKind::LoopCheck(Box::new(check)));
     let inner = mk(ExprKind::Block(Vec::from([check]), Some(Box::new(inner))), ty, span);
     (unit(ExprKind::LoopStart(last)), inner)
+}
+
+/// The parts of a condition that `&&` joins. `x is P` is the same as `let P = x`.
+fn joined(e: &ast::Expr) -> Vec<(Option<&ast::Pat>, &ast::Expr)> {
+    match &e.kind {
+        ast::ExprKind::Binary(BinOp::And, a, b) => {
+            let mut out = joined(a);
+            out.extend(joined(b));
+            out
+        }
+        ast::ExprKind::Is(e, p) => Vec::from([(Some(&**p), &**e)]),
+        _ => Vec::from([(None, e)]),
+    }
+}
+
+/// Whether a pattern gives a name to something.
+fn names_something(p: &ast::Pat) -> bool {
+    match &p.kind {
+        ast::PatKind::Bind { .. } => true,
+        ast::PatKind::Ref(_, p) | ast::PatKind::Paren(p) => names_something(p),
+        ast::PatKind::Tuple(ps)
+        | ast::PatKind::Slice(ps)
+        | ast::PatKind::TupleStruct(_, ps)
+        | ast::PatKind::Or(ps) => ps.iter().any(names_something),
+        ast::PatKind::Struct { fields, .. } => {
+            fields.iter().any(|(_, p)| p.as_ref().is_none_or(names_something))
+        }
+        _ => false,
+    }
+}
+
+/// The expression that gives the value of another one.
+fn last_part(e: &ast::Expr) -> &ast::Expr {
+    match &e.kind {
+        ast::ExprKind::Paren(e) => last_part(e),
+        ast::ExprKind::Block(b) => match &b.tail {
+            Some(e) => last_part(e),
+            None => e,
+        },
+        _ => e,
+    }
 }

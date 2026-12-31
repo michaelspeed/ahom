@@ -1,0 +1,14 @@
+//# it_gives_an_option: run
+fn main() {
+    let v = [Some(1), None, Some(3)];
+    let add = |x: Option<i32>| Some(x? + 1);
+    println("{v.iter().map(|x| add(*x)).collect::<Vec<_>>():?}");
+    let first = |s: &str| {
+        let i = s.find("b")?;
+        Some(i * 2)
+    };
+    println("{first("ab"):?} {first("c"):?}");
+}
+
+//= [Some(2), None, Some(4)]
+//= Some(2) None

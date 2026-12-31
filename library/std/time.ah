@@ -80,3 +80,320 @@ pub fn date(days: i64) -> (i64, i64, i64) {
     let shift = if month <= 2 { 1 } else { 0 };
     (year + era * 400 + shift, month, of_year - (153 * m + 2) / 5 + 1)
 }
+
+/// A length of time, exact to the nanosecond, and up to 584 years.
+#[derive(Clone, Copy, Eq, Ord, Hash, Default)]
+pub struct Duration {
+    nanos: u64,
+}
+
+impl Duration {
+    pub const ZERO: Duration = Duration { nanos: 0 };
+
+    pub fn from_nanos(n: u64) -> Duration {
+        Duration { nanos: n }
+    }
+
+    pub fn from_micros(n: u64) -> Duration {
+        Duration { nanos: n * 1000 }
+    }
+
+    pub fn from_millis(n: u64) -> Duration {
+        Duration { nanos: n * 1000000 }
+    }
+
+    pub fn from_secs(n: u64) -> Duration {
+        Duration { nanos: n * 1000000000 }
+    }
+
+    pub fn from_secs_f64(n: f64) -> Duration
+        requires n >= 0.0
+    {
+        Duration { nanos: (n * 1000000000.0).round() as u64 }
+    }
+
+    pub fn as_nanos(self) -> u64 {
+        self.nanos
+    }
+
+    pub fn as_micros(self) -> u64 {
+        self.nanos / 1000
+    }
+
+    /// What `sleep` takes.
+    pub fn as_millis(self) -> u64 {
+        self.nanos / 1000000
+    }
+
+    pub fn as_secs(self) -> u64 {
+        self.nanos / 1000000000
+    }
+
+    pub fn as_secs_f64(self) -> f64 {
+        self.nanos as f64 / 1000000000.0
+    }
+
+    pub fn is_zero(self) -> bool {
+        self.nanos == 0
+    }
+
+    /// The difference, or nothing if `other` is longer.
+    pub fn saturating_sub(self, other: Duration) -> Duration {
+        Duration { nanos: self.nanos.saturating_sub(other.nanos) }
+    }
+}
+
+impl Add for Duration {
+    type Output = Duration;
+
+    fn add(self, other: Duration) -> Duration {
+        Duration { nanos: self.nanos + other.nanos }
+    }
+}
+
+impl Sub for Duration {
+    type Output = Duration;
+
+    fn sub(self, other: Duration) -> Duration {
+        Duration { nanos: self.nanos - other.nanos }
+    }
+}
+
+impl Mul<u64> for Duration {
+    type Output = Duration;
+
+    fn mul(self, n: u64) -> Duration {
+        Duration { nanos: self.nanos * n }
+    }
+}
+
+impl Div<u64> for Duration {
+    type Output = Duration;
+
+    fn div(self, n: u64) -> Duration {
+        Duration { nanos: self.nanos / n }
+    }
+}
+
+impl AddAssign for Duration {
+    fn add_assign(&mut self, other: Duration) {
+        self.nanos += other.nanos;
+    }
+}
+
+/// In the largest unit of which there is at least one, such as `1.5s` or `20ms`.
+impl Display for Duration {
+    fn to_string(&self) -> String {
+        let (unit, name) = if self.nanos >= 1000000000 {
+            (1000000000, "s")
+        } else if self.nanos >= 1000000 {
+            (1000000, "ms")
+        } else if self.nanos >= 1000 {
+            (1000, "µs")
+        } else {
+            (1, "ns")
+        };
+        let (whole, mut rest) = (self.nanos / unit, self.nanos % unit);
+        let mut out = "{whole}";
+        if rest > 0 {
+            out.push('.');
+            let mut part = unit / 10;
+            while rest > 0 {
+                out.push_str(&"{rest / part}");
+                rest %= part;
+                part /= 10;
+            }
+        }
+        out.push_str(name);
+        out
+    }
+}
+
+impl Debug for Duration {
+    fn debug(&self) -> String {
+        self.to_string()
+    }
+}
+
+/// A moment for measuring how long something takes. It has nothing to do with the date.
+#[derive(Clone, Copy, Eq, Ord, Hash, Debug)]
+pub struct Instant {
+    at: u64,
+}
+
+impl Instant {
+    pub fn now() -> Instant needs { Clock } {
+        Instant { at: Clock::ticks() }
+    }
+
+    /// How long ago it was.
+    pub fn elapsed(self) -> Duration needs { Clock } {
+        Instant::now().duration_since(self)
+    }
+
+    /// The time from `other` to this one, or nothing if `other` was later.
+    pub fn duration_since(self, other: Instant) -> Duration {
+        Duration { nanos: self.at.saturating_sub(other.at) }
+    }
+}
+
+impl Add<Duration> for Instant {
+    type Output = Instant;
+
+    fn add(self, d: Duration) -> Instant {
+        Instant { at: self.at + d.nanos }
+    }
+}
+
+/// A date and a time of day in UTC, as the calendar of today counts them, without leap seconds.
+#[derive(Clone, Copy, Eq, Ord, Hash, Debug)]
+pub struct DateTime {
+    pub year: i64,
+    /// From 1 to 12.
+    pub month: i64,
+    /// From 1 to 31.
+    pub day: i64,
+    pub hour: i64,
+    pub minute: i64,
+    pub second: i64,
+    pub ms: i64,
+}
+
+impl DateTime {
+    pub fn now() -> DateTime needs { Clock } {
+        DateTime::from_ms(Clock::now())
+    }
+
+    /// `ms` counts from the start of 1970, as `Clock::now()` does.
+    pub fn from_ms(ms: i64) -> DateTime {
+        let days = floor(ms, 86400000);
+        let rest = ms - days * 86400000;
+        let (year, month, day) = date(days);
+        let (hour, minute) = (rest / 3600000, rest / 60000 % 60);
+        DateTime { year, month, day, hour, minute, second: rest / 1000 % 60, ms: rest % 1000 }
+    }
+
+    /// The start of a day, or `None` if there is no such day.
+    pub fn of(year: i64, month: i64, day: i64) -> Option<DateTime> {
+        if year < -9999 || year > 9999 || month < 1 || month > 12 || day < 1 {
+            return None;
+        }
+        if day > days_in(year, month) {
+            return None;
+        }
+        Some(DateTime { year, month, day, hour: 0, minute: 0, second: 0, ms: 0 })
+    }
+
+    pub fn to_ms(self) -> i64 {
+        let time = ((self.hour * 60 + self.minute) * 60 + self.second) * 1000 + self.ms;
+        self.days() * 86400000 + time
+    }
+
+    /// How many days it is after the first one of 1970.
+    fn days(self) -> i64 {
+        let year = if self.month <= 2 { self.year - 1 } else { self.year };
+        let era = floor(year, 400);
+        let of_era = year - era * 400;
+        let m = if self.month > 2 { self.month - 3 } else { self.month + 9 };
+        let of_year = (153 * m + 2) / 5 + self.day - 1;
+        era * 146097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719468
+    }
+
+    /// 1 for Monday, up to 7 for Sunday.
+    pub fn weekday(self) -> i64 {
+        let n = self.days() + 3;
+        n - floor(n, 7) * 7 + 1
+    }
+
+    /// Reads a text such as `2026-12-31T08:30:00Z`, `2026-12-31T08:30:00.25+05:30` or `2026-12-31`.
+    pub fn parse(text: &str) -> Option<DateTime> {
+        let (day, time) = text.split_once(['T', 't', ' ']).unwrap_or((text, ""));
+        let parts: Vec<&str> = day.split("-").collect();
+        if parts.len() != 3 || parts[0].len() != 4 {
+            return None;
+        }
+        let of = DateTime::of(number(parts[0])?, pair(parts[1])?, pair(parts[2])?)?;
+        if day.len() == text.len() {
+            return Some(of);
+        }
+        // What is ahead of UTC comes last.
+        let (time, ahead) = if let Some(time) = time.strip_suffix(['Z', 'z']) {
+            (time, 0)
+        } else {
+            let at = time.rfind(['+', '-'])?;
+            let (h, m) = time[at + 1..].split_once(":")?;
+            let (h, m) = (pair(h)?, pair(m)?);
+            if h > 23 || m > 59 {
+                return None;
+            }
+            let ahead = (h * 60 + m) * 60000;
+            (&time[..at], if time[at..].starts_with("-") { -ahead } else { ahead })
+        };
+        let (time, part) = time.split_once(".").unwrap_or((time, "0"));
+        let parts: Vec<&str> = time.split(":").collect();
+        if parts.len() < 2 || parts.len() > 3 || part.is_empty() || part.len() > 9 {
+            return None;
+        }
+        let (hour, minute) = (pair(parts[0])?, pair(parts[1])?);
+        let second = if parts.len() == 3 { pair(parts[2])? } else { 0 };
+        // A leap second counts as the one before it.
+        if hour > 23 || minute > 59 || second > 60 {
+            return None;
+        }
+        let mut ms = number(part)?;
+        for i in part.len()..3 {
+            ms *= 10;
+        }
+        for i in 3..part.len() {
+            ms /= 10;
+        }
+        let whole = DateTime { hour, minute, second: second.min(59), ms, ..of };
+        Some(DateTime::from_ms(whole.to_ms() - ahead))
+    }
+}
+
+/// Only digits, so no sign and no spaces.
+fn number(text: &str) -> Option<i64> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse()
+}
+
+fn pair(text: &str) -> Option<i64> {
+    if text.len() == 2 { number(text) } else { None }
+}
+
+/// How many days a month has.
+pub fn days_in(year: i64, month: i64) -> i64
+    requires month >= 1 && month <= 12
+{
+    if month == 2 {
+        let leap = year % 4 == 0 && year % 100 != 0 || year % 400 == 0;
+        return if leap { 29 } else { 28 };
+    }
+    if [4, 6, 9, 11].contains(&month) { 30 } else { 31 }
+}
+
+impl Add<Duration> for DateTime {
+    type Output = DateTime;
+
+    fn add(self, d: Duration) -> DateTime {
+        DateTime::from_ms(self.to_ms() + d.as_millis() as i64)
+    }
+}
+
+impl Sub<Duration> for DateTime {
+    type Output = DateTime;
+
+    fn sub(self, d: Duration) -> DateTime {
+        DateTime::from_ms(self.to_ms() - d.as_millis() as i64)
+    }
+}
+
+/// Such as `2026-12-31T08:30:00.000Z`.
+impl Display for DateTime {
+    fn to_string(&self) -> String {
+        utc(self.to_ms())
+    }
+}

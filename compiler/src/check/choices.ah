@@ -116,6 +116,32 @@ pub fn in_std(std: &Library, name: &str) -> Vec<&str> from std {
     std.modules.iter().filter(|m| has(&m.1)).map(|m| m.0.as_str()).collect()
 }
 
+/// What something of Rust is called here, for those who know that language.
+pub fn from_rust(name: &str) -> Option<&str> {
+    Some(match name {
+        "Rc" | "Arc" | "rc" => "a value with several owners is a `std::sync::Shared`",
+        "RefCell"
+        | "Cell"
+        | "Mutex"
+        | "RwLock"
+        | "cell" => { "`std::sync::Lock` lets several owners change a value: `x.with(|v| ..)`" }
+        "OnceCell"
+        | "OnceLock"
+        | "LazyLock"
+        | "LazyCell" => { "a `static` can be computed by any code, when it is first used" }
+        "mpsc" => "`std::sync::channel` makes a channel",
+        "thread" => "`scope {{ let t = spawn(|| ..); }}` runs things at the same time",
+        "PartialEq" => "`Eq` is all that `==` needs",
+        "PartialOrd" => "`Ord` is all that `<` needs",
+        "Send" | "Sync" => "the compiler finds out what tasks can share, so this is not needed",
+        "from_str_radix" => "write `from_digits(text, base)`, which gives an `Option`",
+        "try_from" | "try_into" => "write `x.try_to::<u8>()`, which gives an `Option`",
+        "to_owned" => "write `to_string()` for a text, or `clone()`",
+        "borrow_mut" | "borrow" | "lock" => "write `x.with(|v| ..)`",
+        _ => return None,
+    })
+}
+
 impl Checker {
     /// What to write to get at a name that is not in scope, or the name that was meant.
     pub fn suggest(&self, name: &str, more: &[&str]) -> Option<String> {
@@ -134,7 +160,9 @@ impl Checker {
         let known = self.names_in(PRELUDE, PRELUDE);
         let names = own.iter().chain(&known).map(|n| n.0.as_str());
         let names = names.chain(BUILTIN.iter().copied()).chain(more.iter().copied());
-        similar(name, names).map(|n| "did you mean `{n}`?")
+        from_rust(
+            name,
+        ).map(str::to_string).or_else(|| similar(name, names).map(|n| "did you mean `{n}`?"))
     }
 
     /// Only the first place that finds something counts: a name can be looked up in several ways.

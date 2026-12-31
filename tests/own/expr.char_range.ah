@@ -1,0 +1,24 @@
+//# walked: run
+fn main() {
+    for c in 'a'..='e' {
+        print("{c}");
+    }
+    let v: Vec<char> = ('a'..'d').collect();
+    println("{v:?} {('a'..='z').contains(&'q')} {('a'..='e').rev().collect::<String>()}");
+}
+
+//= abcde['a', 'b', 'c'] true edcba
+
+//# gaps_and_ends: run
+fn main() {
+    println("{('\u{d7fe}'..='\u{e001}').count()} {('\u{d7fe}'..='\u{e001}').rev().count()}");
+    println("{('b'..'b').next():?} {('b'..='b').next():?} {('c'..='b').is_empty()}");
+    let c = 'k';
+    println("{match c { 'a'..='m' => 1, _ => 2 }}");
+    println("{('a'..='z').filter(|c| "aeiou".contains(*c)).collect::<String>()}");
+}
+
+//= 4 4
+//= None Some('b') true
+//= 1
+//= aeiou

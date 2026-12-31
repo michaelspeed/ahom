@@ -13,3 +13,16 @@ fn main() {
 //= ["n1", "n2"] ab [1, 2] [1, 2, 3]
 //= ab [97, 195, 169] [97, 195, 169] 2
 //= [97, 98, 99]
+
+//# names_that_others_use: run
+fn main() {
+    let mut v = Vec::from([3, 1, 2]);
+    v.sort_unstable();
+    print("{v:?} ");
+    v.sort_unstable_by(|a, b| b.cmp(a));
+    print("{v:?} ");
+    v.sort_unstable_by_key(|x| (*x - 2).abs());
+    println("{v:?} {std::cmp::max("a", "b")} {std::cmp::min(2, 1)}");
+}
+
+//= [1, 2, 3] [3, 2, 1] [2, 3, 1] b 1

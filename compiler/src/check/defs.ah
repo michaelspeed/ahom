@@ -1285,6 +1285,9 @@ impl Checker {
         // Whoever knows more names adds what they suggest.
         if let PathError::Missing(0) = error && let Some(text) = self.suggest(&name.name, &[]) {
             d = d.help(text);
+        } else if let PathError::Missing(_) = error
+            && let Some(text) = crate::check::choices::from_rust(&name.name) {
+            d = d.help(text);
         }
         self.diags.push(d);
     }
