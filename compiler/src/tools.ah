@@ -1,10 +1,12 @@
 //! Finds what belongs to the compiler besides its own file: the standard library and the runtime.
 //! They stand in the folder `lib/ahom`, next to the program or next to its folder.
 
+use crate::check::tir::Program;
 use crate::check::{Library, Options, check};
 use crate::loader;
 use crate::native;
 use crate::package::{is_file, real};
+use crate::source::SourceMap;
 use std::env::Env;
 use std::fs::{Files, read_text};
 use std::io::Stdio;
@@ -89,19 +91,51 @@ pub fn runtime(
     Ok(spare.to_string())
 }
 
+/// The library for windows, which is linked to programs that have some. It is written in Ahom for
+/// macOS only. If there is only its source, this makes it at `spare`.
+pub fn window_library(
+    spare: &str,
+) -> Result<Option<String>, String> needs { Env, Files, Programs, Random, Stdio } {
+    if let Some(path) = Env::var("AHOM_UI").or(own("ahom/ui.o")) {
+        return Ok(Some(path));
+    }
+    let Some(source) = own("ahom/ui/macos/main.ah") else { return Ok(None) };
+    let bytes = make_library(&source)?;
+    Files::write(spare, &bytes) catch {
+        e => return Err("cannot write {spare}: {e}"),
+    };
+    Ok(Some(spare.to_string()))
+}
+
 /// The object file of a runtime.
 pub fn make_runtime(
     path: &str,
 ) -> Result<Vec<u8>, String> needs { Env, Files, Programs, Random, Stdio } {
+    let (mut program, map) = load(path, "runtime")?;
+    native::runtime(&mut program, &map)
+}
+
+/// The object file of a module whose functions other programs call by their names in C. It uses the
+/// runtime of those programs.
+pub fn make_library(
+    path: &str,
+) -> Result<Vec<u8>, String> needs { Env, Files, Programs, Random, Stdio } {
+    let (mut program, map) = load(path, "library")?;
+    native::object(&mut program, &map, "ahom_library_unused")
+}
+
+fn load(
+    path: &str,
+    what: &str,
+) -> Result<(Program, SourceMap), String> needs { Env, Files, Programs, Random, Stdio } {
     let std = library()?;
     let mut loaded = loader::load(path).map_err(|e| "cannot read {path}: {e}")?;
     if let Some(d) = loaded.diags.first() {
-        return Err("the runtime has errors:\n{d.render(&loaded.map)}");
+        return Err("the {what} has errors:\n{d.render(&loaded.map)}");
     }
     let found = check(&std, &mut loaded.map, &loaded.root, Options::new());
     if let Some(d) = found.diags.first() {
-        return Err("the runtime has errors:\n{d.render(&loaded.map)}");
+        return Err("the {what} has errors:\n{d.render(&loaded.map)}");
     }
-    let mut program = found.program.expect("nothing is wrong with it");
-    native::runtime(&mut program, &loaded.map)
+    Ok((found.program.expect("nothing is wrong with it"), loaded.map))
 }

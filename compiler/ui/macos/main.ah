@@ -1,0 +1,337 @@
+//! What `std::ui` needs from macOS: a window, its events, drawing, text, the clipboard and screen
+//! readers. Everything else, such as elements and layout, is in `std::ui` itself. `ahom dev library`
+//! makes an object file of it, and `ahom build` links that to programs with windows.
+//!
+//! The functions here are what `std::ui` calls. All of them belong on the thread of `main`, except
+//! for `ahom_ui_wake`.
+
+mod draw;
+mod objc;
+mod readers;
+mod text;
+mod window;
+
+use draw::{Drawn, Item, Painter, Picture};
+use objc::{Four, Id, Owned, class, global, pool, send, send_two, send_with, string, text_at};
+use readers::{Node, Readers};
+use text::{Font, Texts};
+use window::{Alarms, Events, Handler};
+
+extern "C" {
+    fn malloc(n: usize) -> *mut u8;
+    fn fopen(path: *const u8, how: *const u8) -> Id;
+    fn fwrite(from: *const u8, size: usize, n: usize, file: Id) -> usize;
+    fn fclose(file: Id) -> i32;
+}
+
+/// Everything that lasts between two calls.
+pub struct Host {
+    pub texts: Texts,
+    painter: Painter,
+    items: Vec<Drawn>,
+    clips: Vec<Four>,
+    /// For drawing without a window.
+    picture: Option<Picture>,
+    pub readers: Readers,
+    pub events: Events,
+    pub alarms: Alarms,
+    /// The open window and its content, if there is one.
+    pub window: Id,
+    pub view: Id,
+}
+
+/// Where the host is, once there is one. Only this file writes there, by the address.
+static HOST: [usize; 1] = [0];
+
+fn made() -> *mut Host {
+    unsafe {
+        let p = malloc(size_of::<Host>()) as *mut Host;
+        p.write(Host {
+            texts: Texts::new(),
+            painter: Painter::new(),
+            items: Vec::new(),
+            clips: Vec::new(),
+            picture: None,
+            readers: Readers::new(),
+            events: Events::new(),
+            alarms: Alarms { timer: 0 as Id, source: 0 as Id },
+            window: 0 as Id,
+            view: 0 as Id,
+        });
+        *(HOST.as_ptr() as *mut usize) = p as usize;
+        p
+    }
+}
+
+/// Everything, for the first thread.
+pub fn host() -> &mut Host {
+    unsafe {
+        let p = *HOST.as_ptr() as *mut Host;
+        if p.is_null() { &mut *made() } else { &mut *p }
+    }
+}
+
+impl Host {
+    fn clip(&self) -> Four {
+        self.clips.last().copied().unwrap_or([-1e6, -1e6, 2e6, 2e6])
+    }
+}
+
+/// Opens a window, and calls `handler` for each event until the program quits. Gives 0, or 1 if
+/// there is no way to open one.
+#[export_name = "ahom_ui_run"]
+fn run(
+    title: *const u8,
+    len: usize,
+    width: f64,
+    height: f64,
+    handler: Handler,
+    data: *mut u8,
+) -> i32 {
+    pool(|| window::run(text_at(title, len), width, height, handler, data))
+}
+
+/// Asks for a call with the event `DRAW`.
+#[export_name = "ahom_ui_redraw"]
+fn redraw() {
+    window::redraw();
+}
+
+/// Asks for a call with the event `TICK` after a while.
+#[export_name = "ahom_ui_again"]
+fn again(ms: u64) {
+    window::again(ms);
+}
+
+/// Asks for a call with the event `WAKE`. Any thread can do this.
+#[export_name = "ahom_ui_wake"]
+fn wake() {
+    // Without a host, there is no window to wake.
+    let p = unsafe { *HOST.as_ptr() } as *const Host;
+    if !p.is_null() {
+        window::wake(unsafe { (*p).alarms.source });
+    }
+}
+
+#[export_name = "ahom_ui_quit"]
+fn quit() {
+    host().events.quit = true;
+}
+
+#[export_name = "ahom_ui_is_dark"]
+fn is_dark() -> bool {
+    window::is_dark()
+}
+
+/// 0 for the arrow, 1 for the hand, 2 for text.
+#[export_name = "ahom_ui_cursor"]
+fn cursor(kind: u32) {
+    window::set_cursor(kind);
+}
+
+/// Where text is being typed, so that the system can show suggestions next to it.
+#[export_name = "ahom_ui_typing"]
+fn typing(on: bool, x: f64, y: f64, height: f64) {
+    window::set_typing(if on { Some([x, y, 1.0, height]) } else { None });
+}
+
+#[export_name = "ahom_ui_copy"]
+fn copy(text: *const u8, len: usize) {
+    pool(|| {
+        let board = send(class("NSPasteboard\0"), "generalPasteboard\0");
+        send(board, "clearContents\0");
+        let (text, kind) = (Owned::text(text_at(text, len)), global("NSPasteboardTypeString\0"));
+        send_two(board, "setString:forType:\0", text.at(), kind as usize);
+    });
+}
+
+/// Moves the text of the clipboard into an empty `String`.
+#[export_name = "ahom_ui_paste"]
+fn paste(to: *mut Vec<u8>) {
+    let text = pool(|| {
+        let board = send(class("NSPasteboard\0"), "generalPasteboard\0");
+        let kind = global("NSPasteboardTypeString\0");
+        string(send_with(board, "stringForType:\0", kind as usize))
+    });
+    unsafe { to.write(text.bytes().collect()) };
+}
+
+// Text
+
+/// Writes the width and the height. With `wrap` below 0, only line breaks end a line.
+#[export_name = "ahom_ui_measure"]
+fn measure(text: *const u8, len: usize, size: f64, weight: u32, wrap: f64, out: *mut f64) {
+    let h = host();
+    let font = Font::new(size, weight);
+    let (width, height) = h.texts.size(text_at(text, len), font, wrap);
+    unsafe {
+        *out = width;
+        *out.add(1) = height;
+    }
+}
+
+/// Writes the position and the height of the line in front of the byte `index`.
+#[export_name = "ahom_ui_caret"]
+fn caret(
+    text: *const u8,
+    len: usize,
+    size: f64,
+    weight: u32,
+    wrap: f64,
+    index: usize,
+    out: *mut f64,
+) {
+    let found = host().texts.caret(text_at(text, len), Font::new(size, weight), wrap, index);
+    for i in 0..3 {
+        unsafe { *out.add(i) = found[i] };
+    }
+}
+
+/// The byte in front of which a click belongs.
+#[export_name = "ahom_ui_hit"]
+fn hit(text: *const u8, len: usize, size: f64, weight: u32, wrap: f64, x: f64, y: f64) -> usize {
+    host().texts.hit(text_at(text, len), Font::new(size, weight), wrap, x, y)
+}
+
+// Drawing
+
+#[export_name = "ahom_ui_begin"]
+fn begin() {
+    let h = host();
+    h.items.clear();
+    h.clips.clear();
+    h.readers.next.clear();
+    h.texts.next_frame();
+}
+
+/// A box with round corners. `soft` blurs its edge by that much, as for a shadow.
+#[export_name = "ahom_ui_box"]
+fn add_box(
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    radius: f64,
+    fill: u32,
+    edge_width: f64,
+    edge: u32,
+    soft: f64,
+) {
+    let h = host();
+    let s = h.texts.scale;
+    // Edges on whole pixels are sharp.
+    let (left, top) = ((x * s).round(), (y * s).round());
+    let rect = [left, top, ((x + width) * s).round() - left, ((y + height) * s).round() - top];
+    let width = (edge_width * s).round();
+    let item = Item::Box { rect, radius: radius * s, fill, edge, width, soft: soft * s };
+    h.items.push(Drawn { item, clip: h.clip() });
+}
+
+#[export_name = "ahom_ui_text"]
+fn add_text(
+    x: f64,
+    y: f64,
+    text: *const u8,
+    len: usize,
+    size: f64,
+    weight: u32,
+    wrap: f64,
+    color: u32,
+) {
+    let h = host();
+    let (s, clip) = (h.texts.scale, h.clip());
+    let laid = h.texts.laid(text_at(text, len), Font::new(size, weight), wrap);
+    // Letters are sharp only on whole pixels.
+    let top = (y * s).round();
+    for i in 0..laid.lines.len() {
+        let line = &laid.lines[i];
+        if !line.line.is_none() {
+            let (x, y) = ((x + line.left) * s, top + laid.baseline(i, s));
+            let item = Item::Line { line: Owned::share(line.line.0), x, y, scale: s, color };
+            h.items.push(Drawn { item, clip });
+        }
+    }
+}
+
+/// Until `ahom_ui_unclip`, only what is inside of this box shows.
+#[export_name = "ahom_ui_clip"]
+fn clip(x: f64, y: f64, width: f64, height: f64) {
+    let h = host();
+    let s = h.texts.scale;
+    let [l, t, w, b] = h.clip();
+    let (left, top) = (l.max((x * s).round()), t.max((y * s).round()));
+    let right = (l + w).min(((x + width) * s).round());
+    let bottom = (t + b).min(((y + height) * s).round());
+    h.clips.push([left, top, (right - left).max(0.0), (bottom - top).max(0.0)]);
+}
+
+#[export_name = "ahom_ui_unclip"]
+fn unclip() {
+    host().clips.pop();
+}
+
+/// Tells screen readers about an element. The first one is the window. `flags` has 1 for one that
+/// cannot be used now, 2 for one that is switched on, and 4 for one that has the focus.
+#[export_name = "ahom_ui_node"]
+fn node(
+    id: u64,
+    parent: u64,
+    role: u32,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    label: *const u8,
+    label_len: usize,
+    value: *const u8,
+    value_len: usize,
+    flags: u32,
+) {
+    let area = [x, y, width, height];
+    let (label, value) = (text_at(label, label_len), text_at(value, value_len));
+    let (label, value) = (label.to_string(), value.to_string());
+    host().readers.next.push(Node { id, parent, role, area, label, value, flags });
+}
+
+/// Shows what was drawn since `ahom_ui_begin`.
+#[export_name = "ahom_ui_end"]
+fn finish(back: u32) {
+    pool(|| readers::show());
+    let h = host();
+    if !h.events.context.is_null() {
+        let (width, height) = h.events.size;
+        h.painter.paint(h.events.context, width, height, &h.items, back);
+    } else if !h.window.is_null() {
+        // Only the system can say when a window is drawn.
+        window::redraw();
+    } else if let Some(p) = &h.picture {
+        p.draw(&mut h.painter, &h.items, back);
+    }
+}
+
+/// From now on, drawing goes to a picture of this size, and no window is needed.
+#[export_name = "ahom_ui_picture"]
+fn picture(width: f64, height: f64, scale: f64) -> bool {
+    let h = host();
+    h.texts.scale = scale;
+    h.picture = Picture::new((width * scale) as usize, (height * scale) as usize);
+    h.picture.is_some()
+}
+
+/// Saves the picture as a BMP file.
+#[export_name = "ahom_ui_save"]
+fn save(path: *const u8, len: usize) -> bool {
+    let Some(p) = &host().picture else { return false };
+    let all = p.bmp();
+    let path = "{text_at(path, len)}\0";
+    unsafe {
+        let file = fopen(path.as_ptr(), "wb\0".as_ptr());
+        if file.is_null() {
+            return false;
+        }
+        let written = fwrite(all.as_ptr(), 1, all.len(), file);
+        fclose(file) == 0 && written == all.len()
+    }
+}
+
+fn main() {}
