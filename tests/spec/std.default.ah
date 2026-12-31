@@ -1,0 +1,61 @@
+//# defaults_and_options: run
+#[derive(Default, Debug)]
+struct Point {
+    x: i32,
+    name: String,
+    more: Vec<u8>,
+    near: Option<(i32, bool)>,
+}
+
+fn main() {
+    let mut p: Point = Default::default();
+    println("{p:?}");
+    p.x = 4;
+    println("{take(&mut p.x)} {p.x}");
+    p.more.push(1);
+    println("{take(&mut p.more):?} {p.more:?}");
+    let n: u64 = u64::default();
+    println("{n} {Point::default().name.is_empty()}");
+    let mut a = Some(3);
+    let b: Option<i32> = None;
+    for x in a.iter_mut() {
+        *x += 1;
+    }
+    for x in &a {
+        println("{x}");
+    }
+    println("{a.iter().chain(&b).chain([7, 8].iter()).copied().collect():?}");
+    println("{b.or(a):?} {a.or(None):?} {b.unwrap_or_default()} {(0..2).chain(a).collect():?}");
+    let t = Some("hi".to_string());
+    println("{t.as_deref() == Some("hi")} {t.as_deref().unwrap_or("none")}");
+    println("{(2 > 1).then_some(5):?} {(2 < 1).then(|| 5):?}");
+    let lists = Vec::from([Vec::from([1]), Vec::new(), Vec::from([2, 3])]);
+    println("{lists.iter().flatten().collect():?} {lists.into_iter().flatten().collect():?}");
+    println("{Vec::from([Some(1), None, Some(3)]).into_iter().flatten().collect():?}");
+    println("{["a".to_string()].iter().cloned().collect():?} {once(1).chain(2..4).collect():?}");
+    let r = 2..5;
+    println("{r.contains(&2)} {r.contains(&4)} {r.contains(&5)} {(2..=5).contains(&5)} {(3..3).contains(&3)}");
+}
+//= Point { x: 0, name: "", more: [], near: None }
+//= 4 0
+//= [1] []
+//= 0 true
+//= 4
+//= [4, 7, 8]
+//= Some(4) Some(4) 0 [0, 1, 4]
+//= true hi
+//= Some(5) None
+//= [1, 2, 3] [1, 2, 3]
+//= [1, 3]
+//= ["a"] [1, 2, 3]
+//= true true false true false
+
+//# a_field_without_default: error E0205
+struct Plain {}
+
+#[derive(Default)]
+struct Holder {
+    x: Plain,
+}
+
+fn main() {}

@@ -135,6 +135,30 @@ pub trait Iterator {
         FlatMap { items: self, f, now: None }
     }
 
+    /// Joins the items, which are lists or iterators.
+    fn flatten(self) -> Flatten<Self, Self::Item>
+    where
+        Self::Item: IntoIterator,
+    {
+        Flatten { items: self, now: None }
+    }
+
+    /// The items themselves instead of references to them.
+    fn cloned<T: Clone>(self) -> Cloned<Self, T>
+    where
+        Self: Iterator<Item = &T>,
+    {
+        Cloned { items: self }
+    }
+
+    /// The same for items that are `Copy`.
+    fn copied<T: Copy>(self) -> Cloned<Self, T>
+    where
+        Self: Iterator<Item = &T>,
+    {
+        Cloned { items: self }
+    }
+
     /// Pairs each item with its position.
     fn enumerate(self) -> Enumerate<Self> {
         Enumerate { items: self, at: 0 }
@@ -443,6 +467,23 @@ impl<T> Option<T> {
         }
     }
 
+    /// The first of the two that has a value.
+    pub fn or(self, other: Option<T>) -> Option<T> {
+        match self {
+            Some(value) => Some(value),
+            None => other,
+        }
+    }
+
+    /// The value as the only item, if there is one.
+    pub fn iter(&self) -> Once<&T> {
+        Once { item: self.as_ref() }
+    }
+
+    pub fn iter_mut(&mut self) -> Once<&mut T> {
+        Once { item: self.as_mut() }
+    }
+
     /// What `f` makes of the value, or `other` without one.
     pub fn map_or<U, F: FnOnce(T) -> U>(self, other: U, f: F) -> U {
         match self {
@@ -496,6 +537,24 @@ impl<T> Option<T> {
     /// Leaves `None` behind.
     pub fn take(&mut self) -> Option<T> {
         replace(self, None)
+    }
+}
+
+impl<T: Default> Option<T> {
+    pub fn unwrap_or_default(self) -> T {
+        match self {
+            Some(value) => value,
+            None => Default::default(),
+        }
+    }
+}
+
+impl Option<String> {
+    pub fn as_deref(&self) -> Option<&str> {
+        match self {
+            Some(text) => Some(text.as_str()),
+            None => None,
+        }
     }
 }
 
@@ -683,6 +742,255 @@ impl<I: Iterator> Iterator for &mut I {
 
     fn next(&mut self) -> Option<I::Item> {
         (**self).next()
+    }
+}
+
+/// Gives one item, or none: what `once(x)` and an `Option` make.
+pub struct Once<T> {
+    item: Option<T>,
+}
+
+impl<T> Iterator for Once<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        self.item.take()
+    }
+}
+
+/// An iterator with a single item.
+pub fn once<T>(item: T) -> Once<T> {
+    Once { item: Some(item) }
+}
+
+impl<T> IntoIterator for Option<T> {
+    type Item = T;
+    type Iter = Once<T>;
+
+    fn into_iter(self) -> Once<T> {
+        Once { item: self }
+    }
+}
+
+impl<T> IntoIterator for &Option<T> {
+    type Item = &T;
+    type Iter = Once<&T>;
+
+    fn into_iter(self) -> Once<&T> {
+        Once { item: self.as_ref() }
+    }
+}
+
+impl<T> IntoIterator for &mut Option<T> {
+    type Item = &mut T;
+    type Iter = Once<&mut T>;
+
+    fn into_iter(self) -> Once<&mut T> {
+        Once { item: self.as_mut() }
+    }
+}
+
+/// A type with a value to start from, such as `0`, `false` or an empty list.
+pub trait Default {
+    fn default() -> Self;
+
+    derive {
+        fn default() -> Self {
+            build(|f| Default::default())
+        }
+    }
+}
+
+/// Leaves the default value behind, and gives what was there.
+pub fn take<T: Default>(place: &mut T) -> T {
+    replace(place, Default::default())
+}
+
+impl Default for i8 {
+    fn default() -> i8 {
+        0
+    }
+}
+
+impl Default for i16 {
+    fn default() -> i16 {
+        0
+    }
+}
+
+impl Default for i32 {
+    fn default() -> i32 {
+        0
+    }
+}
+
+impl Default for i64 {
+    fn default() -> i64 {
+        0
+    }
+}
+
+impl Default for i128 {
+    fn default() -> i128 {
+        0
+    }
+}
+
+impl Default for isize {
+    fn default() -> isize {
+        0
+    }
+}
+
+impl Default for u8 {
+    fn default() -> u8 {
+        0
+    }
+}
+
+impl Default for u16 {
+    fn default() -> u16 {
+        0
+    }
+}
+
+impl Default for u32 {
+    fn default() -> u32 {
+        0
+    }
+}
+
+impl Default for u64 {
+    fn default() -> u64 {
+        0
+    }
+}
+
+impl Default for u128 {
+    fn default() -> u128 {
+        0
+    }
+}
+
+impl Default for usize {
+    fn default() -> usize {
+        0
+    }
+}
+
+impl Default for f32 {
+    fn default() -> f32 {
+        0.0
+    }
+}
+
+impl Default for f64 {
+    fn default() -> f64 {
+        0.0
+    }
+}
+
+impl Default for bool {
+    fn default() -> bool {
+        false
+    }
+}
+
+impl Default for char {
+    fn default() -> char {
+        '\0'
+    }
+}
+
+impl Default for String {
+    fn default() -> String {
+        String::new()
+    }
+}
+
+impl Default for () {
+    fn default() -> () {
+        ()
+    }
+}
+
+impl Default for &str {
+    fn default() -> &str {
+        ""
+    }
+}
+
+impl<T> Default for Vec<T> {
+    fn default() -> Vec<T> {
+        Vec::new()
+    }
+}
+
+impl<T> Default for Option<T> {
+    fn default() -> Option<T> {
+        None
+    }
+}
+
+impl<T: Default> Default for Box<T> {
+    fn default() -> Box<T> {
+        Box::new(Default::default())
+    }
+}
+
+impl<A: Default, B: Default> Default for (A, B) {
+    fn default() -> (A, B) {
+        (Default::default(), Default::default())
+    }
+}
+
+impl<A: Default, B: Default, C: Default> Default for (A, B, C) {
+    fn default() -> (A, B, C) {
+        (Default::default(), Default::default(), Default::default())
+    }
+}
+
+impl<A: Default, B: Default, C: Default, D: Default> Default for (A, B, C, D) {
+    fn default() -> (A, B, C, D) {
+        (Default::default(), Default::default(), Default::default(), Default::default())
+    }
+}
+
+pub struct Cloned<I, T> {
+    items: I,
+}
+
+impl<T: Clone, I: Iterator<Item = &T>> Iterator for Cloned<I, T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        match self.items.next() {
+            Some(x) => Some(x.clone()),
+            None => None,
+        }
+    }
+}
+
+pub struct Flatten<I, J: IntoIterator> {
+    items: I,
+    now: Option<J::Iter>,
+}
+
+impl<J: IntoIterator, I: Iterator<Item = J>> Iterator for Flatten<I, J> {
+    type Item = J::Item;
+
+    fn next(&mut self) -> Option<J::Item> {
+        loop {
+            if let Some(now) = &mut self.now {
+                if let Some(x) = now.next() {
+                    return Some(x);
+                }
+            }
+            match self.items.next() {
+                Some(x) => self.now = Some(x.into_iter()),
+                None => return None,
+            }
+        }
     }
 }
 

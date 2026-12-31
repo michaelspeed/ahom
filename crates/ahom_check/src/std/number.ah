@@ -1,6 +1,19 @@
 //! More functions of whole numbers.
 
 impl i8 {
+    /// The number with the other sign, or the one that is left when it does not fit.
+    pub fn wrapping_neg(self) -> i8 {
+        (0 as i8).wrapping_sub(self)
+    }
+
+    pub fn checked_neg(self) -> Option<i8> {
+        (0 as i8).checked_sub(self)
+    }
+
+    pub fn checked_abs(self) -> Option<i8> {
+        if self < 0 { self.checked_neg() } else { Some(self) }
+    }
+
     /// The nearest number to the sum that fits.
     pub fn saturating_add(self, rhs: i8) -> i8 {
         self.checked_add(rhs).unwrap_or(if rhs < 0 { i8::MIN } else { i8::MAX })
@@ -31,6 +44,19 @@ impl i8 {
 }
 
 impl i16 {
+    /// The number with the other sign, or the one that is left when it does not fit.
+    pub fn wrapping_neg(self) -> i16 {
+        (0 as i16).wrapping_sub(self)
+    }
+
+    pub fn checked_neg(self) -> Option<i16> {
+        (0 as i16).checked_sub(self)
+    }
+
+    pub fn checked_abs(self) -> Option<i16> {
+        if self < 0 { self.checked_neg() } else { Some(self) }
+    }
+
     /// The nearest number to the sum that fits.
     pub fn saturating_add(self, rhs: i16) -> i16 {
         self.checked_add(rhs).unwrap_or(if rhs < 0 { i16::MIN } else { i16::MAX })
@@ -61,6 +87,19 @@ impl i16 {
 }
 
 impl i32 {
+    /// The number with the other sign, or the one that is left when it does not fit.
+    pub fn wrapping_neg(self) -> i32 {
+        (0 as i32).wrapping_sub(self)
+    }
+
+    pub fn checked_neg(self) -> Option<i32> {
+        (0 as i32).checked_sub(self)
+    }
+
+    pub fn checked_abs(self) -> Option<i32> {
+        if self < 0 { self.checked_neg() } else { Some(self) }
+    }
+
     /// The nearest number to the sum that fits.
     pub fn saturating_add(self, rhs: i32) -> i32 {
         self.checked_add(rhs).unwrap_or(if rhs < 0 { i32::MIN } else { i32::MAX })
@@ -91,6 +130,19 @@ impl i32 {
 }
 
 impl i64 {
+    /// The number with the other sign, or the one that is left when it does not fit.
+    pub fn wrapping_neg(self) -> i64 {
+        (0 as i64).wrapping_sub(self)
+    }
+
+    pub fn checked_neg(self) -> Option<i64> {
+        (0 as i64).checked_sub(self)
+    }
+
+    pub fn checked_abs(self) -> Option<i64> {
+        if self < 0 { self.checked_neg() } else { Some(self) }
+    }
+
     /// The nearest number to the sum that fits.
     pub fn saturating_add(self, rhs: i64) -> i64 {
         self.checked_add(rhs).unwrap_or(if rhs < 0 { i64::MIN } else { i64::MAX })
@@ -121,6 +173,19 @@ impl i64 {
 }
 
 impl i128 {
+    /// The number with the other sign, or the one that is left when it does not fit.
+    pub fn wrapping_neg(self) -> i128 {
+        (0 as i128).wrapping_sub(self)
+    }
+
+    pub fn checked_neg(self) -> Option<i128> {
+        (0 as i128).checked_sub(self)
+    }
+
+    pub fn checked_abs(self) -> Option<i128> {
+        if self < 0 { self.checked_neg() } else { Some(self) }
+    }
+
     /// The nearest number to the sum that fits.
     pub fn saturating_add(self, rhs: i128) -> i128 {
         self.checked_add(rhs).unwrap_or(if rhs < 0 { i128::MIN } else { i128::MAX })
@@ -151,6 +216,19 @@ impl i128 {
 }
 
 impl isize {
+    /// The number with the other sign, or the one that is left when it does not fit.
+    pub fn wrapping_neg(self) -> isize {
+        (0 as isize).wrapping_sub(self)
+    }
+
+    pub fn checked_neg(self) -> Option<isize> {
+        (0 as isize).checked_sub(self)
+    }
+
+    pub fn checked_abs(self) -> Option<isize> {
+        if self < 0 { self.checked_neg() } else { Some(self) }
+    }
+
     /// The nearest number to the sum that fits.
     pub fn saturating_add(self, rhs: isize) -> isize {
         self.checked_add(rhs).unwrap_or(if rhs < 0 { isize::MIN } else { isize::MAX })
@@ -183,6 +261,15 @@ impl isize {
 }
 
 impl u8 {
+    /// The number with the other sign, or the one that is left when it does not fit.
+    pub fn wrapping_neg(self) -> u8 {
+        (0 as u8).wrapping_sub(self)
+    }
+
+    pub fn checked_neg(self) -> Option<u8> {
+        (0 as u8).checked_sub(self)
+    }
+
     /// The nearest number to the sum that fits.
     pub fn saturating_add(self, rhs: u8) -> u8 {
         self.checked_add(rhs).unwrap_or(u8::MAX)
@@ -213,6 +300,15 @@ impl u8 {
 }
 
 impl u16 {
+    /// The number with the other sign, or the one that is left when it does not fit.
+    pub fn wrapping_neg(self) -> u16 {
+        (0 as u16).wrapping_sub(self)
+    }
+
+    pub fn checked_neg(self) -> Option<u16> {
+        (0 as u16).checked_sub(self)
+    }
+
     /// The nearest number to the sum that fits.
     pub fn saturating_add(self, rhs: u16) -> u16 {
         self.checked_add(rhs).unwrap_or(u16::MAX)
@@ -243,6 +339,15 @@ impl u16 {
 }
 
 impl u32 {
+    /// The number with the other sign, or the one that is left when it does not fit.
+    pub fn wrapping_neg(self) -> u32 {
+        (0 as u32).wrapping_sub(self)
+    }
+
+    pub fn checked_neg(self) -> Option<u32> {
+        (0 as u32).checked_sub(self)
+    }
+
     /// The nearest number to the sum that fits.
     pub fn saturating_add(self, rhs: u32) -> u32 {
         self.checked_add(rhs).unwrap_or(u32::MAX)
@@ -273,6 +378,15 @@ impl u32 {
 }
 
 impl u64 {
+    /// The number with the other sign, or the one that is left when it does not fit.
+    pub fn wrapping_neg(self) -> u64 {
+        (0 as u64).wrapping_sub(self)
+    }
+
+    pub fn checked_neg(self) -> Option<u64> {
+        (0 as u64).checked_sub(self)
+    }
+
     /// The nearest number to the sum that fits.
     pub fn saturating_add(self, rhs: u64) -> u64 {
         self.checked_add(rhs).unwrap_or(u64::MAX)
@@ -303,6 +417,15 @@ impl u64 {
 }
 
 impl u128 {
+    /// The number with the other sign, or the one that is left when it does not fit.
+    pub fn wrapping_neg(self) -> u128 {
+        (0 as u128).wrapping_sub(self)
+    }
+
+    pub fn checked_neg(self) -> Option<u128> {
+        (0 as u128).checked_sub(self)
+    }
+
     /// The nearest number to the sum that fits.
     pub fn saturating_add(self, rhs: u128) -> u128 {
         self.checked_add(rhs).unwrap_or(u128::MAX)
@@ -333,6 +456,15 @@ impl u128 {
 }
 
 impl usize {
+    /// The number with the other sign, or the one that is left when it does not fit.
+    pub fn wrapping_neg(self) -> usize {
+        (0 as usize).wrapping_sub(self)
+    }
+
+    pub fn checked_neg(self) -> Option<usize> {
+        (0 as usize).checked_sub(self)
+    }
+
     /// The nearest number to the sum that fits.
     pub fn saturating_add(self, rhs: usize) -> usize {
         self.checked_add(rhs).unwrap_or(usize::MAX)

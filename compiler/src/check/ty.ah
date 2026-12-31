@@ -375,6 +375,7 @@ pub fn home(ty: &Ty) -> Option<usize> {
         Ty::Char => 7,
         Ty::Bool => 8,
         Ty::Array(..) => 9,
+        Ty::Range(_) => 10,
         _ => return None,
     };
     Some(usize::MAX - kind)

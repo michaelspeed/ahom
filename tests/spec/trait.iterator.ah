@@ -359,3 +359,32 @@ impl IntoIterator for One {
 }
 
 fn main() {}
+
+//# clones_in_generic_code: run
+fn copy_all<T: Clone>(v: &[T]) -> Vec<T> {
+    v.iter().cloned().collect()
+}
+
+fn texts(v: &[&str]) -> Vec<&str> {
+    v.iter().copied().collect()
+}
+
+fn known(v: Vec<Option<&str>>) -> Vec<&str> {
+    v.into_iter().flatten().collect()
+}
+
+fn main() {
+    println("{copy_all(&["a".to_string()]):?} {texts(&["b"]):?} {known([Some("c"), None].to_vec()):?}");
+}
+//= ["a"] ["b"] ["c"]
+
+//# copies_keep_what_they_refer_to: error E0408
+fn main() {
+    let mut names = Vec::new();
+    {
+        let s = "abc".to_string();
+        let all: Vec<&str> = [s.as_str()].iter().copied().collect();
+        names.push(all[0]);
+    }
+    println("{names:?}");
+}

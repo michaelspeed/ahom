@@ -162,7 +162,28 @@ impl<T> Vec<T> {
     }
 }
 
+impl<T: Clone> [Vec<T>] {
+    /// The items of all lists in one.
+    pub fn concat(&self) -> Vec<T> {
+        let mut out = Vec::new();
+        for list in self {
+            out.extend_from_slice(list);
+        }
+        out
+    }
+}
+
 impl<T: Clone> Vec<T> {
+    /// Makes the list `n` items long: leaves out the last ones, or adds copies of `x`.
+    pub fn resize(&mut self, n: usize, x: T) {
+        while self.len() > n {
+            self.pop();
+        }
+        while self.len() < n {
+            self.push(x.clone());
+        }
+    }
+
     pub fn extend_from_slice(&mut self, items: &[T]) {
         for x in items {
             self.push(x.clone());
@@ -191,5 +212,26 @@ impl<T> Iterator for Down<T> {
 
     fn next(&mut self) -> Option<T> {
         host_back(&mut self.range)
+    }
+}
+
+impl<T: Ord> Range<T> {
+    /// Whether `x` is one of the numbers.
+    pub fn contains(&self, x: &T) -> bool {
+        let mut all = self.clone();
+        let Some(low) = all.next() else { return false };
+        low == *x || (low < *x && host_back(&mut all).is_some_and(|high| *x <= high))
+    }
+}
+
+impl bool {
+    /// `Some` with what `f` gives, if this is true.
+    pub fn then<T, F: FnOnce() -> T>(self, f: F) -> Option<T> {
+        if self { Some(f()) } else { None }
+    }
+
+    /// `Some(x)`, if this is true.
+    pub fn then_some<T>(self, x: T) -> Option<T> {
+        if self { Some(x) } else { None }
     }
 }
