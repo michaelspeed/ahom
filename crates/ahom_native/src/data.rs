@@ -290,7 +290,7 @@ impl<'p> Cx<'p> {
         for (i, c) in p.closures.iter().enumerate() {
             let params: Vec<Ty> = c.params.iter().map(|p| p.ty.clone()).collect();
             let sig = self.sig(true, &params, &c.ret);
-            let id = self.declare(&format!("closure.{i}"), &sig)?;
+            let id = self.declare(&format!("closure..{i}"), &sig)?;
             self.closures.push(id);
         }
         for (i, a) in p.adts.iter().enumerate() {
@@ -678,7 +678,7 @@ impl<'p> Cx<'p> {
         if let Some(id) = self.bares.get(&i) {
             return Ok(*id);
         }
-        let id = self.declare(&format!("closure.{i}.plain"), &self.bare_sig(i))?;
+        let id = self.declare(&format!("closure..{i}.plain"), &self.bare_sig(i))?;
         self.bares.insert(i, id);
         self.new_bares.push((i, id));
         Ok(id)

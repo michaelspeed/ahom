@@ -142,3 +142,24 @@ fn main() {
     println("{total}");
 }
 //= 14
+
+//# a_function_named_closure: run
+fn closure<const N: usize>() -> bool {
+    N % 2 == 0
+}
+
+fn run<F: Fn()>(f: F) {
+    f();
+}
+
+fn main() {
+    let all = [closure::<0>(), closure::<1>(), closure::<2>(), closure::<3>(), closure::<4>()];
+    run(|| print("a"));
+    run(|| print("b"));
+    run(|| print("c"));
+    run(|| print("d"));
+    run(|| print("e"));
+    run(|| print("f"));
+    println(" {all:?}");
+}
+//= abcdef [true, false, true, false, true]

@@ -522,6 +522,20 @@ impl Eval {
                 return refuse(span, "a type can only use `{name}` on its own");
             }
         }
+        if let [of, limit] = &p.segments[..]
+            && !p.global
+            && let Some(t) = IntTy::from_name(&of.ident.name)
+        {
+            let v = match limit.ident.name.as_str() {
+                "MIN" => Some(t.min()),
+                "MAX" => to_i128(t.max()),
+                _ => None,
+            };
+            return match v {
+                Some(v) => Ok(Val::Int(v, Some(t))),
+                None => unsupported(span),
+            };
+        }
         match self.resolve(p)? {
             Def::Const(
                 c,
@@ -529,7 +543,13 @@ impl Eval {
             Def::Const(c) => {
                 let (ast, module) = (self.ck.consts[c].ast, self.ck.consts[c].module);
                 let Some(v) = &ast.value else { return unsupported(span) };
-                let Some(of) = prim(&ast.ty) else { return unsupported(span) };
+                // The type can have another name, which is known once all headers are.
+                let known = match &self.ck.consts[c].ty {
+                    Ty::Int(t) => Some(Some(*t)),
+                    Ty::Bool => Some(None),
+                    _ => None,
+                };
+                let Some(of) = prim(&ast.ty).or(known) else { return unsupported(span) };
                 let v = self.inside(module, Vec::new(), span, |s| s.expr(v))?;
                 self.typed(v, of, span)
             }
