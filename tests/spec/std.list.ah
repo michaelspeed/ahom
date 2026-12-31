@@ -118,3 +118,44 @@ fn main() {
 //= ["one", "two", "three", "four", "five"]
 //= 1
 //= [1, 2, 7, 7, 8, 9]
+
+//# parts: run
+fn main() {
+    let v = [1, 2, 3, 4, 5];
+    println("{v.split_at(2):?} {v.windows(2).map(|w| w[0] * w[1]).collect():?} {v.chunks(2).collect():?} {v.chunks_exact(2).collect():?}");
+    let mut w = v.to_vec();
+    let (a, b) = w.split_at_mut(2);
+    replace(&mut a[0], 9);
+    b[0] = a[1] + 100;
+    println("{w:?}");
+    for c in w.chunks_mut(2) { c.reverse(); }
+    println("{w:?} {w.split(|x| *x == 9).collect():?}");
+    w.rotate_left(2); println("{w:?}"); w.rotate_right(1); println("{w:?} {w.is_sorted()} {v.is_sorted()} {v.ends_with(&[4, 5])}");
+    w[1..3].fill(7); w[3..].copy_from_slice(&[8, 9]); println("{w:?} {[1, 2].repeat(2):?} {Vec::filled(3, "x"):?}");
+}
+
+//= ([1, 2], [3, 4, 5]) [2, 6, 12, 20] [[1, 2], [3, 4], [5]] [[1, 2], [3, 4]]
+//= [9, 2, 102, 4, 5]
+//= [2, 9, 4, 102, 5] [[2], [4, 102, 5]]
+//= [4, 102, 5, 2, 9]
+//= [9, 4, 102, 5, 2] false true true
+//= [9, 7, 7, 8, 9] [1, 2, 1, 2] ["x", "x", "x"]
+
+//# taking_out: run
+fn main() {
+    let mut v = Vec::from(["a".to_string(), "b".to_string(), "c".to_string(), "d".to_string()]);
+    println("{v.drain(1..3).collect():?} {v:?}");
+    println("{v.drain(..1).collect():?} {v:?}");
+    println("{v.drain(1..).collect():?} {v:?}");
+    println("{v.drain(..).collect():?} {v:?}");
+    let mut w = Vec::from([1, 1, 2, 3, 5]);
+    w.dedup_by_key(|x| x % 2); println("{w:?}");
+    w.retain_mut(|x| { *x += 1; *x > 2 }); println("{w:?}");
+}
+
+//= ["b", "c"] ["a", "d"]
+//= ["a"] ["d"]
+//= [] ["d"]
+//= ["d"] []
+//= [1, 2, 3]
+//= [3, 4]

@@ -6,29 +6,209 @@ pub trait Parse {
     fn parse_from(text: &str) -> Option<Self>;
 }
 
-/// The pieces of a text between separators.
-pub struct Split {
-    rest: Option<&str>,
-    by: &str,
+/// What can be looked for in a text: another text, a character, or a function that tells for a
+/// character whether it is wanted.
+pub trait Pattern {
+    /// Where the first match starts and ends.
+    fn first_in(&mut self, text: &str) -> Option<(usize, usize)>;
+
+    /// Where the last match starts and ends.
+    fn last_in(&mut self, text: &str) -> Option<(usize, usize)>;
+
+    /// Where the match ends that the text begins with.
+    fn start_of(&mut self, text: &str) -> Option<usize> {
+        match self.first_in(text) {
+            Some((0, end)) => Some(end),
+            _ => None,
+        }
+    }
+
+    /// Where the match starts that the text finishes with.
+    fn end_of(&mut self, text: &str) -> Option<usize> {
+        match self.last_in(text) {
+            Some((start, end)) if end == text.len() => Some(start),
+            _ => None,
+        }
+    }
 }
 
-impl Iterator for Split {
+impl Pattern for &str {
+    fn first_in(&mut self, text: &str) -> Option<(usize, usize)> {
+        let i = text.find(*self)?;
+        Some((i, i + self.len()))
+    }
+
+    fn last_in(&mut self, text: &str) -> Option<(usize, usize)> {
+        let what = *self;
+        let mut at = text.len();
+        for c in text.chars().rev() {
+            if text[at..].starts_with(what) {
+                return Some((at, at + what.len()));
+            }
+            at -= c.len_utf8();
+        }
+        if text.starts_with(what) { Some((0, what.len())) } else { None }
+    }
+
+    fn start_of(&mut self, text: &str) -> Option<usize> {
+        if text.starts_with(*self) { Some(self.len()) } else { None }
+    }
+
+    fn end_of(&mut self, text: &str) -> Option<usize> {
+        if text.ends_with(*self) { Some(text.len() - self.len()) } else { None }
+    }
+}
+
+impl Pattern for &String {
+    fn first_in(&mut self, text: &str) -> Option<(usize, usize)> {
+        self.as_str().first_in(text)
+    }
+
+    fn last_in(&mut self, text: &str) -> Option<(usize, usize)> {
+        self.as_str().last_in(text)
+    }
+
+    fn start_of(&mut self, text: &str) -> Option<usize> {
+        self.as_str().start_of(text)
+    }
+
+    fn end_of(&mut self, text: &str) -> Option<usize> {
+        self.as_str().end_of(text)
+    }
+}
+
+impl Pattern for &&str {
+    fn first_in(&mut self, text: &str) -> Option<(usize, usize)> {
+        let mut what: &str = **self;
+        what.first_in(text)
+    }
+
+    fn last_in(&mut self, text: &str) -> Option<(usize, usize)> {
+        let mut what: &str = **self;
+        what.last_in(text)
+    }
+}
+
+impl Pattern for char {
+    fn first_in(&mut self, text: &str) -> Option<(usize, usize)> {
+        let c = *self;
+        (|x: char| x == c).first_in(text)
+    }
+
+    fn last_in(&mut self, text: &str) -> Option<(usize, usize)> {
+        let c = *self;
+        (|x: char| x == c).last_in(text)
+    }
+
+    fn start_of(&mut self, text: &str) -> Option<usize> {
+        let c = *self;
+        (|x: char| x == c).start_of(text)
+    }
+}
+
+impl<F: FnMut(char) -> bool> Pattern for F {
+    fn first_in(&mut self, text: &str) -> Option<(usize, usize)> {
+        let mut at = 0;
+        for c in text.chars() {
+            let end = at + c.len_utf8();
+            if self(c) {
+                return Some((at, end));
+            }
+            at = end;
+        }
+        None
+    }
+
+    fn last_in(&mut self, text: &str) -> Option<(usize, usize)> {
+        let mut end = text.len();
+        for c in text.chars().rev() {
+            let at = end - c.len_utf8();
+            if self(c) {
+                return Some((at, end));
+            }
+            end = at;
+        }
+        None
+    }
+
+    fn start_of(&mut self, text: &str) -> Option<usize> {
+        let c = text.chars().next()?;
+        if self(c) { Some(c.len_utf8()) } else { None }
+    }
+}
+
+/// The pieces of a text between separators.
+pub struct Split<P> {
+    rest: Option<&str>,
+    by: P,
+    /// How many pieces there may be at most.
+    left: usize,
+    /// Whether the last piece is left out if it is empty.
+    open: bool,
+}
+
+impl<P: Pattern> Iterator for Split<P> {
     type Item = &str;
 
     fn next(&mut self) -> Option<&str> {
         let rest = self.rest?;
-        // Nothing would end if an empty text separated the pieces.
-        let at = if self.by.is_empty() { None } else { rest.find(self.by) };
-        match at {
-            Some(i) => {
-                self.rest = Some(&rest[i + self.by.len()..]);
-                Some(&rest[..i])
-            }
-            None => {
-                self.rest = None;
-                Some(rest)
+        if self.left > 1 {
+            self.left -= 1;
+            // Nothing would end if an empty text separated the pieces.
+            if let Some((at, end)) = self.by.first_in(rest) && end > at {
+                self.rest = Some(&rest[end..]);
+                return Some(&rest[..at]);
             }
         }
+        self.rest = None;
+        if self.open && rest.is_empty() { None } else { Some(rest) }
+    }
+}
+
+/// The pieces of a text between separators, the last one first.
+pub struct SplitBack<P> {
+    rest: Option<&str>,
+    by: P,
+    left: usize,
+}
+
+impl<P: Pattern> Iterator for SplitBack<P> {
+    type Item = &str;
+
+    fn next(&mut self) -> Option<&str> {
+        let rest = self.rest?;
+        if self.left > 1 {
+            self.left -= 1;
+            if let Some((at, end)) = self.by.last_in(rest) && end > at {
+                self.rest = Some(&rest[..at]);
+                return Some(&rest[end..]);
+            }
+        }
+        self.rest = None;
+        Some(rest)
+    }
+}
+
+/// The pieces of a text, each with the separator that ends it.
+pub struct SplitInclusive<P> {
+    rest: &str,
+    by: P,
+}
+
+impl<P: Pattern> Iterator for SplitInclusive<P> {
+    type Item = &str;
+
+    fn next(&mut self) -> Option<&str> {
+        let rest = self.rest;
+        if rest.is_empty() {
+            return None;
+        }
+        let at = match self.by.first_in(rest) {
+            Some((_, end)) if end > 0 => end,
+            _ => rest.len(),
+        };
+        self.rest = &rest[at..];
+        Some(&rest[..at])
     }
 }
 
@@ -39,20 +219,79 @@ impl str {
     }
 
     /// The pieces between each `by`. There is one more of them than of `by`.
-    pub fn split(&self, by: &str) -> Split from { self, by } {
-        Split { rest: Some(self), by }
+    pub fn split<P: Pattern>(&self, by: P) -> Split<P> from { self, by } {
+        Split { rest: Some(self), by, left: usize::MAX, open: false }
+    }
+
+    /// Like `split`, but at most `n` pieces. The last one has all the rest.
+    pub fn splitn<P: Pattern>(&self, n: usize, by: P) -> Split<P> from { self, by } {
+        Split { rest: if n == 0 { None } else { Some(self) }, by, left: n, open: false }
+    }
+
+    /// Like `split`, without an empty piece at the end.
+    pub fn split_terminator<P: Pattern>(&self, by: P) -> Split<P> from { self, by } {
+        Split { rest: Some(self), by, left: usize::MAX, open: true }
+    }
+
+    /// Like `split`, but each piece keeps the `by` that ends it.
+    pub fn split_inclusive<P: Pattern>(&self, by: P) -> SplitInclusive<P> from { self, by } {
+        SplitInclusive { rest: self, by }
+    }
+
+    /// Like `split`, with the last piece first.
+    pub fn rsplit<P: Pattern>(&self, by: P) -> SplitBack<P> from { self, by } {
+        SplitBack { rest: Some(self), by, left: usize::MAX }
+    }
+
+    /// Like `rsplit`, but at most `n` pieces. The last one has all the rest.
+    pub fn rsplitn<P: Pattern>(&self, n: usize, by: P) -> SplitBack<P> from { self, by } {
+        SplitBack { rest: if n == 0 { None } else { Some(self) }, by, left: n }
     }
 
     /// What stands before and after the first `by`.
-    pub fn split_once(&self, by: &str) -> Option<(&str, &str)> {
-        let i = self.find(by)?;
-        Some((&self[..i], &self[i + by.len()..]))
+    pub fn split_once<P: Pattern>(&self, by: P) -> Option<(&str, &str)> from self {
+        let mut by = by;
+        let (at, end) = by.first_in(self)?;
+        Some((&self[..at], &self[end..]))
     }
 
     /// What stands before and after the last `by`.
-    pub fn rsplit_once(&self, by: &str) -> Option<(&str, &str)> {
-        let i = self.rfind(by)?;
-        Some((&self[..i], &self[i + by.len()..]))
+    pub fn rsplit_once<P: Pattern>(&self, by: P) -> Option<(&str, &str)> from self {
+        let mut by = by;
+        let (at, end) = by.last_in(self)?;
+        Some((&self[..at], &self[end..]))
+    }
+
+    /// The text before a byte, and the text from there on.
+    pub fn split_at(&self, at: usize) -> (&str, &str) {
+        (&self[..at], &self[at..])
+    }
+
+    /// Where each `what` starts, and the text that it is.
+    pub fn match_indices<P: Pattern>(&self, what: P) -> Vec<(usize, &str)> from self {
+        let mut what = what;
+        let mut out = Vec::new();
+        let mut from = 0;
+        while let Some((at, end)) = what.first_in(&self[from..]) {
+            if end == 0 {
+                break;
+            }
+            out.push((from + at, &self[from + at..from + end]));
+            from += end;
+        }
+        out
+    }
+
+    /// The part in a range of bytes, or `None` if the text ends before that, or a character would
+    /// be cut in two.
+    pub fn get(&self, range: Range<usize>) -> Option<&str> from self {
+        let (from, to) = range.within(self.len());
+        let good = from <= to && to <= self.len();
+        if good && self.is_char_boundary(from) && self.is_char_boundary(to) {
+            Some(&self[from..to])
+        } else {
+            None
+        }
     }
 
     /// Whether a character starts at this byte, or the text ends there.
@@ -61,26 +300,33 @@ impl str {
     }
 
     /// Where `what` starts for the last time.
-    pub fn rfind(&self, what: &str) -> Option<usize> {
-        let mut at = self.len();
-        for c in self.chars().rev() {
-            if self[at..].starts_with(what) {
-                return Some(at);
-            }
-            at -= c.len_utf8();
-        }
-        if self.starts_with(what) { Some(0) } else { None }
+    pub fn rfind<P: Pattern>(&self, what: P) -> Option<usize> {
+        let mut what = what;
+        what.last_in(self).map(|x| x.0)
     }
 
     /// The text with `to` instead of each `from`.
-    pub fn replace(&self, from: &str, to: &str) -> String {
+    pub fn replace<P: Pattern>(&self, from: P, to: &str) -> String {
+        self.replacen(from, to, usize::MAX)
+    }
+
+    /// The text with `to` instead of the first `n` of `from`.
+    pub fn replacen<P: Pattern>(&self, from: P, to: &str, n: usize) -> String {
+        let mut from = from;
         let mut out = String::new();
-        for (i, part) in self.split(from).enumerate() {
-            if i > 0 {
-                out.push_str(to);
+        let mut rest: &str = self;
+        let mut left = n;
+        while left > 0 {
+            let Some((at, end)) = from.first_in(rest) else { break };
+            if end == at {
+                break;
             }
-            out.push_str(part);
+            out.push_str(&rest[..at]);
+            out.push_str(to);
+            rest = &rest[end..];
+            left -= 1;
         }
+        out.push_str(rest);
         out
     }
 
@@ -93,33 +339,76 @@ impl str {
     }
 
     /// What follows `start`, if the text begins with it.
-    pub fn strip_prefix(&self, start: &str) -> Option<&str> {
-        if self.starts_with(start) { Some(&self[start.len()..]) } else { None }
+    pub fn strip_prefix<P: Pattern>(&self, start: P) -> Option<&str> from self {
+        let mut start = start;
+        Some(&self[start.start_of(self)?..])
     }
 
     /// What stands before `end`, if the text finishes with it.
-    pub fn strip_suffix(&self, end: &str) -> Option<&str> {
-        if self.ends_with(end) { Some(&self[..self.len() - end.len()]) } else { None }
+    pub fn strip_suffix<P: Pattern>(&self, end: P) -> Option<&str> from self {
+        let mut end = end;
+        Some(&self[..end.end_of(self)?])
     }
 
-    pub fn trim_start(&self) -> &str {
-        for (i, c) in self.char_indices() {
-            if !c.is_whitespace() {
-                return &self[i..];
-            }
-        }
-        ""
-    }
-
-    pub fn trim_end(&self) -> &str {
-        let mut end = self.len();
-        for c in self.chars().rev() {
-            if !c.is_whitespace() {
+    /// The text without each `what` at the start.
+    pub fn trim_start_matches<P: Pattern>(&self, what: P) -> &str from self {
+        let mut what = what;
+        let mut rest: &str = self;
+        while let Some(end) = what.start_of(rest) {
+            if end == 0 {
                 break;
             }
-            end -= c.len_utf8();
+            rest = &rest[end..];
         }
-        &self[..end]
+        rest
+    }
+
+    /// The text without each `what` at the end.
+    pub fn trim_end_matches<P: Pattern>(&self, what: P) -> &str from self {
+        let mut what = what;
+        let mut rest: &str = self;
+        while let Some(at) = what.end_of(rest) {
+            if at == rest.len() {
+                break;
+            }
+            rest = &rest[..at];
+        }
+        rest
+    }
+
+    /// The text without each `what` at both ends.
+    pub fn trim_matches<P: Pattern>(&self, what: P) -> &str from self {
+        let mut what = what;
+        let mut rest: &str = self;
+        while let Some(end) = what.start_of(rest) {
+            if end == 0 {
+                break;
+            }
+            rest = &rest[end..];
+        }
+        rest.trim_end_matches(what)
+    }
+
+    /// The text without white space at the start.
+    pub fn trim_start(&self) -> &str {
+        self.trim_start_matches(|c: char| c.is_whitespace())
+    }
+
+    /// The text without white space at the end.
+    pub fn trim_end(&self) -> &str {
+        self.trim_end_matches(|c: char| c.is_whitespace())
+    }
+
+    /// Whether both are equal when `A` counts as `a`.
+    pub fn eq_ignore_ascii_case(&self, other: &str) -> bool {
+        self.len() == other.len()
+            && self
+                .bytes()
+                .zip(other.bytes())
+                .all(|(a, b)| {
+                    let small = |x: u8| if x >= 65 && x <= 90 { x + 32 } else { x };
+                    small(a) == small(b)
+                })
     }
 
     /// Each character, and where it starts.
@@ -171,6 +460,47 @@ impl String {
         if len < self.len() {
             *self = self[..len].to_string();
         }
+    }
+
+    /// Adds a character at a byte.
+    pub fn insert(&mut self, at: usize, c: char) {
+        self.insert_str(at, "{c}");
+    }
+
+    /// Adds a text at a byte.
+    pub fn insert_str(&mut self, at: usize, text: &str) {
+        let rest = self[at..].to_string();
+        self.truncate(at);
+        self.push_str(text);
+        self.push_str(&rest);
+    }
+
+    /// Takes the last character away.
+    pub fn pop(&mut self) -> Option<char> {
+        let c = self.chars().rev().next()?;
+        self.truncate(self.len() - c.len_utf8());
+        Some(c)
+    }
+
+    /// Takes the character at a byte away.
+    pub fn remove(&mut self, at: usize) -> char {
+        let Some(c) = self[at..].chars().next() else { panic("the text ends before byte {at}") };
+        let rest = self[at + c.len_utf8()..].to_string();
+        self.truncate(at);
+        self.push_str(&rest);
+        c
+    }
+
+    /// Keeps the characters for which `f` holds.
+    pub fn retain<F: FnMut(char) -> bool>(&mut self, f: F) {
+        let mut f = f;
+        let mut out = String::new();
+        for c in self.chars() {
+            if f(c) {
+                out.push(c);
+            }
+        }
+        *self = out;
     }
 
     /// Text out of characters.
@@ -284,6 +614,34 @@ impl char {
             return None;
         };
         if n < base { Some(n) } else { None }
+    }
+
+    /// The digit with a value in a system with `base` digits, up to 36.
+    pub fn from_digit(n: u32, base: u32) -> Option<char> {
+        if n >= base || n >= 36 {
+            None
+        } else if n < 10 {
+            Some(('0' as u8 + n as u8) as char)
+        } else {
+            Some(('a' as u8 + (n - 10) as u8) as char)
+        }
+    }
+
+    pub fn is_ascii(self) -> bool {
+        self <= '\u{7f}'
+    }
+
+    pub fn is_ascii_whitespace(self) -> bool {
+        self == ' ' || self == '\t' || self == '\n' || self == '\r' || self == '\u{c}'
+    }
+
+    pub fn is_ascii_punctuation(self) -> bool {
+        self > ' ' && self <= '~' && !self.is_ascii_alphanumeric()
+    }
+
+    /// Whether it does something instead of being seen, such as a line break.
+    pub fn is_control(self) -> bool {
+        self < ' ' || self >= '\u{7f}' && self <= '\u{9f}'
     }
 
     pub fn to_ascii_uppercase(self) -> char {

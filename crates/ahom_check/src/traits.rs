@@ -671,7 +671,8 @@ impl<'a> Checker<'a> {
         let Ty::Param(i, _) = &def.ty else { return false };
         let lacks = |p: &Pred| {
             let on = matches!(&p.ty, Ty::Param(j, _) if i == j);
-            on && p.tr.args.is_empty() && matches!(self.solve(ty, &p.tr), Answer::No)
+            on && !p.tr.args.iter().any(|t| t.any(|t| matches!(t, Ty::Param(..))))
+                && matches!(self.solve(ty, &p.tr), Answer::No)
         };
         !matches!(ty, Ty::Param(..)) && def.preds.iter().any(lacks)
     }

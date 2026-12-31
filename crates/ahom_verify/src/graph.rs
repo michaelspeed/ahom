@@ -12,7 +12,8 @@ pub struct Graph {
     /// Whether a function can end up calling itself.
     recursive: Vec<bool>,
     /// Functions of `std` that are not looked into, because their loops need more than the simple
-    /// facts that are guessed. They are trusted instead.
+    /// facts that are guessed, or because the solver is too slow at multiplying floats. They are
+    /// trusted instead.
     trusted: Vec<bool>,
     /// The files with the code of `std`.
     files: HashSet<ahom_syntax::FileId>,
@@ -59,7 +60,11 @@ impl Graph {
                         e.kind,
                         ExprKind::Loop(..) | ExprKind::While(..) | ExprKind::For { .. }
                     );
-                    hard[id] |= looping && f.std && !f.prelude;
+                    let floats = matches!(
+                        (&e.kind, &e.ty),
+                        (ExprKind::Binary(BinOp::Mul | BinOp::Div, ..), Ty::Float(_))
+                    );
+                    hard[id] |= (looping || floats) && f.std && !f.prelude;
                     if let ExprKind::Call(f, ..) | ExprKind::FnValue(f, _) = &e.kind
                         && !out.contains(f)
                     {

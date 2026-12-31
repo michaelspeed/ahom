@@ -129,6 +129,43 @@ pub fn call(b: B, mut args: Vec<Value>, ty: &Ty) -> Res {
             Value::Int(h as i128, IntTy::U64)
         }
         B::HostSeed => Value::Int(1, IntTy::U64),
+        B::HostEnds => {
+            let Value::Range(r) = &args[0] else { panic("not a range") };
+            let (lo, hi, inclusive) = *r.get();
+            let kind = match ty {
+                Ty::Tuple(ts) => match &ts[0] {
+                    Ty::Int(t) => *t,
+                    _ => panic("not a number"),
+                },
+                _ => panic("not a tuple"),
+            };
+            let end = |e: Option<(i128, IntTy)>| Value::Int(e.map_or(0, |x| x.0), kind);
+            let has = |b: bool| Value::Bool(b);
+            Value::Tuple(
+                Vec::from([end(lo), end(hi), has(lo.is_some()), has(hi.is_some()), has(inclusive)]),
+            )
+        }
+        B::HostBits => match (&args[0], ty) {
+            (Value::Int(v, _), Ty::Int(t)) => Value::Int(ops::wrap(*v, *t), *t),
+            (Value::Float(x), Ty::Int(IntTy::U32)) => {
+                let x = *x as f32;
+                let bits = unsafe { *(&x as *const f32 as *const u32) };
+                Value::Int(bits as i128, IntTy::U32)
+            }
+            (Value::Float(x), _) => {
+                let bits = unsafe { *(x as *const f64 as *const u64) };
+                Value::Int(bits as i128, IntTy::U64)
+            }
+            (Value::Int(v, IntTy::U32), _) => {
+                let bits = *v as u32;
+                Value::Float(unsafe { *(&bits as *const u32 as *const f32) } as f64)
+            }
+            (Value::Int(v, _), _) => {
+                let bits = *v as u64;
+                Value::Float(unsafe { *(&bits as *const u64 as *const f64) })
+            }
+            _ => panic("not a number"),
+        },
         B::Print
         | B::Eprint
         | B::Panic

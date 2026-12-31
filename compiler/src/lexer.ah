@@ -22,12 +22,25 @@ pub enum Tok {
 #[derive(Clone, Copy, Eq)]
 pub struct Punct {
     at: u8,
+    /// Its characters, the first one lowest.
+    code: u32,
+}
+
+/// The `code` of a mark.
+fn code(text: &str) -> u32 {
+    let mut n = 0;
+    let mut by = 0;
+    for b in text.bytes() {
+        n |= b as u32 << by;
+        by += 8;
+    }
+    n
 }
 
 impl Punct {
     /// Only for marks that exist.
     pub fn of(text: &str) -> Punct {
-        Punct { at: PUNCT.iter().position(|p| *p == text).unwrap() as u8 }
+        Punct { at: PUNCT.iter().position(|p| *p == text).unwrap() as u8, code: code(text) }
     }
 
     pub fn text(&self) -> &str {
@@ -36,6 +49,15 @@ impl Punct {
 
     pub fn is(&self, text: &str) -> bool {
         self.text() == text
+    }
+
+    /// Whether it is a bracket or only stands between things, so that it is no operator.
+    pub fn divides(&self) -> bool {
+        match (self.code & 0xff) as u8 as char {
+            '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | ':' | '#' | '@' | '?' => true,
+            '.' => self.code < 128,
+            _ => false,
+        }
     }
 }
 
@@ -173,6 +195,11 @@ static PUNCT: [&str; 49] = [
     "@",
 ];
 
+/// Whether a byte is a letter, a digit or `_`.
+fn in_word(b: u8) -> bool {
+    b >= 97 && b <= 122 || b == 95 || b >= 65 && b <= 90 || b >= 48 && b <= 57
+}
+
 pub struct Lexed {
     pub tokens: Vec<Token>,
     pub comments: Vec<Comment>,
@@ -180,7 +207,18 @@ pub struct Lexed {
 }
 
 pub fn lex(file: FileId, text: &str) -> Lexed {
-    let mut lx = Lexer { file, text, pos: 0, comments: Vec::new(), diags: Vec::new() };
+    let mut bytes = text.bytes().collect();
+    bytes.extend([0; 4]);
+    let marks = PUNCT.iter().map(|p| code(p)).collect();
+    let mut lx = Lexer {
+        file,
+        text,
+        bytes,
+        marks,
+        pos: 0,
+        comments: Vec::new(),
+        diags: Vec::new(),
+    };
     let mut tokens = Vec::new();
     while let Some(t) = lx.next() {
         tokens.push(t);
@@ -193,6 +231,10 @@ pub fn lex(file: FileId, text: &str) -> Lexed {
 struct Lexer {
     file: FileId,
     text: &str,
+    /// The text's bytes and some zeros, so that looking ahead needs no check.
+    bytes: Vec<u8>,
+    /// The `code` of each mark in `PUNCT`.
+    marks: Vec<u32>,
     pos: usize,
     comments: Vec<Comment>,
     diags: Vec<Diagnostic>,
@@ -212,6 +254,10 @@ impl Lexer {
     }
 
     fn peek(&self) -> Option<char> {
+        let b = self.bytes[self.pos];
+        if b != 0 && b < 128 {
+            return Some(b as char);
+        }
         self.rest().chars().next()
     }
 
@@ -223,6 +269,25 @@ impl Lexer {
         let c = self.peek()?;
         self.pos += c.len_utf8();
         Some(c)
+    }
+
+    /// Whether the text goes on with two certain bytes.
+    fn at(&self, a: char, b: char) -> bool {
+        self.bytes[self.pos] == a as u8 && self.bytes[self.pos + 1] == b as u8
+    }
+
+    /// Goes on to the end of a word.
+    fn word(&mut self) -> String {
+        let lo = self.pos;
+        let mut at = lo;
+        while in_word(self.bytes[at]) {
+            at += 1;
+        }
+        self.pos = at;
+        if self.bytes[at] >= 128 {
+            self.pass(ident_part);
+        }
+        self.text[lo..self.pos].to_string()
     }
 
     fn span(&self, lo: usize) -> Span {
@@ -252,21 +317,34 @@ impl Lexer {
 
     fn skip_trivia(&mut self) {
         loop {
+            let mut at = self.pos;
+            while self.bytes[at] == 32 || self.bytes[at] == 10 {
+                at += 1;
+            }
+            self.pos = at;
+            if in_word(self.bytes[at]) {
+                return;
+            }
             self.pass(|c| c.is_whitespace());
             let lo = self.pos;
-            if self.rest().starts_with("//") {
-                let line = self.take_while(|c| c != '\n').trim_end();
+            if self.bytes[lo] != '/' as u8 {
+                return;
+            }
+            if self.at('/', '/') {
+                let end = self.rest().find("\n").map_or(self.text.len(), |n| lo + n);
+                self.pos = end;
+                let line = self.text[lo..end].trim_end();
                 self.comments.push(Comment {
                     text: line.to_string(),
                     span: Span::new(self.file, lo, lo + line.len()),
                 });
-            } else if self.rest().starts_with("/*") {
+            } else if self.at('/', '*') {
                 let mut depth = 0usize;
                 loop {
-                    if self.rest().starts_with("/*") {
+                    if self.at('/', '*') {
                         depth += 1;
                         self.pos += 2;
-                    } else if self.rest().starts_with("*/") {
+                    } else if self.at('*', '/') {
                         depth -= 1;
                         self.pos += 2;
                         if depth == 0 {
@@ -324,12 +402,12 @@ impl Lexer {
             }
             if hashes == 1 && after.is_some_and(ident_start) {
                 self.pos += 2;
-                let name = self.take_while(ident_part);
+                let name = self.word();
                 return Some(Tok::Ident { name, raw: true });
             }
         }
         if ident_start(c) {
-            let name = self.take_while(ident_part);
+            let name = self.word();
             return Some(Tok::Ident { name, raw: false });
         }
         if c.is_ascii_digit() {
@@ -342,10 +420,13 @@ impl Lexer {
         if c == '\'' {
             return self.char_or_label(lo);
         }
-        for p in PUNCT {
-            if self.rest().starts_with(p) {
-                self.pos += p.len();
-                return Some(Tok::P(Punct::of(p)));
+        let next = |i: usize| self.bytes[lo + i] as u32 << i as u32 * 8;
+        let long = next(0) | next(1) | next(2);
+        for codes in [long, long & 0xffff, long & 0xff] {
+            if let Some(at) = self.marks.iter().position(|m| *m == codes) {
+                // Close to the end of the text, some of the bytes are zeros.
+                self.pos += PUNCT[at].len();
+                return Some(Tok::P(Punct { at: at as u8, code: codes }));
             }
         }
         self.bump();
@@ -415,7 +496,7 @@ impl Lexer {
     }
 
     fn suffix(&mut self, lo: usize) -> Option<String> {
-        let s = self.take_while(ident_part);
+        let s = self.word();
         if s.is_empty() {
             return None;
         }
@@ -447,7 +528,7 @@ impl Lexer {
         let c = self.peek();
         let next = self.peek2();
         if c.is_some_and(ident_start) && next != Some('\'') {
-            return Some(Tok::Label(self.take_while(ident_part)));
+            return Some(Tok::Label(self.word()));
         }
         let value = match self.bump() {
             Some('\\') => self.escape(),

@@ -72,3 +72,29 @@ struct Holder {
 }
 
 fn main() {}
+
+//# choices: run
+#[derive(Clone, Copy, Eq, Ord, Debug)]
+struct A(i32);
+fn main() {
+    println("{A(1).max(A(3)):?} {A(1).min(A(3)):?} {A(9).clamp(A(1), A(3)):?} {7.clamp(1, 5)}");
+    let mut o = Some(3);
+    println("{o.get_or_insert(4)} {o.insert(5)} {o.take_if(|x| *x == 5):?} {o:?} {o.get_or_insert(4)}");
+    println("{Some(1).xor(None):?} {Some(1).xor(Some(2)):?} {Some(1).zip(Some('a')):?} {Some(1).and(Some("x")):?} {None.map_or_else(|| 2, |x: i32| x)}");
+    let e: Result<i32, String> = Err("bad".to_string());
+    println("{e.clone().unwrap_or_default()} {e.clone().map_or(7, |x| x)} {e.as_ref():?} {e.clone().or_else(|x| if x == "" { Err(1) } else { Ok(8) }):?}");
+    let t: Option<Result<i32, String>> = Some(Ok(1));
+    println("{t.transpose():?} {e.clone().unwrap_err()}");
+    let (mut x, mut y) = ("a".to_string(), "b".to_string());
+    swap(&mut x, &mut y);
+    println("{x}{y}");
+    println("{e.is_err_and(|e| e.len() == 3)}");
+}
+
+//= A(3) A(1) A(3) 5
+//= 3 5 Some(5) None 4
+//= Some(1) None Some((1, 'a')) Some("x") 2
+//= 0 7 Err("bad") Ok(8)
+//= Ok(Some(1)) bad
+//= ba
+//= true

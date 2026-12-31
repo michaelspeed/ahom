@@ -21,3 +21,18 @@ fn main() {
 //= Some(255) None
 //= None None
 //= Some(1295)
+
+//# bits: run
+fn main() {
+    println("{(-7).rem_euclid(3)} {(-7).div_euclid(3)} {7.div_euclid(-3)} {7.rem_euclid(-3)} {(-7).signum()} {i32::MIN.unsigned_abs()} {i8::MIN.abs_diff(127)}");
+    println("{(5 as u32).leading_zeros()} {(6 as u32).trailing_zeros()} {(255 as u8).count_ones()} {(0 as u64).leading_zeros()} {(-1 as i64).count_ones()} {(0 as u8).trailing_zeros()} {i32::MIN.trailing_zeros()} {(1 as u128 << 127).leading_zeros()}");
+    println("{(0x12345678 as u32).to_be_bytes():?} {(0x12345678 as u32).to_le_bytes():?} {u32::from_be_bytes([1, 2, 3, 4])} {i16::from_le_bytes([255, 255])} {(-2 as i16).to_be_bytes():?} {(7 as u8).to_le_bytes():?}");
+    println("{(0x81 as u8).rotate_left(1)} {(0x81 as u8).rotate_right(1)} {(5 as u32).next_power_of_two()} {(8 as u32).next_power_of_two()} {(1000 as u32).ilog2()} {u64::MAX.isqrt()} {(99 as u8).isqrt()} {(0 as u8).isqrt()} {(17 as usize).div_ceil(4)}");
+    println("{(250 as u8).overflowing_add(10):?} {(2 as i32).checked_pow(30):?} {(2 as i32).checked_pow(31):?} {(-2 as i32).checked_pow(31):?} {7.clamp(1, 5)} {(3 as i32).checked_pow(0):?} {u128::MAX.isqrt()} {u8::MAX.isqrt()}");
+}
+
+//= 2 -3 -2 1 -1 2147483648 255
+//= 29 1 8 64 64 8 31 0
+//= [18, 52, 86, 120] [120, 86, 52, 18] 16909060 -1 [255, 254] [7]
+//= 3 192 8 8 9 4294967295 9 0 5
+//= (4, true) Some(1073741824) None Some(-2147483648) 5 Some(1) 18446744073709551615 15

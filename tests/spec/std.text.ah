@@ -122,3 +122,46 @@ fn main() {
 //= false false false true
 //= false false false false
 //= false false false false
+
+//# patterns: run
+fn main() {
+    println("{"a,b;c".split(|c: char| c == ',' || c == ';').collect():?} {"a,b".split(',').count()} {"a=b=c".splitn(2, "=").collect():?} {"a=b=c".rsplitn(2, '=').collect():?}");
+    println("{"a.b.c".rsplit(".").collect():?} {"a\nb\n".split_terminator('\n').collect():?} {"a\nb\nc".split_inclusive('\n').collect():?}");
+    println("{"/a/".trim_matches('/')} {"//a".trim_start_matches("/")} {"a;;".trim_end_matches(";")} {"[x]".trim_matches(|c: char| c == '[' || c == ']')} <{"  é ".trim_start()}> <{" é  ".trim_end()}>");
+    println("{"aXbX".replace("X", "-")} {"aa".replacen('a', "b", 1)} {"a.b.c".rfind('.'):?} {"k: v".split_once(": "):?} {"a/b/c".rsplit_once('/'):?}");
+    let mut s = "abc".to_string();
+    s.insert(0, 'x'); println("{s.pop():?}{s.remove(0)}{s}"); s.insert_str(1, "zz"); println("{s}"); s.retain(|c| c != 'z'); println("{s}");
+    println("{"aé".get(0..1):?} {"aé".get(0..2):?} {"aé".get(1..):?} {"aé".get(..9):?} {"aé".get(..):?}");
+    println("{"Hi".eq_ignore_ascii_case("hI")} {char::from_digit(11, 16):?} {"abab".match_indices("b"):?} {"ab".strip_prefix('a'):?} {"ab".strip_suffix("b"):?} {"ab".split("").collect():?}");
+    println("{(2..5).len()} {(2..=5).len()} {(5..2).len()} {(5..5).is_empty()} {(..3).end():?} {(..3).start():?} {(0..=3).is_inclusive()} {(-3..3).len()}");
+    println("{[1, 2, 3].part(1..):?} {[1, 2, 3].part(1..=1):?} {[1, 2, 3].part(1..4):?}");
+    println("{300.try_to::<u8>():?} {(-1).try_to::<u32>():?} {200.try_to::<u8>():?} {(-1).wrapping_to::<u8>()} {u64::MAX.try_to::<i64>():?} {(-5 as i8).try_to::<i128>():?} {(200 as u8).wrapping_to::<i8>()} {u128::MAX.try_to::<i128>():?} {(-1 as i128).try_to::<u128>():?}");
+    println("{1.5.to_bits()} {f64::from_bits(4609434218613702656)} {(1.5 as f32).to_bits()} {f32::from_bits(1069547520)} {(-0.0).is_sign_negative()} {(-2.5).trunc()} {(2.75).fract()} {(1.0 / 0.0).is_infinite()} {3.0.copysign(-1.0)} {(-0.0).total_cmp(&0.0):?} {1.0.total_cmp(&2.0):?} {(-1.0).total_cmp(&-2.0):?}");
+    let e: Vec<i32> = Vec::from([1, 2, 3]).drain(..=1).collect(); println("{e:?}");
+}
+
+//= ["a", "b", "c"] 2 ["a", "b=c"] ["c", "a=b"]
+//= ["c", "b", "a"] ["a", "b"] ["a\n", "b\n", "c"]
+//= a a a x <é > < é>
+//= a-b- ba Some(3) Some(("k", "v")) Some(("a/b", "c"))
+//= Some('c')xab
+//= azzb
+//= ab
+//= Some("a") None Some("é") None Some("aé")
+//= true Some('b') [(1, "b"), (3, "b")] Some("b") Some("a") ["ab"]
+//= 3 4 0 true Some(3) None true 6
+//= Some([2, 3]) Some([2]) None
+//= None None Some(200) 255 None Some(-5) -56 None None
+//= 4609434218613702656 1.5 1069547520 1.5 true -2.0 0.75 true -3.0 Less Less Greater
+//= [1, 2]
+
+//# letters: run
+fn main() {
+    println("{"ÀB ΣΑΣ Straße ǅ".to_lowercase()} {"é ß ŉ ǆ ﬁ".to_uppercase()} {'é'.is_lowercase()} {'É'.is_uppercase()} {'ß'.is_lowercase()} {'1'.is_lowercase()} {'ж'.to_uppercase()}");
+    let mut h: u64 = 0;
+    for n in 0..0x250 { if let Some(c) = char::from_u32(n) { h = h.wrapping_mul(31).wrapping_add(c.to_lowercase() as u64 * 3 + c.to_uppercase() as u64); } }
+    println("{h}");
+}
+
+//= àb σας straße ǆ É SS ʼN Ǆ FI true true true false Ж
+//= 12093364954986442021

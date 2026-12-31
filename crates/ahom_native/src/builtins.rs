@@ -70,6 +70,15 @@ impl Gen<'_, '_, '_> {
                 let (p, n) = self.words(v);
                 self.rt("hash", &[args[0], p, n])
             }
+            B::HostEnds => {
+                // A range lies in memory like the tuple.
+                self.expr(&es[0], Want::Mem(out))?;
+                return Ok(self.unit(want));
+            }
+            B::HostBits => {
+                let (at, from) = self.operand(&es[0])?;
+                return self.bits(at, &from, ty, want);
+            }
             B::HostSeed => self.rt("seed", &[]),
             B::Panic => {
                 let v = self.operand(&es[0])?;

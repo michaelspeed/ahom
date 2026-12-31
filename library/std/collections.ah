@@ -102,6 +102,26 @@ impl<K, V> HashMap<K, V> {
         ValuesMut { items: self.items.iter_mut() }
     }
 
+    /// The keys, and the values to change them.
+    pub fn iter_mut(&mut self) -> EntriesMut<K, V> {
+        EntriesMut { items: self.items.iter_mut() }
+    }
+
+    /// The keys themselves, without the values.
+    pub fn into_keys(self) -> Items<K> {
+        self.into_entries().into_iter().map(|e| e.0).collect().into_iter()
+    }
+
+    /// The values themselves, without the keys.
+    pub fn into_values(self) -> Items<V> {
+        self.into_entries().into_iter().map(|e| e.1).collect().into_iter()
+    }
+
+    /// Takes all entries out and gives them.
+    pub fn drain(&mut self) -> Items<(K, V)> {
+        replace(self, HashMap::new()).into_entries().into_iter()
+    }
+
     /// Calls `f` with every key, and with its value to change it.
     pub fn for_each_mut<F: FnMut(&K, &mut V)>(&mut self, mut f: F) {
         for e in self.items.iter_mut() {
@@ -277,6 +297,11 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
 
     /// Removes a key, and returns its value.
     pub fn remove(&mut self, key: &K) -> Option<V> {
+        self.remove_entry(key).map(|e| e.1)
+    }
+
+    /// Removes a key, and returns it with its value.
+    pub fn remove_entry(&mut self, key: &K) -> Option<(K, V)> {
         let i = self.find(hash_of(key), key)?;
         let e = self.items[i].take()?;
         self.len -= 1;
@@ -284,7 +309,16 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
             self.items.clear();
             self.slots.clear();
         }
-        Some(e.value)
+        Some((e.key, e.value))
+    }
+
+    /// The key that the map has, and its value.
+    pub fn get_key_value(&self, key: &K) -> Option<(&K, &V)> from self {
+        let i = self.find(hash_of(key), key)?;
+        match &self.items[i] {
+            Some(e) => Some((&e.key, &e.value)),
+            None => None,
+        }
     }
 
     /// Keeps the entries for which `f` holds.
@@ -346,6 +380,18 @@ pub struct Place<K, V> {
 }
 
 impl<K: Hash + Eq, V> Place<K, V> {
+    pub fn key(&self) -> &K {
+        &self.key
+    }
+
+    /// Changes the value with `f` if there is one.
+    pub fn and_modify<F: FnOnce(&mut V)>(self, f: F) -> Place<K, V> from self {
+        if let Some(v) = self.map.get_mut(&self.key) {
+            f(v);
+        }
+        self
+    }
+
     pub fn or_insert(self, value: V) -> &mut V {
         self.map.get_or_insert_with(self.key, || value)
     }
@@ -382,6 +428,33 @@ impl<K, V> IntoIterator for &HashMap<K, V> {
 
     fn into_iter(self) -> Entries<K, V> {
         self.iter()
+    }
+}
+
+impl<K, V> IntoIterator for &mut HashMap<K, V> {
+    type Item = (&K, &mut V);
+    type Iter = EntriesMut<K, V>;
+
+    fn into_iter(self) -> EntriesMut<K, V> {
+        self.iter_mut()
+    }
+}
+
+pub struct EntriesMut<K, V> {
+    items: Items<&mut Option<Entry<K, V>>>,
+}
+
+impl<K, V> Iterator for EntriesMut<K, V> {
+    type Item = (&K, &mut V);
+
+    fn next(&mut self) -> Option<(&K, &mut V)> {
+        loop {
+            match self.items.next() {
+                Some(Some(e)) => return Some((&e.key, &mut e.value)),
+                Some(None) => {}
+                None => return None,
+            }
+        }
     }
 }
 
@@ -505,6 +578,56 @@ impl<T: Hash + Eq> HashSet<T> {
         self.iter().all(|x| other.contains(x))
     }
 
+    pub fn is_superset(&self, other: &HashSet<T>) -> bool {
+        other.is_subset(self)
+    }
+
+    /// Whether the two have no value in common.
+    pub fn is_disjoint(&self, other: &HashSet<T>) -> bool {
+        !self.iter().any(|x| other.contains(x))
+    }
+
+    /// The values that both have.
+    pub fn intersection(&self, other: &HashSet<T>) -> Items<&T> from self {
+        let mut out = Vec::new();
+        for x in self {
+            if other.contains(x) {
+                out.push(x);
+            }
+        }
+        out.into_iter()
+    }
+
+    /// The values that `other` does not have.
+    pub fn difference(&self, other: &HashSet<T>) -> Items<&T> from self {
+        let mut out = Vec::new();
+        for x in self {
+            if !other.contains(x) {
+                out.push(x);
+            }
+        }
+        out.into_iter()
+    }
+
+    /// The values that only one of the two has.
+    pub fn symmetric_difference(&self, other: &HashSet<T>) -> Items<&T> from { self, other } {
+        self.difference(other).chain(other.difference(self)).collect().into_iter()
+    }
+
+    /// The values that at least one of the two has.
+    pub fn union(&self, other: &HashSet<T>) -> Items<&T> from { self, other } {
+        let mut out = Vec::with_capacity(self.len() + other.len());
+        for x in self {
+            out.push(x);
+        }
+        for x in other {
+            if !self.contains(x) {
+                out.push(x);
+            }
+        }
+        out.into_iter()
+    }
+
     pub fn extend<I: IntoIterator<Item = T>>(&mut self, items: I) {
         for x in items {
             self.insert(x);
@@ -609,6 +732,22 @@ impl<K, V> BTreeMap<K, V> {
 
     pub fn keys(&self) -> SortedKeys<K, V> {
         SortedKeys { all: self.iter() }
+    }
+
+    /// The keys in their order, and the values to change them.
+    pub fn iter_mut(&mut self) -> Items<(&K, &mut V)> {
+        let mut out = Vec::with_capacity(self.len);
+        for part in self.parts.iter_mut() {
+            for (k, v) in part.iter_mut() {
+                out.push((&*k, v));
+            }
+        }
+        out.into_iter()
+    }
+
+    /// The values in the order of their keys, to change them.
+    pub fn values_mut(&mut self) -> Items<&mut V> {
+        self.iter_mut().map(|e| e.1).collect().into_iter()
     }
 
     pub fn values(&self) -> SortedValues<K, V> {
@@ -779,6 +918,18 @@ pub struct SortedPlace<K, V> {
 }
 
 impl<K: Ord, V> SortedPlace<K, V> {
+    pub fn key(&self) -> &K {
+        &self.key
+    }
+
+    /// Changes the value with `f` if there is one.
+    pub fn and_modify<F: FnOnce(&mut V)>(self, f: F) -> SortedPlace<K, V> from self {
+        if let Some(v) = self.map.get_mut(&self.key) {
+            f(v);
+        }
+        self
+    }
+
     pub fn or_insert(self, value: V) -> &mut V {
         self.map.get_or_insert_with(self.key, || value)
     }
@@ -834,6 +985,15 @@ impl<K, V> IntoIterator for &BTreeMap<K, V> {
 
     fn into_iter(self) -> Sorted<K, V> {
         self.iter()
+    }
+}
+
+impl<K, V> IntoIterator for &mut BTreeMap<K, V> {
+    type Item = (&K, &mut V);
+    type Iter = Items<(&K, &mut V)>;
+
+    fn into_iter(self) -> Items<(&K, &mut V)> {
+        self.iter_mut()
     }
 }
 
@@ -963,6 +1123,59 @@ impl<T: Ord> BTreeSet<T> {
 
     pub fn is_subset(&self, other: &BTreeSet<T>) -> bool {
         self.iter().all(|x| other.contains(x))
+    }
+
+    pub fn is_superset(&self, other: &BTreeSet<T>) -> bool {
+        other.is_subset(self)
+    }
+
+    /// Whether the two have no value in common.
+    pub fn is_disjoint(&self, other: &BTreeSet<T>) -> bool {
+        !self.iter().any(|x| other.contains(x))
+    }
+
+    /// The values that both have.
+    pub fn intersection(&self, other: &BTreeSet<T>) -> Items<&T> from self {
+        let mut out = Vec::new();
+        for x in self {
+            if other.contains(x) {
+                out.push(x);
+            }
+        }
+        out.into_iter()
+    }
+
+    /// The values that `other` does not have.
+    pub fn difference(&self, other: &BTreeSet<T>) -> Items<&T> from self {
+        let mut out = Vec::new();
+        for x in self {
+            if !other.contains(x) {
+                out.push(x);
+            }
+        }
+        out.into_iter()
+    }
+
+    /// The values that only one of the two has.
+    pub fn symmetric_difference(&self, other: &BTreeSet<T>) -> Items<&T> from { self, other } {
+        let mut out: Vec<&T> = self.difference(other).chain(other.difference(self)).collect();
+        out.sort_by(|a, b| a.cmp(b));
+        out.into_iter()
+    }
+
+    /// The values that at least one of the two has, in their order.
+    pub fn union(&self, other: &BTreeSet<T>) -> Items<&T> from { self, other } {
+        let mut out = Vec::with_capacity(self.len() + other.len());
+        for x in self {
+            out.push(x);
+        }
+        for x in other {
+            if !self.contains(x) {
+                out.push(x);
+            }
+        }
+        out.sort_by(|a, b| a.cmp(b));
+        out.into_iter()
     }
 
     /// Keeps the values for which `f` holds.
@@ -1133,6 +1346,70 @@ impl<T> VecDeque<T> {
     pub fn iter(&self) -> Queued<T> {
         Queued { list: self, at: 0 }
     }
+
+    pub fn front_mut(&mut self) -> Option<&mut T> {
+        self.get_mut(0)
+    }
+
+    pub fn back_mut(&mut self) -> Option<&mut T> {
+        let n = self.len;
+        if n == 0 { None } else { self.get_mut(n - 1) }
+    }
+
+    /// The items from the first to the last, to change them.
+    pub fn iter_mut(&mut self) -> Items<&mut T> {
+        let (mut back, mut front) = (Vec::new(), Vec::new());
+        let first = self.first;
+        for (i, x) in self.slots.iter_mut().enumerate() {
+            if let Some(x) = x { if i < first { back.push(x) } else { front.push(x) } }
+        }
+        front.append(&mut back);
+        front.into_iter()
+    }
+
+    /// Exchanges two items.
+    pub fn swap(&mut self, a: usize, b: usize) {
+        assert(a < self.len && b < self.len);
+        let (a, b) = (self.slot(a), self.slot(b));
+        self.slots.swap(a, b);
+    }
+
+    /// Adds an item at a place. Those from there on move to the end by one.
+    pub fn insert(&mut self, at: usize, x: T) {
+        assert(at <= self.len);
+        self.push_back(x);
+        for i in (at + 1..self.len).rev() {
+            self.swap(i - 1, i);
+        }
+    }
+
+    /// Takes the item at a place out, if there is one. Those behind it move to the start by one.
+    pub fn remove(&mut self, at: usize) -> Option<T> {
+        if at >= self.len {
+            return None;
+        }
+        for i in at + 1..self.len {
+            self.swap(i - 1, i);
+        }
+        self.pop_back()
+    }
+
+    /// Keeps the first `n` items.
+    pub fn truncate(&mut self, n: usize) {
+        while self.len > n {
+            self.pop_back();
+        }
+    }
+
+    /// Keeps the items for which `f` holds.
+    pub fn retain<F: FnMut(&T) -> bool>(&mut self, f: F) {
+        let mut f = f;
+        for x in replace(self, VecDeque::new()) {
+            if f(&x) {
+                self.push_back(x);
+            }
+        }
+    }
 }
 
 pub struct Queued<T> {
@@ -1146,6 +1423,12 @@ impl<T> Iterator for Queued<T> {
     fn next(&mut self) -> Option<&T> {
         self.at += 1;
         self.list.get(self.at - 1)
+    }
+}
+
+impl<T: Eq> VecDeque<T> {
+    pub fn contains(&self, x: &T) -> bool {
+        self.iter().any(|y| y == x)
     }
 }
 
@@ -1193,6 +1476,145 @@ impl<T> IntoIterator for &VecDeque<T> {
 
     fn into_iter(self) -> Queued<T> {
         self.iter()
+    }
+}
+
+// Heaps
+
+/// A list that always knows its largest item. With `Reverse`, that is the smallest one.
+///
+/// No item is larger than the one at half its place, counted from 1.
+pub struct BinaryHeap<T> {
+    items: Vec<T>,
+}
+
+impl<T> BinaryHeap<T> {
+    pub fn new() -> BinaryHeap<T> {
+        BinaryHeap { items: Vec::new() }
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    /// The largest item.
+    pub fn peek(&self) -> Option<&T> {
+        self.items.first()
+    }
+
+    /// The items in no special order.
+    pub fn iter(&self) -> Items<&T> {
+        self.items.iter()
+    }
+
+    /// The items in no special order.
+    pub fn into_vec(self) -> Vec<T> {
+        self.items
+    }
+}
+
+impl<T: Ord> BinaryHeap<T> {
+    pub fn from<I: IntoIterator<Item = T>>(items: I) -> BinaryHeap<T> {
+        let mut out = BinaryHeap::new();
+        out.extend(items);
+        out
+    }
+
+    pub fn extend<I: IntoIterator<Item = T>>(&mut self, items: I) {
+        for x in items {
+            self.push(x);
+        }
+    }
+
+    pub fn push(&mut self, x: T) {
+        let mut at = self.items.len();
+        self.items.push(x);
+        while at > 0 {
+            let above = (at - 1) / 2;
+            if self.items[at] <= self.items[above] {
+                break;
+            }
+            self.items.swap(at, above);
+            at = above;
+        }
+    }
+
+    /// Takes the largest item out.
+    pub fn pop(&mut self) -> Option<T> {
+        if self.items.is_empty() {
+            return None;
+        }
+        let out = self.items.swap_remove(0);
+        let n = self.items.len();
+        let mut at = 0;
+        loop {
+            let mut below = 2 * at + 1;
+            if below >= n {
+                break;
+            }
+            if below + 1 < n && self.items[below + 1] > self.items[below] {
+                below += 1;
+            }
+            if self.items[below] <= self.items[at] {
+                break;
+            }
+            self.items.swap(at, below);
+            at = below;
+        }
+        Some(out)
+    }
+
+    /// The items, the smallest first.
+    pub fn into_sorted_vec(self) -> Vec<T> {
+        let mut out = self.items;
+        out.sort();
+        out
+    }
+}
+
+impl<T> Default for BinaryHeap<T> {
+    fn default() -> BinaryHeap<T> {
+        BinaryHeap::new()
+    }
+}
+
+impl<T: Clone> Clone for BinaryHeap<T> {
+    fn clone(&self) -> BinaryHeap<T> {
+        BinaryHeap { items: self.items.clone() }
+    }
+}
+
+impl<T: Debug> Debug for BinaryHeap<T> {
+    fn debug(&self) -> String {
+        "{self.items:?}"
+    }
+}
+
+impl<T> IntoIterator for BinaryHeap<T> {
+    type Item = T;
+    type Iter = Items<T>;
+
+    fn into_iter(self) -> Items<T> {
+        self.items.into_iter()
+    }
+}
+
+/// A value that comes before another one when the one in it comes after: `sort_by_key(|x|
+/// Reverse(*x))`.
+#[derive(Clone, Copy, Eq, Debug, Hash)]
+pub struct Reverse<T>(pub T);
+
+impl<T: Ord> Ord for Reverse<T> {
+    fn cmp(&self, other: &Reverse<T>) -> Ordering {
+        other.0.cmp(&self.0)
     }
 }
 

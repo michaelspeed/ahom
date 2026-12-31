@@ -1,0 +1,234 @@
+//! What the methods of `Iterator` return, and functions that make iterators.
+
+/// Every `step`-th item, from the first on.
+pub struct StepBy<I> {
+    items: I,
+    skip: usize,
+    first: bool,
+}
+
+pub fn step_by<I: Iterator>(items: I, step: usize) -> StepBy<I> {
+    assert(step > 0);
+    StepBy { items, skip: step - 1, first: true }
+}
+
+impl<I: Iterator> Iterator for StepBy<I> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<I::Item> {
+        if self.first {
+            self.first = false;
+            return self.items.next();
+        }
+        self.items.nth(self.skip)
+    }
+}
+
+/// An iterator that can show its next item before giving it.
+pub struct Peekable<I: Iterator> {
+    items: I,
+    seen: Option<Option<I::Item>>,
+}
+
+pub fn peekable<I: Iterator>(items: I) -> Peekable<I> {
+    Peekable { items, seen: None }
+}
+
+impl<I: Iterator> Iterator for Peekable<I> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<I::Item> {
+        match self.seen.take() {
+            Some(x) => x,
+            None => self.items.next(),
+        }
+    }
+}
+
+impl<I: Iterator> Peekable<I> {
+    fn look(&mut self) {
+        if self.seen.is_none() {
+            self.seen = Some(self.items.next());
+        }
+    }
+
+    /// The next item, which stays the next one.
+    pub fn peek(&mut self) -> Option<&I::Item> {
+        self.look();
+        match &self.seen {
+            Some(Some(x)) => Some(x),
+            _ => None,
+        }
+    }
+
+    /// The next item, to change it.
+    pub fn peek_mut(&mut self) -> Option<&mut I::Item> {
+        self.look();
+        match &mut self.seen {
+            Some(Some(x)) => Some(x),
+            _ => None,
+        }
+    }
+
+    /// Takes the next item if `f` holds for it.
+    pub fn next_if<F: FnOnce(&I::Item) -> bool>(&mut self, f: F) -> Option<I::Item> {
+        match self.next() {
+            Some(x) if f(&x) => Some(x),
+            x => {
+                self.seen = Some(x);
+                None
+            }
+        }
+    }
+}
+
+/// The items that a function has looked at.
+pub struct Inspect<I, F> {
+    items: I,
+    f: F,
+}
+
+pub fn inspect<I: Iterator, F: FnMut(&I::Item)>(items: I, f: F) -> Inspect<I, F> {
+    Inspect { items, f }
+}
+
+impl<I: Iterator, F: FnMut(&I::Item)> Iterator for Inspect<I, F> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<I::Item> {
+        let x = self.items.next()?;
+        (self.f)(&x);
+        Some(x)
+    }
+}
+
+/// What a function makes of the items, until it gives `None`.
+pub struct MapWhile<I, F, B> {
+    items: I,
+    f: F,
+    done: bool,
+}
+
+pub fn map_while<
+    I: Iterator,
+    B,
+    F: FnMut(I::Item) -> Option<B>,
+>(items: I, f: F) -> MapWhile<I, F, B> {
+    MapWhile { items, f, done: false }
+}
+
+impl<I: Iterator, B, F: FnMut(I::Item) -> Option<B>> Iterator for MapWhile<I, F, B> {
+    type Item = B;
+
+    fn next(&mut self) -> Option<B> {
+        if self.done {
+            return None;
+        }
+        let x = self.items.next()?;
+        let out = (self.f)(x);
+        self.done = out.is_none();
+        out
+    }
+}
+
+/// The same items again and again. It keeps copies of them.
+pub struct Cycle<I: Iterator> {
+    items: Option<I>,
+    seen: Vec<I::Item>,
+    at: usize,
+}
+
+pub fn cycle<I: Iterator>(items: I) -> Cycle<I>
+where
+    I::Item: Clone,
+{
+    Cycle { items: Some(items), seen: Vec::new(), at: 0 }
+}
+
+impl<I: Iterator> Iterator for Cycle<I>
+where
+    I::Item: Clone,
+{
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<I::Item> {
+        if let Some(items) = &mut self.items {
+            if let Some(x) = items.next() {
+                self.seen.push(x.clone());
+                return Some(x);
+            }
+            self.items = None;
+        }
+        if self.seen.is_empty() {
+            return None;
+        }
+        let x = self.seen[self.at].clone();
+        self.at = (self.at + 1) % self.seen.len();
+        Some(x)
+    }
+}
+
+/// The items that a function gives, until it gives `None`.
+pub struct FromFn<F, T> {
+    f: F,
+}
+
+/// An iterator whose items are what `f` gives, until that is `None`.
+pub fn from_fn<T, F: FnMut() -> Option<T>>(f: F) -> FromFn<F, T> {
+    FromFn { f }
+}
+
+impl<T, F: FnMut() -> Option<T>> Iterator for FromFn<F, T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        (self.f)()
+    }
+}
+
+pub struct Successors<T, F> {
+    next: Option<T>,
+    f: F,
+}
+
+/// `first`, then what `f` makes of it, then what `f` makes of that, until it gives `None`.
+pub fn successors<T, F: FnMut(&T) -> Option<T>>(first: Option<T>, f: F) -> Successors<T, F> {
+    Successors { next: first, f }
+}
+
+impl<T, F: FnMut(&T) -> Option<T>> Iterator for Successors<T, F> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        let x = self.next.take()?;
+        self.next = (self.f)(&x);
+        Some(x)
+    }
+}
+
+pub struct Repeat<T> {
+    item: T,
+}
+
+/// The same item without an end.
+pub fn repeat<T: Clone>(item: T) -> Repeat<T> {
+    Repeat { item }
+}
+
+impl<T: Clone> Iterator for Repeat<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        Some(self.item.clone())
+    }
+}
+
+/// An iterator without items.
+pub fn empty<T>() -> Once<T> {
+    None.into_iter()
+}
+
+/// An iterator with a single item.
+pub fn once<T>(item: T) -> Once<T> {
+    Some(item).into_iter()
+}

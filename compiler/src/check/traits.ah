@@ -732,13 +732,17 @@ impl Checker {
     /// Whether an `impl` for every type with some trait leaves out `ty`, which lacks that trait.
     fn apart(&self, def: &ImplDef, ty: &Ty) -> bool {
         let Ty::Param(i, _) = &def.ty else { return false };
+        let param = |t: &Ty| (match t {
+            Ty::Param(..) => true,
+            _ => false,
+        });
         let lacks = |p: &Pred| {
             let on = (match &p.ty {
                 Ty::Param(j, _) if i == j => true,
                 _ => false,
             });
             on
-                && p.tr.args.is_empty()
+                && !p.tr.args.iter().any(|t| t.any(param))
                 && (match self.solve(ty, &p.tr) {
                     Answer::No => true,
                     _ => false,

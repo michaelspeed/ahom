@@ -66,6 +66,23 @@ impl<T> [T] {
         low
     }
 
+    /// Where an item is in a list that is sorted so that `f` first gives `Less`, then `Equal` for
+    /// that item, then `Greater`: `Ok` with its place, or `Err` with the one it would have.
+    pub fn binary_search_by<F: FnMut(&T) -> Ordering>(&self, f: F) -> Result<usize, usize> {
+        let mut f = f;
+        let i = self.partition_point(|x| f(x) == Ordering::Less);
+        if i < self.len() && f(&self[i]) == Ordering::Equal { Ok(i) } else { Err(i) }
+    }
+
+    /// The same for a list that is sorted by what `f` gives.
+    pub fn binary_search_by_key<
+        K: Ord,
+        F: FnMut(&T) -> K,
+    >(&self, key: &K, f: F) -> Result<usize, usize> {
+        let mut f = f;
+        self.binary_search_by(|x| f(x).cmp(key))
+    }
+
     /// The first item and the others.
     pub fn split_first(&self) -> Option<(&T, &[T])> {
         if self.is_empty() { None } else { Some((&self[0], &self[1..])) }
@@ -87,8 +104,188 @@ impl<T> [T] {
         if n == 0 { None } else { self.get_mut(n - 1) }
     }
 
+    /// The items of a range, or `None` if there are not as many: `v.part(1..3)`.
+    pub fn part(&self, range: Range<usize>) -> Option<&[T]> from self {
+        let (from, to) = range.within(self.len());
+        if from <= to && to <= self.len() { Some(&self[from..to]) } else { None }
+    }
+
     pub fn get_mut(&mut self, i: usize) -> Option<&mut T> {
         if i < self.len() { Some(&mut self[i]) } else { None }
+    }
+
+    /// The items before `at`, and those from there on.
+    pub fn split_at(&self, at: usize) -> (&[T], &[T]) {
+        (&self[..at], &self[at..])
+    }
+
+    /// The items before `at`, and those from there on, to change both.
+    pub fn split_at_mut(&mut self, at: usize) -> (&mut [T], &mut [T]) {
+        assert(at <= self.len());
+        let mut list = self;
+        let all = &mut list as *mut &mut [T];
+        // The two parts have no item in common.
+        unsafe { (&mut (*all)[..at], &mut (*all)[at..]) }
+    }
+
+    /// Every `size` items that stand next to each other: `[1, 2]` and `[2, 3]` in `[1, 2, 3]`.
+    pub fn windows(&self, size: usize) -> Windows<T> {
+        assert(size > 0);
+        Windows { rest: self, size }
+    }
+
+    /// Pieces with `size` items. The last one has what is left.
+    pub fn chunks(&self, size: usize) -> Chunks<T> {
+        assert(size > 0);
+        Chunks { rest: self, size }
+    }
+
+    /// Pieces with `size` items, without what is left at the end.
+    pub fn chunks_exact(&self, size: usize) -> Chunks<T> {
+        assert(size > 0);
+        Chunks { rest: &self[..self.len() - self.len() % size], size }
+    }
+
+    /// Pieces with `size` items, to change them. The last one has what is left.
+    pub fn chunks_mut(&mut self, size: usize) -> ChunksMut<T> {
+        assert(size > 0);
+        ChunksMut { rest: self, size }
+    }
+
+    /// The pieces between the items for which `f` holds.
+    pub fn split<F: FnMut(&T) -> bool>(&self, f: F) -> SplitList<T, F> {
+        SplitList { rest: Some(self), f }
+    }
+
+    /// Moves the first `n` items to the end.
+    pub fn rotate_left(&mut self, n: usize) {
+        assert(n <= self.len());
+        self[..n].reverse();
+        self[n..].reverse();
+        self.reverse();
+    }
+
+    /// Moves the last `n` items to the start.
+    pub fn rotate_right(&mut self, n: usize) {
+        assert(n <= self.len());
+        self.rotate_left(self.len() - n);
+    }
+
+    /// Whether no item has to move to sort the list with `f`.
+    pub fn is_sorted_by<F: FnMut(&T, &T) -> Ordering>(&self, f: F) -> bool {
+        let mut f = f;
+        (1..self.len()).all(|i| f(&self[i - 1], &self[i]) != Ordering::Greater)
+    }
+}
+
+/// What `windows` gives.
+pub struct Windows<T> {
+    rest: &[T],
+    size: usize,
+}
+
+impl<T> Iterator for Windows<T> {
+    type Item = &[T];
+
+    fn next(&mut self) -> Option<&[T]> {
+        let rest = self.rest;
+        if rest.len() < self.size {
+            return None;
+        }
+        self.rest = &rest[1..];
+        Some(&rest[..self.size])
+    }
+}
+
+/// What `chunks` gives.
+pub struct Chunks<T> {
+    rest: &[T],
+    size: usize,
+}
+
+impl<T> Iterator for Chunks<T> {
+    type Item = &[T];
+
+    fn next(&mut self) -> Option<&[T]> {
+        let rest = self.rest;
+        if rest.is_empty() {
+            return None;
+        }
+        let n = self.size.min(rest.len());
+        self.rest = &rest[n..];
+        Some(&rest[..n])
+    }
+}
+
+/// What `chunks_mut` gives.
+pub struct ChunksMut<T> {
+    rest: &mut [T],
+    size: usize,
+}
+
+impl<T> Iterator for ChunksMut<T> {
+    type Item = &mut [T];
+
+    fn next(&mut self) -> Option<&mut [T]> {
+        if self.rest.is_empty() {
+            return None;
+        }
+        let n = self.size.min(self.rest.len());
+        let all = &mut self.rest as *mut &mut [T];
+        // What is given out is no longer in `rest`.
+        unsafe {
+            let out = &mut (*all)[..n];
+            self.rest = &mut (*all)[n..];
+            Some(out)
+        }
+    }
+}
+
+/// What `split` gives for a list.
+pub struct SplitList<T, F> {
+    rest: Option<&[T]>,
+    f: F,
+}
+
+impl<T, F: FnMut(&T) -> bool> Iterator for SplitList<T, F> {
+    type Item = &[T];
+
+    fn next(&mut self) -> Option<&[T]> {
+        let rest = self.rest?;
+        for i in 0..rest.len() {
+            if (self.f)(&rest[i]) {
+                self.rest = Some(&rest[i + 1..]);
+                return Some(&rest[..i]);
+            }
+        }
+        self.rest = None;
+        Some(rest)
+    }
+}
+
+impl<T: Clone> [T] {
+    /// Sets every item to a copy of `x`.
+    pub fn fill(&mut self, x: T) {
+        for i in 0..self.len() {
+            self[i] = x.clone();
+        }
+    }
+
+    /// Copies the items of `from`, of which there have to be as many.
+    pub fn copy_from_slice(&mut self, from: &[T]) {
+        assert(self.len() == from.len());
+        for i in 0..self.len() {
+            self[i] = from[i].clone();
+        }
+    }
+
+    /// The items `n` times after each other.
+    pub fn repeat(&self, n: usize) -> Vec<T> {
+        let mut out = Vec::with_capacity(self.len() * n);
+        for _ in 0..n {
+            out.extend_from_slice(self);
+        }
+        out
     }
 }
 
@@ -98,11 +295,20 @@ impl<T: Ord> [T] {
         let i = self.partition_point(|y| y < x);
         if i < self.len() && self[i] == *x { Ok(i) } else { Err(i) }
     }
+
+    /// Whether every item is at least as large as the one before.
+    pub fn is_sorted(&self) -> bool {
+        self.is_sorted_by(|a, b| a.cmp(b))
+    }
 }
 
 impl<T: Eq> [T] {
     pub fn starts_with(&self, start: &[T]) -> bool {
         self.len() >= start.len() && self[..start.len()] == *start
+    }
+
+    pub fn ends_with(&self, end: &[T]) -> bool {
+        self.len() >= end.len() && self[self.len() - end.len()..] == *end
     }
 }
 
@@ -126,6 +332,39 @@ impl<T> Vec<T> {
         let mut out = Vec::new();
         out.reserve(n);
         out
+    }
+
+    /// Takes the items of a range out and gives them: `v.drain(..2)`.
+    pub fn drain(&mut self, range: Range<usize>) -> Items<T> {
+        let (from, to) = range.within(self.len());
+        assert(from <= to && to <= self.len());
+        let mut rest = self.split_off(from);
+        let mut after = rest.split_off(to - from);
+        self.append(&mut after);
+        rest.into_iter()
+    }
+
+    /// Keeps the items for which `f` holds, which may change them.
+    pub fn retain_mut<F: FnMut(&mut T) -> bool>(&mut self, mut f: F) {
+        for mut x in replace(self, Vec::new()) {
+            if f(&mut x) {
+                self.push(x);
+            }
+        }
+    }
+
+    /// Removes items for which `same` holds with the one before.
+    pub fn dedup_by<F: FnMut(&T, &T) -> bool>(&mut self, mut same: F) {
+        for x in replace(self, Vec::new()) {
+            if !self.last().is_some_and(|y| same(&x, y)) {
+                self.push(x);
+            }
+        }
+    }
+
+    /// Removes items for which `f` gives the same as for the one before.
+    pub fn dedup_by_key<K: Eq, F: FnMut(&T) -> K>(&mut self, mut f: F) {
+        self.dedup_by(|a, b| f(a) == f(b));
     }
 
     /// Adds all items of an iterator.
@@ -181,6 +420,13 @@ impl<T: Clone> [Vec<T>] {
 }
 
 impl<T: Clone> Vec<T> {
+    /// A list with `n` copies of `x`.
+    pub fn filled(n: usize, x: T) -> Vec<T> {
+        let mut out = Vec::new();
+        out.resize(n, x);
+        out
+    }
+
     /// Makes the list `n` items long: leaves out the last ones, or adds copies of `x`.
     pub fn resize(&mut self, n: usize, x: T) {
         while self.len() > n {
@@ -221,6 +467,54 @@ impl<T> Iterator for Down<T> {
 
     fn next(&mut self) -> Option<T> {
         host_back(&mut self.range)
+    }
+}
+
+impl<T: Copy> Range<T> {
+    /// The first number, if the range has a start.
+    pub fn start(&self) -> Option<T> {
+        let (at, _, has, _, _) = host_ends(self.clone());
+        if has { Some(at) } else { None }
+    }
+
+    /// The number at the end, if there is one. `is_inclusive` tells whether it belongs to the range.
+    pub fn end(&self) -> Option<T> {
+        let (_, at, _, has, _) = host_ends(self.clone());
+        if has { Some(at) } else { None }
+    }
+
+    pub fn is_inclusive(&self) -> bool {
+        host_ends(self.clone()).4
+    }
+}
+
+impl<T: Whole> Range<T> {
+    pub fn is_empty(&self) -> bool {
+        match (self.start(), self.end()) {
+            (Some(a), Some(b)) => a > b || a == b && !self.is_inclusive(),
+            _ => false,
+        }
+    }
+
+    /// How many numbers there are. The range needs both ends.
+    pub fn len(&self) -> usize {
+        if self.is_empty() {
+            return 0;
+        }
+        let (
+            Some(a),
+            Some(b),
+        ) = (self.start(), self.end()) else { panic("a range without an end has no length") };
+        let n = b.wrapping_to::<u128>().wrapping_sub(a.wrapping_to());
+        n as usize + if self.is_inclusive() { 1 } else { 0 }
+    }
+}
+
+impl Range<usize> {
+    /// Where the part starts and ends that the range means in a list with `len` items.
+    pub fn within(&self, len: usize) -> (usize, usize) {
+        let end = self.end().map_or(len, |e| if self.is_inclusive() { e + 1 } else { e });
+        (self.start().unwrap_or(0), end)
     }
 }
 

@@ -438,6 +438,11 @@ pub enum Builtin {
     HostHash,
     /// A number that is another one each time that a native program runs.
     HostSeed,
+    /// The bits of a number as another kind of number: the low ones if there is less room.
+    HostBits,
+    /// What a range has: start, end, whether there is a start and an end, and whether the end is
+    /// included.
+    HostEnds,
     Panic,
     /// Turned into its own expression as soon as it is called.
     Assert,
@@ -526,7 +531,18 @@ impl Builtin {
     /// Whether only `std` may use it.
     pub fn is_host(self) -> bool {
         use Builtin::*;
-        matches!(self, Print | Eprint | HostFloat | HostBack | HostText | HostHash | HostSeed)
+        matches!(
+            self,
+            Print
+                | Eprint
+                | HostFloat
+                | HostBack
+                | HostText
+                | HostHash
+                | HostSeed
+                | HostBits
+                | HostEnds
+        )
     }
 
     pub fn only_native(self) -> bool {

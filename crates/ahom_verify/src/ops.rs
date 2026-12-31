@@ -928,7 +928,9 @@ impl<'a> Exec<'a> {
                     _ => return stop(span, "this iterator"),
                 }
             }
-            B::HostFloat | B::HostText | B::HostHash | B::HostSeed => self.any(st, ty, span)?,
+            B::HostFloat | B::HostText | B::HostHash | B::HostSeed | B::HostBits | B::HostEnds => {
+                self.any(st, ty, span)?
+            }
             B::HostBack => {
                 let Val::Ref(p) = &args[0] else { return stop(span, "this range") };
                 match self.read(st, p, span)? {

@@ -1193,6 +1193,53 @@ impl Gen<'_, '_, '_> {
         Ok(self.give(v, want))
     }
 
+    /// The bits of a number as another kind of number.
+    pub fn bits(&mut self, at: At, from: &Ty, to: &Ty, want: Want) -> Res<Option<Value>> {
+        // What is no whole number goes through memory.
+        let (at, a) = match from {
+            Ty::Int(t) => (at, *t),
+            _ => {
+                let r = reg(from).unwrap();
+                let v = self.load(at, r);
+                let slot = self.slot_of(from);
+                self.store(slot, v);
+                (slot, if r == types::F64 { IntTy::U64 } else { IntTy::U32 })
+            }
+        };
+        let b = match to {
+            Ty::Int(t) => *t,
+            Ty::Float(32) => IntTy::U32,
+            _ => IntTy::U64,
+        };
+        let big = a.bits() == 128;
+        let r = if big { types::I64 } else { reg(&Ty::Int(a)).unwrap() };
+        let v = self.load(at, r);
+        let lo = if big { v } else { self.wide(v, a) };
+        if b.bits() == 128 {
+            let hi = if big {
+                self.load(at.add(8), types::I64)
+            } else if a.signed() {
+                self.b.ins().sshr_imm(lo, 63)
+            } else {
+                self.int(0)
+            };
+            let out = match want {
+                Want::Mem(at) => at,
+                Want::Reg(_) => self.slot_of(to),
+            };
+            self.store(out, lo);
+            self.store(out.add(8), hi);
+            return Ok(self.unit(want));
+        }
+        let small =
+            if b.bits() == 64 { lo } else { self.b.ins().ireduce(reg(&Ty::Int(b)).unwrap(), lo) };
+        let Ty::Float(_) = to else { return Ok(self.give(small, want)) };
+        let slot = self.slot_of(to);
+        self.store(slot, small);
+        let v = self.load(slot, reg(to).unwrap());
+        Ok(self.give(v, want))
+    }
+
     // Comparing
 
     /// Compares two values, looking through references.

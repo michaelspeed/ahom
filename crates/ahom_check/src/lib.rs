@@ -88,8 +88,10 @@ pub(crate) const STD: &[(&str, &str)] = &[
     ("http", include_str!("../../../library/std/http.ah")),
     ("io", include_str!("../../../library/std/io.ah")),
     ("json", include_str!("../../../library/std/json.ah")),
+    ("iter", include_str!("../../../library/std/iter.ah")),
     ("list", include_str!("../../../library/std/list.ah")),
     ("log", include_str!("../../../library/std/log.ah")),
+    ("math", include_str!("../../../library/std/math.ah")),
     ("net", include_str!("../../../library/std/net.ah")),
     ("number", include_str!("../../../library/std/number.ah")),
     ("os", include_str!("../../../library/std/os.ah")),
@@ -100,11 +102,13 @@ pub(crate) const STD: &[(&str, &str)] = &[
     ("text", include_str!("../../../library/std/text.ah")),
     ("time", include_str!("../../../library/std/time.ah")),
     ("ui", include_str!("../../../library/std/ui.ah")),
+    ("unicode", include_str!("../../../library/std/unicode.ah")),
     ("url", include_str!("../../../library/std/url.ah")),
 ];
 
 /// The modules that every program needs.
-const ALWAYS: [&str; 6] = ["collections", "io", "list", "number", "sync", "text"];
+const ALWAYS: [&str; 9] =
+    ["collections", "io", "iter", "list", "math", "number", "sync", "text", "unicode"];
 
 /// The modules of `std` that a program can reach. To get at any other one, it would have to have
 /// its name somewhere.

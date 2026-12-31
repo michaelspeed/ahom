@@ -140,3 +140,29 @@ impl T for bool {
 }
 
 fn main() {}
+
+//# function_or_other: run
+trait Pattern { fn first_in(&mut self, text: &str) -> Option<(usize, usize)>; }
+impl Pattern for &str { fn first_in(&mut self, text: &str) -> Option<(usize, usize)> { let i = text.find(*self)?; Some((i, i + self.len())) } }
+impl Pattern for &String { fn first_in(&mut self, text: &str) -> Option<(usize, usize)> { let i = text.find(*self)?; Some((i, i + self.len())) } }
+impl Pattern for char { fn first_in(&mut self, text: &str) -> Option<(usize, usize)> { for (i, c) in text.char_indices() { if c == *self { return Some((i, i + c.len_utf8())); } } None } }
+impl<F: FnMut(char) -> bool> Pattern for F { fn first_in(&mut self, text: &str) -> Option<(usize, usize)> { for (i, c) in text.char_indices() { if self(c) { return Some((i, i + c.len_utf8())); } } None } }
+struct Parts<P> { rest: Option<&str>, by: P }
+impl<P: Pattern> Iterator for Parts<P> { type Item = &str;
+  fn next(&mut self) -> Option<&str> { let rest = self.rest?; match self.by.first_in(rest) { Some((a, b)) => { self.rest = Some(&rest[b..]); Some(&rest[..a]) } None => { self.rest = None; Some(rest) } } } }
+trait Cut { fn parts<P: Pattern>(&self, by: P) -> Parts<P>; }
+impl Cut for str { fn parts<P: Pattern>(&self, by: P) -> Parts<P> { Parts { rest: Some(self), by } } }
+fn main() {
+    println("{"a,b c".parts(",").collect():?}");
+    println("{"a,b c".parts(' ').collect():?}");
+    println("{"a,b c".parts(|c| c == ' ' || c == ',').collect():?}");
+    println("{"a,b c".parts(|c: char| !c.is_alphabetic()).collect():?}");
+    let s = " ".to_string();
+    println("{"a,b c".parts(&s).collect():?}");
+}
+
+//= ["a", "b c"]
+//= ["a,b", "c"]
+//= ["a", "b", "c"]
+//= ["a", "b", "c"]
+//= ["a,b", "c"]

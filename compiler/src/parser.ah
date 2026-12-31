@@ -57,9 +57,12 @@ static ITEM_START: [&str; 12] = [
 ];
 
 /// How tightly each binary operator holds its operands. Higher is tighter.
-fn binary(op: &str) -> Option<(BinOp, u8)> {
+fn binary(op: Punct) -> Option<(BinOp, u8)> {
     use BinOp::*;
-    Some(match op {
+    if op.divides() {
+        return None;
+    }
+    Some(match op.text() {
         "*" => (Mul, 10),
         "/" => (Div, 10),
         "%" => (Rem, 10),
@@ -143,12 +146,13 @@ impl Parser {
         lo.to(self.prev_span())
     }
 
-    fn bump(&mut self) -> Token {
-        let t = self.toks[self.pos].clone();
+    /// Goes on to the next token, and gives where this one was.
+    fn bump(&mut self) -> Span {
+        let span = self.toks[self.pos].span;
         if self.pos + 1 < self.toks.len() {
             self.pos += 1;
         }
-        t
+        span
     }
 
     fn at(&self, p: &str) -> bool {
@@ -231,16 +235,15 @@ impl Parser {
 
     fn name_at(&self, n: usize) -> bool {
         (match self.nth(n) {
-            Tok::Ident { name, raw } if *raw || !RESERVED.contains(&name.as_str()) => true,
+            Tok::Ident { name, raw } if *raw || name.len() > 8 || !RESERVED.contains(&name.as_str()) => true,
             _ => false,
         })
     }
 
     fn ident(&mut self) -> Res<Ident> {
         if self.name_at(0) {
-            let t = self.bump();
-            let Tok::Ident { name, .. } = t.tok else { panic("unreachable") };
-            return Ok(Ident { name, span: t.span });
+            let Tok::Ident { name, .. } = self.tok() else { panic("unreachable") };
+            return Ok(Ident { name: name.clone(), span: self.bump() });
         }
         if let Tok::Ident { name, .. } = self.tok() {
             let message = "`{name}` is a reserved word; write `r#{name}` to use it as a name";
@@ -461,7 +464,7 @@ impl Parser {
                 self.expect("{{")?;
                 let members = self.nested(|p| Ok(p.items(false)))?;
                 let derive = if self.at_word("derive") && self.nth_at(1, "{{") {
-                    let lo = self.bump().span;
+                    let lo = self.bump();
                     let members = self.braced_items()?;
                     Some(Derive { members, span: self.from(lo) })
                 } else {
@@ -601,7 +604,7 @@ impl Parser {
 
     fn origin(&mut self) -> Res<Ident> {
         if self.at_word("self") {
-            let span = self.bump().span;
+            let span = self.bump();
             return Ok(Ident { name: "self".to_string(), span });
         }
         self.ident()
@@ -866,7 +869,7 @@ impl Parser {
     fn path_ident(&mut self) -> Res<Ident> {
         for word in ["self", "Self", "super", "crate"] {
             if self.at_word(word) {
-                let span = self.bump().span;
+                let span = self.bump();
                 return Ok(Ident { name: word.to_string(), span });
             }
         }
@@ -1091,7 +1094,7 @@ impl Parser {
                         break;
                     }
                     let name = if let Tok::Int { value, suffix: None } = *self.tok() {
-                        Ident { name: value.to_string(), span: self.bump().span }
+                        Ident { name: value.to_string(), span: self.bump() }
                     } else {
                         self.ident()?
                     };
@@ -1352,17 +1355,17 @@ impl Parser {
                 continue;
             }
             let Tok::P(p) = *self.tok() else { return Ok(lhs) };
-            let Some((op, level)) = binary(p.text()) else { return Ok(lhs) };
+            let Some((op, level)) = binary(p) else { return Ok(lhs) };
             if level <= min || op == BinOp::And && self.word_at(1, "let") {
                 return Ok(lhs);
             }
-            let op_span = self.bump().span;
+            let op_span = self.bump();
             // `a ==> b ==> c` means `a ==> (b ==> c)`.
             let inner = if op == BinOp::Implies { level - 1 } else { level };
             let rhs = self.nested(|p| p.binary(inner))?;
             if op.is_comparison()
                 && let Tok::P(p) = *self.tok()
-                && binary(p.text()).is_some_and(|(op, _)| op.is_comparison()) {
+                && binary(p).is_some_and(|(op, _)| op.is_comparison()) {
                 let both = op_span.to(self.span());
                 return self.error(both, "comparisons cannot be chained; join two with `&&`");
             }
@@ -1566,7 +1569,7 @@ impl Parser {
 
     fn opt_label(&mut self) -> Option<Ident> {
         if let Tok::Label(name) = self.tok().clone() {
-            let span = self.bump().span;
+            let span = self.bump();
             return Some(Ident { name, span });
         }
         None
@@ -1593,7 +1596,7 @@ impl Parser {
                 return Ok(ExprKind::Lit(self.lit()?));
             }
             Tok::Label(name) => {
-                let span = self.bump().span;
+                let span = self.bump();
                 self.expect(":")?;
                 return self.loops(Some(Ident { name, span }));
             }

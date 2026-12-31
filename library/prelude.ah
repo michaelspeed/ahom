@@ -17,6 +17,28 @@ pub trait Eq {
 /// `<`, `>`, `<=` and `>=`.
 pub trait Ord: Eq {
     fn cmp(&self, other: &Self) -> Ordering;
+
+    /// The larger of the two, and `other` if they are equal.
+    fn max(self, other: Self) -> Self {
+        if other < self { self } else { other }
+    }
+
+    /// The smaller of the two, and `self` if they are equal.
+    fn min(self, other: Self) -> Self {
+        if other < self { other } else { self }
+    }
+
+    /// The nearest value from `low` to `high`.
+    fn clamp(self, low: Self, high: Self) -> Self {
+        assert(low <= high);
+        if self < low {
+            low
+        } else if self > high {
+            high
+        } else {
+            self
+        }
+    }
 }
 
 /// `"{x:?}"`.
@@ -373,6 +395,135 @@ pub trait Iterator {
         }
         None
     }
+
+    /// The first item, then each one that comes `step` later. `step` must not be 0.
+    fn step_by(self, step: usize) -> std::iter::StepBy<Self> {
+        std::iter::step_by(self, step)
+    }
+
+    /// The same items, with a method `peek` that shows the next one before it is taken.
+    fn peekable(self) -> std::iter::Peekable<Self> {
+        std::iter::peekable(self)
+    }
+
+    /// Like `map` with a state that `f` can change. It ends when `f` gives `None`.
+    fn scan<
+        S,
+        B,
+        F: FnMut(&mut S, Self::Item) -> Option<B>,
+    >(self, start: S, f: F) -> Scan<Self, S, F, B> {
+        Scan { items: self, state: start, f }
+    }
+
+    /// Calls `f` with every item that passes by.
+    fn inspect<F: FnMut(&Self::Item)>(self, f: F) -> std::iter::Inspect<Self, F> {
+        std::iter::inspect(self, f)
+    }
+
+    /// Like `map`, but ends when `f` gives `None`.
+    fn map_while<
+        B,
+        F: FnMut(Self::Item) -> Option<B>,
+    >(self, f: F) -> std::iter::MapWhile<Self, F, B> {
+        std::iter::map_while(self, f)
+    }
+
+    /// Starts again after the last item, without an end. It keeps copies of the items.
+    fn cycle(self) -> std::iter::Cycle<Self>
+    where
+        Self::Item: Clone,
+    {
+        std::iter::cycle(self)
+    }
+
+    /// The items for which `f` holds, and the others.
+    fn partition<F: FnMut(&Self::Item) -> bool>(self, f: F) -> (Vec<Self::Item>, Vec<Self::Item>) {
+        let mut f = f;
+        let mut yes = Vec::new();
+        let mut no = Vec::new();
+        let mut items = self;
+        while let Some(x) = items.next() {
+            if f(&x) {
+                yes.push(x);
+            } else {
+                no.push(x);
+            }
+        }
+        (yes, no)
+    }
+
+    /// Two lists out of pairs.
+    fn unzip<A, B>(self) -> (Vec<A>, Vec<B>)
+    where
+        Self: Iterator<Item = (A, B)>,
+    {
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        let mut items = self;
+        while let Some((a, b)) = items.next() {
+            left.push(a);
+            right.push(b);
+        }
+        (left, right)
+    }
+
+    /// Joins the items to one with `f`. `None` if there are none.
+    fn reduce<F: FnMut(Self::Item, Self::Item) -> Self::Item>(self, f: F) -> Option<Self::Item> {
+        let mut items = self;
+        let first = items.next()?;
+        Some(items.fold(first, f))
+    }
+
+    /// Like `fold`, but ends with `None` as soon as `f` gives that.
+    fn try_fold<B, F: FnMut(B, Self::Item) -> Option<B>>(&mut self, start: B, f: F) -> Option<B> {
+        let mut f = f;
+        let mut out = start;
+        while let Some(x) = self.next() {
+            out = f(out, x)?;
+        }
+        Some(out)
+    }
+
+    /// The smallest item in the order that `f` gives. If there are several, the first of them.
+    fn min_by<F: FnMut(&Self::Item, &Self::Item) -> Ordering>(self, f: F) -> Option<Self::Item> {
+        let mut f = f;
+        self.reduce(|a, b| if f(&b, &a) == Ordering::Less { b } else { a })
+    }
+
+    /// The largest item in the order that `f` gives. If there are several, the last of them.
+    fn max_by<F: FnMut(&Self::Item, &Self::Item) -> Ordering>(self, f: F) -> Option<Self::Item> {
+        let mut f = f;
+        self.reduce(|a, b| if f(&b, &a) == Ordering::Less { a } else { b })
+    }
+
+    /// Whether both give equal items, and as many.
+    fn eq<J: IntoIterator<Item = Self::Item>>(self, other: J) -> bool
+    where
+        Self::Item: Eq,
+    {
+        let mut a = self;
+        let mut b = other.into_iter();
+        loop {
+            match (a.next(), b.next()) {
+                (Some(x), Some(y)) if x == y => {}
+                (None, None) => return true,
+                _ => return false,
+            }
+        }
+    }
+
+    /// The product of the items, and 1 without any.
+    fn product(self) -> Self::Item
+    where
+        Self::Item: Number,
+    {
+        let mut out: Self::Item = Number::number_one();
+        let mut items = self;
+        while let Some(x) = items.next() {
+            out = out.number_times(x);
+        }
+        out
+    }
 }
 
 /// What happens when a value ends. Its fields end after that.
@@ -549,6 +700,71 @@ impl<T> Option<T> {
     pub fn take(&mut self) -> Option<T> {
         replace(self, None)
     }
+
+    /// The value, after filling an empty place with `value`.
+    pub fn get_or_insert(&mut self, value: T) -> &mut T from self {
+        self.get_or_insert_with(|| value)
+    }
+
+    /// Puts a value in place of whatever is there.
+    pub fn insert(&mut self, value: T) -> &mut T from self {
+        *self = None;
+        self.get_or_insert_with(|| value)
+    }
+
+    /// Takes the value out if `f` holds for it.
+    pub fn take_if<F: FnOnce(&T) -> bool>(&mut self, f: F) -> Option<T> {
+        match self {
+            Some(x) if f(x) => {}
+            _ => return None,
+        }
+        self.take()
+    }
+
+    /// The value, or the error that `f` makes.
+    pub fn ok_or_else<E, F: FnOnce() -> E>(self, f: F) -> Result<T, E> {
+        match self {
+            Some(x) => Ok(x),
+            None => Err(f()),
+        }
+    }
+
+    /// What `f` makes of the value, or what `other` gives without one.
+    pub fn map_or_else<U, G: FnOnce() -> U, F: FnOnce(T) -> U>(self, other: G, f: F) -> U {
+        match self {
+            Some(x) => f(x),
+            None => other(),
+        }
+    }
+
+    /// `other`, if there is a value here.
+    pub fn and<U>(self, other: Option<U>) -> Option<U> {
+        if self.is_some() { other } else { None }
+    }
+
+    /// The one value, if only one of the two has one.
+    pub fn xor(self, other: Option<T>) -> Option<T> {
+        match (self, other) {
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            _ => None,
+        }
+    }
+
+    /// Both values, if both have one.
+    pub fn zip<U>(self, other: Option<U>) -> Option<(T, U)> {
+        match (self, other) {
+            (Some(a), Some(b)) => Some((a, b)),
+            _ => None,
+        }
+    }
+
+    /// Calls `f` with the value, and gives it on.
+    pub fn inspect<F: FnOnce(&T)>(self, f: F) -> Option<T> {
+        if let Some(x) = &self {
+            f(x);
+        }
+        self
+    }
 }
 
 impl<T: Default> Option<T> {
@@ -583,6 +799,17 @@ impl<T> Option<Box<T>> {
         match self {
             Some(x) => Some(&**x),
             None => None,
+        }
+    }
+}
+
+impl<T, E> Option<Result<T, E>> {
+    /// Turns the two around, so that `?` can pass on the error.
+    pub fn transpose(self) -> Result<Option<T>, E> {
+        match self {
+            Some(Ok(x)) => Ok(Some(x)),
+            Some(Err(e)) => Err(e),
+            None => Ok(None),
         }
     }
 }
@@ -632,6 +859,54 @@ enum Tried<T, A, B, C, D, E, F, G, H> {
     F(F),
     G(G),
     H(H),
+}
+
+impl<T: Default, E> Result<T, E> {
+    pub fn unwrap_or_default(self) -> T {
+        match self {
+            Ok(x) => x,
+            Err(_) => Default::default(),
+        }
+    }
+}
+
+impl<T, E: Debug> Result<T, E> {
+    /// The value. An error ends the program with a message that shows it.
+    pub fn unwrap(self) -> T {
+        match self {
+            Ok(x) => x,
+            Err(e) => panic("`unwrap` of an error: {e:?}"),
+        }
+    }
+
+    /// Like `unwrap`, with `message` before the error.
+    pub fn expect(self, message: &str) -> T {
+        match self {
+            Ok(x) => x,
+            Err(e) => panic("{message}: {e:?}"),
+        }
+    }
+}
+
+impl<T: Debug, E> Result<T, E> {
+    /// The error. A value ends the program with a message that shows it.
+    pub fn unwrap_err(self) -> E {
+        match self {
+            Ok(x) => panic("`unwrap_err` of a value: {x:?}"),
+            Err(e) => e,
+        }
+    }
+}
+
+impl<T, E> Result<Option<T>, E> {
+    /// Turns the two around. `Ok(None)` becomes `None`.
+    pub fn transpose(self) -> Option<Result<T, E>> {
+        match self {
+            Ok(Some(x)) => Some(Ok(x)),
+            Ok(None) => None,
+            Err(e) => Some(Err(e)),
+        }
+    }
 }
 
 impl<T, E> Result<T, E> {
@@ -686,6 +961,66 @@ impl<T, E> Result<T, E> {
             Ok(_) => None,
             Err(error) => Some(error),
         }
+    }
+
+    /// The other result, if this one is an error, with what `f` makes of it.
+    pub fn or_else<F, G: FnOnce(E) -> Result<T, F>>(self, f: G) -> Result<T, F> {
+        match self {
+            Ok(x) => Ok(x),
+            Err(e) => f(e),
+        }
+    }
+
+    /// What `f` makes of the value, or `other` if there is an error.
+    pub fn map_or<U, F: FnOnce(T) -> U>(self, other: U, f: F) -> U {
+        match self {
+            Ok(x) => f(x),
+            Err(_) => other,
+        }
+    }
+
+    pub fn is_ok_and<F: FnOnce(T) -> bool>(self, f: F) -> bool {
+        match self {
+            Ok(x) => f(x),
+            Err(_) => false,
+        }
+    }
+
+    pub fn is_err_and<F: FnOnce(E) -> bool>(self, f: F) -> bool {
+        match self {
+            Ok(_) => false,
+            Err(e) => f(e),
+        }
+    }
+
+    pub fn as_ref(&self) -> Result<&T, &E> {
+        match self {
+            Ok(x) => Ok(x),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn as_mut(&mut self) -> Result<&mut T, &mut E> {
+        match self {
+            Ok(x) => Ok(x),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Calls `f` with the value, and gives the result on.
+    pub fn inspect<F: FnOnce(&T)>(self, f: F) -> Result<T, E> {
+        if let Ok(x) = &self {
+            f(x);
+        }
+        self
+    }
+
+    /// Calls `f` with the error, and gives the result on.
+    pub fn inspect_err<F: FnOnce(&E)>(self, f: F) -> Result<T, E> {
+        if let Err(e) = &self {
+            f(e);
+        }
+        self
     }
 
     pub fn unwrap_or(self, other: T) -> T {
@@ -1032,6 +1367,21 @@ impl<J: IntoIterator, I: Iterator<Item = J>> Iterator for Flatten<I, J> {
     }
 }
 
+pub struct Scan<I, S, F, B> {
+    items: I,
+    state: S,
+    f: F,
+}
+
+impl<I: Iterator, S, B, F: FnMut(&mut S, I::Item) -> Option<B>> Iterator for Scan<I, S, F, B> {
+    type Item = B;
+
+    fn next(&mut self) -> Option<B> {
+        let x = self.items.next()?;
+        (self.f)(&mut self.state, x)
+    }
+}
+
 pub struct FilterMap<I, F, B> {
     items: I,
     f: F,
@@ -1237,16 +1587,28 @@ impl<I: Iterator, F: FnMut(&I::Item) -> bool> Iterator for TakeWhile<I, F> {
     }
 }
 
-/// What `sum` can add up.
+/// What `sum` can add up, and `product` multiply.
 pub trait Number {
     fn number_zero() -> Self;
 
+    fn number_one() -> Self;
+
     fn number_plus(self, other: Self) -> Self;
+
+    fn number_times(self, other: Self) -> Self;
 }
 
 impl Number for i8 {
     fn number_zero() -> i8 {
         0
+    }
+
+    fn number_one() -> i8 {
+        1
+    }
+
+    fn number_times(self, other: i8) -> i8 {
+        self * other
     }
 
     fn number_plus(self, other: i8) -> i8 {
@@ -1259,6 +1621,14 @@ impl Number for i16 {
         0
     }
 
+    fn number_one() -> i16 {
+        1
+    }
+
+    fn number_times(self, other: i16) -> i16 {
+        self * other
+    }
+
     fn number_plus(self, other: i16) -> i16 {
         self + other
     }
@@ -1267,6 +1637,14 @@ impl Number for i16 {
 impl Number for i32 {
     fn number_zero() -> i32 {
         0
+    }
+
+    fn number_one() -> i32 {
+        1
+    }
+
+    fn number_times(self, other: i32) -> i32 {
+        self * other
     }
 
     fn number_plus(self, other: i32) -> i32 {
@@ -1279,6 +1657,14 @@ impl Number for i64 {
         0
     }
 
+    fn number_one() -> i64 {
+        1
+    }
+
+    fn number_times(self, other: i64) -> i64 {
+        self * other
+    }
+
     fn number_plus(self, other: i64) -> i64 {
         self + other
     }
@@ -1287,6 +1673,14 @@ impl Number for i64 {
 impl Number for i128 {
     fn number_zero() -> i128 {
         0
+    }
+
+    fn number_one() -> i128 {
+        1
+    }
+
+    fn number_times(self, other: i128) -> i128 {
+        self * other
     }
 
     fn number_plus(self, other: i128) -> i128 {
@@ -1299,6 +1693,14 @@ impl Number for isize {
         0
     }
 
+    fn number_one() -> isize {
+        1
+    }
+
+    fn number_times(self, other: isize) -> isize {
+        self * other
+    }
+
     fn number_plus(self, other: isize) -> isize {
         self + other
     }
@@ -1307,6 +1709,14 @@ impl Number for isize {
 impl Number for u8 {
     fn number_zero() -> u8 {
         0
+    }
+
+    fn number_one() -> u8 {
+        1
+    }
+
+    fn number_times(self, other: u8) -> u8 {
+        self * other
     }
 
     fn number_plus(self, other: u8) -> u8 {
@@ -1319,6 +1729,14 @@ impl Number for u16 {
         0
     }
 
+    fn number_one() -> u16 {
+        1
+    }
+
+    fn number_times(self, other: u16) -> u16 {
+        self * other
+    }
+
     fn number_plus(self, other: u16) -> u16 {
         self + other
     }
@@ -1327,6 +1745,14 @@ impl Number for u16 {
 impl Number for u32 {
     fn number_zero() -> u32 {
         0
+    }
+
+    fn number_one() -> u32 {
+        1
+    }
+
+    fn number_times(self, other: u32) -> u32 {
+        self * other
     }
 
     fn number_plus(self, other: u32) -> u32 {
@@ -1339,6 +1765,14 @@ impl Number for u64 {
         0
     }
 
+    fn number_one() -> u64 {
+        1
+    }
+
+    fn number_times(self, other: u64) -> u64 {
+        self * other
+    }
+
     fn number_plus(self, other: u64) -> u64 {
         self + other
     }
@@ -1347,6 +1781,14 @@ impl Number for u64 {
 impl Number for u128 {
     fn number_zero() -> u128 {
         0
+    }
+
+    fn number_one() -> u128 {
+        1
+    }
+
+    fn number_times(self, other: u128) -> u128 {
+        self * other
     }
 
     fn number_plus(self, other: u128) -> u128 {
@@ -1359,6 +1801,14 @@ impl Number for usize {
         0
     }
 
+    fn number_one() -> usize {
+        1
+    }
+
+    fn number_times(self, other: usize) -> usize {
+        self * other
+    }
+
     fn number_plus(self, other: usize) -> usize {
         self + other
     }
@@ -1367,6 +1817,14 @@ impl Number for usize {
 impl Number for f32 {
     fn number_zero() -> f32 {
         0.0
+    }
+
+    fn number_one() -> f32 {
+        1.0
+    }
+
+    fn number_times(self, other: f32) -> f32 {
+        self * other
     }
 
     fn number_plus(self, other: f32) -> f32 {
@@ -1379,8 +1837,26 @@ impl Number for f64 {
         0.0
     }
 
+    fn number_one() -> f64 {
+        1.0
+    }
+
+    fn number_times(self, other: f64) -> f64 {
+        self * other
+    }
+
     fn number_plus(self, other: f64) -> f64 {
         self + other
+    }
+}
+
+/// Exchanges two values.
+pub fn swap<T>(a: &mut T, b: &mut T) {
+    // Nothing can stop the program between the two steps, so each value has one owner in the end.
+    unsafe {
+        let from = a as *mut T;
+        let old = from.read();
+        from.write(replace(b, old));
     }
 }
 
@@ -1408,9 +1884,13 @@ pub mod std {
 
     pub mod json;
 
+    pub mod iter;
+
     pub mod list;
 
     pub mod log;
+
+    pub mod math;
 
     pub mod net;
 
@@ -1429,10 +1909,13 @@ pub mod std {
 
     pub mod ui;
 
+    pub mod unicode;
     pub mod url;
 }
 
-pub use std::collections::{Hash, HashMap, HashSet, Hasher};
+pub use std::collections::{BTreeMap, BTreeSet, BinaryHeap, Hash, HashMap, HashSet, Hasher, Reverse};
+pub use std::collections::VecDeque;
 pub use std::io::{Stdio, eprint, eprintln, print, println};
+pub use std::number::Whole;
 pub use std::sync::spawn;
 pub use std::text::Parse;

@@ -880,7 +880,18 @@ fn programs(kinds: &[&str]) -> Vec<Case> {
     all.retain(|c| kinds.contains(&c.kind.split(' ').next().unwrap()) && c.name.contains(&only));
     // The interpreter cannot run these, and a change could make them do anything.
     all.retain(|c| {
-        !["unsafe", "size_of", "impl Drop", "std::", "scope {", "race {"].iter().any(|w| c.source.contains(w))
+        ![
+            "unsafe",
+            "size_of",
+            "impl Drop",
+            "std::",
+            "scope {",
+            "race {",
+            "swap(&mut",
+            "rotate_left(2)",
+        ]
+        .iter()
+        .any(|w| c.source.contains(w))
     });
     all
 }

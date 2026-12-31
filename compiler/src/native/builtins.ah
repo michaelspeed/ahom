@@ -73,6 +73,15 @@ impl Gen {
                 let (p, n) = self.words(v);
                 self.rt("hash", &[args[0], p, n])
             }
+            B::HostEnds => {
+                // A range lies in memory like the tuple.
+                self.expr(&es[0], Want::Mem(out))?;
+                return Ok(self.unit(want));
+            }
+            B::HostBits => {
+                let (at, from) = self.operand(&es[0])?;
+                return self.bits(at, &from, ty, want);
+            }
             B::HostSeed => {
                 // The runtime keeps it among what it knows about the first task.
                 let first = self.data(self.cx.globals.first);

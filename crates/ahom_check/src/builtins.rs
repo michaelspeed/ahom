@@ -84,6 +84,12 @@ impl<'a> Body<'_, 'a> {
                 (vec![Ty::Ref(true, Box::new(range))], option(t))
             }
             (Builtin::HostSeed, _) => (vec![], Ty::Int(IntTy::U64)),
+            (Builtin::HostEnds, _) => {
+                let t = self.any(span);
+                let has = vec![t.clone(), t.clone(), Ty::Bool, Ty::Bool, Ty::Bool];
+                (vec![Ty::Range(Box::new(t))], Ty::Tuple(has))
+            }
+            (Builtin::HostBits, _) => (vec![self.any(span)], self.any(span)),
             (Builtin::Panic, _) => (vec![Ty::str_ref()], Ty::Never),
             (Builtin::Assert, _) => (vec![Ty::Bool], Ty::unit()),
             (Builtin::Replace, _) => {

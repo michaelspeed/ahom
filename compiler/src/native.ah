@@ -221,9 +221,9 @@ fn link_file(
             args.push(if target.processor == Processor::Arm64 { "arm64" } else { "x86_64" });
         }
         System::Linux => args.extend(["-Wl,--gc-sections", "-lpthread", "-ldl", "-lm"]),
+        // The same program each time, without the hour in it.
         System::Windows => args.extend([
             "/NOLOGO",
-            // The same program each time, without the hour in it.
             "/Brepro",
             "/SUBSYSTEM:CONSOLE",
             "/DEFAULTLIB:msvcrt",

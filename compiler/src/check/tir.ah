@@ -452,6 +452,11 @@ pub enum Builtin {
     HostHash,
     /// A number that is another one each time that a native program runs.
     HostSeed,
+    /// The bits of a number as another kind of number: the low ones if there is less room.
+    HostBits,
+    /// What a range has: start, end, whether there is a start and an end, and whether the end is
+    /// included.
+    HostEnds,
     Panic,
     /// Turned into its own expression as soon as it is called.
     Assert,
@@ -541,7 +546,7 @@ impl Builtin {
     pub fn is_host(self) -> bool {
         use Builtin::*;
         (match self {
-            Print | Eprint | HostFloat | HostBack | HostText | HostHash | HostSeed => true,
+            Print | Eprint | HostFloat | HostBack | HostText | HostHash | HostSeed | HostBits | HostEnds => true,
             _ => false,
         })
     }

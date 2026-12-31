@@ -1293,6 +1293,8 @@ impl<'a> Checker<'a> {
                 "host_text" => Builtin::HostText,
                 "host_hash" => Builtin::HostHash,
                 "host_seed" => Builtin::HostSeed,
+                "host_bits" => Builtin::HostBits,
+                "host_ends" => Builtin::HostEnds,
                 "host_print" => Builtin::Print,
                 "host_eprint" => Builtin::Eprint,
                 "panic" => Builtin::Panic,

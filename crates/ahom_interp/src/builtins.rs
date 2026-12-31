@@ -74,6 +74,25 @@ pub fn call(b: B, mut args: Vec<Value>, ty: &Ty) -> Res {
             Value::Int(h.finish() as i128, IntTy::U64)
         }
         B::HostSeed => Value::Int(1, IntTy::U64),
+        B::HostEnds => {
+            let Value::Range(r) = &args[0] else { unreachable!() };
+            let (lo, hi, inclusive) = **r;
+            let Ty::Tuple(ts) = ty else { unreachable!() };
+            let Ty::Int(kind) = ts[0] else { unreachable!() };
+            let end = |e: Option<(i128, IntTy)>| Value::Int(e.map_or(0, |x| x.0), kind);
+            let has = [lo.is_some(), hi.is_some(), inclusive].map(Value::Bool);
+            Value::Tuple([end(lo), end(hi)].into_iter().chain(has).collect())
+        }
+        B::HostBits => match (&args[0], ty) {
+            (Value::Int(v, _), Ty::Int(t)) => Value::Int(ops::wrap(*v, *t), *t),
+            (Value::Float(x), Ty::Int(IntTy::U32)) => {
+                Value::Int((*x as f32).to_bits() as i128, IntTy::U32)
+            }
+            (Value::Float(x), _) => Value::Int(x.to_bits() as i128, IntTy::U64),
+            (Value::Int(v, IntTy::U32), _) => Value::Float(f32::from_bits(*v as u32) as f64),
+            (Value::Int(v, _), _) => Value::Float(f64::from_bits(*v as u64)),
+            _ => unreachable!("not a number"),
+        },
         B::Print
         | B::Eprint
         | B::Panic

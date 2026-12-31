@@ -29,10 +29,11 @@ pub mod ty;
 
 use crate::ast::{File, Item, ItemKind};
 use crate::diag::Diagnostic;
-use crate::parser::parse;
-use crate::source::SourceMap;
+use crate::parser::{Parsed, parse};
+use crate::source::{FileId, SourceMap};
 use defs::Checker;
 use notes::Notes;
+use std::env::processors;
 use std::sync::Lock;
 
 /// The program is present only if there are no errors.
@@ -88,7 +89,17 @@ impl Options {
 }
 
 /// The modules that every program needs.
-const ALWAYS: [&str; 6] = ["collections", "io", "list", "number", "sync", "text"];
+const ALWAYS: [&str; 9] = [
+    "collections",
+    "io",
+    "iter",
+    "list",
+    "math",
+    "number",
+    "sync",
+    "text",
+    "unicode",
+];
 
 /// Whether a name stands somewhere in a text.
 fn names(text: &str, name: &str) -> bool {
@@ -128,25 +139,54 @@ fn reached(std: &Library, map: &SourceMap) -> Vec<String> {
     out
 }
 
-/// Fills in the modules of `std` that are wanted, and removes the others.
-fn standard(std: &Library, map: &mut SourceMap, items: &mut Vec<Item>, wanted: Option<&[String]>) {
+/// Parses several texts at the same time.
+fn parse_all(texts: &[(FileId, &str)]) -> Vec<Parsed> {
+    // Those that take longest come first.
+    let mut order: Vec<usize> = (0..texts.len()).collect();
+    order.sort_by_key(|i| !texts[*i].1.len());
+    let next = Lock::new(0usize);
+    let work = || {
+        let mut out = Vec::new();
+        loop {
+            let at = next.with(|n| {
+                *n += 1;
+                *n - 1
+            });
+            let Some(i) = order.get(at) else { return out };
+            let (id, text) = texts[*i];
+            out.push((*i, parse(id, text)));
+        }
+    };
+    let mut all: Vec<(usize, Parsed)> = Vec::new();
+    scope {
+        let mut running = Vec::new();
+        for _ in 1..PARSERS.min(texts.len()).min(processors()) {
+            running.push(spawn(&work));
+        }
+        all.extend(work());
+        for t in running {
+            all.extend(t.join());
+        }
+    }
+    all.sort_by_key(|x| x.0);
+    all.into_iter().map(|x| x.1).collect()
+}
+
+/// More tasks than this do not make parsing `std` faster.
+const PARSERS: usize = 4;
+
+/// Puts the modules of `std` in their places. Those that are not wanted have none and go.
+fn standard(items: &mut Vec<Item>, modules: &mut HashMap<String, Vec<Item>>) {
     items.retain(|i| match &i.kind {
-        ItemKind::Mod(m) if m.items.is_none() => wanted.is_none_or(|w| w.contains(&m.name.name)),
+        ItemKind::Mod(m) if m.items.is_none() => modules.contains_key(&m.name.name),
         _ => true,
     });
     for item in items.iter_mut() {
         let ItemKind::Mod(m) = &mut item.kind else { continue };
-        if let Some(items) = &mut m.items {
-            standard(std, map, items, wanted);
-            continue;
+        match &mut m.items {
+            Some(items) => standard(items, modules),
+            None => m.items = modules.remove(&m.name.name),
         }
-        let name = m.name.name.clone();
-        let text = std.text(&name).expect("`std` has the module");
-        let parsed = parse(map.add("<std::{name}>", text.to_string()), text);
-        for d in &parsed.diags {
-            panic("`std::{name}` has to parse: {d.render(map)}");
-        }
-        m.items = Some(parsed.file.items);
     }
 }
 
@@ -155,9 +195,27 @@ fn standard(std: &Library, map: &mut SourceMap, items: &mut Vec<Item>, wanted: O
 pub fn check(std: &Library, map: &mut SourceMap, root: &File, how: Options) -> Checked {
     let wanted = if how.notes || how.whole { None } else { Some(reached(std, map)) };
     let id = map.add("<prelude>".to_string(), std.prelude.clone());
-    let mut prelude = parse(id, &std.prelude);
-    assert(prelude.diags.is_empty());
-    standard(std, map, &mut prelude.file.items, wanted.as_ref().map(|w| &w[..]));
+    let mut names = Vec::new();
+    let mut texts = Vec::from([(id, std.prelude.as_str())]);
+    // Files have the order in which the prelude names them.
+    let mut modules: Vec<&(String, String)> = std.modules.iter().collect();
+    modules.sort_by_key(|m| std.prelude.find("pub mod {m.0};"));
+    for (name, text) in modules {
+        if wanted.as_ref().is_none_or(|w| w.contains(name)) {
+            names.push(name.clone());
+            texts.push((map.add("<std::{name}>", text.clone()), text.as_str()));
+        }
+    }
+    let mut parsed = parse_all(&texts);
+    for d in parsed.iter().flat_map(|p| p.diags.iter()) {
+        panic("`std` has to parse: {d.render(map)}");
+    }
+    let mut prelude = parsed.remove(0);
+    let mut modules = HashMap::new();
+    for (name, p) in names.into_iter().zip(parsed) {
+        modules.insert(name, p.file.items);
+    }
+    standard(&mut prelude.file.items, &mut modules);
     let mut checker = Checker::new(std, map);
     checker.notes = if how.notes { Some(Lock::new(Notes::default())) } else { None };
     checker.whole = how.whole;
