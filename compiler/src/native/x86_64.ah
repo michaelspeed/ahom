@@ -683,7 +683,7 @@ impl Asm {
                     self.lines.push((self.bytes.len(), self.jumps.len(), all[j]));
                 }
                 // A comparison that only the jump after it reads is a part of that.
-                let joined = j + 2 == steps.len() && self.joins(&steps[j], &steps[j + 1]);
+                let joined = j + 1 < steps.len() && self.joins(&steps[j], &steps[j + 1]);
                 if let Some(Op::Over(op, signed, a, b, v)) = steps.get(j + 1).map(|s| &s.op) {
                     // Both are made in one go.
                     let own = match &steps[j].op {
@@ -698,11 +698,7 @@ impl Asm {
                     }
                 }
                 if !joined {
-                    let before = if j > 0 && j + 1 == steps.len() {
-                        Some(&steps[j - 1])
-                    } else {
-                        None
-                    };
+                    let before = if j > 0 { Some(&steps[j - 1]) } else { None };
                     self.second = (match steps.get(j + 1) {
                         Some(Step { op: Op::Second, out }) => *out,
                         _ => None,
@@ -822,6 +818,13 @@ impl Asm {
                 Op::Branch(v, ..),
                 Some(out),
             ) => { compares && *v == out && self.reads[out.0 as usize] == 1 }
+            (Op::Select(v, a, _), Some(out)) => {
+                let whole = match &s.op {
+                    Op::Int(..) => !self.code.type_of(*a).is_float(),
+                    _ => false,
+                };
+                whole && *v == out && self.reads[out.0 as usize] == 1
+            }
             _ => false,
         }
     }
@@ -1579,6 +1582,11 @@ impl Asm {
                 let cond = self.over(*op, *signed, *a, *b, *v);
                 self.flag(cond, d);
             }
+            Op::Select(_, a, b) if before.is_some_and(|c| self.joins(c, s)) => {
+                let Some(Step { op: Op::Int(cc, x, y), .. }) = before else { return };
+                let cond = self.compare(*cc, *x, *y);
+                self.pick(cond, *a, *b, d);
+            }
             Op::Select(on, a, b) => self.select(*on, *a, *b, t, d),
             Op::StackAddr(slot, at) => self.ins(0, true, false, 0x8d, d, self.slot(*slot, *at)),
             Op::StackLoad(slot, at) => self.load(t, d, self.slot(*slot, *at)),
@@ -1655,6 +1663,29 @@ impl Asm {
             Rm::Reg(r) => self.sized(w, 0x85, r, Rm::Reg(r)),
             at => self.alu_number(CMP, w, at, 0),
         }
+    }
+
+    /// Takes `a` if the flags say so, and else `b`. Nothing here may change them before that.
+    fn pick(&mut self, cond: u32, a: Value, b: Value, d: u32) {
+        let (x, y) = (self.quiet(a, T0), self.quiet(b, T1));
+        if x == Rm::Reg(d) {
+            return self.ins(0, true, false, 0x0f40 | cond ^ 1, d, y);
+        }
+        match y {
+            Rm::Reg(r) => self.mov(d, r),
+            at => self.load(Type::I64, d, at),
+        }
+        self.ins(0, true, false, 0x0f40 | cond, d, x);
+    }
+
+    /// An integer without a change of the flags. One that is known is put into `spare`.
+    fn quiet(&mut self, v: Value, spare: u32) -> Rm {
+        if self.code.known(v) != Some(0) {
+            return self.operand(v, spare);
+        }
+        self.byte(0xb8 | spare);
+        push_u32(&mut self.bytes, 0);
+        Rm::Reg(spare)
     }
 
     fn select(&mut self, on: Value, a: Value, b: Value, t: Type, d: u32) {

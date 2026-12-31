@@ -47,11 +47,121 @@ pub fn finish(code: &mut Code) {
     hoist(code);
     addresses(code);
     sweep(code);
+    through(code);
+    choose(code);
     turn(code);
+}
+
+/// Takes one of two numbers where a jump would leave out a single cheap step. Processors guess where
+/// a jump goes, and lose time when they are wrong.
+fn choose(code: &mut Code) {
+    let mut ways = repeat(&(0 as u32), code.blocks.len());
+    for steps in &code.blocks {
+        for n in after(steps) {
+            if let Some(n) = n {
+                ways[n.0 as usize] += 1;
+            }
+        }
+    }
+    for b in 0..code.blocks.len() {
+        let steps = &code.blocks[b];
+        let n = steps.len();
+        let Some(Op::Branch(on, yes, no)) = steps.last().map(|s| &s.op) else { continue };
+        // The question has to be the step before, so that both become one.
+        if n < 2 || steps[n - 2].out != Some(*on) {
+            continue;
+        }
+        let Op::Int(..) = &steps[n - 2].op else { continue };
+        let on = *on;
+        let goes = |from: Block, to: Block| match code.blocks[from.0 as usize].last() {
+            Some(Step { op: Op::Jump(n), .. }) => ways[from.0 as usize] == 1 && *n == to,
+            _ => false,
+        };
+        let (side, rest) = if goes(*yes, *no) {
+            (*yes, *no)
+        } else if goes(*no, *yes) {
+            (*no, *yes)
+        } else {
+            continue;
+        };
+        let first = side == *yes;
+        let own = &code.blocks[side.0 as usize];
+        let (cheap, out) = match own.len() {
+            2 => match (&own[0].op, own[0].out) {
+                (Op::Two(op, ..), Some(out)) => (
+                    match op {
+                        Two::Add | Two::Sub | Two::And | Two::Or | Two::Xor => true,
+                        Two::Shl | Two::UShr | Two::SShr => true,
+                        _ => false,
+                    },
+                    out,
+                ),
+                (Op::One(One::Copy, _), Some(out)) => (true, out),
+                _ => continue,
+            },
+            _ => continue,
+        };
+        if !cheap || code.type_of(out).is_float() || out == on {
+            continue;
+        }
+        let op = own[0].op.clone();
+        let new = match &op {
+            Op::One(_, v) => *v,
+            _ => {
+                let v = code.declare_var(code.type_of(out)).0;
+                code.changes[v.0 as usize] = false;
+                v
+            }
+        };
+        let (x, y) = if first { (new, out) } else { (out, new) };
+        let steps = &mut code.blocks[b];
+        steps.pop();
+        if let Op::Two(..) = &op {
+            steps.insert(n - 2, Step { op, out: Some(new) });
+        }
+        steps.push(Step { op: Op::Select(on, x, y), out: Some(out) });
+        steps.push(Step { op: Op::Jump(rest), out: None });
+        code.blocks[side.0 as usize].clear();
+    }
+}
+
+/// Jumps past blocks that only jump on.
+fn through(code: &mut Code) {
+    let on: Vec<Option<Block>> = code.blocks
+        .iter()
+        .map(|b| match (&b[..], b.len()) {
+            ([Step { op: Op::Jump(to), .. }], 1) => Some(*to),
+            _ => None,
+        })
+        .collect();
+    let end = |b: Block| {
+        let mut b = b;
+        for _ in 0..8 {
+            match on[b.0 as usize] {
+                Some(to) => b = to,
+                None => break,
+            }
+        }
+        b
+    };
+    for steps in code.blocks.iter_mut() {
+        let Some(last) = steps.last_mut() else { continue };
+        match &mut last.op {
+            Op::Jump(to) => *to = end(*to),
+            Op::Branch(_, yes, no) => {
+                (*yes, *no) = (end(*yes), end(*no));
+                if yes == no {
+                    last.op = Op::Jump(*yes);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Puts blocks together that always follow each other.
 fn merge(code: &mut Code) {
+    through(code);
     let mut ways = repeat(&(0 as u32), code.blocks.len());
     let reached = reached(code);
     ways[0] = 1;
@@ -337,6 +447,15 @@ fn fold(code: &mut Code, s: &mut Step, flags: &mut [bool]) {
                         return;
                     }
                 }
+                Two::UDiv | Two::URem => {
+                    let Some(n) = known(*b) else { return };
+                    let Some(i) = power(n) else { return };
+                    if *op == Two::UDiv {
+                        Op::Two(Two::UShr, *a, code.iconst(t, i))
+                    } else {
+                        Op::Two(Two::And, *a, code.iconst(t, bits(n - 1)))
+                    }
+                }
                 _ => return,
             }
         }
@@ -353,6 +472,21 @@ fn fold(code: &mut Code, s: &mut Step, flags: &mut [bool]) {
             (Some(_), None) => Op::Int(cc.turned(), *b, *a),
             _ => return,
         },
+        // A product with a number fits up to a limit.
+        Op::Over(Two::Mul, false, a, b, _) => {
+            let (v, n) = match (known(*a), known(*b)) {
+                (None, Some(n)) => (*a, n),
+                (Some(n), None) => (*b, n),
+                _ => return,
+            };
+            let t = code.type_of(v);
+            let most = if t == Type::I64 { u64::MAX } else { (1u64 << (t.bytes() * 8)) - 1 };
+            if n < 2 {
+                Op::One(One::Copy, code.iconst(Type::I8, 0))
+            } else {
+                Op::Int(IntCC::UnsignedGreaterThan, v, code.iconst(t, bits(most / n)))
+            }
+        }
         Op::Select(on, a, b) => match known(*on) {
             Some(n) => Op::One(One::Copy, if n != 0 { *a } else { *b }),
             None => return,
