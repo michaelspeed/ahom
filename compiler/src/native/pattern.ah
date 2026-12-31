@@ -305,11 +305,18 @@ impl Gen {
                 } else {
                     (IntCC::UnsignedGreaterThan, IntCC::Equal)
                 };
-                let past = self.b.icmp(gt, v, hi);
-                let last = self.b.icmp(eq, v, hi);
-                let open = self.b.bxor_imm(inclusive, 1);
-                let last = self.b.band(last, open);
-                let over = self.b.bor(past, last);
+                // `a..b` is by far the most common one.
+                let usual = self.b.known(inclusive) == Some(0) && self.b.known(has_hi) == Some(1);
+                let over = if usual {
+                    let ge = IntCC::SignedGreaterThanOrEqual;
+                    self.b.icmp(if int.signed() { ge } else { ge.unsigned() }, v, hi)
+                } else {
+                    let past = self.b.icmp(gt, v, hi);
+                    let last = self.b.icmp(eq, v, hi);
+                    let open = self.b.bxor_imm(inclusive, 1);
+                    let last = self.b.band(last, open);
+                    self.b.bor(past, last)
+                };
                 let over = self.b.band(over, has_hi);
                 let go = self.b.create_block();
                 self.b.brif(over, exit, go);

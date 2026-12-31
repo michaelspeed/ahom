@@ -309,13 +309,21 @@ fn compare(programs: &[(String, String)], fuel: Option<u64>, debug: bool) -> usi
         for ((i, wanted), got) in ready.iter().zip(got) {
             // There, the program has its number as a name.
             let got = (got.0, got.1, got.2.replace(&format!("{i}.ah:"), "case.ah:"));
-            if got != *wanted {
+            let same = got.2 == wanted.2 || without_hashes(&got.2) == without_hashes(&wanted.2);
+            if (&got.0, got.1) != (&wanted.0, wanted.1) || !same {
                 differs(*i, wanted, format!("{got:?} from the compiler in Ahom"));
             }
         }
     }
     assert!(failed.is_empty(), "{} differ\n{}", failed.len(), failed.join("\n"));
     ready.len()
+}
+
+/// The two runtimes make different hashes, which a map shows when a check fails.
+fn without_hashes(text: &str) -> String {
+    let mut parts = text.split("hash: ");
+    let first = parts.next().unwrap_or_default().to_string();
+    parts.fold(first, |all, p| all + "hash: " + p.trim_start_matches(|c: char| c.is_ascii_digit()))
 }
 
 /// Whether the compiler in Ahom can write machine code for this system.

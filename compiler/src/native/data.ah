@@ -7,7 +7,7 @@ use crate::check::tir::{Expr, Program, Shape};
 use crate::native::arm64;
 use crate::native::x86_64;
 use crate::native::target::{Processor, System, Target};
-use crate::native::improve::improve;
+use crate::native::improve::{self, improve};
 use crate::native::code::{DataId, FuncId, Param, Signature, Type};
 use crate::native::coff;
 use crate::native::elf;
@@ -424,7 +424,8 @@ impl Cx {
     pub fn finish(&mut self) -> Vec<u8> {
         let bodies = inline(take(&mut self.bodies), &self.module);
         let system = self.target.system;
-        for b in bodies {
+        for mut b in bodies {
+            improve::finish(&mut b.code);
             let (bytes, relocs) = match self.target.processor {
                 Processor::Arm64 => arm64::write(&self.module, system, &b.sig, &b.code),
                 Processor::X86_64 => x86_64::write(&self.module, system, &b.sig, &b.code),
