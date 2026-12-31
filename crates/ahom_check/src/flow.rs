@@ -97,6 +97,8 @@ struct Loop {
 }
 
 pub struct Flow<'c, 'a> {
+    /// Whether the regions being made belong to the result of a call.
+    pub gives: bool,
     pub ck: &'c Checker<'a>,
     pub shared: &'c Shared,
     pub blocks: Vec<Block>,
@@ -146,6 +148,7 @@ pub fn check_fn(
     let mut flow = Flow::new(ck, shared);
     let tys: Vec<Ty> = f.params.iter().map(|p| p.ty.clone()).collect();
     let ret = ck.normalize(&ck.fns[id].ret);
+    flow.span = ck.fns[id].span;
     let (params, result) = flow.header(id, &tys, &ret);
     // A trait's function without a body.
     if matches!(f.body.expr.kind, ExprKind::Error) {
@@ -172,6 +175,7 @@ pub fn check_body(ck: &Checker, shared: &Shared, e: &mut Expr, out: &mut Vec<Dia
 impl<'c, 'a> Flow<'c, 'a> {
     fn new(ck: &'c Checker<'a>, shared: &'c Shared) -> Self {
         Flow {
+            gives: false,
             ck,
             shared,
             blocks: vec![Block::default()],

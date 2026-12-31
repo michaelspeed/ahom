@@ -1,0 +1,111 @@
+//# keeps_order: run
+fn main() {
+    let mut m = HashMap::new();
+    for (i, w) in "one two three two one zero".split(" ").enumerate() {
+        m.insert(w, i);
+    }
+    m.remove(&"two");
+    m.insert("two", 9);
+    println("{m:?} {m.len()}");
+    for (k, v) in m.iter() {
+        print("{k}={v} ");
+    }
+    println("{m.keys().collect():?} {m.values().map(|v| *v).sum()}");
+    m.for_each_mut(|_, v| *v *= 2);
+    m.retain(|k, _| k.len() == 3);
+    println("{m:?} {m.into_entries():?}");
+}
+
+//= {"one": 4, "three": 2, "zero": 5, "two": 9} 4
+//= one=4 three=2 zero=5 two=9 ["one", "three", "zero", "two"] 20
+//= {"one": 8, "two": 18} [("one", 8), ("two", 18)]
+
+//# like_a_list: run
+/// Compares a map with a plain list that does the same.
+fn main() {
+    let mut map: HashMap<u32, u32> = HashMap::new();
+    let mut list: Vec<(u32, u32)> = Vec::new();
+    let mut n: u32 = 7;
+    for step in 0..3000 {
+        n = (n * 1103 + 12345) % 65536;
+        let key = n / 16 % 97;
+        let at = list.iter().position(|e| e.0 == key);
+        if n % 3 == 0 {
+            let old = at.map(|i| list.remove(i).1);
+            assert(map.remove(&key) == old);
+        } else {
+            match at {
+                Some(i) => list[i].1 = step,
+                None => list.push((key, step)),
+            }
+            map.insert(key, step);
+        }
+        assert(map.len() == list.len());
+        assert(map.get(&key).is_some() == list.iter().any(|e| e.0 == key));
+    }
+    assert(map.into_entries() == list);
+    println("same");
+}
+
+//= same
+
+//# own_keys: run
+#[derive(Eq, Hash, Debug, Clone)]
+enum Shape {
+    Dot,
+    Line(i32),
+    Box { w: i32, h: i32 },
+}
+
+fn main() {
+    let mut s = HashSet::new();
+    for x in [Shape::Line(1), Shape::Dot, Shape::Box { w: 1, h: 2 }, Shape::Line(1), Shape::Dot] {
+        print("{s.insert(x)} ");
+    }
+    println("{s.len()} {s.contains(&Shape::Line(2))} {s.remove(&Shape::Dot)} {s:?}");
+    let t = HashSet::from([Shape::Box { w: 1, h: 2 }, Shape::Line(1)].iter().map(|x| x.clone()));
+    println("{s == t} {s.is_subset(&t)}");
+}
+
+//= true true true false false 3 false true {Line(1), Box { w: 1, h: 2 }}
+//= true true
+
+//# needs_hash: error E0205 `Key` does not have `Hash`
+#[derive(Eq)]
+struct Key(i32);
+
+fn main() {
+    let mut m = HashMap::new();
+    m.insert(Key(1), 2);
+}
+
+//# value_borrows: error E0407
+fn main() {
+    let mut m = HashMap::from([(1, "a".to_string())].iter().map(|e| e.clone()));
+    let a = m.get(&1);
+    m.insert(2, "b".to_string());
+    println("{a:?}");
+}
+
+//# key_does_not_matter: run
+fn first(m: &HashMap<String, i32>) -> Option<&i32> {
+    let key = "a".to_string();
+    m.get(&key)
+}
+
+fn main() {
+    let mut m = HashMap::new();
+    m.insert("a".to_string(), 5);
+    println("{first(&m):?}");
+}
+
+//= Some(5)
+
+//# items_borrow: error E0407
+fn main() {
+    let mut m = HashMap::new();
+    m.insert(1, 2);
+    let keys = m.keys().collect();
+    m.clear();
+    println("{keys:?}");
+}

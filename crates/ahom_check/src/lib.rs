@@ -51,8 +51,11 @@ pub fn inspect(map: &mut SourceMap, root: &File) -> Checked {
 
 /// The modules of `std`. The prelude names them.
 const STD: &[(&str, &str)] = &[
+    ("collections", include_str!("std/collections.ah")),
     ("io", include_str!("std/io.ah")),
+    ("list", include_str!("std/list.ah")),
     ("sync", include_str!("std/sync.ah")),
+    ("text", include_str!("std/text.ah")),
     ("time", include_str!("std/time.ah")),
 ];
 
@@ -66,12 +69,23 @@ fn standard(map: &mut SourceMap, items: &mut [Item]) {
         let (name, text) = STD.iter().find(|s| s.0 == m.name.name).expect("`std` has the module");
         let parsed =
             ahom_syntax::parser::parse(map.add(format!("<std::{name}>"), (*text).into()), text);
-        assert!(parsed.diags.is_empty(), "`std::{name}` parses");
+        let wrong: Vec<String> = parsed.diags.iter().map(|d| d.render(map)).collect();
+        assert!(wrong.is_empty(), "`std::{name}` parses: {}", wrong.concat());
         m.items = Some(parsed.file.items);
     }
 }
 
+/// Looks at all of `std`, for the tests of the compiler.
+pub fn check_std(map: &mut SourceMap) -> Vec<Diagnostic> {
+    let root = ahom_syntax::parser::parse(map.add("main.ah".into(), "".into()), "fn main() {}");
+    run(map, &root.file, false, true).diags
+}
+
 fn start(map: &mut SourceMap, root: &File, notes: bool) -> Checked {
+    run(map, root, notes, false)
+}
+
+fn run(map: &mut SourceMap, root: &File, notes: bool, whole: bool) -> Checked {
     let text = include_str!("prelude.ah");
     let id = map.add("<prelude>".into(), text.into());
     let mut prelude = ahom_syntax::parser::parse(id, text);
@@ -80,5 +94,6 @@ fn start(map: &mut SourceMap, root: &File, notes: bool) -> Checked {
     let arena = derive::Arena::default();
     let mut checker = defs::Checker::new(map, &arena);
     checker.notes = notes.then(Default::default);
+    checker.whole = whole;
     checker.run(&prelude.file, root)
 }

@@ -11,7 +11,9 @@ use std::collections::HashMap;
 /// How deep types may nest. A function that calls itself with ever larger types passes any limit.
 const DEEPEST: usize = 100;
 
-pub fn build(ck: &Checker, main: FnId) -> Result<Program, Diagnostic> {
+/// Also gives the functions whose bodies were not checked yet. The program is not whole without
+/// them.
+pub fn build(ck: &Checker, main: FnId) -> Result<(Program, Vec<FnId>), Diagnostic> {
     debug_assert!(ck.env.is_empty());
     let mut m = Mono {
         ck,
@@ -40,10 +42,17 @@ pub fn build(ck: &Checker, main: FnId) -> Result<Program, Diagnostic> {
         x.params.iter_mut().for_each(|p| m.pat(p, &[]));
     }
     let subjects = m.subjects();
+    let mut missing = Vec::new();
     while let Some(t) = m.todo.pop() {
         match t {
             Todo::Fn(at, id, args) => {
-                let mut f = ck.fns[id].out.clone().expect("checked");
+                let Some(mut f) = ck.fns[id].out.clone() else {
+                    if !missing.contains(&id) {
+                        missing.push(id);
+                    }
+                    m.fns[at] = Some(no_fn());
+                    continue;
+                };
                 f.params.iter_mut().for_each(|p| m.pat(p, &args));
                 m.body(&mut f.body, &args);
                 f.olds.iter_mut().for_each(|o| m.expr(&mut o.1, &args));
@@ -65,7 +74,7 @@ pub fn build(ck: &Checker, main: FnId) -> Result<Program, Diagnostic> {
             return Err(e);
         }
     }
-    Ok(Program {
+    let program = Program {
         fns: m.fns.into_iter().map(Option::unwrap).collect(),
         consts: m.consts.into_iter().map(Option::unwrap).collect(),
         adts: m.adts.into_iter().map(Option::unwrap).collect(),
@@ -77,7 +86,22 @@ pub fn build(ck: &Checker, main: FnId) -> Result<Program, Diagnostic> {
         libraries: ck.libraries.clone(),
         native: m.native,
         main,
-    })
+    };
+    Ok((program, missing))
+}
+
+fn no_fn() -> Fn {
+    let expr = Expr { kind: ExprKind::Error, ty: Ty::Error, span: Span::default(), moves: false };
+    Fn {
+        name: String::new(),
+        params: Vec::new(),
+        body: Body { locals: 0, ty: Ty::Error, expr },
+        olds: Vec::new(),
+        contracts: Vec::new(),
+        own: None,
+        keeps: Vec::new(),
+        foreign: None,
+    }
 }
 
 enum Todo {

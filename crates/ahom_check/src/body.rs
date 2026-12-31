@@ -10,7 +10,7 @@ use crate::fail::Handler;
 use crate::tir::{self, Builtin, Expr, ExprKind, FnId, FnKind, LocalId, LoopId, Shape};
 use crate::traits::{Answer, Source};
 use crate::ty::{
-    AdtId, Cap, DROP, FN, FN_ONCE, ITERATOR, IntTy, NEG, NOT, Pred, TraitRef, Ty, op_trait,
+    AdtId, Cap, DROP, FN, FN_ONCE, ITERATOR, IntTy, NEG, NOT, Pred, TraitRef, Ty, home, op_trait,
     trait_op,
 };
 use ahom_syntax::ast::{self, BinOp, Block, Cond, Ident, LitKind, StmtKind, UnOp};
@@ -1200,6 +1200,10 @@ impl<'c, 'a> Body<'c, 'a> {
                             Value::Error
                         }
                     },
+                    Def::Builtin(b) if b.is_host() && !self.ck.is_std(self.module) => {
+                        self.ck.path_error(&PathError::Missing(0), &names(p));
+                        Value::Error
+                    }
                     Def::Builtin(b) => Value::Builtin(b, Ty::Error),
                     Def::Mod(_) => {
                         let message = match &names(p)[..] {
@@ -1280,11 +1284,10 @@ impl<'c, 'a> Body<'c, 'a> {
 
     /// Finds the `impl` that has a name, along with that `impl`'s type arguments.
     fn find_impl(&mut self, ty: &Ty, name: &str, span: Span) -> Option<(bool, usize, Vec<Ty>)> {
-        let Ty::Adt(id, _) = ty else { return None };
         let found: Vec<(Ty, usize, bool, usize)> = self
             .ck
             .impls
-            .get(id)?
+            .get(&home(ty)?)?
             .iter()
             .filter_map(|i| {
                 let f = i.fns.get(name).map(|f| (true, *f));
@@ -3003,6 +3006,7 @@ impl<'c, 'a> Body<'c, 'a> {
             if let (Ty::Ref(_, inner), [tr]) = (&ty, &found[..]) {
                 // `x.next()` with `x: &mut I` is about `I`, although `&mut I` has `next` as well.
                 let id = self.ck.traits[tr.id].fns[&name.name];
+                self.close_number(inner);
                 let by_ref = matches!(self.ck.fns[id].self_kind, Some(SelfKind::Ref(_)));
                 if by_ref && !self.find_trait(inner, &name.name, true, span).is_empty() {
                     found.clear();
@@ -3024,11 +3028,27 @@ impl<'c, 'a> Body<'c, 'a> {
                 Ty::Ref(_, t) | Ty::Box(t) => {
                     let s = place.span;
                     place = mk(ExprKind::Deref(Box::new(place)), *t, s);
+                    continue;
                 }
                 Ty::Error | Ty::Never => return self.err(span),
                 Ty::Infer(_) => return self.unknown(recv.span),
-                _ => break,
+                _ => {}
             }
+            // Lists have the methods of slices as well, and a `String` those of `str`.
+            let whole = match &place.ty {
+                Ty::Vec(t) | Ty::Array(t, _) => Ty::Slice(t.clone()),
+                Ty::String => Ty::Str,
+                _ => break,
+            };
+            let Some((true, id, impl_args)) = self.find_impl(&whole, &name.name, span) else {
+                break;
+            };
+            let mutable = matches!(self.ck.fns[id].self_kind, Some(SelfKind::Ref(true)));
+            let list = self.borrow(place, mutable);
+            let ty = Ty::Ref(mutable, Box::new(whole.clone()));
+            let view = mk(ExprKind::Unsize(Box::new(list)), ty, recv.span);
+            let place = mk(ExprKind::Deref(Box::new(view)), whole, recv.span);
+            return self.user_method(id, impl_args, place, name, targs, args, span);
         }
         for a in args {
             self.expr(a, None);

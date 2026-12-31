@@ -9,7 +9,7 @@ use crate::derive::{self, Arena};
 use crate::service::{LayerDef, ServiceDef};
 use crate::tir::{self, Builtin, ConstId, FnId, Shape};
 use crate::traits::{Answer, Source, TraitDef, header_span};
-use crate::ty::{AdtId, Cap, IntTy, Pred, TraitId, TraitRef, Ty};
+use crate::ty::{AdtId, Cap, IntTy, Pred, TraitId, TraitRef, Ty, home};
 use ahom_syntax::ast::*;
 use ahom_syntax::{Diagnostic, SourceMap, Span};
 use std::collections::{HashMap, HashSet};
@@ -260,6 +260,8 @@ pub struct Checker<'a> {
     pub closures: Vec<ClosureDef>,
     /// Whether a refined type can stand where the next type is read, and the ones that did.
     allow: bool,
+    /// Whether to check all of `std`, even what the program does not use.
+    pub whole: bool,
     met: Vec<usize>,
     tests: Vec<(ModId, &'a TestItem)>,
     pub examples: Vec<tir::Example>,
@@ -351,6 +353,7 @@ impl<'a> Checker<'a> {
             notes: None,
             arena,
             derives: Vec::new(),
+            whole: false,
             services: Vec::new(),
             layers: Vec::new(),
             tasks: Vec::new(),
@@ -385,14 +388,9 @@ impl<'a> Checker<'a> {
             || next.3 < self.tests.len()
         {
             if next.0 < self.fns.len() {
-                let before = self.diags.len();
-                let out = body::check_fn(&mut self, next.0);
-                let derived = self.fns[next.0].derived;
-                Self::explain(&mut self.diags[before..], derived);
-                self.fns[next.0].out = Some(out);
-                self.fns[next.0].contract = contract::check_contract(&mut self, next.0);
-                let examples = contract::check_examples(&mut self, next.0);
-                self.examples.extend(examples);
+                if self.whole || !self.can_wait(next.0) {
+                    self.check_fn(next.0);
+                }
                 next.0 += 1;
             } else if next.2 < self.adts.len() {
                 self.adts[next.2].invariant = contract::check_invariants(&mut self, next.2);
@@ -419,19 +417,61 @@ impl<'a> Checker<'a> {
         self.diags.dedup_by(|a, b| a.code == b.code && a.span == b.span && a.message == b.message);
         let failed = self.diags.iter().any(Diagnostic::is_error);
         self.env.clear();
-        let program = match main {
-            Some(main) if !failed => match crate::mono::build(&self, main) {
-                Ok(p) => Some(p),
-                Err(d) => {
-                    self.diags.push(d);
-                    None
+        let mut program = None;
+        while let Some(main) = main.filter(|_| !failed) {
+            match crate::mono::build(&self, main) {
+                Ok((p, missing)) if missing.is_empty() => program = Some(p),
+                Ok((_, missing)) => {
+                    let shared = crate::region::Shared::new(&self);
+                    let mut found = Vec::new();
+                    for id in missing {
+                        self.check_fn(id);
+                        self.flow(&shared, id, &mut found);
+                    }
+                    self.enter(&[]);
+                    self.env.clear();
+                    self.diags.extend(found);
+                    if !self.diags.iter().any(Diagnostic::is_error) {
+                        continue;
+                    }
                 }
-            },
-            _ => None,
-        };
+                Err(d) => self.diags.push(d),
+            }
+            break;
+        }
         self.note_items();
         let notes = self.notes.take().map(|n| n.into_inner()).unwrap_or_default();
         Checked { program, diags: self.diags, notes }
+    }
+
+    /// Whether the body of a function can wait until something needs it. `std` has many functions,
+    /// and most programs use few of them.
+    fn can_wait(&self, id: FnId) -> bool {
+        let f = &self.fns[id];
+        let plain = f.ast.clauses.iter().all(|c| matches!(c.kind, ClauseKind::Needs(_)));
+        self.is_std(f.module) && f.derived.is_none() && !f.ast.is_const && plain
+    }
+
+    fn check_fn(&mut self, id: FnId) {
+        let before = self.diags.len();
+        let out = body::check_fn(self, id);
+        let derived = self.fns[id].derived;
+        Self::explain(&mut self.diags[before..], derived);
+        self.fns[id].out = Some(out);
+        self.fns[id].contract = contract::check_contract(self, id);
+        let examples = contract::check_examples(self, id);
+        self.examples.extend(examples);
+    }
+
+    fn flow(&mut self, shared: &crate::region::Shared, id: FnId, found: &mut Vec<Diagnostic>) {
+        let Some(mut f) = self.fns[id].out.take() else { return };
+        let preds: Vec<_> =
+            self.fns[id].outer_preds.iter().chain(&self.fns[id].preds).cloned().collect();
+        self.enter(&preds);
+        let before = found.len();
+        crate::flow::check_fn(self, shared, id, &mut f, found);
+        Self::explain(&mut found[before..], self.fns[id].derived);
+        self.fns[id].out = Some(f);
     }
 
     /// Checks moves, once everything has its type.
@@ -442,14 +482,7 @@ impl<'a> Checker<'a> {
         let mut found = Vec::new();
         let shared = crate::region::Shared::new(self);
         for id in 0..self.fns.len() {
-            let Some(mut f) = self.fns[id].out.take() else { continue };
-            let preds: Vec<_> =
-                self.fns[id].outer_preds.iter().chain(&self.fns[id].preds).cloned().collect();
-            self.enter(&preds);
-            let before = found.len();
-            crate::flow::check_fn(self, &shared, id, &mut f, &mut found);
-            Self::explain(&mut found[before..], self.fns[id].derived);
-            self.fns[id].out = Some(f);
+            self.flow(&shared, id, &mut found);
         }
         self.enter(&[]);
         for id in 0..self.consts.len() {
@@ -1091,6 +1124,10 @@ impl<'a> Checker<'a> {
     pub fn builtin(name: &str, ns: Ns) -> Option<Def> {
         if ns == Ns::Value {
             return Some(Def::Builtin(match name {
+                "host_float" => Builtin::HostFloat,
+                "host_text" => Builtin::HostText,
+                "host_hash" => Builtin::HostHash,
+                "host_seed" => Builtin::HostSeed,
                 "host_print" => Builtin::Print,
                 "host_eprint" => Builtin::Eprint,
                 "panic" => Builtin::Panic,
@@ -1837,6 +1874,7 @@ impl<'a> Checker<'a> {
             Ty::Adt(adt, _) => adt,
             Ty::Error => return,
             _ if of_trait.is_some() => 0,
+            _ if self.is_std(module) => home(&ty).expect("a type that has methods"),
             _ => {
                 let d = Diagnostic::error(
                     "E0207",

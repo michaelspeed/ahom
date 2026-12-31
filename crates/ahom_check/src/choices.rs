@@ -6,7 +6,7 @@
 use crate::body::Body;
 use crate::defs::{Checker, Def, ModId, Ns, PRELUDE};
 use crate::tir::Expr;
-use crate::ty::{AdtId, Ty};
+use crate::ty::{AdtId, Ty, home};
 use ahom_syntax::Span;
 use std::collections::BTreeSet;
 
@@ -308,7 +308,17 @@ impl Body<'_, '_> {
                         }
                     }
                 }
-                for f in self.ck.impls.get(id).into_iter().flatten().flat_map(|i| i.fns.values()) {
+            }
+            // Lists have the methods of slices as well, and a `String` those of `str`.
+            let view = match &ty {
+                Ty::Vec(t) | Ty::Array(t, _) => Some(Ty::Slice(t.clone())),
+                Ty::String => Some(Ty::Str),
+                _ => None,
+            };
+            for ty in [Some(&ty), view.as_ref()].into_iter().flatten() {
+                let all = home(ty).and_then(|h| self.ck.impls.get(&h)).into_iter().flatten();
+                let all = all.filter(|i| !matches!(i.ty, Ty::Int(_)) || i.ty == *ty);
+                for f in all.flat_map(|i| i.fns.values()) {
                     let def = &self.ck.fns[*f];
                     if def.self_kind.is_some() && self.ck.can_see(def.visible, self.module) {
                         out.push(self.ck.fn_choice(*f, Kind::Method));

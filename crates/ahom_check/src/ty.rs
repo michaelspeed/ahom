@@ -313,3 +313,22 @@ pub fn op_trait(op: BinOp) -> TraitId {
 pub fn trait_op(id: TraitId) -> Option<BinOp> {
     OPS.get(id.checked_sub(Cap::ALL.len())?).map(|o| o.0)
 }
+
+/// Where the methods of a type are kept: its own number, or one for each kind of type that the
+/// compiler knows. `std` adds methods to those.
+pub fn home(ty: &Ty) -> Option<usize> {
+    let kind = match ty {
+        Ty::Adt(id, _) => return Some(*id),
+        Ty::Str => 1,
+        Ty::String => 2,
+        Ty::Vec(_) => 3,
+        Ty::Slice(_) => 4,
+        Ty::Int(_) => 5,
+        Ty::Float(_) => 6,
+        Ty::Char => 7,
+        Ty::Bool => 8,
+        Ty::Array(..) => 9,
+        _ => return None,
+    };
+    Some(usize::MAX - kind)
+}

@@ -3,6 +3,7 @@ use crate::value::{Place, Proj, Value};
 use ahom_check::tir::Builtin as B;
 use ahom_check::ty::{IntTy, Ty};
 use ahom_syntax::ast::BinOp;
+use std::hash::Hasher;
 use std::rc::Rc;
 
 /// An error is the message of a panic.
@@ -61,6 +62,18 @@ pub fn call(b: B, mut args: Vec<Value>, ty: &Ty) -> Res {
         B::SizeOf | B::AsPtr | B::IsNull | B::PtrAdd | B::PtrRead | B::PtrWrite => {
             return Err(crate::NATIVE.into());
         }
+        B::HostFloat => option(args[0].str().parse().ok().map(|x| Value::Float(x))),
+        B::HostText => {
+            let bytes = list(&args[0], |vs| vs.iter().map(|v| index(v) as u8).collect::<Vec<_>>())?;
+            option(String::from_utf8(bytes).ok().map(Value::String))
+        }
+        B::HostHash => {
+            let mut h = std::hash::DefaultHasher::new();
+            h.write_u64(index(&args[0]) as u64);
+            h.write(args[1].str().as_bytes());
+            Value::Int(h.finish() as i128, IntTy::U64)
+        }
+        B::HostSeed => Value::Int(1, IntTy::U64),
         B::Print
         | B::Eprint
         | B::Panic

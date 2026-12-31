@@ -391,6 +391,12 @@ pub enum PatKind {
 pub enum Builtin {
     Print,
     Eprint,
+    /// What `std` needs: reads a number, checks that bytes are text, and mixes a text into a hash.
+    HostFloat,
+    HostText,
+    HostHash,
+    /// A number that is another one each time that a native program runs.
+    HostSeed,
     Panic,
     /// Turned into its own expression as soon as it is called.
     Assert,
@@ -475,6 +481,12 @@ pub enum Builtin {
 }
 
 impl Builtin {
+    /// Whether only `std` may use it.
+    pub fn is_host(self) -> bool {
+        use Builtin::*;
+        matches!(self, Print | Eprint | HostFloat | HostText | HostHash | HostSeed)
+    }
+
     pub fn only_native(self) -> bool {
         use Builtin::*;
         matches!(self, SizeOf | AsPtr | IsNull | PtrAdd | PtrRead | PtrWrite)

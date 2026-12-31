@@ -941,6 +941,41 @@ pub unsafe extern "C" fn ahom_print(ptr: *const u8, len: usize, errors: u8, loc:
     }
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_float(ptr: *const u8, len: usize, out: *mut f64) -> bool {
+    let x = unsafe { text(ptr, len) }.parse();
+    x.map(|x| unsafe { out.write(x) }).is_ok()
+}
+
+/// Copies bytes into a `String` if they are text.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_utf8(ptr: *const u8, len: usize, out: *mut List) -> bool {
+    let bytes = if len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(ptr, len) } };
+    let Ok(text) = std::str::from_utf8(bytes) else { return false };
+    unsafe { out.write(owned(text.to_string())) };
+    true
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_hash(before: u64, ptr: *const u8, len: usize) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::hash::DefaultHasher::new();
+    h.write_u64(before);
+    h.write(unsafe { text(ptr, len) }.as_bytes());
+    h.finish()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ahom_seed() -> u64 {
+    // The compiler's tests compare what programs show.
+    if cfg!(count) {
+        return 1;
+    }
+    use std::hash::{BuildHasher, Hasher};
+    static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SEED.get_or_init(|| std::hash::RandomState::new().build_hasher().finish())
+}
+
 // Comparing
 
 unsafe fn order(d: &Desc, a: P, b: P, n: (usize, usize), eq: bool) -> Option<Ordering> {

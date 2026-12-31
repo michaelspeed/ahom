@@ -128,3 +128,89 @@ fn main() {
 fn main() {
     (..3).map(|x| x + 1).next();
 }
+
+//# own_references: run
+struct Pairs<K, V> {
+    items: &Vec<(K, V)>,
+    at: usize,
+}
+
+impl<K, V> Iterator for Pairs<K, V> {
+    type Item = (&K, &V);
+
+    fn next(&mut self) -> Option<(&K, &V)> {
+        let items = self.items;
+        let e = items.get(self.at)?;
+        self.at += 1;
+        Some((&e.0, &e.1))
+    }
+}
+
+struct Firsts<K, V> {
+    all: Pairs<K, V>,
+}
+
+impl<K, V> Iterator for Firsts<K, V> {
+    type Item = &K;
+
+    fn next(&mut self) -> Option<&K> {
+        let (k, _) = self.all.next()?;
+        Some(k)
+    }
+}
+
+fn main() {
+    let v = Vec::from([(1, 'a'), (2, 'b')]);
+    println("{Firsts { all: Pairs { items: &v, at: 0 } }.collect():?}");
+}
+
+//= [1, 2]
+
+//# item_outlives_the_list: error E0408
+struct Each<T> {
+    items: &Vec<T>,
+    at: usize,
+}
+
+impl<T> Iterator for Each<T> {
+    type Item = &T;
+
+    fn next(&mut self) -> Option<&T> {
+        let items = self.items;
+        self.at += 1;
+        items.get(self.at - 1)
+    }
+}
+
+fn main() {
+    let x;
+    {
+        let v = Vec::from([1, 2]);
+        x = Each { items: &v, at: 0 }.next();
+    }
+    println("{x:?}");
+}
+
+//# put_into_what_it_holds: error E0409
+trait Sink {
+    type Item;
+
+    fn put(&mut self, x: Self::Item);
+}
+
+struct Texts {
+    all: Vec<&str>,
+}
+
+impl Sink for Texts {
+    type Item = &str;
+
+    fn put(&mut self, x: &str) {
+        self.all.push(x);
+    }
+}
+
+fn main() {
+    let mut t = Texts { all: Vec::new() };
+    t.put("abc");
+}

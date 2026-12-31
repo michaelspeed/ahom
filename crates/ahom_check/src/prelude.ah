@@ -236,6 +236,48 @@ pub trait Iterator {
         None
     }
 
+    fn sum(self) -> Self::Item
+    where
+        Self::Item: Number,
+    {
+        let mut out: Self::Item = Number::number_zero();
+        let mut items = self;
+        while let Some(x) = items.next() {
+            out = out.number_plus(x);
+        }
+        out
+    }
+
+    /// The smallest item. If there are several, the first of them.
+    fn min(self) -> Option<Self::Item>
+    where
+        Self::Item: Ord,
+    {
+        let mut items = self;
+        let mut out = items.next()?;
+        while let Some(x) = items.next() {
+            if x < out {
+                out = x;
+            }
+        }
+        Some(out)
+    }
+
+    /// The largest item. If there are several, the last of them.
+    fn max(self) -> Option<Self::Item>
+    where
+        Self::Item: Ord,
+    {
+        let mut items = self;
+        let mut out = items.next()?;
+        while let Some(x) = items.next() {
+            if x >= out {
+                out = x;
+            }
+        }
+        Some(out)
+    }
+
     fn position<F: FnMut(Self::Item) -> bool>(&mut self, f: F) -> Option<usize> {
         let mut f = f;
         let mut at = 0;
@@ -286,6 +328,43 @@ impl<T> Option<T> {
         match self {
             Some(value) => value,
             None => panic(message),
+        }
+    }
+
+    pub fn map<U, F: FnOnce(T) -> U>(self, f: F) -> Option<U> {
+        match self {
+            Some(x) => Some(f(x)),
+            None => None,
+        }
+    }
+
+    /// What `f` makes of the value, if there is one.
+    pub fn and_then<U, F: FnOnce(T) -> Option<U>>(self, f: F) -> Option<U> {
+        match self {
+            Some(x) => f(x),
+            None => None,
+        }
+    }
+
+    /// The value, or `error` if there is none.
+    pub fn ok_or<E>(self, error: E) -> Result<T, E> {
+        match self {
+            Some(x) => Ok(x),
+            None => Err(error),
+        }
+    }
+
+    pub fn unwrap_or_else<F: FnOnce() -> T>(self, f: F) -> T {
+        match self {
+            Some(x) => x,
+            None => f(),
+        }
+    }
+
+    pub fn or_else<F: FnOnce() -> Option<T>>(self, f: F) -> Option<T> {
+        match self {
+            Some(x) => Some(x),
+            None => f(),
         }
     }
 
@@ -557,14 +636,169 @@ impl<I: Iterator, F: FnMut(&I::Item) -> bool> Iterator for TakeWhile<I, F> {
     }
 }
 
+/// What `sum` can add up.
+pub trait Number {
+    fn number_zero() -> Self;
+
+    fn number_plus(self, other: Self) -> Self;
+}
+
+impl Number for i8 {
+    fn number_zero() -> i8 {
+        0
+    }
+
+    fn number_plus(self, other: i8) -> i8 {
+        self + other
+    }
+}
+
+impl Number for i16 {
+    fn number_zero() -> i16 {
+        0
+    }
+
+    fn number_plus(self, other: i16) -> i16 {
+        self + other
+    }
+}
+
+impl Number for i32 {
+    fn number_zero() -> i32 {
+        0
+    }
+
+    fn number_plus(self, other: i32) -> i32 {
+        self + other
+    }
+}
+
+impl Number for i64 {
+    fn number_zero() -> i64 {
+        0
+    }
+
+    fn number_plus(self, other: i64) -> i64 {
+        self + other
+    }
+}
+
+impl Number for i128 {
+    fn number_zero() -> i128 {
+        0
+    }
+
+    fn number_plus(self, other: i128) -> i128 {
+        self + other
+    }
+}
+
+impl Number for isize {
+    fn number_zero() -> isize {
+        0
+    }
+
+    fn number_plus(self, other: isize) -> isize {
+        self + other
+    }
+}
+
+impl Number for u8 {
+    fn number_zero() -> u8 {
+        0
+    }
+
+    fn number_plus(self, other: u8) -> u8 {
+        self + other
+    }
+}
+
+impl Number for u16 {
+    fn number_zero() -> u16 {
+        0
+    }
+
+    fn number_plus(self, other: u16) -> u16 {
+        self + other
+    }
+}
+
+impl Number for u32 {
+    fn number_zero() -> u32 {
+        0
+    }
+
+    fn number_plus(self, other: u32) -> u32 {
+        self + other
+    }
+}
+
+impl Number for u64 {
+    fn number_zero() -> u64 {
+        0
+    }
+
+    fn number_plus(self, other: u64) -> u64 {
+        self + other
+    }
+}
+
+impl Number for u128 {
+    fn number_zero() -> u128 {
+        0
+    }
+
+    fn number_plus(self, other: u128) -> u128 {
+        self + other
+    }
+}
+
+impl Number for usize {
+    fn number_zero() -> usize {
+        0
+    }
+
+    fn number_plus(self, other: usize) -> usize {
+        self + other
+    }
+}
+
+impl Number for f32 {
+    fn number_zero() -> f32 {
+        0.0
+    }
+
+    fn number_plus(self, other: f32) -> f32 {
+        self + other
+    }
+}
+
+impl Number for f64 {
+    fn number_zero() -> f64 {
+        0.0
+    }
+
+    fn number_plus(self, other: f64) -> f64 {
+        self + other
+    }
+}
+
 // The compiler knows some types by their position, so this comes last.
 pub mod std {
+    pub mod collections;
+
     pub mod io;
 
+    pub mod list;
+
     pub mod sync;
+
+    pub mod text;
 
     pub mod time;
 }
 
+pub use std::collections::{Hash, HashMap, HashSet, Hasher};
 pub use std::io::{Stdio, eprint, eprintln, print, println};
 pub use std::sync::spawn;
+pub use std::text::Parse;

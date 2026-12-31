@@ -68,6 +68,15 @@ impl<'a> Body<'_, 'a> {
             // Only reached with the wrong number of arguments.
             (Builtin::ForAll | Builtin::Exists, _) => (vec![Ty::Error, Ty::Error], Ty::Bool),
             (Builtin::Print | Builtin::Eprint, _) => (vec![Ty::str_ref()], Ty::unit()),
+            (Builtin::HostFloat, _) => (vec![Ty::str_ref()], option(Ty::Float(64))),
+            (Builtin::HostText, _) => {
+                (vec![Ty::Slice(Box::new(Ty::Int(IntTy::U8))).shared()], option(Ty::String))
+            }
+            (Builtin::HostHash, _) => {
+                let word = Ty::Int(IntTy::U64);
+                (vec![word.clone(), Ty::str_ref()], word)
+            }
+            (Builtin::HostSeed, _) => (vec![], Ty::Int(IntTy::U64)),
             (Builtin::Panic, _) => (vec![Ty::str_ref()], Ty::Never),
             (Builtin::Assert, _) => (vec![Ty::Bool], Ty::unit()),
             (Builtin::Replace, _) => {

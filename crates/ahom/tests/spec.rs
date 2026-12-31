@@ -534,3 +534,11 @@ fn broken_programs_are_survived() {
         std::panic::resume_unwind(e);
     }
 }
+
+#[test]
+fn the_library_is_correct() {
+    let mut map = SourceMap::default();
+    let found: Vec<String> =
+        ahom_check::check_std(&mut map).iter().map(|d| d.render(&map)).collect();
+    assert!(found.is_empty(), "{}", found.concat());
+}

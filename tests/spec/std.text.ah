@@ -1,0 +1,60 @@
+//# many: run
+fn main() {
+    println("{"12".parse::<i32>():?} {"-128".parse::<i8>():?} {"128".parse::<i8>():?} {"2.5".parse::<f64>():?} {"x".parse::<f64>():?} {"".parse::<u8>():?}");
+    println("{"a,b,,c".split(",").collect():?} {"a=b=c".split_once("="):?} {"abcabc".rfind("bc"):?}");
+    println("{"a-b-c".replace("-", " + ")} {"ab".repeat(3)} {"éa".char_indices().collect():?}");
+    println("[{"  x y ".trim_start()}] [{"  x y ".trim_end()}] {"Abz".to_ascii_uppercase()} [{"ab".pad_start(4)}]");
+    let s: String = "file.txt".to_string();
+    println("{s.strip_suffix(".txt"):?} {s.split(".").count()} {String::from_utf8(&[104, 105]):?} {String::from_utf8(&[255]):?}");
+    println("{Some(2).map(|x| x + 1):?} {'7'.to_digit(10):?}");
+}
+
+//= Some(12) Some(-128) None Some(2.5) None None
+//= ["a", "b", "", "c"] Some(("a", "b=c")) Some(4)
+//= a + b + c ababab [(0, 'é'), (2, 'a')]
+//= [x y ] [  x y] ABZ [  ab]
+//= Some("file") 2 Some("hi") None
+//= Some(3) Some(7)
+
+//# own_type: run
+#[derive(Debug)]
+struct Point(i32, i32);
+
+impl Parse for Point {
+    fn parse_from(text: &str) -> Option<Point> {
+        let (x, y) = text.split_once(",")?;
+        Some(Point(x.trim().parse()?, y.trim().parse()?))
+    }
+}
+
+fn main() {
+    println("{"3, -4".parse::<Point>():?} {"3".parse::<Point>():?}");
+}
+
+//= Some(Point(3, -4)) None
+
+//# pieces_borrow: error E0407
+fn main() {
+    let mut s = "a b".to_string();
+    let parts = s.split(" ").collect();
+    s.push('c');
+    println("{parts:?}");
+}
+
+//# limits: run
+fn main() {
+    println("{"-9223372036854775808".parse::<i64>():?} {"9223372036854775808".parse::<i64>():?}");
+    println("{"+7".parse::<u8>():?} {"256".parse::<u8>():?} {"-".parse::<i32>():?} {"1e3".parse::<f64>():?}");
+    println("{"".split(",").count()} {"abc".split("").collect():?} {"aaa".replace("aa", "b")}");
+    println("{"ß€𝄞".char_indices().collect():?} {'€'.len_utf8()} {"ab€".rfind("€"):?}");
+}
+
+//= Some(-9223372036854775808) None
+//= Some(7) None None Some(1000.0)
+//= 1 ["abc"] ba
+//= [(0, 'ß'), (2, '€'), (5, '𝄞')] 3 Some(2)
+
+//# host_is_private: error E0101
+fn main() {
+    host_print("x");
+}

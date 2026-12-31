@@ -331,7 +331,7 @@ impl<'c, 'a> Flow<'c, 'a> {
             Ty::Opaque(..) => out.push(own(self, Own::Hidden)),
             Ty::Param(i, _) => out.extend(inst.regs.get(*i).into_iter().flatten()),
             Ty::Assoc(on, tr, name) => {
-                let regs = self.projected(on, tr, name, inst);
+                let regs = self.projected(on, tr, name, inst, exact);
                 out.extend(regs);
             }
             Ty::Closure(..) => {
@@ -347,7 +347,16 @@ impl<'c, 'a> Flow<'c, 'a> {
     }
 
     /// The regions of an associated type, found through the `impl` that sets it.
-    fn projected(&mut self, on: &Ty, tr: &TraitRef, name: &str, inst: &mut Inst) -> Regs {
+    fn projected(
+        &mut self,
+        on: &Ty,
+        tr: &TraitRef,
+        name: &str,
+        inst: &mut Inst,
+        exact: bool,
+    ) -> Regs {
+        // A result only takes from what the type holds. A parameter could put something in.
+        let gives = self.gives && !exact;
         let known = self.ck.normalize(&on.subst(&inst.tys));
         let tr_known = TraitRef {
             id: tr.id,
@@ -396,7 +405,17 @@ impl<'c, 'a> Flow<'c, 'a> {
                 });
             }
             let mut inner = self.inst(&args, parts);
-            let out = self.walk(decl, &mut inner, &mut |s, _| rest(s));
+            let mut taken = None;
+            let out = self.walk(decl, &mut inner, &mut |s, kind| {
+                if !gives || kind != Own::Plain {
+                    return rest(s);
+                }
+                *taken.get_or_insert_with(|| {
+                    let m = s.region();
+                    regs.iter().for_each(|r| s.link(*r, m));
+                    m
+                })
+            });
             if out.len() == n {
                 return out;
             }
@@ -500,6 +519,7 @@ impl<'c, 'a> Flow<'c, 'a> {
             inner.extend(&regs[skip.min(regs.len())..]);
         }
         let every: Regs = params.iter().chain(&inst.regs).flatten().copied().collect();
+        self.gives = true;
         let out = self.walk(&f.ret, &mut inst, &mut |s, kind| {
             let r = s.region();
             match kind {
@@ -509,6 +529,7 @@ impl<'c, 'a> Flow<'c, 'a> {
             }
             r
         });
+        self.gives = false;
         let out = self.fitted(out, ret, &mut inst);
         for p in f.outer_preds.iter().chain(&f.preds) {
             self.bound(p, &mut inst);

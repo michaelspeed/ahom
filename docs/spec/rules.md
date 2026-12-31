@@ -114,3 +114,9 @@ A contract says what code promises, next to the code. It is checked while the pr
 ## Programs
 
 - `main.shape` (now): a program starts at `fn main()` in its root file. It returns `()` or a `u8` exit status.
+
+## Standard library
+
+- `std.text` (now): text has `split`, `split_once`, `replace`, `strip_prefix`, `strip_suffix`, `trim_start`, `trim_end`, `char_indices`, `rfind`, `repeat`, `pad_start`, `pad_end` and the `to_ascii_..` functions besides those that the compiler knows. `"12".parse::<i32>()` gives an `Option`, for any type that implements `Parse`.
+- `std.list` (now): lists have `sort_by`, `sort_by_key`, `binary_search`, `partition_point`, `join`, `first_mut`, `last_mut` and `get_mut`, and a `Vec` also `extend`, `append`, `retain`, `dedup`, `swap_remove`, `split_off` and `extend_from_slice`. Sorting keeps the order of equal items.
+- `std.map` (now): `HashMap` and `HashSet` need keys with `Hash` and `Eq`, which can be derived. Entries keep the order in which their keys came, so a program does the same each time it runs.

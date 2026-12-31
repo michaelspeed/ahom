@@ -37,6 +37,31 @@ impl Gen<'_, '_, '_> {
                 self.rt("print", &[p, n, errors, loc]);
                 return Ok(self.unit(want));
             }
+            B::HostFloat => {
+                let v = self.operand(&es[0])?;
+                let (p, n) = self.words(v);
+                let payload = self.payload(out, ty);
+                let args = [p, n, self.addr(payload)];
+                let ok = self.rt("float", &args);
+                self.tag(out, ok);
+                return Ok(self.unit(want));
+            }
+            B::HostText => {
+                let list = self.operand(&es[0])?;
+                let (p, n, _) = self.list(list);
+                let payload = self.payload(out, ty);
+                let args = [p, n, self.addr(payload)];
+                let ok = self.rt("utf8", &args);
+                self.tag(out, ok);
+                return Ok(self.unit(want));
+            }
+            B::HostHash => {
+                let args = self.consumed(es)?;
+                let v = self.held(es, &args, 1);
+                let (p, n) = self.words(v);
+                self.rt("hash", &[args[0], p, n])
+            }
+            B::HostSeed => self.rt("seed", &[]),
             B::Panic => {
                 let v = self.operand(&es[0])?;
                 let (p, n) = self.words(v);
