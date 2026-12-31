@@ -224,6 +224,7 @@ impl Mono<'_, '_> {
             destructor,
             variants,
             invariant: None,
+            closed: self.ck.is_closed(id),
         });
         at
     }

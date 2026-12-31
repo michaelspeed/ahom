@@ -1,0 +1,50 @@
+//! Random numbers.
+
+use super::os::{IoError, call};
+
+pub service Random {
+    /// Any number, each as likely as the others.
+    fn next() -> u64;
+}
+
+/// Numbers from the system, which nobody can guess.
+pub layer Random::host {
+    fn next() -> u64 {
+        let part = || call(11, "", &[], 0) catch {
+            e => panic("no random numbers: {e}"),
+        };
+        (part() as u64 << 32) | part() as u64
+    }
+}
+
+/// The same numbers for the same start. They are easy to guess.
+pub layer Random::seeded(mut state: u64) {
+    fn next() -> u64 {
+        state = state.wrapping_add(0x9e3779b97f4a7c15);
+        let mut x = state;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+        x ^ (x >> 31)
+    }
+}
+
+/// A number from 0 up to, but not including, `end`.
+pub fn random_below(end: u64) -> u64 needs { Random }
+    requires end > 0
+{
+    // The last numbers would make some results more likely than others.
+    let rest = u64::MAX % end;
+    loop {
+        let x = Random::next();
+        if x < u64::MAX - rest {
+            return x % end;
+        }
+    }
+}
+
+/// Puts the items in any order, each as likely as the others.
+pub fn shuffle<T>(items: &mut [T]) needs { Random } {
+    for i in (1..items.len()).rev() {
+        items.swap(i, random_below(i as u64 + 1) as usize);
+    }
+}

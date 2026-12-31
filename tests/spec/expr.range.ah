@@ -1,0 +1,15 @@
+//# backwards: run
+fn total(r: Range<i64>) -> i64 { r.sum() }
+fn main() {
+    for i in (0..3).rev() { print("{i} "); }
+    let r = 250u8..=255;
+    println("{r.rev().collect():?} {(5..5).rev().count()} {(-2..=0i8).rev().map(|x| x * 2).collect():?} {total(1..5)}");
+}
+
+//= 2 1 0 [255, 254, 253, 252, 251, 250] 0 [0, -2, -4] 10
+
+//# backwards_without_end: panic a range without an end cannot be walked backwards
+fn main() {
+    let n = 3;
+    println("{(n..).rev().next():?}");
+}

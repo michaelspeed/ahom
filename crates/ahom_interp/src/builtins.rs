@@ -270,6 +270,23 @@ pub fn call(b: B, mut args: Vec<Value>, ty: &Ty) -> Res {
             let Value::Vec(vs) = args.remove(0) else { unreachable!() };
             Value::Iter(vs.into())
         }
+        B::HostBack => {
+            let Value::Ref(p) = &args[0] else { unreachable!() };
+            let last = p.with(|v| {
+                let Value::Range(r) = v else { return Err(GONE.to_string()) };
+                let (Some((lo, t)), Some((hi, _)), inclusive) = **r else {
+                    return Err("a range without an end cannot be walked backwards".to_string());
+                };
+                let order = ops::order(lo, hi, t);
+                if order.is_gt() || order.is_eq() && !inclusive {
+                    return Ok(None);
+                }
+                let at = if inclusive { hi } else { ops::int(BinOp::Sub, hi, 1, t).unwrap() };
+                *r = Rc::new((Some((lo, t)), Some((at, t)), false));
+                Ok(Some(Value::Int(at, t)))
+            });
+            option(last.ok_or(GONE)??)
+        }
         B::Next => {
             let Value::Ref(p) = &args[0] else { unreachable!() };
             let next = p.with(|v| match v {

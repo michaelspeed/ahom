@@ -1,0 +1,137 @@
+//# files: run
+use std::env::Env;
+use std::fs::{Files, read_text, write_text};
+use std::os::IoError;
+use std::random::Random;
+
+fn work(dir: &str) needs { Files, Stdio } fails { IoError } {
+    Files::make_folder("{dir}/in")?;
+    write_text("{dir}/b.txt", "hé\nho")?;
+    Files::append("{dir}/b.txt", &[33])?;
+    write_text("{dir}/in/a.txt", "")?;
+    println("{Files::list(dir)?:?} {read_text("{dir}/b.txt")?:?} {Files::exists(dir)}");
+    Files::rename("{dir}/in/a.txt", "{dir}/c.txt")?;
+    Files::remove("{dir}/c.txt")?;
+    Files::write("{dir}/b.txt", &[255])?;
+    println("{try { read_text("{dir}/b.txt")? }:?} {try { Files::read("{dir}/d")? }:?}");
+    Files::remove("{dir}/b.txt")?;
+    println("{Files::exists("{dir}/b.txt")}");
+}
+
+fn main() fails { IoError } {
+    let dir = "{Env::var("TMPDIR").unwrap_or("/tmp".to_string())}/ahom-{Random::next()}";
+    work(&dir)?;
+    Files::remove("{dir}/in")?;
+    Files::remove(&dir)?;
+    provide { Files::memory(HashMap::new()) } {
+        work("/x/y")?;
+    }
+}
+
+//= ["b.txt", "in"] "hé\nho!" true
+//= Err(NotText) Err(NotFound)
+//= false
+//= ["b.txt", "in"] "hé\nho!" true
+//= Err(NotText) Err(NotFound)
+//= false
+
+//# fixed: run
+use std::env::Env;
+use std::io::Stdin;
+use std::random::{Random, random_below, shuffle};
+use std::time::Clock;
+
+fn greet() needs { Env, Stdin, Clock, Stdio } {
+    println("{Env::args():?} {Env::var("HOME"):?} {Env::var("X"):?}");
+    while let Some(line) = Stdin::read_line() {
+        println("{Clock::now()} {line:?}");
+    }
+}
+
+fn main() {
+    let vars = HashMap::from([("X".to_string(), "1".to_string())].iter().map(|e| e.clone()));
+    provide {
+        Env::fixed(Vec::from(["a".to_string()]), vars),
+        Stdin::text("one\n\ntwo"),
+        Clock::fixed(1000, 10),
+        Random::seeded(5),
+    } {
+        greet();
+        let mut v: Vec<i32> = (0..8).collect();
+        shuffle(&mut v);
+        println("{v:?} {(0..5).map(|_| random_below(3)).max():?}");
+    }
+}
+
+//= ["a"] None Some("1")
+//= 1000 "one"
+//= 1010 ""
+//= 1020 "two"
+//= [0, 7, 3, 1, 4, 6, 5, 2] Some(2)
+
+//# host: run
+use std::env::Env;
+use std::io::Stdin;
+use std::random::random_below;
+use std::time::Clock;
+
+fn main() {
+    println("{Env::args():?} {Env::var("AHOM_NOT_SET"):?} {Env::var("a=b"):?} {Stdin::read_line():?}");
+    println("{Clock::now() > 1700000000000} {Clock::ticks() <= Clock::ticks()} {random_below(3) < 3}");
+}
+
+//= [] None None None
+//= true true true
+
+//# echo: run
+use std::net::Net;
+use std::os::IoError;
+
+fn main() fails { IoError } {
+    let l = Net::listen("127.0.0.1:0")?;
+    let port = l.port();
+    scope {
+        spawn(|| {
+            let done = try {
+                let mut c = l.accept()?;
+                let got = c.read(100)?;
+                c.write(&got)?;
+                c.write(&[33])?;
+            };
+            println("{done:?}");
+        });
+        let mut c = Net::connect("127.0.0.1:{port}")?;
+        c.write(&"ping".bytes().collect())?;
+        let mut all = Vec::new();
+        loop {
+            let part = c.read(3)?;
+            if part.is_empty() {
+                break;
+            }
+            all.extend_from_slice(&part);
+        }
+        println("{String::from_utf8(&all):?}");
+    }
+    race {
+        {
+            let r = try { l.accept()? };
+            println("{r.err():?}");
+        },
+        {
+            std::time::sleep(20);
+        },
+    }
+}
+
+//= Ok(())
+//= Some("ping!")
+//= Some(Stopped)
+
+//# not_asked: error E0501
+use std::time::Clock;
+
+fn f() -> i64 {
+    Clock::now()
+}
+
+fn main() {}

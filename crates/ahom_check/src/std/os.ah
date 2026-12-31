@@ -1,0 +1,78 @@
+//! What the services of the system have in common: one way to call it, and one kind of error.
+
+extern "C" {
+    fn ahom_os_call(
+        what: u32,
+        a: *const u8,
+        a_len: usize,
+        b: *const u8,
+        b_len: usize,
+        n: i64,
+    ) -> i64;
+    fn ahom_os_take(to: *mut Vec<u8>);
+}
+
+/// Why the system could not do something.
+#[derive(Clone, Eq, Debug)]
+pub enum IoError {
+    NotFound,
+    /// The program may not do this.
+    Denied,
+    Exists,
+    /// The other side is gone.
+    Closed,
+    /// Nobody listens there.
+    Refused,
+    /// This task belongs to a `race` that is decided.
+    Stopped,
+    /// The bytes are not UTF-8.
+    NotText,
+    Other(String),
+}
+
+impl Display for IoError {
+    fn to_string(&self) -> String {
+        match self {
+            IoError::NotFound => "not found".to_string(),
+            IoError::Denied => "not allowed".to_string(),
+            IoError::Exists => "exists already".to_string(),
+            IoError::Closed => "the other side is gone".to_string(),
+            IoError::Refused => "nobody listens there".to_string(),
+            IoError::Stopped => "stopped".to_string(),
+            IoError::NotText => "not text".to_string(),
+            IoError::Other(text) => text.clone(),
+        }
+    }
+}
+
+/// Calls the system. `what` is a number that the runtime knows.
+pub(super) fn call(what: u32, a: &str, b: &[u8], n: i64) -> i64 fails { IoError } {
+    let out = unsafe { ahom_os_call(what, a.as_ptr(), a.len(), b.as_ptr(), b.len(), n) };
+    match out {
+        -1 => fail IoError::NotFound,
+        -2 => fail IoError::Denied,
+        -3 => fail IoError::Exists,
+        -4 => fail IoError::Closed,
+        -5 => fail IoError::Refused,
+        -6 => fail IoError::Stopped,
+        -7 => {
+            let text = String::from_utf8(&taken()).unwrap_or(String::new());
+            fail IoError::Other(text)
+        }
+        n => n,
+    }
+}
+
+/// The bytes that the last call of this task left.
+pub(super) fn taken() -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    unsafe { ahom_os_take(&mut out as *mut Vec<u8>) };
+    out
+}
+
+pub(super) fn text(bytes: &[u8]) -> String fails { IoError } {
+    match String::from_utf8(bytes) {
+        Some(s) => s,
+        None => fail IoError::NotText,
+    }
+}

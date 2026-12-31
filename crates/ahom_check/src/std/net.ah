@@ -1,0 +1,84 @@
+//! Connections to other programs.
+
+use super::os::{IoError, call, taken, text};
+
+/// Bytes that go both ways.
+pub trait Stream {
+    /// Waits for bytes and gives up to `most` of them. None at all mean that the other side has
+    /// said everything.
+    fn read(&mut self, most: usize) -> Vec<u8> fails { IoError };
+
+    /// Sends all of the bytes.
+    fn write(&mut self, bytes: &[u8]) fails { IoError };
+}
+
+/// Waits for others to connect.
+pub trait Listener {
+    fn accept(&self) -> Box<dyn Stream> fails { IoError };
+
+    /// The port on which it listens.
+    fn port(&self) -> u16;
+}
+
+pub service Net {
+    /// Connects to an address such as `example.com:80`.
+    fn connect(address: &str) -> Box<dyn Stream> fails { IoError };
+
+    /// Listens on an address such as `127.0.0.1:8080`. With port 0, the system picks one.
+    fn listen(address: &str) -> Box<dyn Listener> fails { IoError };
+}
+
+pub layer Net::host {
+    fn connect(address: &str) -> Box<dyn Stream> fails { IoError } {
+        let socket = Socket { at: call(20, address, &[], 0)? };
+        Box::new(TcpStream { socket })
+    }
+
+    fn listen(address: &str) -> Box<dyn Listener> fails { IoError } {
+        let socket = Socket { at: call(21, address, &[], 0)? };
+        let port = call(22, "", &[], socket.at)? as u16;
+        Box::new(TcpListener { socket, port })
+    }
+}
+
+/// A number that the runtime knows a connection by.
+struct Socket {
+    at: i64,
+}
+
+impl Drop for Socket {
+    fn drop(&mut self) {
+        let _ = try { call(26, "", &[], self.at)? };
+    }
+}
+
+struct TcpStream {
+    socket: Socket,
+}
+
+impl Stream for TcpStream {
+    fn read(&mut self, most: usize) -> Vec<u8> fails { IoError } {
+        call(24, "{most}", &[], self.socket.at)?;
+        taken()
+    }
+
+    fn write(&mut self, bytes: &[u8]) fails { IoError } {
+        call(25, "", bytes, self.socket.at)?;
+    }
+}
+
+struct TcpListener {
+    socket: Socket,
+    port: u16,
+}
+
+impl Listener for TcpListener {
+    fn accept(&self) -> Box<dyn Stream> fails { IoError } {
+        let socket = Socket { at: call(23, "", &[], self.socket.at)? };
+        Box::new(TcpStream { socket })
+    }
+
+    fn port(&self) -> u16 {
+        self.port
+    }
+}

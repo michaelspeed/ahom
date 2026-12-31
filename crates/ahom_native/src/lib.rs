@@ -94,11 +94,11 @@ pub fn bundle(objects: &[(usize, Vec<u8>)], out: &Path) -> Result<(), String> {
 }
 
 /// Makes a native program, and runs it at once. Gives the status that it ends with.
-pub fn run(program: &mut Program, map: &SourceMap) -> Result<i32, String> {
+pub fn run(program: &mut Program, map: &SourceMap, args: &[String]) -> Result<i32, String> {
     let name = format!("ahom-run-{}-{}", std::process::id(), unique());
     let exe = std::env::temp_dir().join(name);
     build(program, map, &exe)?;
-    let status = Command::new(&exe).status();
+    let status = Command::new(&exe).args(args).status();
     let _ = std::fs::remove_file(&exe);
     let status = status.map_err(|e| format!("cannot start the program: {e}"))?;
     #[cfg(unix)]

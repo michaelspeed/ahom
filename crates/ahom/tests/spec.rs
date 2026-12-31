@@ -98,12 +98,12 @@ fn judge(case: &Case) -> Result<(), String> {
             let trial = if x.params.is_empty() {
                 ahom_interp::run_example(&program, x, &mut out, STACK).err().map(|p| p.message)
             } else {
-                failure(ahom_interp::try_test(&program, x, STACK))
+                failure(ahom_interp::try_test(&program, x, 0, STACK))
             };
             failed = failed.or(trial);
         }
         for s in &program.subjects {
-            failed = failed.or(failure(ahom_interp::try_function(&program, s, STACK)));
+            failed = failed.or(failure(ahom_interp::try_function(&program, s, 0, STACK)));
         }
         return match (kind, failed) {
             ("passes", None) => {

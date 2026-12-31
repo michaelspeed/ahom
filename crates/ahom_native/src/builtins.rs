@@ -37,6 +37,15 @@ impl Gen<'_, '_, '_> {
                 self.rt("print", &[p, n, errors, loc]);
                 return Ok(self.unit(want));
             }
+            B::HostBack => {
+                let v = self.operand(&es[0])?;
+                let (at, inner) = self.peel(v);
+                let payload = self.payload(out, ty);
+                let args = [self.desc(&inner), self.addr(at), self.addr(payload), self.loc(span)];
+                let ok = self.rt("range_back", &args);
+                self.tag(out, ok);
+                return Ok(self.unit(want));
+            }
             B::HostFloat => {
                 let v = self.operand(&es[0])?;
                 let (p, n) = self.words(v);

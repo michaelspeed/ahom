@@ -787,9 +787,19 @@ impl Number for f64 {
 pub mod std {
     pub mod collections;
 
+    pub mod env;
+
+    pub mod fs;
+
     pub mod io;
 
     pub mod list;
+
+    pub mod net;
+
+    pub mod os;
+
+    pub mod random;
 
     pub mod sync;
 

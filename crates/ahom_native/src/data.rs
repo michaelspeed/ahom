@@ -68,6 +68,7 @@ const RUNTIME: &[(&str, &str, &str)] = &[
     ("part", "pppbppp", ""),
     ("next", "ppp", "b"),
     ("range_next", "pppp", "b"),
+    ("range_back", "pppp", "b"),
     ("range_end", "pp", ""),
     ("witness_reset", "", ""),
     ("witnesses", "", "p"),

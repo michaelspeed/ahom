@@ -196,7 +196,7 @@ impl Checker<'_> {
 const BUILTIN: &[&str] = &[
     "print", "println", "panic", "assert", "forall", "exists", "replace", "size_of", "i8", "i16",
     "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64",
-    "bool", "char", "str", "String", "Vec", "Box",
+    "bool", "char", "str", "String", "Vec", "Box", "Range",
 ];
 
 /// The methods that `builtin_method` knows for a type.

@@ -7,10 +7,12 @@ const HELP: &str = "\
 Usage: ahom <command> [path]
 
 Commands:
-  run [PATH]              check a program and run it
+  run [PATH] [-- ARGS]    check a program and run it, with arguments for `Env::args`
   build [PATH] [-o FILE]  check a program and make a native one; FILE defaults to its name
   check [PATH]            check a program
-  test [PATH]             check a program and run its examples and tests
+  test [PATH] [--only TEXT] [--seed N]
+                          check a program and run its examples and tests; --only picks those
+                          with a text in their name, --seed makes up other values
   fmt [--check] PATH...   rewrite files in the standard layout; --check only lists them
   lsp                     talk to an editor over standard input and output
 
@@ -33,24 +35,46 @@ fn main() -> ExitCode {
 fn command(args: &[String]) -> u8 {
     let rest = args.get(1..).unwrap_or(&[]);
     match args.first().map(String::as_str) {
-        Some("run") => one_path(rest, |p| match check(p) {
-            Some((mut program, map)) if program.native => ahom_native::run(&mut program, &map)
-                .map_or_else(
-                    |message| {
-                        eprintln!("error: {message}");
-                        70
-                    },
-                    |status| status as u8,
-                ),
-            Some((program, map)) => run(&program, &map),
-            None => 1,
-        }),
+        Some("run") => {
+            let at = rest.iter().position(|a| a == "--").unwrap_or(rest.len());
+            let (rest, args) = (&rest[..at], rest.get(at + 1..).unwrap_or(&[]));
+            one_path(rest, |p| match check(p) {
+                Some((mut program, map)) if program.native => {
+                    ahom_native::run(&mut program, &map, args).map_or_else(
+                        |message| {
+                            eprintln!("error: {message}");
+                            70
+                        },
+                        |status| status as u8,
+                    )
+                }
+                Some((program, map)) => run(&program, &map),
+                None => 1,
+            })
+        }
         Some("build") => build(rest),
         Some("check") => one_path(rest, |p| if check(p).is_some() { 0 } else { 1 }),
-        Some("test") => one_path(rest, |p| match check(p) {
-            Some((mut program, map)) => test(&mut program, &map),
-            None => 1,
-        }),
+        Some("test") => {
+            let (mut only, mut seed, mut paths) = (String::new(), 0, Vec::new());
+            let mut rest = rest.iter();
+            while let Some(a) = rest.next() {
+                match a.as_str() {
+                    "--only" => match rest.next() {
+                        Some(text) => only = text.clone(),
+                        None => return usage("`--only` needs a text"),
+                    },
+                    "--seed" => match rest.next().and_then(|n| n.parse().ok()) {
+                        Some(n) => seed = n,
+                        None => return usage("`--seed` needs a number"),
+                    },
+                    _ => paths.push(a.clone()),
+                }
+            }
+            one_path(&paths, |p| match check(p) {
+                Some((mut program, map)) => test(&mut program, &map, &only, seed),
+                None => 1,
+            })
+        }
         Some("fmt") => fmt(rest),
         Some("lsp") => {
             let (input, output) = (std::io::stdin().lock(), std::io::stdout().lock());
@@ -179,7 +203,11 @@ fn describe(p: &ahom_interp::Panic, map: &SourceMap) -> String {
     out
 }
 
-fn test(program: &mut ahom_check::tir::Program, map: &SourceMap) -> u8 {
+fn test(program: &mut ahom_check::tir::Program, map: &SourceMap, only: &str, seed: u64) -> u8 {
+    let name = |id: usize| program.fns[id].name.contains(only);
+    let subjects = program.subjects.iter().filter(|s| name(s.id)).cloned().collect();
+    program.subjects = subjects;
+    program.examples.retain(|x| x.name.contains(only));
     let (mut passed, mut failed) = (0, 0);
     let mut tried = |what: String, trial: Option<ahom_interp::Trial>| {
         let Some(t) = trial else {
@@ -203,10 +231,10 @@ fn test(program: &mut ahom_check::tir::Program, map: &SourceMap) -> u8 {
     };
     for s in &program.subjects {
         let what = format!("contract of `{}`", program.fns[s.id].name);
-        tried(what, ahom_interp::try_function(program, s, STACK));
+        tried(what, ahom_interp::try_function(program, s, seed, STACK));
     }
     for x in program.examples.iter().filter(|x| !x.params.is_empty()) {
-        tried(format!("test `{}`", x.name), ahom_interp::try_test(program, x, STACK));
+        tried(format!("test `{}`", x.name), ahom_interp::try_test(program, x, seed, STACK));
     }
     if program.native {
         let names: Vec<String> = program

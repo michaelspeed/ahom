@@ -27,11 +27,11 @@ fn main() {
 
 ## Status
 
-Ahom is at an early stage, and nothing is stable yet. `ahom run` interprets a program, and `ahom build` turns it into a native one. The [plan](docs/plan.md) has eight steps, and the first two are done:
+Ahom is at an early stage, and nothing is stable yet. `ahom run` interprets a program, and `ahom build` turns it into a native one. The [plan](docs/plan.md) has eight steps, and the first three are done:
 
 1. **Core (done):** the specification, parser, formatter, type checker and interpreter.
 2. **Native and safe (done):** traits, closures, iterators, move and borrow checking, destructors, linear structs, `const fn`, constant type parameters, derives, native code, `unsafe`, C calls and a language server.
-3. **Effects and tests (in progress):** typed failures, `defer`, services with `provide`, contracts, `ahom test` and tasks work; next are the services of the system.
+3. **Effects and tests (done):** typed failures, `defer`, services with `provide`, contracts, `ahom test`, tasks, locks, channels, and the core of the standard library.
 4. **Backend:** the application layer, HTTP, JSON, PostgreSQL.
 5. **UI:** one GPU-drawn interface for macOS, Windows and Linux.
 6. **Proofs:** proving contracts with the Z3 solver, so that they hold for every input.
@@ -52,10 +52,10 @@ target/release/ahom build examples/hello.ah && ./hello
 
 | Command | What it does |
 |---|---|
-| `ahom run [PATH]` | checks a program and runs it |
+| `ahom run [PATH] [-- ARGS]` | checks a program and runs it |
 | `ahom build [PATH] [-o FILE]` | makes a native program |
 | `ahom check [PATH]` | only checks it |
-| `ahom test [PATH]` | runs its examples and tests, and searches for inputs that break a contract |
+| `ahom test [PATH] [--only TEXT] [--seed N]` | runs its examples and tests, and searches for inputs that break a contract |
 | `ahom fmt PATH...` | rewrites files in the standard layout |
 | `ahom fmt --check PATH...` | lists the files that need it |
 | `ahom lsp` | talks to an editor |
@@ -104,12 +104,44 @@ panic at mid.ah:5:6: `+` overflows `i32`
 
 This gives a programmer or an AI a precise answer after each change, without tests written by hand. It is a search, not a proof: proofs come in step 6. Until then, contracts are checked each time the code runs. [`contracts.ah`](examples/contracts.ah) is a complete example.
 
+## Standard library
+
+It is written in Ahom, in [`crates/ahom_check/src/std`](crates/ahom_check/src/std). Everyday names such as `HashMap`, `println` and `spawn` are always there; the rest comes with `use`.
+
+| Module | What it holds |
+|---|---|
+| `std::collections` | `HashMap` and `HashSet`, which keep the order of insertion |
+| `std::text`, `std::list` | splitting, joining, reading numbers, sorting, searching |
+| `std::io` | `Stdio` with `println`, and `Stdin` |
+| `std::fs` | `Files`, `read_text`, `write_text` |
+| `std::net` | `Net` with TCP connections |
+| `std::time`, `std::random`, `std::env` | `Clock`, `Random`, `Env` |
+| `std::sync` | tasks, `Lock`, `Shared`, channels |
+
+A test can put a fixed or in-memory layer in the place of each service:
+
+```rust
+fn save(name: &str) needs { Files } fails { IoError } {
+    write_text("names.txt", name)?;
+}
+
+test "saves the name" {
+    provide { Files::memory(HashMap::new()) } {
+        let text = try {
+            save("Ada")?;
+            read_text("names.txt")?
+        };
+        assert(text == Ok("Ada".to_string()));
+    }
+}
+```
+
 ## What differs from Rust
 
 - **Text:** `"{name} is {age + 1}"` inserts values anywhere, not only in `println`.
 - **No macros:** `println(..)`, `panic(..)` and `assert(..)` are functions.
 - **Numbers never wrap silently:** overflow panics in every build, and so does an `as` between integers when the value does not fit. `wrapping_add` and `checked_add` say otherwise.
-- **Services are visible:** a function that prints, or calls one that does, says so with `needs { Stdio }`. A program can have services of its own, and decides in one place what stands behind them. Tests put something else there. Files, time and network will work the same way.
+- **Services are visible:** a function that prints, or calls one that does, says so with `needs { Stdio }`. A program can have services of its own, and decides in one place what stands behind them. Files, time, random numbers, the environment and the network work the same way, so a test can run without any of them.
 
 ```rust
 service Clock {

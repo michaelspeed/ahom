@@ -51,6 +51,7 @@
 - `expr.block` (now): a block's value is its last expression without `;`, or `()`.
 - `expr.if` (now): both branches have the same type. Without `else` the type is `()`. A condition is `bool`; numbers do not convert.
 - `expr.loop` (now): `loop` gives the value passed to `break`. `while` and `for` give `()`. Labels pick an outer loop.
+- `expr.range` (now): `a..b` goes from `a` up to but not including `b`, and `a..=b` includes it. Either end can be left out. `rev()` starts at the other end, and `Range<T>` is the type.
 - `expr.for` (now): `for` walks integer ranges, arrays, `Vec`, and references to them. It also walks every type that implements `Iterator`, by calling `next` until it gives `None`.
 - `trait.iterator` (now): `Iterator` needs `type Item` and `next`, and brings `map`, `filter`, `flat_map`, `enumerate`, `zip`, `chain`, `take`, `skip`, `take_while`, `for_each`, `fold`, `collect`, `count`, `last`, `all`, `any`, `find` and `position`. Nothing runs until items are asked for. Ranges are iterators; `iter`, `iter_mut` and `into_iter` make one from a `Vec`.
 - `expr.text` (now): `"{x}"` puts the text of a number, `bool`, `char` or string into a `String`. `"{x:?}"` does so for any type with `Debug`. `{{` and `}}` are plain braces. A string literal without insertions is a `&str`.
@@ -108,7 +109,7 @@ A contract says what code promises, next to the code. It is checked while the pr
 - `contract.forall` (now): `forall(items, |x| e)` and `exists(items, |x| e)` take whatever `for` can walk.
 - `contract.example` (now): `example e` on a function is a condition that uses no parameters, usually a call and its result. `ahom test` checks it.
 - `contract.search` (now): `ahom test` also calls each function that has a contract and needs no service with made-up arguments that its `requires` and the invariants allow. Numbers stand in for type parameters. It reports the smallest failing arguments that it finds. The arguments are the same on every run.
-- `test.item` (now): `ahom test` runs each `test "name" { .. }`, which fails if it panics. A test with parameters, `test "name" (n: i32, xs: Vec<u8>) { .. }`, runs with many made-up values.
+- `test.item` (now): `ahom test` runs each `test "name" { .. }`, which fails if it panics. A test with parameters, `test "name" (n: i32, xs: Vec<u8>) { .. }`, runs with many made-up values. They are the same on every run; `--seed` picks others. A failure is shown with the smallest values that were found for it.
 - `contract.proof` (step 6): `ahom verify` and `#[verified]`.
 
 ## Programs
@@ -120,3 +121,4 @@ A contract says what code promises, next to the code. It is checked while the pr
 - `std.text` (now): text has `split`, `split_once`, `replace`, `strip_prefix`, `strip_suffix`, `trim_start`, `trim_end`, `char_indices`, `rfind`, `repeat`, `pad_start`, `pad_end` and the `to_ascii_..` functions besides those that the compiler knows. `"12".parse::<i32>()` gives an `Option`, for any type that implements `Parse`.
 - `std.list` (now): lists have `sort_by`, `sort_by_key`, `binary_search`, `partition_point`, `join`, `first_mut`, `last_mut` and `get_mut`, and a `Vec` also `extend`, `append`, `retain`, `dedup`, `swap_remove`, `split_off` and `extend_from_slice`. Sorting keeps the order of equal items.
 - `std.map` (now): `HashMap` and `HashSet` need keys with `Hash` and `Eq`, which can be derived. Entries keep the order in which their keys came, so a program does the same each time it runs.
+- `std.system` (now): `Files`, `Clock`, `Env`, `Random`, `Stdin` and `Net` are services, in the modules `fs`, `time`, `env`, `random`, `io` and `net` of `std`. Each has a layer `host`, which `main` and tests get by themselves, and most have one that needs no system: `Files::memory(..)`, `Clock::fixed(..)`, `Env::fixed(..)`, `Random::seeded(..)` and `Stdin::text(..)`. What goes wrong is an `IoError`.

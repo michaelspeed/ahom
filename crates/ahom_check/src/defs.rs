@@ -38,6 +38,7 @@ pub enum Def {
     String,
     Vec,
     Box,
+    Range,
     /// A host service.
     Service(usize),
     Layer(usize),
@@ -524,6 +525,7 @@ impl<'a> Checker<'a> {
                 glue: [None; 6],
                 destructor: None,
                 invariant: None,
+                closed: false,
                 variants: a
                     .variants
                     .iter()
@@ -1124,6 +1126,7 @@ impl<'a> Checker<'a> {
     pub fn builtin(name: &str, ns: Ns) -> Option<Def> {
         if ns == Ns::Value {
             return Some(Def::Builtin(match name {
+                "host_back" => Builtin::HostBack,
                 "host_float" => Builtin::HostFloat,
                 "host_text" => Builtin::HostText,
                 "host_hash" => Builtin::HostHash,
@@ -1151,6 +1154,7 @@ impl<'a> Checker<'a> {
             "String" => Def::String,
             "Vec" => Def::Vec,
             "Box" => Def::Box,
+            "Range" => Def::Range,
             _ => return None,
         })
     }
@@ -1197,6 +1201,11 @@ impl<'a> Checker<'a> {
         m == PRELUDE || self.mods[m].parent.is_some_and(|p| self.is_std(p))
     }
 
+    pub fn is_closed(&self, id: AdtId) -> bool {
+        let mut fields = self.adts[id].variants.iter().flat_map(|v| &v.fields);
+        fields.any(|f| f.visible.is_some_and(|m| self.is_std(m)))
+    }
+
     /// Something in a module of `std`, which can be private there.
     pub fn std_def(&self, module: &str, name: &str) -> Option<Def> {
         let mut m = PRELUDE;
@@ -1207,7 +1216,8 @@ impl<'a> Checker<'a> {
             };
             m = *inner;
         }
-        self.mods[m].items.get(&(Ns::Value, name.into())).map(|i| i.0)
+        let find = |ns| self.mods[m].items.get(&(ns, name.into())).map(|i| i.0);
+        find(Ns::Value).or_else(|| find(Ns::Type))
     }
 
     pub fn resolve(&self, m: ModId, path: &Path, ns: Ns) -> Resolved {
@@ -2251,7 +2261,7 @@ impl<'a> Checker<'a> {
     ) -> Option<Ty> {
         let allow = std::mem::take(&mut self.allow);
         let kinds: Vec<Option<IntTy>> = match def {
-            Def::Vec | Def::Box => vec![None],
+            Def::Vec | Def::Box | Def::Range => vec![None],
             Def::Adt(id) => self.adts[id].generics.iter().map(|g| g.of).collect(),
             Def::Alias(id) => {
                 self.names_only(&self.aliases[id].ast.generics).iter().map(|g| g.of).collect()
@@ -2293,6 +2303,7 @@ impl<'a> Checker<'a> {
             Def::Str => Ty::Str,
             Def::String => Ty::String,
             Def::Vec => Ty::Vec(Box::new(tys.remove(0))),
+            Def::Range => Ty::Range(Box::new(tys.remove(0))),
             Def::Box => Ty::Box(Box::new(tys.remove(0))),
             Def::Adt(id) => Ty::Adt(id, tys),
             Def::Alias(id) => {
@@ -2342,7 +2353,7 @@ impl<'a> Checker<'a> {
             Ty::Slice(t) => format!("[{}]", self.show(t)),
             Ty::Vec(t) => format!("Vec<{}>", self.show(t)),
             Ty::Box(t) => format!("Box<{}>", self.show(t)),
-            Ty::Range(t) => format!("range of {}", self.show(t)),
+            Ty::Range(t) => format!("Range<{}>", self.show(t)),
             Ty::Iter(t) => format!("iterator of {}", self.show(t)),
             Ty::Ref(true, t) => format!("&mut {}", self.show(t)),
             Ty::Ref(false, t) => format!("&{}", self.show(t)),

@@ -1,5 +1,7 @@
 //! Time.
 
+use super::os::{IoError, call};
+
 extern "C" {
     fn ahom_sync_sleep(ms: u64) -> bool;
 }
@@ -7,4 +9,42 @@ extern "C" {
 /// Waits. Gives `false`, and ends early, if this task belongs to a `race` that is decided.
 pub fn sleep(ms: u64) -> bool {
     unsafe { ahom_sync_sleep(ms) }
+}
+
+/// What time it is.
+pub service Clock {
+    /// Milliseconds since the start of 1970, in UTC.
+    fn now() -> i64;
+
+    /// Nanoseconds since some moment. This never goes back, so it can measure how long something
+    /// takes.
+    fn ticks() -> u64;
+}
+
+pub layer Clock::host {
+    fn now() -> i64 {
+        call(12, "", &[], 0) catch {
+            _ => 0,
+        }
+    }
+
+    fn ticks() -> u64 {
+        let n = call(13, "", &[], 0) catch {
+            _ => 0,
+        };
+        n as u64
+    }
+}
+
+/// A clock that starts at `now` and moves by `step` milliseconds whenever someone looks at it.
+pub layer Clock::fixed(mut now: i64, step: u32) {
+    fn now() -> i64 {
+        now += step as i64;
+        now - step as i64
+    }
+
+    fn ticks() -> u64 {
+        now += step as i64;
+        (now - step as i64) as u64 * 1000000
+    }
 }

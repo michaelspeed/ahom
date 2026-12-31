@@ -44,6 +44,8 @@ pub struct Adt {
     pub destructor: Option<FnId>,
     pub variants: Vec<Variant>,
     pub invariant: Option<Contract>,
+    /// A type of `std` with private fields, which nobody can fill in from outside.
+    pub closed: bool,
 }
 
 pub struct Variant {
@@ -394,6 +396,8 @@ pub enum Builtin {
     /// What `std` needs: reads a number, checks that bytes are text, and mixes a text into a hash.
     HostFloat,
     HostText,
+    /// Takes the last number out of a range.
+    HostBack,
     HostHash,
     /// A number that is another one each time that a native program runs.
     HostSeed,
@@ -484,7 +488,7 @@ impl Builtin {
     /// Whether only `std` may use it.
     pub fn is_host(self) -> bool {
         use Builtin::*;
-        matches!(self, Print | Eprint | HostFloat | HostText | HostHash | HostSeed)
+        matches!(self, Print | Eprint | HostFloat | HostBack | HostText | HostHash | HostSeed)
     }
 
     pub fn only_native(self) -> bool {

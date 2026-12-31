@@ -1,6 +1,7 @@
 //! Calls functions and tests with made-up arguments, to find ones that break a contract.
 //!
-//! The arguments only depend on the name of what is tested, so a failure comes back on every run.
+//! The arguments only depend on the name of what is tested and on a seed, so a failure comes back
+//! on every run.
 
 use crate::contract::snapshot;
 use crate::value::{Place, Value};
@@ -31,19 +32,19 @@ pub struct Trial {
 }
 
 /// `None` if a parameter has a type that no value can be made up for.
-pub fn try_function(program: &Program, s: &Subject, stack: usize) -> Option<Trial> {
+pub fn try_function(program: &Program, s: &Subject, seed: u64, stack: usize) -> Option<Trial> {
     let f = &program.fns[s.id];
     let tys: Vec<&Ty> = f.params.iter().map(|p| &p.ty).collect();
     let admits = |vm: &mut Vm, args: &[Value]| vm.admits(s.id, args);
-    trial(program, &f.name, &tys, &s.names, stack, &admits, &|vm, args| {
+    trial(program, &f.name, seed, &tys, &s.names, stack, &admits, &|vm, args| {
         vm.call(s.id, args, f.body.expr.span).map(drop)
     })
 }
 
 /// Runs a test that has parameters.
-pub fn try_test(program: &Program, x: &Example, stack: usize) -> Option<Trial> {
+pub fn try_test(program: &Program, x: &Example, seed: u64, stack: usize) -> Option<Trial> {
     let tys: Vec<&Ty> = x.params.iter().map(|p| &p.ty).collect();
-    trial(program, &x.name, &tys, &x.names, stack, &|_, _| true, &|vm, args| {
+    trial(program, &x.name, seed, &tys, &x.names, stack, &|_, _| true, &|vm, args| {
         let body = x.body.as_ref().expect("a test has a body");
         vm.enter(&x.params, args, body, vec![None; x.locals]).map(drop)
     })
@@ -52,18 +53,20 @@ pub fn try_test(program: &Program, x: &Example, stack: usize) -> Option<Trial> {
 type Admits<'a> = &'a dyn Fn(&mut Vm, &[Value]) -> bool;
 type Run<'a> = &'a dyn Fn(&mut Vm, Vec<Value>) -> Res<()>;
 
+#[allow(clippy::too_many_arguments)]
 fn trial(
     program: &Program,
     name: &str,
+    seed: u64,
     tys: &[&Ty],
     names: &[String],
     stack: usize,
     admits: Admits,
     run: Run,
 ) -> Option<Trial> {
-    let seed = name
-        .bytes()
-        .fold(0xcbf2_9ce4_8422_2325, |h: u64, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+    let seed = name.bytes().fold(0xcbf2_9ce4_8422_2325 ^ seed, |h: u64, b| {
+        (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
+    });
     let mut maker = Maker { program, state: seed };
     let mut out = Trial { ran: 0, cut: 0, failure: None };
     let mut fuel = ALL_FUEL;
@@ -373,7 +376,7 @@ impl Maker<'_> {
 
     fn adt(&mut self, id: usize, depth: usize) -> Option<Value> {
         let adt = &self.program.adts[id];
-        if adt.variants.is_empty() {
+        if adt.variants.is_empty() || adt.closed {
             return None;
         }
         // Most random structs break their invariants, so there are several attempts at each.

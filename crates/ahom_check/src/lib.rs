@@ -52,8 +52,13 @@ pub fn inspect(map: &mut SourceMap, root: &File) -> Checked {
 /// The modules of `std`. The prelude names them.
 const STD: &[(&str, &str)] = &[
     ("collections", include_str!("std/collections.ah")),
+    ("env", include_str!("std/env.ah")),
+    ("fs", include_str!("std/fs.ah")),
     ("io", include_str!("std/io.ah")),
     ("list", include_str!("std/list.ah")),
+    ("net", include_str!("std/net.ah")),
+    ("os", include_str!("std/os.ah")),
+    ("random", include_str!("std/random.ah")),
     ("sync", include_str!("std/sync.ah")),
     ("text", include_str!("std/text.ah")),
     ("time", include_str!("std/time.ah")),

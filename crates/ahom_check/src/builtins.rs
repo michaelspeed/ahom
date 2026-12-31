@@ -2,6 +2,7 @@
 //! in Ahom, once traits exist.
 
 use crate::body::{Body, KindOf, Later, mk};
+use crate::defs::Def;
 use crate::tir::{Builtin, Expr, ExprKind, FnKind};
 use crate::ty::{Cap, ITERATOR, IntTy, Ty};
 use ahom_syntax::Span;
@@ -75,6 +76,11 @@ impl<'a> Body<'_, 'a> {
             (Builtin::HostHash, _) => {
                 let word = Ty::Int(IntTy::U64);
                 (vec![word.clone(), Ty::str_ref()], word)
+            }
+            (Builtin::HostBack, _) => {
+                let t = self.any(span);
+                let range = Ty::Range(Box::new(t.clone()));
+                (vec![Ty::Ref(true, Box::new(range))], option(t))
             }
             (Builtin::HostSeed, _) => (vec![], Ty::Int(IntTy::U64)),
             (Builtin::Panic, _) => (vec![Ty::str_ref()], Ty::Never),
@@ -232,6 +238,12 @@ impl<'a> Body<'_, 'a> {
             }
             (Ty::Vec(_), "truncate") => (B::Truncate, Mut, vec![usize], Ty::unit(), None),
             (Ty::Vec(t), "into_iter") => (B::IntoItems, Value, vec![], Ty::Iter(t.clone()), None),
+            (Ty::Range(t), "rev") if args.is_empty() => {
+                let Some(Def::Adt(down)) = self.ck.std_def("list", "Down") else { unreachable!() };
+                let fields = vec![(0, place.clone())];
+                let made = ExprKind::Adt { adt: down, variant: 0, fields, base: None };
+                return Some(mk(made, Ty::Adt(down, vec![(**t).clone()]), span));
+            }
             (Ty::Iter(_), "rev") => (B::Rev, Value, vec![], ty.clone(), None),
             _ => {
                 let t = items?;

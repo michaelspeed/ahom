@@ -1,0 +1,139 @@
+//! Files and folders.
+
+use super::os::{IoError, call, taken, text};
+
+/// The files of the system.
+pub service Files {
+    fn read(path: &str) -> Vec<u8> fails { IoError };
+
+    /// Makes the file, or replaces what it holds.
+    fn write(path: &str, bytes: &[u8]) fails { IoError };
+
+    /// Adds to the end of a file, which is made if there is none.
+    fn append(path: &str, bytes: &[u8]) fails { IoError };
+
+    fn exists(path: &str) -> bool;
+
+    /// Removes a file, or an empty folder.
+    fn remove(path: &str) fails { IoError };
+
+    /// Gives a file or folder another name. A file that has it already is replaced.
+    fn rename(from: &str, to: &str) fails { IoError };
+
+    /// Makes a folder and those around it. It is fine if they exist.
+    fn make_folder(path: &str) fails { IoError };
+
+    /// The names in a folder, sorted.
+    fn list(path: &str) -> Vec<String> fails { IoError };
+}
+
+/// The disk.
+pub layer Files::host {
+    fn read(path: &str) -> Vec<u8> fails { IoError } {
+        call(1, path, &[], 0)?;
+        taken()
+    }
+
+    fn write(path: &str, bytes: &[u8]) fails { IoError } {
+        call(2, path, bytes, 0)?;
+    }
+
+    fn append(path: &str, bytes: &[u8]) fails { IoError } {
+        call(3, path, bytes, 0)?;
+    }
+
+    fn exists(path: &str) -> bool {
+        let found = call(4, path, &[], 0) catch {
+            _ => 0,
+        };
+        found == 1
+    }
+
+    fn remove(path: &str) fails { IoError } {
+        call(5, path, &[], 0)?;
+    }
+
+    fn rename(from: &str, to: &str) fails { IoError } {
+        call(6, from, &to.bytes().collect(), 0)?;
+    }
+
+    fn make_folder(path: &str) fails { IoError } {
+        call(7, path, &[], 0)?;
+    }
+
+    fn list(path: &str) -> Vec<String> fails { IoError } {
+        call(8, path, &[], 0)?;
+        let all = text(&taken())?;
+        let mut out: Vec<String> = all.split("\0").map(|n| n.to_string()).collect();
+        out.pop();
+        out.sort();
+        out
+    }
+}
+
+/// Files that only exist while the layer does. Folders exist as soon as a file is in them.
+pub layer Files::memory(mut files: HashMap<String, Vec<u8>>) {
+    fn read(path: &str) -> Vec<u8> fails { IoError } {
+        match files.get(&path.to_string()) {
+            Some(bytes) => bytes.clone(),
+            None => fail IoError::NotFound,
+        }
+    }
+
+    fn write(path: &str, bytes: &[u8]) fails { IoError } {
+        files.insert(path.to_string(), bytes.to_vec());
+    }
+
+    fn append(path: &str, bytes: &[u8]) fails { IoError } {
+        files.get_or_insert_with(path.to_string(), || Vec::new()).extend_from_slice(bytes);
+    }
+
+    fn exists(path: &str) -> bool {
+        let folder = "{path}/";
+        files.keys().any(|name| name == path || name.starts_with(&folder))
+    }
+
+    fn remove(path: &str) fails { IoError } {
+        if files.remove(&path.to_string()).is_none() {
+            fail IoError::NotFound;
+        }
+    }
+
+    fn rename(from: &str, to: &str) fails { IoError } {
+        match files.remove(&from.to_string()) {
+            Some(bytes) => {
+                files.insert(to.to_string(), bytes);
+            }
+            None => fail IoError::NotFound,
+        }
+    }
+
+    fn make_folder(_path: &str) fails { IoError } {}
+
+    fn list(path: &str) -> Vec<String> fails { IoError } {
+        let folder = "{path}/";
+        let mut out: Vec<String> = Vec::new();
+        for name in files.keys() {
+            if let Some(rest) = name.strip_prefix(&folder) {
+                let first = rest.split("/").next().unwrap_or(rest);
+                out.push(first.to_string());
+            }
+        }
+        if out.is_empty() {
+            fail IoError::NotFound;
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+}
+
+/// A whole file as text.
+pub fn read_text(path: &str) -> String needs { Files } fails { IoError } {
+    text(&Files::read(path)?)?
+}
+
+/// Makes a file that holds a text, or replaces what it holds.
+pub fn write_text(path: &str, text: &str) needs { Files } fails { IoError } {
+    Files::write(path, &text.bytes().collect())?;
+}

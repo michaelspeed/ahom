@@ -169,3 +169,16 @@ impl<T: Eq> Vec<T> {
         }
     }
 }
+
+/// The numbers of a range, the last one first: `(0..3).rev()`.
+pub struct Down<T> {
+    range: Range<T>,
+}
+
+impl<T> Iterator for Down<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        host_back(&mut self.range)
+    }
+}

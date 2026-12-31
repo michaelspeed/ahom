@@ -1,5 +1,7 @@
 //! Standard output, standard errors and standard input.
 
+use super::os::{IoError, call, taken, text};
+
 /// What a program shows. `main` and tests have it; everyone else asks for it with
 /// `needs { Stdio }`.
 pub service Stdio {
@@ -50,4 +52,34 @@ pub fn eprint(text: &str) needs { Stdio } {
 /// Writes text to the standard error, and ends the line.
 pub fn eprintln(text: &str) needs { Stdio } {
     Stdio::write_error("{text}\n");
+}
+
+/// What someone types, or another program sends.
+pub service Stdin {
+    /// The next line without its end, or `None` if there is no more.
+    fn read_line() -> Option<String>;
+}
+
+pub layer Stdin::host {
+    fn read_line() -> Option<String> {
+        let line = try {
+            if call(14, "", &[], 0)? == 0 {
+                return None;
+            }
+            text(&taken())?
+        };
+        line.ok()
+    }
+}
+
+/// The lines of a text.
+pub layer Stdin::text(mut rest: &str) {
+    fn read_line() -> Option<String> {
+        if rest.is_empty() {
+            return None;
+        }
+        let (line, more) = rest.split_once("\n").unwrap_or((rest, ""));
+        rest = more;
+        Some(line.to_string())
+    }
 }

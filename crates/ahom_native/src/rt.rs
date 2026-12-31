@@ -233,6 +233,7 @@ mod count {
         // The standard output keeps memory of its own once it is used.
         super::flush();
         super::task::warm();
+        super::os::warm();
         let before = LIVE.load(Relaxed);
         let status = f();
         super::STATE.with_borrow_mut(|s| {
@@ -1457,6 +1458,27 @@ pub unsafe extern "C" fn ahom_range_next(d: &Desc, p: P, out: P, loc: *const Loc
     }
 }
 
+/// Takes the last number out of a range.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ahom_range_back(d: &Desc, p: P, out: P, loc: *const Loc) -> u8 {
+    unsafe {
+        let of = d.of();
+        let (Some(lo), Some(hi), inclusive) = ends(d, p) else {
+            stop("a range without an end cannot be walked backwards", loc, None)
+        };
+        let signed = of.kind == SIGNED;
+        let o = if signed { lo.cmp(&hi) } else { (lo as u128).cmp(&(hi as u128)) };
+        if o.is_gt() || o.is_eq() && !inclusive {
+            return 0;
+        }
+        let at = if inclusive { hi } else { hi.wrapping_sub(1) };
+        set_number(p.add(of.size), of.n, at);
+        *p.add(2 * of.size + 2) = 0;
+        set_number(out, of.n, at);
+        1
+    }
+}
+
 /// A range without an end that got past the largest number.
 #[unsafe(no_mangle)]
 pub extern "C" fn ahom_range_end(d: &Desc, loc: *const Loc) -> ! {
@@ -1947,7 +1969,7 @@ mod task {
         TASK.get() as usize
     }
 
-    fn stopped() -> bool {
+    pub fn stopped() -> bool {
         GROUP.with_borrow(|g| g.as_ref().is_some_and(|g| g.stopped()))
     }
 
@@ -2237,5 +2259,276 @@ mod task {
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn ahom_sync_delete(p: P, size: usize) {
         unsafe { give_back(p, size.max(1), 16) }
+    }
+}
+
+/// Files, connections and the rest of the system. `std::os` calls this with a number for each
+/// thing to do, and gets a number back. Bytes wait in `LEFT` until it takes them.
+mod os {
+    use super::*;
+    use std::io::{BufRead, Error, ErrorKind, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::os::fd::AsRawFd;
+    use std::sync::Arc;
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    thread_local! {
+        static LEFT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+
+    #[derive(Clone)]
+    enum Socket {
+        Stream(Arc<TcpStream>),
+        Listener(Arc<TcpListener>),
+    }
+
+    static SOCKETS: Mutex<Vec<Option<Socket>>> = Mutex::new(Vec::new());
+
+    #[repr(C)]
+    struct Poll {
+        fd: i32,
+        wanted: i16,
+        found: i16,
+    }
+
+    unsafe extern "C" {
+        #[cfg(target_os = "macos")]
+        fn poll(all: *mut Poll, count: u32, ms: i32) -> i32;
+        #[cfg(not(target_os = "macos"))]
+        fn poll(all: *mut Poll, count: usize, ms: i32) -> i32;
+    }
+
+    /// Waits until something can be read or written, or this task has to stop.
+    fn ready(on: &impl AsRawFd, write: bool) -> Result<(), i64> {
+        // The numbers of `POLLIN` and `POLLOUT` are the same everywhere.
+        let mut p = Poll { fd: on.as_raw_fd(), wanted: if write { 4 } else { 1 }, found: 0 };
+        loop {
+            if task::stopped() {
+                return Err(-6);
+            }
+            match unsafe { poll(&mut p, 1, 50) } {
+                0 => {}
+                n if n > 0 => return Ok(()),
+                _ => {
+                    let e = Error::last_os_error();
+                    if e.kind() != ErrorKind::Interrupted {
+                        return Err(wrong(e));
+                    }
+                }
+            }
+        }
+    }
+
+    fn wrong(e: Error) -> i64 {
+        match e.kind() {
+            ErrorKind::NotFound => -1,
+            ErrorKind::PermissionDenied => -2,
+            ErrorKind::AlreadyExists => -3,
+            ErrorKind::BrokenPipe
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::NotConnected
+            | ErrorKind::UnexpectedEof => -4,
+            ErrorKind::ConnectionRefused => -5,
+            _ => {
+                LEFT.set(e.to_string().into_bytes());
+                -7
+            }
+        }
+    }
+
+    fn keep(s: Socket) -> i64 {
+        let mut all = lock(&SOCKETS);
+        let free = all.iter().position(|s| s.is_none()).unwrap_or(all.len());
+        if free == all.len() {
+            all.push(None);
+        }
+        all[free] = Some(s);
+        free as i64
+    }
+
+    fn stream(at: i64) -> Result<Arc<TcpStream>, i64> {
+        match lock(&SOCKETS).get(at as usize) {
+            Some(Some(Socket::Stream(s))) => Ok(s.clone()),
+            _ => Err(-4),
+        }
+    }
+
+    fn listener(at: i64) -> Result<Arc<TcpListener>, i64> {
+        match lock(&SOCKETS).get(at as usize) {
+            Some(Some(Socket::Listener(l))) => Ok(l.clone()),
+            _ => Err(-4),
+        }
+    }
+
+    fn started(s: TcpStream) -> Result<i64, i64> {
+        s.set_nonblocking(true).map_err(wrong)?;
+        // Answers are written at once, so waiting for more of them only costs time.
+        s.set_nodelay(true).map_err(wrong)?;
+        Ok(keep(Socket::Stream(Arc::new(s))))
+    }
+
+    /// Names that end with a zero byte each.
+    fn names(all: impl Iterator<Item = std::ffi::OsString>) {
+        let mut out = Vec::new();
+        for n in all {
+            out.extend_from_slice(n.to_string_lossy().as_bytes());
+            out.push(0);
+        }
+        LEFT.set(out);
+    }
+
+    /// Makes what stays until the end, so that it does not count as lost.
+    #[cfg(count)]
+    pub fn warm() {
+        lock(&SOCKETS).reserve(16);
+        drop(std::io::stdin().lock());
+    }
+
+    fn act(what: u32, a: &str, b: &[u8], n: i64) -> Result<i64, i64> {
+        let done = |r: std::io::Result<()>| r.map(|_| 0).map_err(wrong);
+        match what {
+            1 => {
+                LEFT.set(std::fs::read(a).map_err(wrong)?);
+                Ok(0)
+            }
+            2 => done(std::fs::write(a, b)),
+            3 => {
+                let file = std::fs::OpenOptions::new().append(true).create(true).open(a);
+                done(file.and_then(|mut f| f.write_all(b)))
+            }
+            4 => Ok(std::path::Path::new(a).exists() as i64),
+            5 => match std::fs::symlink_metadata(a) {
+                Ok(m) if m.is_dir() => done(std::fs::remove_dir(a)),
+                _ => done(std::fs::remove_file(a)),
+            },
+            6 => done(std::fs::rename(a, String::from_utf8_lossy(b).as_ref())),
+            7 => done(std::fs::create_dir_all(a)),
+            8 => {
+                let all: Result<Vec<_>, _> =
+                    std::fs::read_dir(a).map_err(wrong)?.map(|e| e.map(|e| e.file_name())).collect();
+                names(all.map_err(wrong)?.into_iter());
+                Ok(0)
+            }
+            9 => {
+                names(std::env::args_os().skip(1));
+                Ok(0)
+            }
+            10 => {
+                // The system does not like other names.
+                if a.is_empty() || a.contains(['=', '\0']) {
+                    return Err(-1);
+                }
+                LEFT.set(std::env::var_os(a).ok_or(-1)?.to_string_lossy().into_owned().into_bytes());
+                Ok(0)
+            }
+            11 => {
+                let mut bytes = [0; 4];
+                let mut file = std::fs::File::open("/dev/urandom").map_err(wrong)?;
+                file.read_exact(&mut bytes).map_err(wrong)?;
+                Ok(u32::from_le_bytes(bytes) as i64)
+            }
+            12 => {
+                let since = SystemTime::now().duration_since(UNIX_EPOCH);
+                Ok(since.map_or(0, |d| d.as_millis() as i64))
+            }
+            13 => {
+                static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+                Ok(START.get_or_init(Instant::now).elapsed().as_nanos() as i64)
+            }
+            14 => {
+                // Whoever types should see the question first.
+                flush();
+                let mut line = Vec::new();
+                let n = std::io::stdin().lock().read_until(b'\n', &mut line).map_err(wrong)?;
+                if line.ends_with(b"\n") {
+                    line.pop();
+                    if line.ends_with(b"\r") {
+                        line.pop();
+                    }
+                }
+                LEFT.set(line);
+                Ok((n > 0) as i64)
+            }
+            20 => started(TcpStream::connect(a).map_err(wrong)?),
+            21 => {
+                let l = TcpListener::bind(a).map_err(wrong)?;
+                l.set_nonblocking(true).map_err(wrong)?;
+                Ok(keep(Socket::Listener(Arc::new(l))))
+            }
+            22 => Ok(listener(n)?.local_addr().map_err(wrong)?.port() as i64),
+            23 => {
+                let l = listener(n)?;
+                loop {
+                    ready(&*l, false)?;
+                    match l.accept() {
+                        Ok((s, _)) => return started(s),
+                        // Another task was faster, or whoever connected is gone again.
+                        Err(e) if again(&e) || e.kind() == ErrorKind::ConnectionAborted => {}
+                        Err(e) => return Err(wrong(e)),
+                    }
+                }
+            }
+            24 => {
+                let s = stream(n)?;
+                let most = a.parse::<usize>().unwrap_or(0).min(1 << 20);
+                let mut bytes = vec![0; most];
+                loop {
+                    ready(&*s, false)?;
+                    match (&*s).read(&mut bytes) {
+                        Ok(n) => {
+                            bytes.truncate(n);
+                            LEFT.set(bytes);
+                            return Ok(n as i64);
+                        }
+                        Err(e) if again(&e) => {}
+                        Err(e) => return Err(wrong(e)),
+                    }
+                }
+            }
+            25 => {
+                let s = stream(n)?;
+                let mut rest = b;
+                while !rest.is_empty() {
+                    match (&*s).write(rest) {
+                        Ok(n) => rest = &rest[n..],
+                        Err(e) if again(&e) => ready(&*s, true)?,
+                        Err(e) => return Err(wrong(e)),
+                    }
+                }
+                Ok(0)
+            }
+            26 => {
+                let old = lock(&SOCKETS).get_mut(n as usize).and_then(|s| s.take());
+                drop(old);
+                Ok(0)
+            }
+            _ => unreachable!("`std::os` knows the numbers"),
+        }
+    }
+
+    fn again(e: &Error) -> bool {
+        matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ahom_os_call(
+        what: u32,
+        a: *const u8,
+        a_len: usize,
+        b: *const u8,
+        b_len: usize,
+        n: i64,
+    ) -> i64 {
+        let b = if b_len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(b, b_len) } };
+        act(what, unsafe { text(a, a_len) }, b, n).unwrap_or_else(|e| e)
+    }
+
+    /// Moves the bytes into an empty `Vec<u8>`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ahom_os_take(to: *mut List) {
+        // Every byte is taken as it is; nothing looks at this as text.
+        let bytes = unsafe { String::from_utf8_unchecked(LEFT.take()) };
+        unsafe { to.write(owned(bytes)) };
     }
 }
