@@ -50,18 +50,18 @@ fn hash_of<K: Hash>(key: &K) -> u64 {
 }
 
 struct Entry<K, V> {
-    hash: u64,
     key: K,
     value: V,
 }
 
 /// Finds values by their keys. The entries keep the order in which their keys came.
 ///
-/// `items` holds the entries, with a gap where one was removed. `slots` holds places in `items`,
-/// counted from 1. A key's place stands at its hash, or in one of the slots after it.
+/// `items` holds the entries, with a gap where one was removed. The lower half of a slot is a place
+/// in `items`, counted from 1, and the upper half is that of the key's hash. This half also says at
+/// which slot to look first. If another key has that one, the place stands in one of those after it.
 pub struct HashMap<K, V> {
     items: Vec<Option<Entry<K, V>>>,
-    slots: Vec<usize>,
+    slots: Vec<u64>,
     len: usize,
 }
 
@@ -122,31 +122,44 @@ impl<K, V> HashMap<K, V> {
         out
     }
 
-    /// Closes the gaps, and gives every entry a new slot.
-    fn rebuild(&mut self) {
-        // `len` can count an entry that is not there yet.
-        if self.items.len() > self.len || self.items.iter().any(|e| e.is_none()) {
+    /// Closes the gaps, and makes slots for `len` entries.
+    fn rebuild(&mut self, len: usize) {
+        let mut size = 8;
+        while size < len * 2 + 2 {
+            size *= 2;
+        }
+        if size > 1 << 32 {
+            panic("a hash map cannot hold so many entries");
+        }
+        // Where the entries go, if some have to move.
+        let mut places = Vec::new();
+        if self.items.len() > self.len {
+            places.reserve(self.items.len());
             let mut items = Vec::with_capacity(self.len);
             for e in replace(&mut self.items, Vec::new()) {
                 if e.is_some() {
                     items.push(e);
+                    places.push(items.len() as u64);
+                } else {
+                    places.push(0);
                 }
             }
             self.items = items;
         }
-        let mut size = 8;
-        while size < self.len * 2 + 2 {
-            size *= 2;
-        }
-        let mut slots = Vec::with_capacity(size);
+        let mut slots: Vec<u64> = Vec::with_capacity(size);
         slots.resize(size, 0);
-        for (i, e) in self.items.iter().enumerate() {
-            if let Some(e) = e {
-                let mut at = (e.hash & (size as u64 - 1)) as usize;
+        let mask = size - 1;
+        for old in &self.slots {
+            let mut place = *old & 0xffff_ffff;
+            if place != 0 && !places.is_empty() {
+                place = places[place as usize - 1];
+            }
+            if place != 0 {
+                let mut at = (*old >> 32) as usize & mask;
                 while slots[at] != 0 {
-                    at = (at + 1) & (size - 1);
+                    at = (at + 1) & mask;
                 }
-                slots[at] = i + 1;
+                slots[at] = *old >> 32 << 32 | place;
             }
         }
         self.slots = slots;
@@ -168,17 +181,23 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
             return None;
         }
         let mask = self.slots.len() - 1;
-        let mut at = (hash & mask as u64) as usize;
-        while self.slots[at] != 0 {
-            let i = self.slots[at] - 1;
-            if let Some(e) = &self.items[i] {
-                if e.hash == hash && e.key == *key {
-                    return Some(i);
+        let half = hash >> 32;
+        let mut at = half as usize & mask;
+        loop {
+            let slot = self.slots[at];
+            if slot == 0 {
+                return None;
+            }
+            if slot >> 32 == half {
+                let i = (slot & 0xffff_ffff) as usize - 1;
+                if let Some(e) = &self.items[i] {
+                    if e.key == *key {
+                        return Some(i);
+                    }
                 }
             }
             at = (at + 1) & mask;
         }
-        None
     }
 
     pub fn contains_key(&self, key: &K) -> bool {
@@ -244,17 +263,15 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
     fn add(&mut self, hash: u64, key: K, value: V) {
         // Gaps count as well, because their slots are still in the way.
         if (self.items.len() + 1) * 4 > self.slots.len() * 3 {
-            self.len += 1;
-            self.rebuild();
-            self.len -= 1;
+            self.rebuild(self.len + 1);
         }
         let mask = self.slots.len() - 1;
-        let mut at = (hash & mask as u64) as usize;
+        let mut at = (hash >> 32) as usize & mask;
         while self.slots[at] != 0 {
             at = (at + 1) & mask;
         }
-        self.items.push(Some(Entry { hash, key, value }));
-        self.slots[at] = self.items.len();
+        self.items.push(Some(Entry { key, value }));
+        self.slots[at] = hash >> 32 << 32 | self.items.len() as u64;
         self.len += 1;
     }
 
@@ -272,30 +289,32 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
 
     /// Keeps the entries for which `f` holds.
     pub fn retain<F: FnMut(&K, &V) -> bool>(&mut self, mut f: F) {
-        for e in replace(&mut self.items, Vec::new()) {
-            if let Some(e) = e {
-                if f(&e.key, &e.value) {
-                    self.items.push(Some(e));
-                }
+        for e in self.items.iter_mut() {
+            let gone = match e {
+                Some(e) => !f(&e.key, &e.value),
+                None => false,
+            };
+            if gone {
+                *e = None;
+                self.len -= 1;
             }
         }
-        self.len = self.items.len();
-        self.rebuild();
+        if self.len < self.items.len() {
+            self.rebuild(self.len);
+        }
     }
 }
 
 impl<K: Clone, V: Clone> Clone for HashMap<K, V> {
     fn clone(&self) -> HashMap<K, V> {
-        let mut out = HashMap::new();
+        let mut items = Vec::with_capacity(self.items.len());
         for e in &self.items {
-            if let Some(e) = e {
-                let (key, value) = (e.key.clone(), e.value.clone());
-                out.items.push(Some(Entry { hash: e.hash, key, value }));
-            }
+            items.push(match e {
+                Some(e) => Some(Entry { key: e.key.clone(), value: e.value.clone() }),
+                None => None,
+            });
         }
-        out.len = self.len;
-        out.rebuild();
-        out
+        HashMap { items, slots: self.slots.clone(), len: self.len }
     }
 }
 

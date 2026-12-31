@@ -880,7 +880,7 @@ impl Gen<'_, '_, '_> {
             ExprKind::Binary(op, a, b) if op.is_comparison() => {
                 let a = self.operand(a)?;
                 let b = self.operand(b)?;
-                self.glue_site(span);
+                self.glue_site(&a.1, span);
                 self.compare_at(*op, a, b)
             }
             ExprKind::Binary(op, a, b) => {
@@ -1272,7 +1272,7 @@ impl Gen<'_, '_, '_> {
             self.rt("push_str", &[out, p, n]);
             return;
         }
-        self.glue_site(span);
+        self.glue_site(&v.1, span);
         let debug = self.b.ins().iconst(types::I8, debug as i64);
         let args = [self.desc(&v.1), self.addr(v.0), debug, self.addr(out)];
         self.rt("text", &args);

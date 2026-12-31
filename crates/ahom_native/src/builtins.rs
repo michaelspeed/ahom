@@ -88,7 +88,7 @@ impl Gen<'_, '_, '_> {
                 if self.cx.layouts.of(&to).plain {
                     return Ok(self.read(from, &to, false, want));
                 }
-                self.glue_site(span);
+                self.glue_site(&to, span);
                 let args = [self.desc(&to), self.addr(from), self.addr(out)];
                 self.rt("clone", &args);
                 return Ok(self.unit(want));
@@ -102,7 +102,7 @@ impl Gen<'_, '_, '_> {
             B::Cmp => {
                 let a = self.operand(&es[0])?;
                 let b = self.operand(&es[1])?;
-                self.glue_site(span);
+                self.glue_site(&a.1, span);
                 let (a, b) = (self.peel(a), self.peel(b));
                 let o = self.order(&a, &b, false);
                 // Floats without an order count as equal, as they do when sorting.
@@ -116,14 +116,14 @@ impl Gen<'_, '_, '_> {
             B::Has => {
                 let list = self.operand(&es[0])?;
                 let x = self.operand(&es[1])?;
-                self.glue_site(span);
+                self.glue_site(&list.1, span);
                 let (first, len, t) = self.list(list);
                 let args = [self.desc(&t), first, len, self.desc(&x.1), self.addr(x.0)];
                 self.rt("has", &args)
             }
             B::ToVec => {
                 let list = self.operand(&es[0])?;
-                self.glue_site(span);
+                self.glue_site(&list.1, span);
                 let (first, len, t) = self.list(list);
                 let args = [self.desc(&t), first, len, byte(self, true), self.addr(out)];
                 self.rt("vec_from", &args);
@@ -144,7 +144,7 @@ impl Gen<'_, '_, '_> {
             }
             B::Sort | B::Reverse => {
                 let list = self.operand(&es[0])?;
-                self.glue_site(span);
+                self.glue_site(&list.1, span);
                 let (first, len, t) = self.list(list);
                 let d = self.desc(&t);
                 self.rt(if b == B::Sort { "sort" } else { "reverse" }, &[d, first, len]);

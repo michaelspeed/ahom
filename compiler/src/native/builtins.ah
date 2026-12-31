@@ -91,7 +91,7 @@ impl Gen {
                 if self.cx.layouts.of(&to).get().plain {
                     return Ok(self.read(from, &to, false, want));
                 }
-                self.glue_site(span);
+                self.glue_site(&to, span);
                 let (from, out) = (self.addr(from), self.addr(out));
                 self.copy_at(&to, from, out);
                 return Ok(self.unit(want));
@@ -105,7 +105,7 @@ impl Gen {
             B::Cmp => {
                 let a = self.operand(&es[0])?;
                 let b = self.operand(&es[1])?;
-                self.glue_site(span);
+                self.glue_site(&a.1, span);
                 let (a, b) = (self.peel(a), self.peel(b));
                 let o = self.order(&a, &b, false);
                 // Floats without an order count as equal, as they do when sorting.
@@ -119,7 +119,7 @@ impl Gen {
             B::Has => {
                 let list = self.operand(&es[0])?;
                 let x = self.operand(&es[1])?;
-                self.glue_site(span);
+                self.glue_site(&list.1, span);
                 let (first, len, t) = self.list(list);
                 let (at, own) = self.peel(x);
                 let at = self.addr(at);
@@ -132,7 +132,7 @@ impl Gen {
             }
             B::ToVec => {
                 let list = self.operand(&es[0])?;
-                self.glue_site(span);
+                self.glue_site(&list.1, span);
                 let (first, len, t) = self.list(list);
                 let out = self.addr(out);
                 let p = self.copy_items(&t, first, len);
@@ -156,7 +156,7 @@ impl Gen {
             }
             B::Sort | B::Reverse => {
                 let list = self.operand(&es[0])?;
-                self.glue_site(span);
+                self.glue_site(&list.1, span);
                 let (first, len, t) = self.list(list);
                 let d = self.desc(&t);
                 self.rt(if b == B::Sort { "sort" } else { "reverse" }, &[d, first, len]);

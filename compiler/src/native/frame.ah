@@ -6,7 +6,7 @@
 //! values starts as zeros, and why a `return` can simply drop all of them.
 
 use crate::native::debug::Spot;
-use crate::native::data::{Cx, param_types, refuse};
+use crate::native::data::{Cx, param_types, refuse, has_glue};
 use crate::native::layout::{captured, is_nothing, reg};
 use crate::native::scan::{FrameId, Info};
 use crate::native::target::System;
@@ -1059,9 +1059,9 @@ impl Gen {
         }
     }
 
-    /// Before the runtime does something that may run functions of the program.
-    pub fn glue_site(&mut self, span: Span) {
-        if self.cx.has_glue {
+    /// Before the runtime does something with such a value that may run functions of the program.
+    pub fn glue_site(&mut self, ty: &Ty, span: Span) {
+        if has_glue(ty, &self.cx.glued) {
             self.site(span, true);
         }
     }

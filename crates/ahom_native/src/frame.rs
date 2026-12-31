@@ -876,9 +876,9 @@ impl<'a, 'f, 'p> Gen<'a, 'f, 'p> {
         }
     }
 
-    /// Before the runtime does something that may run functions of the program.
-    pub fn glue_site(&mut self, span: Span) {
-        if self.cx.has_glue {
+    /// Before the runtime does something with such a value that may run functions of the program.
+    pub fn glue_site(&mut self, ty: &Ty, span: Span) {
+        if crate::data::has_glue(ty, &self.cx.glued) {
             self.site(span, true);
         }
     }

@@ -4,7 +4,7 @@ use crate::debug::{self, Debug};
 use crate::frame::Gen;
 use crate::layout::{Layouts, captured, is_nothing, is_unsized, reg};
 use crate::scan::{FrameId, Info, Scan, circles};
-use ahom_check::tir::{Expr, Program, Shape};
+use ahom_check::tir::{Adt, Expr, Program, Shape};
 use ahom_check::ty::{Cap, FN, FN_MUT, FN_ONCE, IntTy, Ty};
 use ahom_syntax::{SourceMap, Span};
 use cranelift_codegen::ir::{AbiParam, Signature, types};
@@ -141,7 +141,8 @@ pub struct Cx<'p> {
     /// runtime calls.
     pub has_invariants: bool,
     pub has_watched: bool,
-    pub has_glue: bool,
+    /// Whether the runtime may call functions of the program for values of each struct and enum.
+    pub glued: Vec<bool>,
     /// Whether anything runs at the same time as something else.
     pub has_tasks: bool,
     texts: HashMap<Vec<u8>, DataId>,
@@ -213,10 +214,7 @@ impl<'p> Cx<'p> {
             globals,
             has_invariants: p.adts.iter().any(|a| a.invariant.is_some()),
             has_watched: p.fns.iter().any(|f| !f.contracts.is_empty() || f.own.is_some()),
-            has_glue: p
-                .adts
-                .iter()
-                .any(|a| a.destructor.is_some() || a.glue.iter().any(Option::is_some)),
+            glued: glued(p),
             has_tasks: p.fns.iter().any(|f| f.foreign.as_deref() == Some("ahom_sync_spawn")),
             texts: HashMap::new(),
             names: HashMap::new(),
@@ -736,4 +734,31 @@ pub fn param_types(f: &ahom_check::tir::Fn) -> Vec<Ty> {
 fn abi(t: cranelift_codegen::ir::Type) -> AbiParam {
     // Small values fill their registers, as functions of C expect.
     if t == types::I8 || t == types::I16 { AbiParam::new(t).uext() } else { AbiParam::new(t) }
+}
+
+/// Finds the structs and enums with functions that the runtime calls, or with such a part.
+fn glued(p: &Program) -> Vec<bool> {
+    let own = |a: &Adt| a.destructor.is_some() || a.glue.iter().any(Option::is_some);
+    let mut out: Vec<bool> = p.adts.iter().map(own).collect();
+    let mut more = true;
+    while more {
+        more = false;
+        for (i, a) in p.adts.iter().enumerate() {
+            let mut fields = a.variants.iter().flat_map(|v| v.fields.iter());
+            if !out[i] && fields.any(|f| has_glue(&f.1, &out)) {
+                out[i] = true;
+                more = true;
+            }
+        }
+    }
+    out
+}
+
+/// Whether the runtime may call functions of the program for a value of this type.
+pub fn has_glue(ty: &Ty, glued: &[bool]) -> bool {
+    ty.any(|t| match t {
+        Ty::Adt(id, _) => glued[*id],
+        Ty::Dyn(..) | Ty::Closure(..) => true,
+        _ => false,
+    })
 }
