@@ -1,0 +1,388 @@
+//! Lays out text with CoreText.
+
+use crate::objc::{Id, Owned, bytes_of, global, place};
+use std::collections::HashMap;
+
+extern "C" {
+    fn CFStringGetLength(s: Id) -> isize;
+    /// This gives a start and a length, and the start is what C returns first.
+    fn CFStringGetRangeOfComposedCharactersAtIndex(s: Id, at: isize) -> isize;
+    fn CFAttributedStringCreateMutable(how: usize, room: isize) -> Id;
+    fn CFAttributedStringReplaceString(s: Id, at: isize, len: isize, by: Id);
+    fn CFAttributedStringSetAttribute(s: Id, at: isize, len: isize, name: Id, value: Id);
+    fn CFStringTokenizerCreate(
+        how: usize,
+        text: Id,
+        at: isize,
+        len: isize,
+        unit: usize,
+        locale: usize,
+    ) -> Id;
+    fn CFStringTokenizerAdvanceToNextToken(t: Id) -> usize;
+    /// The same.
+    fn CFStringTokenizerGetCurrentTokenRange(t: Id) -> isize;
+    fn CTTypesetterCreateWithAttributedString(s: Id) -> Id;
+    fn CTTypesetterCreateLine(t: Id, at: isize, len: isize) -> Id;
+    fn CTTypesetterSuggestLineBreak(t: Id, at: isize, width: f64) -> isize;
+    fn CTLineGetTypographicBounds(line: Id, up: usize, down: usize, more: usize) -> f64;
+    fn CTLineGetOffsetForStringIndex(line: Id, at: isize, other: usize) -> f64;
+    fn CTLineGetStringIndexForPosition(line: Id, x: f64, y: f64) -> isize;
+    fn CTLineGetTrailingWhitespaceWidth(line: Id) -> f64;
+    fn CTFontGetAscent(font: Id) -> f64;
+    fn CTFontGetDescent(font: Id) -> f64;
+    fn CTFontCreateUIFontForLanguage(kind: u32, size: f64, language: usize) -> Id;
+    fn CTFontCreateCopyWithAttributes(font: Id, size: f64, how: usize, looks: Id) -> Id;
+    fn CTFontDescriptorCreateWithAttributes(all: Id) -> Id;
+    fn CFNumberCreate(how: usize, kind: isize, from: *const f64) -> Id;
+    fn CFDictionaryCreateMutable(how: usize, room: isize, keys: usize, values: usize) -> Id;
+    fn CFDictionarySetValue(d: Id, key: Id, value: Id);
+}
+
+/// How high a line is, for a font of size 1.
+const LINE: f64 = 1.4;
+
+#[derive(Copy, Clone, Eq, Hash)]
+pub struct Font {
+    /// In hundredths.
+    size: u32,
+    weight: u32,
+}
+
+impl Font {
+    pub fn new(size: f64, weight: u32) -> Font {
+        Font { size: (size * 100.0) as u32, weight }
+    }
+
+    fn points(self) -> f64 {
+        self.size as f64 / 100.0
+    }
+}
+
+/// A map from names to values of the system.
+fn dictionary(all: &[(Id, &Owned)]) -> Owned {
+    let (
+        keys,
+        values,
+    ) = (place("kCFTypeDictionaryKeyCallBacks\0"), place("kCFTypeDictionaryValueCallBacks\0"));
+    let d = Owned::new(unsafe { CFDictionaryCreateMutable(0, 0, keys, values) });
+    for (key, value) in all {
+        unsafe { CFDictionarySetValue(d.0, *key, value.0) };
+    }
+    d
+}
+
+/// A number, as the system keeps it in maps.
+fn number(x: f64) -> Owned {
+    // `kCFNumberFloat64Type`
+    Owned::new(unsafe { CFNumberCreate(0, 6, &x) })
+}
+
+/// The font of the system. On its own, it would have other shapes for each size, and a text would
+/// not be as wide as `crates/ahom_ui` makes it.
+fn system_font(size: f64, weight: u32) -> Owned {
+    let (thick, seen) = (number(0x77676874 as f64), number(0x6f70737a as f64));
+    let axes = dictionary(&[(thick.0, &number(weight as f64)), (seen.0, &number(28.0))]);
+    let looks = dictionary(&[(global("kCTFontVariationAttribute\0"), &axes)]);
+    unsafe {
+        // `kCTFontUIFontSystem`
+        let usual = Owned::new(CTFontCreateUIFontForLanguage(2, size, 0));
+        let looks = Owned::new(CTFontDescriptorCreateWithAttributes(looks.0));
+        Owned::new(CTFontCreateCopyWithAttributes(usual.0, size, 0, looks.0))
+    }
+}
+
+/// A place in a text, in bytes and in the units of the system, which have 16 bits.
+#[derive(Copy, Clone)]
+struct Place {
+    byte: usize,
+    unit: isize,
+}
+
+impl Place {
+    /// The next character.
+    fn step(self, text: &[u8]) -> Place {
+        let first = text[self.byte];
+        let (bytes, units) = if first < 0x80 {
+            (1, 1)
+        } else if first < 0xe0 {
+            (2, 1)
+        } else if first < 0xf0 {
+            (3, 1)
+        } else {
+            (4, 2)
+        };
+        Place { byte: self.byte + bytes, unit: self.unit + units }
+    }
+
+    fn to_unit(self, text: &[u8], unit: isize) -> Place {
+        let mut at = self;
+        while at.unit < unit && at.byte < text.len() {
+            at = at.step(text);
+        }
+        at
+    }
+
+    /// The last character that starts at `byte` or before it.
+    fn to_byte(self, text: &[u8], byte: usize) -> Place {
+        let mut at = self;
+        while at.byte < byte {
+            let next = at.step(text);
+            if next.byte > byte {
+                break;
+            }
+            at = next;
+        }
+        at
+    }
+}
+
+/// Whether a text is one that goes to the left, such as Arabic and Hebrew.
+fn goes_left(text: &str) -> bool {
+    for c in text.chars() {
+        let n = c as u32;
+        if 0x590 <= n && n < 0x900 || 0xfb1d <= n && n < 0xfe00 || 0xfe70 <= n && n < 0xff00 {
+            return true;
+        }
+        if c.is_alphabetic() {
+            return false;
+        }
+    }
+    false
+}
+
+/// How many bytes the line break has that starts here, or 0.
+fn line_break(text: &[u8], at: usize) -> usize {
+    match text[at] {
+        10 => 1,
+        13 => if at + 1 < text.len() && text[at + 1] == 10 { 2 } else { 1 },
+        0xe2 => {
+            let long = text[at + 1] == 0x80 && (text[at + 2] == 0xa8 || text[at + 2] == 0xa9);
+            if long { 3 } else { 0 }
+        }
+        _ => 0,
+    }
+}
+
+pub struct Line {
+    /// Nothing for a line without text.
+    pub line: Owned,
+    from: Place,
+    /// Where it ends, without its line break.
+    to: Place,
+    /// Where it starts from the left, which is only far away for text that goes to the left.
+    pub left: f64,
+    leftwards: bool,
+}
+
+/// A text with its lines. All measures are in points.
+pub struct Laid {
+    pub lines: Vec<Line>,
+    plain: Owned,
+    width: f64,
+    /// Of each line.
+    high: f64,
+    up: f64,
+    down: f64,
+    /// The last frame that used it.
+    used: u64,
+}
+
+impl Laid {
+    /// Where a line begins, in pixels. That is a whole number.
+    fn top(&self, line: usize, scale: f64) -> f64 {
+        (line as f64 * self.high * scale).round()
+    }
+
+    /// Where the letters of a line stand, in pixels.
+    pub fn baseline(&self, line: usize, scale: f64) -> f64 {
+        let (up, down) = ((self.up * scale).round(), (self.down * scale).round());
+        self.top(line, scale) + up + ((self.high * scale - up - down) / 2.0).floor()
+    }
+}
+
+#[derive(Eq, Hash)]
+struct Key {
+    text: String,
+    font: Font,
+    /// In thousandths, or -1.
+    wrap: i64,
+}
+
+pub struct Texts {
+    fonts: Vec<(Font, Owned)>,
+    laid: HashMap<Key, Laid>,
+    frame: u64,
+    /// Pixels for each point.
+    pub scale: f64,
+}
+
+impl Texts {
+    pub fn new() -> Texts {
+        Texts { fonts: Vec::new(), laid: HashMap::new(), frame: 0, scale: 1.0 }
+    }
+
+    /// Forgets what was not used for a while.
+    pub fn next_frame(&mut self) {
+        self.frame += 1;
+        let frame = self.frame;
+        self.laid.retain(|_, l| l.used + 60 > frame);
+    }
+
+    fn font(&mut self, font: Font) -> Id {
+        if let Some(f) = self.fonts.iter().find(|f| f.0 == font) {
+            return f.1.0;
+        }
+        let made = system_font(font.points(), font.weight);
+        let id = made.0;
+        self.fonts.push((font, made));
+        id
+    }
+
+    /// Lays out a text, or finds out that this was done before. Lines are not wider than `wrap`,
+    /// unless that is negative.
+    pub fn laid(&mut self, text: &str, font: Font, wrap: f64) -> &Laid from self {
+        let wrap = if wrap < 0.0 { -1 } else { (wrap.min(1e9) * 1000.0) as i64 };
+        let key = Key { text: text.to_string(), font, wrap };
+        if !self.laid.contains_key(&key) {
+            let made = lay(text, self.font(font), font.points() * LINE, wrap);
+            self.laid.insert(Key { text: text.to_string(), font, wrap }, made);
+        }
+        let l = self.laid.get_mut(&key).expect("it was just laid out");
+        l.used = self.frame;
+        l
+    }
+
+    pub fn size(&mut self, text: &str, font: Font, wrap: f64) -> (f64, f64) {
+        let s = self.scale;
+        let l = self.laid(text, font, wrap);
+        // Rounding must not make a text wrap in the space that it asked for.
+        ((l.width * s + 0.5).ceil() / s, l.high * l.lines.len() as f64)
+    }
+
+    /// Where the line in front of a byte stands, and its height.
+    pub fn caret(&mut self, text: &str, font: Font, wrap: f64, index: usize) -> [f64; 3] {
+        let s = self.scale;
+        let l = self.laid(text, font, wrap);
+        let mut i = l.lines.len() - 1;
+        while i > 0 && l.lines[i].from.byte > index {
+            i -= 1;
+        }
+        let line = &l.lines[i];
+        let at = line.from.to_byte(bytes_of(text), index.min(line.to.byte));
+        let x = if line.line.is_none() {
+            0.0
+        } else {
+            let mut unit = at.unit;
+            if unit < line.to.unit {
+                // Several characters can look like one.
+                unit = unsafe { CFStringGetRangeOfComposedCharactersAtIndex(l.plain.0, unit) };
+            }
+            line.left + unsafe { CTLineGetOffsetForStringIndex(line.line.0, unit, 0) }
+        };
+        let top = l.top(i, s);
+        [x, top / s, ((top + l.high * s).round() - top) / s]
+    }
+
+    /// The byte that is the closest to a point.
+    pub fn hit(&mut self, text: &str, font: Font, wrap: f64, x: f64, y: f64) -> usize {
+        let l = self.laid(text, font, wrap);
+        let last = (l.lines.len() - 1) as f64;
+        let line = &l.lines[(y / l.high).floor().max(0.0).min(last) as usize];
+        if line.line.is_none() {
+            return line.from.byte;
+        }
+        let unit = unsafe { CTLineGetStringIndexForPosition(line.line.0, x - line.left, 0.0) };
+        line.from.to_unit(bytes_of(text), unit.min(line.to.unit)).byte
+    }
+}
+
+/// The places where a line may end, by the rules of Unicode.
+fn breaks(text: Id, len: isize) -> Vec<isize> {
+    let mut out = Vec::new();
+    unsafe {
+        // `kCFStringTokenizerUnitLineBreak`
+        let t = Owned::new(CFStringTokenizerCreate(0, text, 0, len, 3, 0));
+        while CFStringTokenizerAdvanceToNextToken(t.0) != 0 {
+            out.push(CFStringTokenizerGetCurrentTokenRange(t.0));
+        }
+    }
+    out.push(len);
+    out
+}
+
+fn lay(text: &str, with: Id, high: f64, wrap: i64) -> Laid {
+    let (up, down) = unsafe { (CTFontGetAscent(with), CTFontGetDescent(with)) };
+    let all = bytes_of(text);
+    let plain = Owned::text(text);
+    let len = unsafe { CFStringGetLength(plain.0) };
+    let looks = Owned::new(unsafe { CFAttributedStringCreateMutable(0, 0) });
+    let setter = unsafe {
+        let color = global("kCTForegroundColorFromContextAttributeName\0");
+        CFAttributedStringReplaceString(looks.0, 0, 0, plain.0);
+        CFAttributedStringSetAttribute(looks.0, 0, len, global("kCTFontAttributeName\0"), with);
+        CFAttributedStringSetAttribute(looks.0, 0, len, color, global("kCFBooleanTrue\0"));
+        Owned::new(CTTypesetterCreateWithAttributedString(looks.0))
+    };
+    let ends = if wrap < 0 { Vec::new() } else { breaks(plain.0, len) };
+    let room = wrap as f64 / 1000.0 + 0.01;
+    let mut out = Laid { lines: Vec::new(), plain, width: 0.0, high, up, down, used: 0 };
+    let mut at = Place { byte: 0, unit: 0 };
+    // Those before this one are behind us.
+    let mut next = 0;
+    loop {
+        // Up to the next line break.
+        let mut end = at;
+        while end.byte < all.len() && line_break(all, end.byte) == 0 {
+            end = end.step(all);
+        }
+        let leftwards = goes_left(&text[at.byte..end.byte]);
+        loop {
+            let mut to = end;
+            if wrap >= 0 && at.unit < end.unit {
+                while ends[next] <= at.unit {
+                    next += 1;
+                }
+                let n = unsafe { CTTypesetterSuggestLineBreak(setter.0, at.unit, room) };
+                to = at.to_unit(all, fit(&ends[next..], at.unit + n).min(end.unit));
+            }
+            let line = if to.unit > at.unit {
+                let line = unsafe { CTTypesetterCreateLine(setter.0, at.unit, to.unit - at.unit) };
+                out.width = out.width.max(unsafe { CTLineGetTypographicBounds(line, 0, 0, 0) });
+                line
+            } else {
+                0 as Id
+            };
+            out.lines.push(Line { line: Owned::new(line), from: at, to, left: 0.0, leftwards });
+            at = to;
+            if at.byte >= end.byte {
+                break;
+            }
+        }
+        if end.byte == all.len() {
+            let whole = if wrap < 0 { out.width } else { wrap as f64 / 1000.0 };
+            for l in &mut out.lines {
+                if l.leftwards && !l.line.is_none() {
+                    let line = l.line.0;
+                    let empty = unsafe { CTLineGetTrailingWhitespaceWidth(line) };
+                    let width = unsafe { CTLineGetTypographicBounds(line, 0, 0, 0) };
+                    l.left = whole - width + empty;
+                }
+            }
+            return out;
+        }
+        at = end.to_byte(all, end.byte + line_break(all, end.byte));
+    }
+}
+
+/// The end of a line, where the system would end it at `to`. The system also breaks words that are
+/// too long, which are better left whole.
+fn fit(ends: &[isize], to: isize) -> isize {
+    let mut best = ends[0];
+    for e in ends {
+        if *e > to {
+            break;
+        }
+        best = *e;
+    }
+    best
+}

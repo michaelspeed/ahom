@@ -1,0 +1,783 @@
+//! The window and its events.
+
+use crate::host;
+use crate::objc::{Class, Four, Id, Owned, class, float, get, global, name, place, pool};
+use crate::objc::{send, send_above, send_area, send_float, send_three, send_two, send_with};
+use crate::objc::{string, yes, yes_with};
+use crate::readers;
+
+pub type Handler = fn(*mut u8, u32, f64, f64, *const u8, usize, u32);
+
+// What the handler hears about. `std::ui` has the same numbers.
+const DRAW: u32 = 1;
+const MOVE: u32 = 2;
+const DOWN: u32 = 3;
+const UP: u32 = 4;
+const WHEEL: u32 = 5;
+const TYPED: u32 = 6;
+const KEY: u32 = 7;
+const CLOSE: u32 = 8;
+const WAKE: u32 = 9;
+const FOCUS: u32 = 10;
+pub const ACTION: u32 = 11;
+const TICK: u32 = 12;
+const LEAVE: u32 = 13;
+const COMPOSE: u32 = 14;
+
+extern "C" {
+    fn CGSessionCopyCurrentDictionary() -> Id;
+    fn CGContextSaveGState(c: Id);
+    fn CGContextRestoreGState(c: Id);
+    fn CGContextScaleCTM(c: Id, x: f64, y: f64);
+    fn CFRunLoopGetMain() -> Id;
+    fn CFRunLoopWakeUp(r: Id);
+    fn CFRunLoopAddSource(r: Id, source: Id, mode: Id);
+    fn CFRunLoopAddTimer(r: Id, timer: Id, mode: Id);
+    fn CFRunLoopSourceCreate(how: usize, order: isize, context: *const Source) -> Id;
+    fn CFRunLoopSourceSignal(s: Id);
+    fn CFRunLoopTimerCreate(
+        how: usize,
+        at: f64,
+        every: f64,
+        flags: usize,
+        order: isize,
+        code: fn(Id, Id),
+        context: usize,
+    ) -> Id;
+    fn CFRunLoopTimerSetNextFireDate(t: Id, at: f64);
+    fn CFAbsoluteTimeGetCurrent() -> f64;
+    fn write(to: i32, from: *const u8, n: usize) -> isize;
+
+    #[link_name = "objc_msgSend"]
+    fn new_window(
+        to: Id,
+        what: Id,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        style: usize,
+        backing: usize,
+        wait: bool,
+    ) -> Id;
+    #[link_name = "objc_msgSend"]
+    fn new_area(
+        to: Id,
+        what: Id,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        how: usize,
+        owner: Id,
+        more: usize,
+    ) -> Id;
+    #[link_name = "objc_msgSend"]
+    fn add_cursor(to: Id, what: Id, x: f64, y: f64, width: f64, height: f64, cursor: Id);
+    #[link_name = "objc_msgSend"]
+    fn perform_later(to: Id, what: Id, which: Id, with: usize, after: f64);
+    #[link_name = "objc_msgSend"]
+    fn new_event(
+        to: Id,
+        what: Id,
+        kind: usize,
+        x: f64,
+        y: f64,
+        keys: usize,
+        time: f64,
+        window: isize,
+        context: usize,
+        subtype: usize,
+        a: isize,
+        b: isize,
+    ) -> Id;
+}
+
+/// `CFRunLoopSourceContext`, of which only the last part matters here.
+struct Source {
+    unused: [usize; 9],
+    perform: fn(Id),
+}
+
+/// An event that came while the program was busy with another one.
+struct Told {
+    kind: u32,
+    x: f64,
+    y: f64,
+    text: String,
+    flags: u32,
+}
+
+/// What wakes the program up without an event. They stay when a window closes.
+pub struct Alarms {
+    pub timer: Id,
+    pub source: Id,
+}
+
+/// What the window remembers from one event to the next.
+pub struct Events {
+    handler: Option<Handler>,
+    data: *mut u8,
+    busy: bool,
+    later: Vec<Told>,
+    pub quit: bool,
+    /// Where drawing goes, while the system asks for it.
+    pub context: Id,
+    /// The size of the window in pixels at that time.
+    pub size: (f64, f64),
+    /// When and where the last click was, and how many came before it.
+    click: (f64, f64, f64, u32),
+    cursor: u32,
+    /// Where text is being written.
+    typing: Option<Four>,
+    /// What an input method has not finished yet.
+    marked: String,
+    /// What the key that is handled now writes.
+    written: Option<String>,
+    in_key: bool,
+    /// Whether that key finished the text of an input method, or is none of its business.
+    committed: bool,
+    forward: bool,
+}
+
+impl Events {
+    pub fn new() -> Events {
+        Events {
+            handler: None,
+            data: 0 as *mut u8,
+            busy: false,
+            later: Vec::new(),
+            quit: false,
+            context: 0 as Id,
+            size: (0.0, 0.0),
+            click: (-1e9, 0.0, 0.0, 0),
+            cursor: 0,
+            typing: None,
+            marked: String::new(),
+            written: None,
+            in_key: false,
+            committed: false,
+            forward: false,
+        }
+    }
+}
+
+/// Calls the handler. It can change everything here, so nothing stays borrowed.
+pub fn tell(kind: u32, x: f64, y: f64, text: &str, flags: u32) {
+    let e = &mut host().events;
+    let Some(handler) = e.handler else { return };
+    if e.busy {
+        e.later.push(Told { kind, x, y, text: text.to_string(), flags });
+        return;
+    }
+    e.busy = true;
+    let data = e.data;
+    pool(|| handler(data, kind, x, y, text.as_ptr(), text.len(), flags));
+    while !host().events.later.is_empty() {
+        let t = host().events.later.remove(0);
+        pool(|| handler(data, t.kind, t.x, t.y, t.text.as_ptr(), t.text.len(), t.flags));
+    }
+    let e = &mut host().events;
+    e.busy = false;
+    if e.quit {
+        e.quit = false;
+        e.handler = None;
+        pool(|| stop());
+    }
+}
+
+/// Lets `run` return.
+fn stop() {
+    let app = send(class("NSApplication\0"), "sharedApplication\0");
+    send_with(app, "stop:\0", 0);
+    // It only looks after the next event, so there has to be one.
+    // `NSEventTypeApplicationDefined`
+    let what = name(
+        "otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:\0",
+    );
+    let event = unsafe { new_event(class("NSEvent\0"), what, 15, 0.0, 0.0, 0, 0.0, 0, 0, 0, 0, 0) };
+    send_two(app, "postEvent:atStart:\0", event as usize, 1);
+}
+
+// Things that the program asks for
+
+pub fn redraw() {
+    let h = host();
+    if h.view.is_null() {
+        return;
+    }
+    if h.events.context.is_null() {
+        send_with(h.view, "setNeedsDisplay:\0", 1);
+    } else {
+        // The system forgets about this if it is drawing now.
+        redraw_soon(h.view);
+    }
+}
+
+fn redraw_soon(view: Id) {
+    let what = name("performSelector:withObject:afterDelay:\0");
+    unsafe { perform_later(view, what, name("ahomRedraw:\0"), 0, 0.0) };
+}
+
+fn drawn_again(_me: Id, _what: Id, _with: Id) {
+    redraw();
+}
+
+/// Makes what wakes the program up.
+fn prepare() {
+    let e = &mut host().alarms;
+    if !e.timer.is_null() {
+        return;
+    }
+    let context = Source { unused: [0; 9], perform: woken };
+    unsafe {
+        let mode = global("kCFRunLoopCommonModes\0");
+        // It never repeats on its own, but stays for the next time.
+        e.timer = CFRunLoopTimerCreate(0, 1e11, 1e11, 0, 0, ticked, 0);
+        CFRunLoopAddTimer(CFRunLoopGetMain(), e.timer, mode);
+        e.source = CFRunLoopSourceCreate(0, 0, &context);
+        CFRunLoopAddSource(CFRunLoopGetMain(), e.source, mode);
+    }
+}
+
+fn ticked(_timer: Id, _with: Id) {
+    tell(TICK, 0.0, 0.0, "", 0);
+}
+
+fn woken(_with: Id) {
+    tell(WAKE, 0.0, 0.0, "", 0);
+}
+
+pub fn again(ms: u64) {
+    prepare();
+    let at = unsafe { CFAbsoluteTimeGetCurrent() } + ms as f64 / 1000.0;
+    unsafe { CFRunLoopTimerSetNextFireDate(host().alarms.timer, at) };
+}
+
+/// Any thread can call this.
+pub fn wake(source: Id) {
+    if !source.is_null() {
+        unsafe {
+            CFRunLoopSourceSignal(source);
+            CFRunLoopWakeUp(CFRunLoopGetMain());
+        }
+    }
+}
+
+pub fn is_dark() -> bool {
+    let h = host();
+    if h.view.is_null() {
+        return false;
+    }
+    pool(|| { string(send(send(host().view, "effectiveAppearance\0"), "name\0")).contains("Dark") })
+}
+
+pub fn set_cursor(kind: u32) {
+    let h = host();
+    if h.events.cursor != kind.min(2) {
+        h.events.cursor = kind.min(2);
+        if !h.view.is_null() {
+            send_with(h.window, "invalidateCursorRectsForView:\0", h.view as usize);
+        }
+    }
+}
+
+pub fn set_typing(area: Option<Four>) {
+    let h = host();
+    if h.view.is_null() || h.events.typing == area {
+        return;
+    }
+    let ends = area.is_none() && !h.events.marked.is_empty();
+    h.events.typing = area;
+    let input = send(h.view, "inputContext\0");
+    if ends {
+        host().events.marked = String::new();
+        send(input, "discardMarkedText\0");
+    }
+    if area.is_some() {
+        send(input, "invalidateCharacterCoordinates\0");
+    }
+}
+
+// The view
+
+fn yes_always(_me: Id, _what: Id) -> usize {
+    1
+}
+
+fn yes_to(_me: Id, _what: Id, _about: Id) -> usize {
+    1
+}
+
+fn draw(me: Id, _what: Id, _x: f64, _y: f64, _width: f64, _height: f64) {
+    if host().events.busy {
+        redraw_soon(me);
+        return;
+    }
+    let c = send(send(class("NSGraphicsContext\0"), "currentContext\0"), "CGContext\0");
+    if c.is_null() {
+        return;
+    }
+    let [_, _, width, height] = get(me, "bounds\0");
+    let h = host();
+    let scale = float(h.window, "backingScaleFactor\0");
+    h.texts.scale = scale;
+    h.events.size = (width * scale, height * scale);
+    h.events.context = c;
+    unsafe {
+        CGContextSaveGState(c);
+        CGContextScaleCTM(c, 1.0 / scale, 1.0 / scale);
+    }
+    tell(DRAW, width, height, "", 0);
+    unsafe { CGContextRestoreGState(c) };
+    host().events.context = 0 as Id;
+}
+
+fn changed(_me: Id, _what: Id) {
+    redraw();
+}
+
+fn reset_cursors(me: Id, _what: Id) {
+    let [x, y, width, height] = get(me, "bounds\0");
+    let which = ["arrowCursor\0", "pointingHandCursor\0", "IBeamCursor\0"];
+    let cursor = send(class("NSCursor\0"), which[host().events.cursor as usize]);
+    unsafe { add_cursor(me, name("addCursorRect:cursor:\0"), x, y, width, height, cursor) };
+}
+
+// The mouse
+
+fn flags(event: Id) -> usize {
+    send(event, "modifierFlags\0") as usize
+}
+
+const SHIFT: usize = 1 << 17;
+const CONTROL: usize = 1 << 18;
+const OPTION: usize = 1 << 19;
+const COMMAND: usize = 1 << 20;
+
+/// 1 for Shift, 2 for the key of shortcuts, and 4 for the one that goes by words.
+fn held(event: Id) -> u32 {
+    let f = flags(event);
+    let one = |key: usize, bit: u32| if f & key != 0 { bit } else { 0 };
+    one(SHIFT, 1) | one(COMMAND, 2) | one(OPTION, 4)
+}
+
+/// Where the mouse is in the window, from the top left corner, and whether that is in the view.
+fn position(event: Id) -> (f64, f64, bool) {
+    let [x, y, _, _] = get(event, "locationInWindow\0");
+    let [_, _, width, height] = get(host().view, "bounds\0");
+    let y = height - y;
+    (x, y, x >= 0.0 && y >= 0.0 && x <= width && y <= height)
+}
+
+fn moved(_me: Id, _what: Id, event: Id) {
+    let (x, y, inside) = position(event);
+    let pressed = send(class("NSEvent\0"), "pressedMouseButtons\0") as usize;
+    if inside || pressed != 0 {
+        tell(MOVE, x, y, "", held(event) << 4);
+    }
+}
+
+fn pressed(me: Id, what: Id, event: Id) {
+    moved(me, what, event);
+    let (x, y, _) = position(event);
+    let time = float(event, "timestamp\0");
+    let h = host();
+    let (last, at_x, at_y, count) = h.events.click;
+    let far = ((x - at_x) * (x - at_x) + (y - at_y) * (y - at_y)).sqrt() * h.texts.scale;
+    let count = if time - last < 0.4 && far < 8.0 { (count + 1).min(3) } else { 1 };
+    h.events.click = (time, x, y, count);
+    tell(DOWN, x, y, "", count | held(event) << 4);
+}
+
+fn released(me: Id, what: Id, event: Id) {
+    moved(me, what, event);
+    let (x, y, _) = position(event);
+    tell(UP, x, y, "", held(event) << 4);
+}
+
+fn left(_me: Id, _what: Id, _event: Id) {
+    tell(LEAVE, 0.0, 0.0, "", 0);
+}
+
+fn scrolled(me: Id, what: Id, event: Id) {
+    moved(me, what, event);
+    let (x, y) = (float(event, "scrollingDeltaX\0"), float(event, "scrollingDeltaY\0"));
+    // A wheel counts in lines.
+    let by = if yes(event, "hasPreciseScrollingDeltas\0") { 1.0 } else { 40.0 };
+    tell(WHEEL, x * by, y * by, "", 0);
+}
+
+// Keys
+
+fn key_down(me: Id, _what: Id, event: Id) {
+    let e = &mut host().events;
+    let marked = !e.marked.is_empty();
+    (e.committed, e.forward, e.written) = (false, false, None);
+    if e.typing.is_some() {
+        e.in_key = true;
+        let list = send_with(class("NSArray\0"), "arrayWithObject:\0", event as usize);
+        // This calls `insert`, `set_marked` or `command`.
+        send_with(me, "interpretKeyEvents:\0", list as usize);
+        host().events.in_key = false;
+    }
+    let e = &mut host().events;
+    let theirs = e.committed || !e.marked.is_empty() || marked;
+    if !theirs || e.forward {
+        let written = e.written.take();
+        key(event, written);
+    }
+}
+
+fn is_control(c: char) -> bool {
+    let n = c as u32;
+    n < 32 || 127 <= n && n < 160
+}
+
+/// Tells about a key, and about what it writes.
+fn key(event: Id, written: Option<String>) {
+    let f = flags(event);
+    let text = string(send(event, "characters\0"));
+    let code = send(event, "keyCode\0") as usize & 0xffff;
+    let named = match code {
+        36 | 76 => "Enter",
+        48 => "Tab",
+        49 => "Space",
+        51 => "Backspace",
+        117 => "Delete",
+        53 => "Escape",
+        123 => "Left",
+        124 => "Right",
+        126 => "Up",
+        125 => "Down",
+        115 => "Home",
+        119 => "End",
+        116 => "PageUp",
+        121 => "PageDown",
+        _ => "",
+    };
+    let command = f & COMMAND != 0 || f & CONTROL != 0 && f & OPTION == 0;
+    let keys = held(event);
+    if !named.is_empty() {
+        tell(KEY, 0.0, 0.0, named, keys);
+        if named == "Space" && !command {
+            tell(TYPED, 0.0, 0.0, &written.unwrap_or(" ".to_string()), 0);
+        }
+        return;
+    }
+    // What the key says without the other keys that are held, except for Shift.
+    let text = if f & (COMMAND | CONTROL) != 0 {
+        string(send(event, "charactersIgnoringModifiers\0"))
+    } else {
+        text
+    };
+    let Some(first) = text.chars().next() else { return };
+    // The system has characters of its own for keys such as F1.
+    if 0xf700 <= first as u32 && first as u32 <= 0xf8ff {
+        return;
+    }
+    tell(KEY, 0.0, 0.0, &text, keys);
+    let text = written.unwrap_or(text);
+    if !command && !text.chars().any(|c| is_control(c)) {
+        tell(TYPED, 0.0, 0.0, &text, 0);
+    }
+}
+
+fn cancelled(_me: Id, _what: Id, _from: Id) {
+    let app = send(class("NSApplication\0"), "sharedApplication\0");
+    let event = send(app, "currentEvent\0");
+    // `NSEventTypeKeyDown`
+    if !event.is_null() && send(event, "type\0") as usize == 10 {
+        key(event, None);
+    }
+}
+
+// Input methods
+
+fn has_marked(_me: Id, _what: Id) -> usize {
+    if host().events.marked.is_empty() { 0 } else { 1 }
+}
+
+fn set_marked(
+    _me: Id,
+    _what: Id,
+    text: Id,
+    _at: usize,
+    _len: usize,
+    _instead: usize,
+    _instead_len: usize,
+) {
+    let text = string(text);
+    host().events.marked = text.clone();
+    tell(COMPOSE, 0.0, 0.0, &text, 0);
+}
+
+fn unmark(me: Id, _what: Id) {
+    host().events.marked = String::new();
+    send(send(me, "inputContext\0"), "discardMarkedText\0");
+    tell(COMPOSE, 0.0, 0.0, "", 0);
+}
+
+fn insert(_me: Id, _what: Id, text: Id, _instead: usize, _instead_len: usize) {
+    let text = string(text);
+    let e = &mut host().events;
+    if text.chars().next().is_none_or(|c| is_control(c)) {
+        return;
+    }
+    if !e.marked.is_empty() {
+        e.marked = String::new();
+        e.committed = true;
+        tell(COMPOSE, 0.0, 0.0, "", 0);
+        tell(TYPED, 0.0, 0.0, &text, 0);
+    } else if e.in_key {
+        // The key itself comes first.
+        let before = e.written.take().unwrap_or(String::new());
+        e.written = Some("{before}{text}");
+    } else {
+        // It comes from somewhere else, such as the list of emojis.
+        tell(TYPED, 0.0, 0.0, &text, 0);
+    }
+}
+
+fn command(_me: Id, _what: Id, _which: Id) {
+    let e = &mut host().events;
+    if !e.committed {
+        e.forward = true;
+    }
+}
+
+fn attributes(_me: Id, _what: Id) -> Id {
+    send(class("NSArray\0"), "array\0")
+}
+
+fn no_text(_me: Id, _what: Id, _at: usize, _len: usize, _out: Id) -> Id {
+    0 as Id
+}
+
+fn no_index(_me: Id, _what: Id, _x: f64, _y: f64) -> usize {
+    0
+}
+
+/// Answers what only an invocation can: ranges and rectangles.
+fn forward(me: Id, what: Id, call: Id) {
+    let which = send(call, "selector\0");
+    let answer = |at: usize| send_with(call, "setReturnValue:\0", at);
+    if which == name("markedRange\0") || which == name("selectedRange\0") {
+        let units = host().events.marked.chars().map(|c| if c as u32 > 0xffff { 2 } else { 1 });
+        let units: usize = units.sum();
+        // `NSNotFound`
+        let none: [usize; 2] = [0x7fff_ffff_ffff_ffff, 0];
+        let marked = which == name("markedRange\0") && units > 0;
+        let range = if marked { [0, units] } else { none };
+        answer(range.as_ptr() as usize);
+    } else if which == name("firstRectForCharacterRange:actualRange:\0") {
+        let area = readers::on_screen(host().events.typing.unwrap_or([0.0; 4]));
+        answer(area.as_ptr() as usize);
+    } else {
+        send_above(me, class("NSView\0"), what, call);
+    }
+}
+
+// The window
+
+fn should_close(_me: Id, _what: Id, _window: Id) -> usize {
+    tell(CLOSE, 0.0, 0.0, "", 0);
+    0
+}
+
+fn got_focus(_me: Id, _what: Id, _about: Id) {
+    tell(FOCUS, 0.0, 0.0, "", 1);
+    readers::got_focus();
+}
+
+fn lost_focus(_me: Id, _what: Id, _about: Id) {
+    tell(FOCUS, 0.0, 0.0, "", 0);
+}
+
+fn make_classes() {
+    let c = Class::new("AhomView\0", "NSView\0");
+    c.protocol("NSTextInputClient\0");
+    c.protocol("NSWindowDelegate\0");
+    for what in ["isFlipped\0", "isOpaque\0", "acceptsFirstResponder\0"] {
+        c.method(what, "B@:\0", yes_always);
+    }
+    // Without the last one, some keys such as Ctrl and Tab would not come.
+    for what in ["acceptsFirstMouse:\0", "_wantsKeyDownForEvent:\0"] {
+        c.method(what, "B@:@\0", yes_to);
+    }
+    c.method("drawRect:\0", "v@:{{CGRect={{CGPoint=dd}}{{CGSize=dd}}}}\0", draw);
+    c.method("ahomRedraw:\0", "v@:@\0", drawn_again);
+    c.method("viewDidChangeEffectiveAppearance\0", "v@:\0", changed);
+    c.method("resetCursorRects\0", "v@:\0", reset_cursors);
+
+    c.method("mouseDown:\0", "v@:@\0", pressed);
+    c.method("mouseUp:\0", "v@:@\0", released);
+    c.method("mouseExited:\0", "v@:@\0", left);
+    c.method("scrollWheel:\0", "v@:@\0", scrolled);
+    for what in [
+        "mouseMoved:\0",
+        "mouseDragged:\0",
+        "rightMouseDown:\0",
+        "rightMouseUp:\0",
+        "rightMouseDragged:\0",
+        "otherMouseDown:\0",
+        "otherMouseUp:\0",
+        "otherMouseDragged:\0",
+    ] {
+        c.method(what, "v@:@\0", moved);
+    }
+
+    c.method("keyDown:\0", "v@:@\0", key_down);
+    c.method("cancelOperation:\0", "v@:@\0", cancelled);
+    c.method("hasMarkedText\0", "B@:\0", has_marked);
+    c.method(
+        "setMarkedText:selectedRange:replacementRange:\0",
+        "v@:@{{_NSRange=QQ}}{{_NSRange=QQ}}\0",
+        set_marked,
+    );
+    c.method("unmarkText\0", "v@:\0", unmark);
+    c.method("insertText:replacementRange:\0", "v@:@{{_NSRange=QQ}}\0", insert);
+    c.method("doCommandBySelector:\0", "v@::\0", command);
+    c.method("validAttributesForMarkedText\0", "@@:\0", attributes);
+    c.method(
+        "attributedSubstringForProposedRange:actualRange:\0",
+        "@@:{{_NSRange=QQ}}^{{_NSRange=QQ}}\0",
+        no_text,
+    );
+    c.method("characterIndexForPoint:\0", "Q@:{{CGPoint=dd}}\0", no_index);
+    c.forwarded("markedRange\0", "{{_NSRange=QQ}}@:\0");
+    c.forwarded("selectedRange\0", "{{_NSRange=QQ}}@:\0");
+    c.forwarded(
+        "firstRectForCharacterRange:actualRange:\0",
+        "{{CGRect={{CGPoint=dd}}{{CGSize=dd}}}}@:{{_NSRange=QQ}}^{{_NSRange=QQ}}\0",
+    );
+    c.method("forwardInvocation:\0", "v@:@\0", forward);
+
+    c.method("windowShouldClose:\0", "B@:@\0", should_close);
+    c.method("windowDidChangeBackingProperties:\0", "v@:@\0", drawn_again);
+    c.method("windowDidBecomeKey:\0", "v@:@\0", got_focus);
+    c.method("windowDidResignKey:\0", "v@:@\0", lost_focus);
+
+    c.method("accessibilityChildren\0", "@@:\0", readers::view_parts);
+    c.method("accessibilityFocusedUIElement\0", "@@:\0", readers::view_focus);
+    c.method("accessibilityHitTest:\0", "@@:{{CGPoint=dd}}\0", readers::view_hit);
+    c.done();
+    readers::make_class();
+
+    let c = Class::new("AhomMenu\0", "NSObject\0");
+    c.method("leave:\0", "v@:@\0", leave);
+    c.done();
+}
+
+/// "Quit" closes the window, so that the program can end as it wants.
+fn leave(_me: Id, _what: Id, _from: Id) {
+    tell(CLOSE, 0.0, 0.0, "", 0);
+}
+
+// The menu
+
+fn add_item(menu: Id, title: &str, action: &str, key: &str) -> Id {
+    let (title, key) = (Owned::text(title), Owned::text(key));
+    let action = if action.is_empty() { 0 } else { name(action) as usize };
+    let item = send(class("NSMenuItem\0"), "alloc\0");
+    let what = "initWithTitle:action:keyEquivalent:\0";
+    let item = Owned::new(send_three(item, what, title.at(), action, key.at()));
+    send_with(menu, "addItem:\0", item.at());
+    item.0
+}
+
+fn add_line(menu: Id) {
+    send_with(menu, "addItem:\0", send(class("NSMenuItem\0"), "separatorItem\0") as usize);
+}
+
+fn make_menu(app: Id) {
+    let info = send(class("NSProcessInfo\0"), "processInfo\0");
+    let program = string(send(info, "processName\0"));
+    let new = || Owned::new(send(class("NSMenu\0"), "new\0"));
+    let (bar, menu, services) = (new(), new(), new());
+    let first = add_item(bar.0, "", "", "");
+    add_item(menu.0, &"About {program}", "orderFrontStandardAboutPanel:\0", "");
+    add_line(menu.0);
+    let item = add_item(menu.0, "Services", "", "");
+    send_with(item, "setSubmenu:\0", services.at());
+    add_item(menu.0, &"Hide {program}", "hide:\0", "h");
+    let others = add_item(menu.0, "Hide Others", "hideOtherApplications:\0", "h");
+    send_with(others, "setKeyEquivalentModifierMask:\0", OPTION | COMMAND);
+    add_item(menu.0, "Show All", "unhideAllApplications:\0", "");
+    add_line(menu.0);
+    let quit = add_item(menu.0, &"Quit {program}", "leave:\0", "q");
+    // It stays as long as the program.
+    send_with(quit, "setTarget:\0", send(class("AhomMenu\0"), "new\0") as usize);
+    send_with(first, "setSubmenu:\0", menu.at());
+    send_with(app, "setServicesMenu:\0", services.at());
+    send_with(app, "setMainMenu:\0", bar.at());
+}
+
+/// Whether anybody could see a window.
+fn has_screen() -> bool {
+    let session = Owned::new(unsafe { CGSessionCopyCurrentDictionary() });
+    !session.is_none()
+}
+
+/// Opens a window, and calls `handler` for each event until the program quits.
+pub fn run(title: &str, width: f64, height: f64, handler: Handler, data: *mut u8) -> i32 {
+    if !has_screen() || !host().window.is_null() {
+        let why = "no window can open: there is no screen, or there is a window already\n";
+        unsafe { write(2, why.as_ptr(), why.len()) };
+        return 1;
+    }
+    let app = send(class("NSApplication\0"), "sharedApplication\0");
+    if class("AhomView\0").is_null() {
+        make_classes();
+        // Programs without a bundle would have no icon and no menu.
+        send_with(app, "setActivationPolicy:\0", 0);
+        make_menu(app);
+    }
+    prepare();
+
+    // A title, and buttons to close, to minimize and to change the size.
+    let what = name("initWithContentRect:styleMask:backing:defer:\0");
+    let window = send(class("NSWindow\0"), "alloc\0");
+    let window = unsafe { new_window(window, what, 0.0, 0.0, width, height, 15, 2, false) };
+    send_with(window, "setReleasedWhenClosed:\0", 0);
+    let title = Owned::text(title);
+    send_with(window, "setTitle:\0", title.at());
+    let view = send(class("AhomView\0"), "alloc\0");
+    let view = send_area(view, "initWithFrame:\0", [0.0, 0.0, width, height]);
+    let h = host();
+    (h.window, h.view) = (window, view);
+    (h.events.handler, h.events.data) = (Some(handler), data);
+    send_with(view, "setWantsLayer:\0", 1);
+    // `NSViewLayerContentsRedrawDuringViewResize`
+    send_with(view, "setLayerContentsRedrawPolicy:\0", 2);
+    // It hears when the mouse comes, moves and goes, all over a window that has the focus.
+    let area = send(class("NSTrackingArea\0"), "alloc\0");
+    let what = name("initWithRect:options:owner:userInfo:\0");
+    let area = Owned::new(unsafe { new_area(area, what, 0.0, 0.0, 0.0, 0.0, 0x223, view, 0) });
+    send_with(view, "addTrackingArea:\0", area.at());
+    send_with(window, "setContentView:\0", view as usize);
+    send_with(window, "setDelegate:\0", view as usize);
+    send_with(window, "makeFirstResponder:\0", view as usize);
+    send(window, "center\0");
+    h.texts.scale = float(window, "backingScaleFactor\0");
+    send_with(window, "makeKeyAndOrderFront:\0", 0);
+    send_with(app, "activateIgnoringOtherApps:\0", 1);
+    // It opens behind others if the system does not let it come to the front.
+    if !yes(window, "isKeyWindow\0") {
+        tell(FOCUS, 0.0, 0.0, "", 0);
+    }
+    send(app, "run\0");
+
+    let h = host();
+    (h.window, h.view) = (0 as Id, 0 as Id);
+    h.events = Events::new();
+    h.readers = readers::Readers::new();
+    send_with(window, "setDelegate:\0", 0);
+    send_with(window, "orderOut:\0", 0);
+    send(window, "close\0");
+    send(window, "release\0");
+    send(view, "release\0");
+    // The program may do something else for a while before it ends.
+    send(class("CATransaction\0"), "flush\0");
+    0
+}

@@ -444,6 +444,7 @@ language-servers = ["ahom"]
 | `crates/ahom_lsp` | language server |
 | `crates/ahom` | the `ahom` command |
 | `compiler` | the compiler in Ahom, so far its first parts |
+| `compiler/ui` | what `crates/ahom_ui` does, in Ahom, for macOS on ARM |
 | `tests/spec/` | programs that test each rule of the specification |
 
 Run the tests with `cargo test`. They fail if a rule marked as working has no test program.

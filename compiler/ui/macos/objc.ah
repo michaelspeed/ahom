@@ -1,0 +1,270 @@
+//! Objects of the system: how to call their methods, and how to make classes in Ahom.
+//!
+//! On ARM, a rectangle that a method takes is the same as four numbers. Ahom has no word for the
+//! rectangles and ranges that methods give back, so `get` asks for those by name, and an answer of
+//! this kind goes through `forwardInvocation:`.
+
+pub type Id = *mut u8;
+
+/// Two or four numbers that belong together, in the order of the system.
+pub type Four = [f64; 4];
+
+extern "C" {
+    fn objc_getClass(name: *const u8) -> Id;
+    fn objc_getProtocol(name: *const u8) -> Id;
+    fn objc_allocateClassPair(parent: Id, name: *const u8, extra: usize) -> Id;
+    fn objc_registerClassPair(class: Id);
+    fn class_addMethod(class: Id, name: Id, code: usize, types: *const u8) -> bool;
+    fn class_addProtocol(class: Id, protocol: Id) -> bool;
+    fn sel_registerName(name: *const u8) -> Id;
+    fn objc_autoreleasePoolPush() -> Id;
+    fn objc_autoreleasePoolPop(pool: Id);
+    fn dlsym(from: isize, name: *const u8) -> *const usize;
+    fn CFRetain(x: Id) -> Id;
+    fn CFRelease(x: Id);
+    fn CFStringCreateWithBytes(
+        how: usize,
+        text: *const u8,
+        len: usize,
+        encoding: u32,
+        marked: bool,
+    ) -> Id;
+
+    #[link_name = "objc_msgSend"]
+    fn send0(to: Id, what: Id) -> Id;
+    #[link_name = "objc_msgSend"]
+    fn send1(to: Id, what: Id, a: Id) -> Id;
+    #[link_name = "objc_msgSend"]
+    fn send2(to: Id, what: Id, a: Id, b: Id) -> Id;
+    #[link_name = "objc_msgSend"]
+    fn send3(to: Id, what: Id, a: Id, b: Id, c: Id) -> Id;
+    #[link_name = "objc_msgSend"]
+    fn send_number(to: Id, what: Id, a: f64) -> Id;
+    #[link_name = "objc_msgSend"]
+    fn send_numbers(to: Id, what: Id, a: f64, b: f64) -> Id;
+    #[link_name = "objc_msgSend"]
+    fn send_rect(to: Id, what: Id, x: f64, y: f64, width: f64, height: f64) -> Id;
+    #[link_name = "objc_msgSend"]
+    fn get_number(to: Id, what: Id) -> f64;
+    #[link_name = "objc_msgSend"]
+    fn get_bool(to: Id, what: Id) -> bool;
+    #[link_name = "objc_msgSend"]
+    fn get_bool1(to: Id, what: Id, a: Id) -> bool;
+    #[link_name = "objc_msgSendSuper"]
+    fn send_super(to: *const Above, what: Id, a: Id) -> Id;
+}
+
+/// An object, and the class whose method is meant.
+struct Above {
+    me: Id,
+    class: Id,
+}
+
+/// The name of a method. All names here end with a zero, as C wants it.
+pub fn name(s: &str) -> Id {
+    unsafe { sel_registerName(s.as_ptr()) }
+}
+
+pub fn class(s: &str) -> Id {
+    unsafe { objc_getClass(s.as_ptr()) }
+}
+
+pub const NONE: usize = 0;
+
+/// Calls a method.
+pub fn send(to: Id, what: &str) -> Id {
+    unsafe { send0(to, name(what)) }
+}
+
+/// Calls a method with an object, a whole number or a yes or no.
+pub fn send_with(to: Id, what: &str, a: usize) -> Id {
+    unsafe { send1(to, name(what), a as Id) }
+}
+
+pub fn send_two(to: Id, what: &str, a: usize, b: usize) -> Id {
+    unsafe { send2(to, name(what), a as Id, b as Id) }
+}
+
+pub fn send_three(to: Id, what: &str, a: usize, b: usize, c: usize) -> Id {
+    unsafe { send3(to, name(what), a as Id, b as Id, c as Id) }
+}
+
+pub fn send_float(to: Id, what: &str, a: f64) -> Id {
+    unsafe { send_number(to, name(what), a) }
+}
+
+pub fn send_floats(to: Id, what: &str, a: f64, b: f64) -> Id {
+    unsafe { send_numbers(to, name(what), a, b) }
+}
+
+pub fn send_area(to: Id, what: &str, a: Four) -> Id {
+    unsafe { send_rect(to, name(what), a[0], a[1], a[2], a[3]) }
+}
+
+pub fn float(from: Id, what: &str) -> f64 {
+    unsafe { get_number(from, name(what)) }
+}
+
+pub fn yes(from: Id, what: &str) -> bool {
+    unsafe { get_bool(from, name(what)) }
+}
+
+pub fn yes_with(from: Id, what: &str, a: usize) -> bool {
+    unsafe { get_bool1(from, name(what), a as Id) }
+}
+
+/// Lets the class `class` handle a method that its subclass has, too.
+pub fn send_above(me: Id, class: Id, what: Id, a: Id) -> Id {
+    let to = Above { me, class };
+    unsafe { send_super(&to, what, a) }
+}
+
+/// A property that is a point, a size or a rectangle.
+pub fn get(from: Id, what: &str) -> Four {
+    let mut out: Four = [0.0; 4];
+    let key = Owned::text(what);
+    let value = send_with(from, "valueForKey:\0", key.0 as usize);
+    if !value.is_null() {
+        send_with(value, "getValue:\0", out.as_mut_ptr() as usize);
+    }
+    out
+}
+
+/// Runs something, and then lets go of the objects that only lived for it.
+pub fn pool<R, F: FnOnce() -> R>(f: F) -> R {
+    let pool = unsafe { objc_autoreleasePoolPush() };
+    let out = f();
+    unsafe { objc_autoreleasePoolPop(pool) };
+    out
+}
+
+/// Where something of the system with a name is, or 0.
+pub fn place(name: &str) -> usize {
+    // `RTLD_DEFAULT`
+    unsafe { dlsym(-2, name.as_ptr()) as usize }
+}
+
+/// An object that has a name in C.
+pub fn global(name: &str) -> Id {
+    let at = place(name);
+    if at == 0 { NONE as Id } else { unsafe { *(at as *const Id) } }
+}
+
+/// The address of a function, for C.
+pub fn code<F: Copy>(f: F) -> usize {
+    unsafe { *(&f as *const F as *const usize) }
+}
+
+/// An object that lives as long as this does.
+pub struct Owned(pub Id);
+
+impl Owned {
+    /// Takes over an object that somebody made for us.
+    pub fn new(x: Id) -> Owned {
+        Owned(x)
+    }
+
+    /// Shares an object that belongs to somebody else.
+    pub fn share(x: Id) -> Owned {
+        if !x.is_null() {
+            unsafe { CFRetain(x) };
+        }
+        Owned(x)
+    }
+
+    /// A text of the system.
+    pub fn text(s: &str) -> Owned {
+        // Names end with a zero, which is not a part of them.
+        let len = if s.ends_with("\0") { s.len() - 1 } else { s.len() };
+        // `kCFStringEncodingUTF8`
+        Owned(unsafe { CFStringCreateWithBytes(0, s.as_ptr(), len, 0x0800_0100, false) })
+    }
+
+    pub fn is_none(&self) -> bool {
+        self.0.is_null()
+    }
+
+    pub fn at(&self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CFRelease(self.0) };
+        }
+    }
+}
+
+struct Bytes {
+    ptr: *const u8,
+    len: usize,
+}
+
+/// Bytes in memory.
+pub fn bytes(ptr: *const u8, len: usize) -> &[u8] {
+    let b = Bytes { ptr, len };
+    unsafe { (&b as *const Bytes as *const &[u8]).read() }
+}
+
+pub fn bytes_of(s: &str) -> &[u8] {
+    bytes(s.as_ptr(), s.len())
+}
+
+/// Bytes in memory that are a text already.
+pub fn text_at(ptr: *const u8, len: usize) -> &str {
+    let b = Bytes { ptr, len };
+    unsafe { (&b as *const Bytes as *const &str).read() }
+}
+
+/// The text of a text of the system, with or without looks.
+pub fn string(from: Id) -> String {
+    if from.is_null() {
+        return String::new();
+    }
+    let looks = yes_with(from, "isKindOfClass:\0", class("NSAttributedString\0") as usize);
+    let plain = if looks { send(from, "string\0") } else { from };
+    // `NSUTF8StringEncoding`, where half of a character may be lost.
+    let data = send_two(plain, "dataUsingEncoding:allowLossyConversion:\0", 4, 1);
+    if data.is_null() {
+        return String::new();
+    }
+    let len = send(data, "length\0") as usize;
+    if len == 0 {
+        return String::new();
+    }
+    text_at(send(data, "bytes\0") as *const u8, len).to_string()
+}
+
+/// A class of our own.
+pub struct Class(pub Id);
+
+impl Class {
+    pub fn new(name: &str, parent: &str) -> Class {
+        Class(unsafe { objc_allocateClassPair(class(parent), name.as_ptr(), 0) })
+    }
+
+    pub fn protocol(&self, name: &str) {
+        let p = unsafe { objc_getProtocol(name.as_ptr()) };
+        if !p.is_null() {
+            unsafe { class_addProtocol(self.0, p) };
+        }
+    }
+
+    /// Adds a method, whose function starts with the object and the name.
+    pub fn method<F: Copy>(&self, what: &str, types: &str, f: F) {
+        unsafe { class_addMethod(self.0, name(what), code(f), types.as_ptr()) };
+    }
+
+    /// Adds a method that `forwardInvocation:` answers.
+    pub fn forwarded(&self, what: &str, types: &str) {
+        let to = place("_objc_msgForward\0");
+        unsafe { class_addMethod(self.0, name(what), to, types.as_ptr()) };
+    }
+
+    pub fn done(self) -> Id {
+        unsafe { objc_registerClassPair(self.0) };
+        self.0
+    }
+}
