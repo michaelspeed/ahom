@@ -671,6 +671,54 @@ fn packages_come_from_git() {
     assert_eq!(run().1, "2\n");
 }
 
+/// The compiler in Ahom has to understand every program like this one does.
+#[test]
+fn both_compilers_agree() {
+    let f = Folder::new("both");
+    let exe = f.0.join(format!("ahomc{}", std::env::consts::EXE_SUFFIX));
+    let (status, _, err) = ahom(&["build", "compiler", "-o", exe.to_str().unwrap()]);
+    assert_eq!((status, err.as_str()), (0, ""));
+    let mut files = Vec::new();
+    let places = [
+        "compiler/src",
+        "examples",
+        "tests/spec",
+        "crates/ahom_check/src",
+        "crates/ahom_check/src/std",
+    ];
+    for place in places {
+        let all = std::fs::read_dir(root().join(place)).unwrap().map(|e| e.unwrap().path());
+        files.extend(all.filter(|p| p.extension().is_some_and(|e| e == "ah")));
+    }
+    files.sort();
+    assert!(files.len() > 100);
+    let run = |what: &str, files: &[PathBuf]| {
+        let out = Command::new(&exe).arg(what).args(files).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for what in ["tokens", "tree"] {
+        let ours = |path: &PathBuf| {
+            let (mut map, text) = (SourceMap::default(), std::fs::read_to_string(path).unwrap());
+            let id = map.add(path.display().to_string(), text.clone());
+            let (mut out, diags) = if what == "tokens" {
+                let l = ahom_syntax::lexer::lex(id, &text);
+                (format!("{:?}\n{:?}\n", l.tokens, l.comments), l.diags)
+            } else {
+                let parsed = ahom_syntax::parser::parse(id, &text);
+                (format!("{:?}\n", parsed.file), parsed.diags)
+            };
+            out.extend(diags.iter().map(|d| d.render(&map)));
+            out
+        };
+        if run(what, &files) == files.iter().map(ours).collect::<String>() {
+            continue;
+        }
+        let other = files.iter().find(|f| run(what, &[f.to_path_buf()]) != ours(f));
+        panic!("the two compilers do not agree on the {what} of {}", other.unwrap().display());
+    }
+}
+
 #[test]
 fn tests_are_measured() {
     let f = Folder::new("bench");

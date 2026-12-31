@@ -96,7 +96,9 @@ pub struct Iter {
     start: usize,
     end: usize,
     stride: usize,
-    /// 1 if the items are references into a list, plus 2 if they come last to first.
+    /// 1 if the items are references into a list, plus 2 if they come last to first. With 4 more,
+    /// the items are parts of the text at `ptr`, and `stride` says which ones: 0 for characters,
+    /// 1 for bytes, 2 for lines and 3 for words.
     mode: usize,
 }
 
@@ -861,7 +863,8 @@ unsafe fn write(d: &Desc, p: P, n: usize, debug: bool, out: &mut String) {
                 out.push(']');
             }
             ITER => {
-                let it = &*(p as *const Iter);
+                let all = whole(&*(p as *const Iter));
+                let it = &all.it;
                 out.push('[');
                 let mut spare = null_mut();
                 for i in 0..it.end - it.start {
@@ -1385,26 +1388,100 @@ pub unsafe extern "C" fn ahom_reverse(d: &Desc, p: P, n: usize) {
     }
 }
 
-fn hand_out<T>(items: Vec<T>) -> Iter {
-    let mut v = std::mem::ManuallyDrop::new(items.into_boxed_slice());
-    let n = v.len();
-    Iter { ptr: v.as_mut_ptr() as P, cap: n, start: 0, end: n, stride: 0, mode: 0 }
-}
-
 fn fat(s: &str) -> Fat {
     Fat { ptr: s.as_ptr() as P, meta: s.len() }
 }
 
-/// `chars`, `bytes`, `lines` and `split_whitespace`.
+/// `chars`, `bytes`, `lines` and `split_whitespace`. Nothing is looked for until it is asked for.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ahom_pieces(ptr: *const u8, len: usize, what: u32, out: &mut Iter) {
-    let s = unsafe { text(ptr, len) };
-    *out = match what {
-        0 => hand_out(s.chars().collect()),
-        1 => hand_out(s.bytes().collect()),
-        2 => hand_out(s.lines().map(fat).collect()),
-        _ => hand_out(s.split_whitespace().map(fat).collect()),
+pub unsafe extern "C" fn ahom_pieces(ptr: P, len: usize, what: u32, out: &mut Iter) {
+    *out = Iter { ptr, cap: 0, start: 0, end: len, stride: what as usize, mode: 5 };
+}
+
+/// One part of a text.
+enum Piece<'a> {
+    Char(char),
+    Byte(u8),
+    Text(&'a str),
+}
+
+/// Takes the next part of the text that an iterator walks.
+fn piece<'a>(it: &mut Iter) -> Option<Piece<'a>> {
+    if it.start >= it.end {
+        return None;
+    }
+    let back = it.mode & 2 != 0;
+    if it.stride == 1 {
+        let at = if back { it.end - 1 } else { it.start };
+        if back {
+            it.end -= 1
+        } else {
+            it.start += 1
+        }
+        return Some(Piece::Byte(unsafe { *it.ptr.add(at) }));
+    }
+    let s: &'a str = unsafe { text(it.ptr.add(it.start), it.end - it.start) };
+    if it.stride == 0 {
+        let mut all = s.chars();
+        let c = if back { all.next_back()? } else { all.next()? };
+        if back {
+            it.end -= c.len_utf8()
+        } else {
+            it.start += c.len_utf8()
+        }
+        return Some(Piece::Char(c));
+    }
+    let found = match (it.stride, back) {
+        (2, false) => s.lines().next(),
+        (2, true) => s.lines().next_back(),
+        (_, false) => s.split_whitespace().next(),
+        (_, true) => s.split_whitespace().next_back(),
     };
+    let Some(found) = found else {
+        it.start = it.end;
+        return None;
+    };
+    let lo = found.as_ptr() as usize - s.as_ptr() as usize;
+    if back {
+        it.end = it.start + lo;
+    } else {
+        let rest = &s[lo + found.len()..];
+        let over = match it.stride {
+            2 if rest.starts_with("\r\n") => 2,
+            2 if !rest.is_empty() => 1,
+            _ => 0,
+        };
+        it.start += lo + found.len() + over;
+    }
+    Some(Piece::Text(found))
+}
+
+/// The same items in a list, for whoever looks at all of them at once.
+struct Whole {
+    it: Iter,
+    _chars: Vec<char>,
+    _bytes: Vec<u8>,
+    _texts: Vec<Fat>,
+}
+
+fn whole(from: &Iter) -> Whole {
+    let (mut it, mut chars, mut bytes, mut texts) = (*from, Vec::new(), Vec::new(), Vec::new());
+    if it.mode & 4 != 0 {
+        while let Some(x) = piece(&mut it) {
+            match x {
+                Piece::Char(c) => chars.push(c),
+                Piece::Byte(b) => bytes.push(b),
+                Piece::Text(t) => texts.push(fat(t)),
+            }
+        }
+        let (ptr, end) = match it.stride {
+            0 => (chars.as_ptr() as P, chars.len()),
+            1 => (bytes.as_ptr() as P, bytes.len()),
+            _ => (texts.as_ptr() as P, texts.len()),
+        };
+        it = Iter { ptr, cap: 0, start: 0, end, stride: 0, mode: 0 };
+    }
+    Whole { it, _chars: chars, _bytes: bytes, _texts: texts }
 }
 
 /// `contains`, `starts_with` and `ends_with`.
@@ -1470,6 +1547,17 @@ pub unsafe extern "C" fn ahom_part(
 /// Moves the next item to `out`. Gives 0 if there is none.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ahom_next(d: &Desc, it: &mut Iter, out: P) -> u8 {
+    if it.mode & 4 != 0 {
+        unsafe {
+            match piece(it) {
+                Some(Piece::Char(c)) => *(out as *mut char) = c,
+                Some(Piece::Byte(b)) => *out = b,
+                Some(Piece::Text(t)) => *(out as *mut Fat) = fat(t),
+                None => return 0,
+            }
+        }
+        return 1;
+    }
     if it.start >= it.end {
         return 0;
     }
@@ -1666,7 +1754,8 @@ unsafe fn sketch(d: &Desc, p: P, n: usize, out: &mut String) {
                 many(out, of, q, n);
             }
             ITER => {
-                let it = &*(p as *const Iter);
+                let all = whole(&*(p as *const Iter));
+                let it = &all.it;
                 out.push('[');
                 let mut spare = null_mut();
                 for i in 0..(it.end - it.start).min(LONGEST) {
@@ -1815,7 +1904,8 @@ unsafe fn difference(d: &Desc, a: P, b: P, n: (usize, usize), open: &Open) -> Op
                 })
             }
             ITER => {
-                let (x, y) = (&*(a as *const Iter), &*(b as *const Iter));
+                let (x, y) = (whole(&*(a as *const Iter)), whole(&*(b as *const Iter)));
+                let (x, y) = (&x.it, &y.it);
                 if x.end - x.start != y.end - y.start {
                     return Some(String::new());
                 }

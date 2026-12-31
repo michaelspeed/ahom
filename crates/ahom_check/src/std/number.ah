@@ -163,7 +163,9 @@ impl isize {
 
     /// The nearest number to the product that fits.
     pub fn saturating_mul(self, rhs: isize) -> isize {
-        self.checked_mul(rhs).unwrap_or(if (self < 0) == (rhs < 0) { isize::MAX } else { isize::MIN })
+        self.checked_mul(
+            rhs,
+        ).unwrap_or(if (self < 0) == (rhs < 0) { isize::MAX } else { isize::MIN })
     }
 
     /// The number that digits of a system with `base` digits stand for, up to 36.

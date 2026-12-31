@@ -58,3 +58,29 @@ fn main() {
 fn main() {
     host_print("x");
 }
+
+//# parts_from_both_ends: run
+fn main() {
+    let text = "a b\r\n\n  ß€ c \nlast\r";
+    println("{text.lines().collect():?}");
+    println("{text.lines().rev().collect():?}");
+    println("{text.split_whitespace().collect():?}");
+    println("{text.split_whitespace().rev().collect():?}");
+    println("{"aß€".chars().rev().collect():?} {"aß".bytes().rev().collect():?}");
+    let mut words = "one two three four".split_whitespace();
+    let first = words.next();
+    let mut words = words.rev();
+    let last = words.next();
+    println("{first:?} {last:?} {words.rev().collect():?}");
+    let mut lines = "1\n2\n3\n".lines();
+    lines.next();
+    println("{lines.collect():?} {"".lines().count()} {"  ".split_whitespace().count()}");
+}
+
+//= ["a b", "", "  ß€ c ", "last\r"]
+//= ["last\r", "  ß€ c ", "", "a b"]
+//= ["a", "b", "ß€", "c", "last"]
+//= ["last", "c", "ß€", "b", "a"]
+//= ['€', 'ß', 'a'] [159, 195, 97]
+//= Some("one") Some("four") ["two", "three"]
+//= ["2", "3"] 0 0
