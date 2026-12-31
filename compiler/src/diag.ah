@@ -19,7 +19,7 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
-    pub fn error(code: &str, span: Span, message: &str) -> Diagnostic {
+    pub fn error(code: &str, span: Span, message: impl Display) -> Diagnostic {
         Diagnostic {
             severity: Severity::Error,
             code: code.to_string(),
@@ -30,21 +30,21 @@ impl Diagnostic {
         }
     }
 
-    pub fn warning(code: &str, span: Span, message: &str) -> Diagnostic {
+    pub fn warning(code: &str, span: Span, message: impl Display) -> Diagnostic {
         Diagnostic { severity: Severity::Warning, ..Diagnostic::error(code, span, message) }
     }
 
-    pub fn label(mut self, label: &str) -> Diagnostic {
+    pub fn label(mut self, label: impl Display) -> Diagnostic {
         self.label = label.to_string();
         self
     }
 
-    pub fn help(mut self, text: &str) -> Diagnostic {
+    pub fn help(mut self, text: impl Display) -> Diagnostic {
         self.notes.push((None, text.to_string()));
         self
     }
 
-    pub fn see(mut self, span: Span, text: &str) -> Diagnostic {
+    pub fn see(mut self, span: Span, text: impl Display) -> Diagnostic {
         self.notes.push((Some(span), text.to_string()));
         self
     }

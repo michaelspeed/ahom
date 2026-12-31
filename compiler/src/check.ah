@@ -1,5 +1,32 @@
 //! Finds out what a program means: names, types, and what is wrong with it.
 
+pub mod body;
+pub mod borrow;
+pub mod builtins;
+pub mod capture;
+pub mod choices;
+pub mod consteval;
+pub mod contract;
+pub mod defs;
+pub mod derive;
 pub mod exhaust;
+pub mod failure;
+pub mod finish;
+pub mod flow;
+pub mod linear;
+pub mod mono;
+pub mod moves;
+pub mod notes;
+pub mod pattern;
+pub mod public;
+pub mod region;
+pub mod service;
+pub mod tasks;
 pub mod tir;
+pub mod traits;
 pub mod ty;
+
+/// A list with `n` copies of `x`.
+pub fn repeat<T: Clone>(x: &T, n: usize) -> Vec<T> {
+    (0..n).map(|_| x.clone()).collect()
+}
