@@ -1,4 +1,4 @@
-//! HTTP 1.1: a server, and requests to others.
+//! HTTP 1.1: a server, and requests to others, also over TLS.
 
 use super::format::digits;
 use super::json::{self, FromJson, Json, JsonError, ToJson};
@@ -6,6 +6,7 @@ use super::net::{Listener, Net, Stream};
 use super::os::{IoError, text};
 use super::sync::{Lock, Shared, catch_panic};
 use super::time::sleep;
+use super::tls;
 pub use super::url::{decode, encode};
 
 /// What is wrong with an exchange.
@@ -15,7 +16,7 @@ pub enum HttpError {
     /// The other side does not follow the protocol.
     Malformed(String),
     TooLarge,
-    /// Only `http://` works so far.
+    /// It has to start with `http://` or `https://`.
     BadAddress,
 }
 
@@ -25,7 +26,7 @@ impl Display for HttpError {
             HttpError::Io(e) => "{e}",
             HttpError::Malformed(what) => "the other side sent {what}",
             HttpError::TooLarge => "too much was sent".to_string(),
-            HttpError::BadAddress => "this is not an address that starts with http://".to_string(),
+            HttpError::BadAddress => "this is not an address of the web".to_string(),
         }
     }
 }
@@ -716,29 +717,52 @@ pub fn serve<F: Fn(&Request) -> Response>(listener: &dyn Listener, limits: &Limi
 
 // Requests to others
 
-/// Sends a request to a server such as `http://example.com`. If the address has a path, as in
-/// `http://example.com/a?b=c`, that one counts instead of the request's own.
-pub fn send(address: &str, request: &Request) -> Response needs { Net } fails { HttpError } {
-    let Some(rest) = address.strip_prefix("http://") else { fail HttpError::BadAddress };
+/// Connects to the server of an address. Gives the connection, the name of the server, and what
+/// follows it. `plain` and `safe` are the two ways in which an address can start.
+pub(super) fn reach(
+    address: &str,
+    plain: &str,
+    safe: &str,
+) -> (Box<dyn Stream>, String, String) needs { Net } fails { HttpError } {
+    let is_safe = address.starts_with(safe);
+    let start = if is_safe { safe } else { plain };
+    let Some(rest) = address.strip_prefix(start) else { fail HttpError::BadAddress };
     let end = rest.find("/").or_else(|| rest.find("?")).unwrap_or(rest.len());
-    let host = &rest[..end];
-    if host.is_empty()
-            || host.contains("@")
-            || address.contains(" ")
-            || address.contains("\r")
-            || address.contains("\n") {
+    let (host, target) = (&rest[..end], &rest[end..]);
+    let odd = |c: char| c.is_whitespace() || c.is_control() || c == '@' || c == '#';
+    if host.is_empty() || rest.chars().any(odd) {
         fail HttpError::BadAddress;
     }
-    let target = if end == rest.len() { request.target() } else { rest[end..].to_string() };
-    if target.contains(" ") || target.contains("\r") || target.contains("\n") {
-        fail HttpError::BadAddress;
-    }
-    let slash = if target.starts_with("/") { "" } else { "/" };
-    let port = if host.contains(":") { "" } else { ":80" };
-    let mut stream = Net::connect("{host}{port}") catch {
+    // The colons of an IPv6 address stand between brackets.
+    let port = host.rfind(":").filter(|at| !host[*at..].contains("]"));
+    let name = &host[..port.unwrap_or(host.len())];
+    let full = if port.is_some() {
+        host.to_string()
+    } else {
+        "{host}{if is_safe { ":443" } else { ":80" }}"
+    };
+    let mut stream = Net::connect(&full) catch {
         e => fail HttpError::Io(e),
     };
     stream.set_patience(30000);
+    if is_safe {
+        stream = tls::over(stream, name.trim_matches(['[', ']'])) catch {
+            e => fail HttpError::Io(e),
+        };
+    }
+    (stream, host.to_string(), target.to_string())
+}
+
+/// Sends a request to a server such as `https://example.com`. If the address has a path, as in
+/// `http://example.com/a?b=c`, that one counts instead of the request's own.
+pub fn send(address: &str, request: &Request) -> Response needs { Net } fails { HttpError } {
+    let own = request.target();
+    if own.contains(" ") || own.contains("\r") || own.contains("\n") {
+        fail HttpError::BadAddress;
+    }
+    let (stream, host, path) = reach(address, "http://", "https://")?;
+    let target = if path.is_empty() { own } else { path };
+    let slash = if target.starts_with("/") { "" } else { "/" };
     let mut head = "{one_line(&request.method)} {slash}{target} HTTP/1.1\r\nHost: {host}\r\n";
     for (name, value) in request.headers.iter() {
         head.push_str("{name}: {value}\r\n");

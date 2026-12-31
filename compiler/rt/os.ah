@@ -285,6 +285,8 @@ fn act(what: u32, a: &str, b: &[u8], n: i64) -> Result<i64, i64> {
         26 => Ok(socket::close(n)),
         27 => programs::talk_to(&command(a), b),
         28 => programs::join(&command(a)),
+        // The system may ask others about a certificate.
+        50..=57 => crate::tls::call(what - 50, a, b, n),
         31 => {
             let Some(path) = system::executable() else { return Err(-1) };
             me().left = path;
@@ -336,7 +338,7 @@ fn call(what: u32, a: *const u8, a_len: usize, b: *const u8, b_len: usize, n: i6
     let act = || act(what, text(a, a_len), bytes(b, b_len), n);
     // Files, input and other programs keep the thread until they are done.
     let blocks = match what {
-        1..=3 | 5..=8 | 14 | 16..=18 | 28 => true,
+        1..=3 | 5..=8 | 14 | 16..=18 | 28 | 52 => true,
         _ => false,
     };
     match if blocks { blocking(&act) } else { act() } {

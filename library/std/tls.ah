@@ -1,0 +1,171 @@
+//! Connections that nobody on the way can read or change, with the TLS of the system: Security on
+//! macOS, OpenSSL on Linux, and Schannel on Windows.
+
+use super::net::{Net, Stream};
+use super::os::{IoError, call, taken};
+use super::sync::{Lock, Shared};
+
+/// Connects to an address such as `example.com:443`. The system checks that the other side has a
+/// certificate for that name from someone whom it trusts.
+pub fn connect(address: &str) -> Box<dyn Stream> needs { Net } fails { IoError } {
+    let at = address.rfind(":").unwrap_or(address.len());
+    let mut stream = Net::connect(address)?;
+    stream.set_patience(30000);
+    over(stream, address[..at].trim_matches(['[', ']']))?
+}
+
+/// Makes a connection safe on which nothing was said yet. `host` is the name that the other side has
+/// to show a certificate for.
+pub fn over(stream: Box<dyn Stream>, host: &str) -> Box<dyn Stream> fails { IoError } {
+    let mut stream = stream;
+    // The system would only see what comes before it.
+    if host.is_empty() || host.contains("\0") {
+        fail IoError::NotFound;
+    }
+    let engine = Engine { number: call(50, host, &[], 0)? };
+    while call(52, "", &[], engine.number)? == 0 {
+        engine.flush(&mut stream)?;
+        let more = stream.read(16384)?;
+        if more.is_empty() {
+            fail IoError::Closed;
+        }
+        call(51, "", &more, engine.number)?;
+    }
+    engine.flush(&mut stream)?;
+    let Some(to) = stream.twin() else { fail IoError::Other("not a connection".to_string()) };
+    let engine = Shared::new(Lock::new(engine));
+    Box::new(SafeStream {
+        from: stream,
+        to: Shared::new(Lock::new(to)),
+        engine,
+        kept: Vec::new(),
+        over: false,
+    })
+}
+
+/// What the runtime knows about a connection.
+struct Engine {
+    number: i64,
+}
+
+impl Engine {
+    fn flush(&self, to: &mut Box<dyn Stream>) fails { IoError } {
+        call(55, "", &[], self.number)?;
+        let bytes = taken();
+        if !bytes.is_empty() {
+            to.write(&bytes)?;
+        }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let _ = try { call(57, "", &[], self.number)? };
+    }
+}
+
+struct SafeStream {
+    from: Box<dyn Stream>,
+    /// Whoever writes holds this from the time when the engine makes the bytes until they are sent,
+    /// so that they go out in the order in which the other side counts them.
+    to: Shared<Lock<Box<dyn Stream>>>,
+    engine: Shared<Lock<Engine>>,
+    /// What came and was more than the reader wanted.
+    kept: Vec<u8>,
+    over: bool,
+}
+
+impl SafeStream {
+    /// Lets the engine do something, and sends what comes out of that.
+    fn send(&self, what: u32, bytes: &[u8]) fails { IoError } {
+        let sent = self.to.get().with(|to| {
+            let made = self.engine.get().with(|e| try {
+                call(what, "", bytes, e.number)?;
+                call(55, "", &[], e.number)?;
+                taken()
+            });
+            try {
+                let made = made?;
+                if !made.is_empty() {
+                    to.write(&made)?;
+                }
+            }
+        });
+        sent?
+    }
+}
+
+/// What the runtime gives if more has to come. If the other side said that this was all, it gives 1,
+/// and otherwise two more than the number of bytes.
+const MORE: i64 = 0;
+
+impl Stream for SafeStream {
+    fn read(&mut self, most: usize) -> Vec<u8> fails { IoError } {
+        if !self.kept.is_empty() {
+            let n = most.min(self.kept.len());
+            return self.kept.drain(..n).collect();
+        }
+        while !self.over {
+            let part = self.engine.get().with(|e| try {
+                let n = call(53, "", &[], e.number)?;
+                (n, if n > 2 { taken() } else { Vec::new() })
+            });
+            let (n, bytes) = part?;
+            if n > 2 {
+                let mut bytes = bytes;
+                if bytes.len() > most {
+                    self.kept = bytes.split_off(most);
+                }
+                return bytes;
+            }
+            if n != MORE {
+                self.over = true;
+                break;
+            }
+            // The engine may have to answer something before the other side goes on.
+            self.send(55, &[])?;
+            let more = self.from.read(16384)?;
+            if more.is_empty() {
+                // Someone else could have ended the connection to hide the rest.
+                fail IoError::Closed;
+            }
+            self.engine.get().with(|e| try { call(51, "", &more, e.number)? })?;
+        }
+        Vec::new()
+    }
+
+    fn write(&mut self, bytes: &[u8]) fails { IoError } {
+        self.send(54, bytes)?;
+    }
+
+    fn set_patience(&mut self, ms: u64) {
+        self.from.set_patience(ms);
+        self.to.get().with(|t| t.set_patience(ms));
+    }
+
+    fn twin(&self) -> Option<Box<dyn Stream>> {
+        let (to, engine) = (self.to.clone(), self.engine.clone());
+        Some(
+            Box::new(SafeStream {
+                from: self.from.twin()?,
+                to,
+                engine,
+                kept: Vec::new(),
+                over: self.over,
+            }),
+        )
+    }
+
+    fn end(&mut self) {
+        self.from.end();
+    }
+}
+
+impl Drop for SafeStream {
+    /// The last one says goodbye, so that the other side knows that nothing is missing.
+    fn drop(&mut self) {
+        if self.engine.is_last() {
+            let _ = try { self.send(56, &[])? };
+        }
+    }
+}

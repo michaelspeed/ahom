@@ -585,6 +585,14 @@ W static u16 *w_GetEnvironmentStringsW(void) {
 
 W static int w_FreeEnvironmentStringsW(u16 *all) { free(all); return 1; }
 
+// Only for TLS, which is not tried here.
+W static void *w_LoadLibraryA(const char *name) { (void)name; return 0; }
+W static void *w_GetProcAddress(void *library, const char *name) {
+    (void)library;
+    (void)name;
+    return 0;
+}
+
 struct startup { u32 size; void *names[3]; u32 places[7], flags; u16 shown, more_size; void *more;
                  struct handle *files[3]; };
 struct process { struct handle *process, *thread; u32 id, thread_id; };
@@ -866,7 +874,7 @@ static const struct { const char *name; void *at; } names[] = {
     F(CloseHandle), F(ConvertFiberToThread), F(ConvertThreadToFiberEx), F(CreateFiberEx),
     F(DeleteFiber), F(SwitchToFiber), F(CreateDirectoryW), F(CreateFileMappingW), F(CreateFileW), F(CreatePipe),
     F(CreateProcessW), F(CreateThread), F(DeleteFileW), F(FindClose), F(FindFirstFileW),
-    F(FindNextFileW), F(FormatMessageW), F(FreeEnvironmentStringsW), F(GetActiveProcessorCount),
+    F(FindNextFileW), F(FormatMessageW), F(FreeEnvironmentStringsW), F(GetProcAddress), F(LoadLibraryA), F(GetActiveProcessorCount),
     F(GetCommandLineW), F(GetConsoleMode), F(GetCurrentProcessId), F(GetEnvironmentStringsW),
     F(GetEnvironmentVariableW), F(GetExitCodeProcess), F(GetFileAttributesW),
     F(GetFileInformationByHandle), F(GetFinalPathNameByHandleW), F(GetLastError),

@@ -62,6 +62,8 @@ jobs:
           own/bin/ahom run examples/hello.ah
           own/bin/ahom build examples/hello.ah -o hello && ./hello
           AHOM=$PWD/own/bin/ahom sh compiler/bootstrap.sh again
+      - name: Safe connections to servers on the internet
+        run: own/bin/ahom run tests/net/https.ah
       - run: target/release/ahom test examples/tasks
       - run: target/release/ahom verify examples/contracts.ah
       - name: Programs with windows link

@@ -1,7 +1,7 @@
 //! Messages that go both ways over one connection, as in RFC 6455.
 
 use super::crypto::{base64, random_bytes, sha256};
-use super::http::{Answering, Body, HttpError, Reader, Request, Response, Rest};
+use super::http::{Answering, Body, HttpError, Reader, Request, Response, Rest, reach};
 use super::net::{Net, Stream};
 use super::os::IoError;
 use super::random::Random;
@@ -83,21 +83,11 @@ impl WebSocket {
         out
     }
 
-    /// Connects to an address such as `ws://example.com/chat`.
+    /// Connects to an address such as `ws://example.com/chat`, or with `wss://` for one that others
+    /// cannot read.
     pub fn connect(address: &str) -> WebSocket needs { Net, Random } fails { HttpError } {
-        let Some(rest) = address.strip_prefix("ws://") else { fail HttpError::BadAddress };
-        let end = rest.find("/").or_else(|| rest.find("?")).unwrap_or(rest.len());
-        let (host, target) = (&rest[..end], &rest[end..]);
-        let odd = |c: char| c.is_whitespace() || c.is_control() || c == '@' || c == '#';
-        if host.is_empty() || rest.chars().any(odd) {
-            fail HttpError::BadAddress;
-        }
+        let (stream, host, target) = reach(address, "ws://", "wss://")?;
         let slash = if target.starts_with("/") { "" } else { "/" };
-        let port = if host.contains(":") { "" } else { ":80" };
-        let mut stream = Net::connect("{host}{port}") catch {
-            e => fail HttpError::Io(e),
-        };
-        stream.set_patience(30000);
         let key = base64(&random_bytes(16));
         let head = "GET {slash}{target} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n";
         let mut r = Reader { stream, bytes: Vec::new(), at: 0 };

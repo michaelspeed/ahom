@@ -102,6 +102,7 @@ pub(crate) const STD: &[(&str, &str)] = &[
     ("sync", include_str!("../../../library/std/sync.ah")),
     ("text", include_str!("../../../library/std/text.ah")),
     ("time", include_str!("../../../library/std/time.ah")),
+    ("tls", include_str!("../../../library/std/tls.ah")),
     ("ui", include_str!("../../../library/std/ui.ah")),
     ("unicode", include_str!("../../../library/std/unicode.ah")),
     ("url", include_str!("../../../library/std/url.ah")),

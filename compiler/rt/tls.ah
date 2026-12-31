@@ -1,0 +1,126 @@
+//! Connections that others cannot read. The library of the system does the work, and only sees
+//! bytes that came in and bytes that shall go out; the program itself moves them.
+
+use crate::list::push_bytes;
+use crate::memory::{give_back, obtain};
+use crate::os::other;
+use crate::secure;
+use crate::types::*;
+use crate::world::me;
+
+/// One side of a connection.
+pub struct Engine {
+    /// What came from the other side, and how much of it was read.
+    pub came: Vec<u8>,
+    pub at: usize,
+    /// What has to be sent to the other side.
+    pub goes: Vec<u8>,
+    /// What the library calls this, and other things that a system has to keep.
+    pub id: usize,
+    pub also: [usize; 6],
+    /// The name of the other side, with a zero at its end.
+    pub host: String,
+}
+
+/// What reading gives if there is nothing to read.
+pub const MORE: i64 = -2;
+/// The other side has said that this was all.
+pub const OVER: i64 = -1;
+
+impl Engine {
+    /// Gives up to `most` bytes that came. Gives how many there were.
+    pub fn take(&mut self, to: P, most: usize) -> usize {
+        let left = self.came.len() - self.at;
+        let n = if left < most { left } else { most };
+        unsafe { crate::memory::copy(self.came.as_ptr().add(self.at), to, n) };
+        self.at += n;
+        if self.at == self.came.len() {
+            self.came.clear();
+            self.at = 0;
+        }
+        n
+    }
+
+    pub fn put(&mut self, from: *const u8, n: usize) {
+        push_bytes(&mut self.goes as *mut Vec<u8> as *mut List, from, n);
+    }
+}
+
+/// `what` counts from zero, and `n` is what the first call gave.
+pub fn call(what: u32, a: &str, b: &[u8], n: i64) -> Result<i64, i64> {
+    if what == 0 {
+        let p = obtain(size_of::<Engine>(), 8) as *mut Engine;
+        let new = Engine {
+            came: Vec::new(),
+            at: 0,
+            goes: Vec::new(),
+            id: 0,
+            also: [0; 6],
+            host: "{a}\0",
+        };
+        unsafe { p.write(new) };
+        let e = unsafe { &mut *p };
+        return match secure::begin(e) {
+            Ok(_) => Ok(p as usize as i64),
+            Err(why) => {
+                end(p);
+                Err(why)
+            }
+        };
+    }
+    let p = n as usize as *mut Engine;
+    let e = unsafe { &mut *p };
+    match what {
+        // Bytes that came. After that, the library can say more.
+        1 => {
+            push_bytes(&mut e.came as *mut Vec<u8> as *mut List, b.as_ptr(), b.len());
+            Ok(0)
+        }
+        // Agrees with the other side on keys. Gives 1 when that is done, and 0 if more has to come.
+        2 => secure::agree(e),
+        // What the other side said. Gives 0 if more has to come, 1 if this was all, and otherwise two
+        // more than the number of bytes, since numbers below zero are errors.
+        3 => {
+            let mut room: Vec<u8> = Vec::new();
+            let l = &mut room as *mut Vec<u8> as *mut List;
+            crate::memory::grow(l, 16384, 1, 1);
+            let n = secure::read(e, unsafe { (*l).ptr }, 16384)?;
+            if n > 0 {
+                unsafe { (*l).len = n as usize };
+                me().left = room;
+            }
+            Ok(n + 2)
+        }
+        4 => {
+            secure::write(e, b)?;
+            Ok(0)
+        }
+        // What has to be sent.
+        5 => {
+            me().left = replace(&mut e.goes, Vec::new());
+            Ok(0)
+        }
+        // Says that this was all.
+        6 => {
+            secure::finish(e);
+            Ok(0)
+        }
+        _ => {
+            end(p);
+            Ok(0)
+        }
+    }
+}
+
+fn end(p: *mut Engine) {
+    unsafe {
+        secure::free(&mut *p);
+        drop(p.read());
+    }
+    give_back(p as P, size_of::<Engine>());
+}
+
+/// The error for a certificate that does not show who the other side is.
+pub fn untrusted(why: &str) -> i64 {
+    other(&"the certificate of the other side {why}")
+}

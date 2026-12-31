@@ -48,6 +48,11 @@ impl<T> Shared<T> {
     pub fn get(&self) -> &T {
         unsafe { &(*self.at).value }
     }
+
+    /// Whether there is no other owner now.
+    pub fn is_last(&self) -> bool {
+        unsafe { ahom_sync_load(&(*self.at).count) == 1 }
+    }
 }
 
 impl<T> Deref for Shared<T> {

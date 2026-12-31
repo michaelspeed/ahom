@@ -1,0 +1,35 @@
+//# the_other_side_goes: run
+use std::http::{HttpError, get};
+use std::net::Net;
+use std::sync::Task;
+
+fn asked(address: &str) -> String needs { Net } {
+    match try { get(address)? } {
+        Ok(r) => "{r.status}",
+        Err(e) => e.to_string(),
+    }
+}
+
+fn main() {
+    let server = Net::listen("127.0.0.1:0") catch {
+        e => panic("{e}"),
+    };
+    let port = server.port();
+    scope {
+        let other = spawn(|| try {
+            let mut s = server.accept()?;
+            // It says hello with a record of TLS.
+            let first = s.read(5)?;
+            first[0]
+        });
+        println("{asked("https://localhost:{port}/")}");
+        println("{other.join():?}");
+    }
+    println("{asked("ftp://localhost")}");
+    println("{asked("https://")}");
+}
+
+//= the other side is gone
+//= Ok(22)
+//= this is not an address of the web
+//= this is not an address of the web

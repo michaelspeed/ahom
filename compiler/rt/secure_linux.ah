@@ -1,0 +1,193 @@
+//! TLS as OpenSSL does it, if the system has that.
+
+use crate::os::other;
+use crate::tls::{Engine, MORE, OVER, untrusted};
+use crate::types::*;
+
+extern "C" {
+    fn dlopen(name: *const u8, how: i32) -> usize;
+    fn dlsym(library: usize, name: *const u8) -> usize;
+}
+
+/// The address of a function, whose name ends with a zero, or 0.
+fn find(name: &str) -> usize {
+    for library in ["libssl.so.3\0", "libssl.so.1.1\0", "libssl.so\0"] {
+        unsafe {
+            // 2 is `RTLD_NOW`. The library with the certificates belongs to this one.
+            let l = dlopen(library.as_ptr(), 2);
+            let f = if l == 0 { 0 } else { dlsym(l, name.as_ptr()) };
+            if f != 0 {
+                return f;
+            }
+        }
+    }
+    0
+}
+
+/// Calls a function with up to four values. Those that it does not have do nothing.
+fn ask(name: &str, a: usize, b: usize, c: usize, d: usize) -> usize {
+    let f = find(name);
+    if f == 0 {
+        return 0;
+    }
+    let f = unsafe { *(&f as *const usize as *const fn(usize, usize, usize, usize) -> usize) };
+    f(a, b, c, d)
+}
+
+/// The same for functions that give an `int`, of which only the lower half counts.
+fn asked(name: &str, a: usize, b: usize, c: usize, d: usize) -> i64 {
+    let x = (ask(name, a, b, c, d) & 0xffff_ffff) as i64;
+    if x >= 1 << 31 { x - (1 << 32) } else { x }
+}
+
+// Places in `Engine::also`
+const SETTINGS: usize = 0;
+const CAME: usize = 1;
+const GOES: usize = 2;
+
+pub fn begin(e: &mut Engine) -> Result<(), i64> {
+    let kind = ask("TLS_client_method\0", 0, 0, 0, 0);
+    let settings = if kind == 0 { 0 } else { ask("SSL_CTX_new\0", kind, 0, 0, 0) };
+    if settings == 0 {
+        return Err(other("the system has no OpenSSL, which TLS needs"));
+    }
+    e.also[SETTINGS] = settings;
+    // `SSL_CTRL_SET_MIN_PROTO_VERSION`, with TLS 1.2
+    ask("SSL_CTX_ctrl\0", settings, 123, 0x303, 0);
+    ask("SSL_CTX_set_default_verify_paths\0", settings, 0, 0, 0);
+    // `SSL_VERIFY_PEER`
+    ask("SSL_CTX_set_verify\0", settings, 1, 0, 0);
+    e.id = ask("SSL_new\0", settings, 0, 0, 0);
+    let host = e.host.as_ptr() as usize;
+    let numbers = e.host.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '\0')
+        || e.host.contains(":");
+    let named = if numbers {
+        let rules = ask("SSL_get0_param\0", e.id, 0, 0, 0);
+        asked("X509_VERIFY_PARAM_set1_ip_asc\0", rules, host, 0, 0)
+    } else {
+        // `SSL_CTRL_SET_TLSEXT_HOSTNAME` tells the server which name is meant.
+        ask("SSL_ctrl\0", e.id, 55, 0, host);
+        asked("SSL_set1_host\0", e.id, host, 0, 0)
+    };
+    // Without this, any certificate would do.
+    if e.id == 0 || named != 1 || asked("SSL_get_verify_mode\0", e.id, 0, 0, 0) != 1 {
+        return Err(other("OpenSSL cannot be used"));
+    }
+    let memory = ask("BIO_s_mem\0", 0, 0, 0, 0);
+    e.also[CAME] = ask("BIO_new\0", memory, 0, 0, 0);
+    e.also[GOES] = ask("BIO_new\0", memory, 0, 0, 0);
+    // From here on, they belong to the connection.
+    ask("SSL_set_bio\0", e.id, e.also[CAME], e.also[GOES], 0);
+    ask("SSL_set_connect_state\0", e.id, 0, 0, 0);
+    Ok(())
+}
+
+/// Moves what came to the library, and forgets errors of others.
+fn feed(e: &mut Engine) {
+    ask("ERR_clear_error\0", 0, 0, 0, 0);
+    while e.at < e.came.len() {
+        let left = e.came.len() - e.at;
+        let some = if left < 1 << 20 { left } else { 1 << 20 };
+        let from = unsafe { e.came.as_ptr().add(e.at) } as usize;
+        let n = asked("BIO_write\0", e.also[CAME], from, some, 0);
+        if n <= 0 {
+            return;
+        }
+        e.at += n as usize;
+    }
+    e.came.clear();
+    e.at = 0;
+}
+
+fn collect(e: &mut Engine) {
+    let mut room = [0 as u64; 512];
+    let to = room.as_mut_ptr() as P;
+    loop {
+        let n = asked("BIO_read\0", e.also[GOES], to as usize, 4096, 0);
+        if n <= 0 {
+            return;
+        }
+        e.put(to as *const u8, n as usize);
+    }
+}
+
+pub fn agree(e: &mut Engine) -> Result<i64, i64> {
+    feed(e);
+    let n = asked("SSL_do_handshake\0", e.id, 0, 0, 0);
+    let kind = asked("SSL_get_error\0", e.id, (n & 0xffff_ffff) as usize, 0, 0);
+    collect(e);
+    match (n, kind) {
+        (1, _) => Ok(1),
+        (_, 2 | 3) => Ok(0),
+        _ => Err(why(e)),
+    }
+}
+
+pub fn read(e: &mut Engine, to: P, most: usize) -> Result<i64, i64> {
+    feed(e);
+    let n = asked("SSL_read\0", e.id, to as usize, most, 0);
+    let given = (n & 0xffff_ffff) as usize;
+    let kind = if n > 0 { 0 } else { asked("SSL_get_error\0", e.id, given, 0, 0) };
+    // Reading can also mean that something has to be said.
+    collect(e);
+    match kind {
+        0 => Ok(n),
+        2 | 3 => Ok(MORE),
+        // The other side said goodbye.
+        6 => Ok(OVER),
+        _ => Err(why(e)),
+    }
+}
+
+pub fn write(e: &mut Engine, all: &[u8]) -> Result<(), i64> {
+    ask("ERR_clear_error\0", 0, 0, 0, 0);
+    let mut at = 0;
+    while at < all.len() {
+        let left = all.len() - at;
+        let some = if left < 1 << 20 { left } else { 1 << 20 };
+        let from = unsafe { all.as_ptr().add(at) } as usize;
+        let n = asked("SSL_write\0", e.id, from, some, 0);
+        collect(e);
+        if n <= 0 {
+            return Err(why(e));
+        }
+        at += n as usize;
+    }
+    Ok(())
+}
+
+pub fn finish(e: &mut Engine) {
+    ask("ERR_clear_error\0", 0, 0, 0, 0);
+    ask("SSL_shutdown\0", e.id, 0, 0, 0);
+    collect(e);
+}
+
+pub fn free(e: &mut Engine) {
+    if e.id != 0 {
+        ask("SSL_free\0", e.id, 0, 0, 0);
+        e.id = 0;
+    }
+    if e.also[SETTINGS] != 0 {
+        ask("SSL_CTX_free\0", e.also[SETTINGS], 0, 0, 0);
+        e.also[SETTINGS] = 0;
+    }
+}
+
+fn why(e: &Engine) -> i64 {
+    match ask("SSL_get_verify_result\0", e.id, 0, 0, 0) {
+        0 => {}
+        9 => return untrusted("is not valid yet"),
+        10 => return untrusted("is too old"),
+        62 | 64 => return untrusted("belongs to another name"),
+        18 | 19 | 20 | 21 => {
+            return untrusted("was not made by anyone whom this system trusts");
+        }
+        _ => return untrusted("has mistakes"),
+    }
+    let n = ask("ERR_get_error\0", 0, 0, 0, 0);
+    if n == 0 {
+        // The connection ended.
+        return -4;
+    }
+    other(&"no safe connection is possible (error {n} of OpenSSL)")
+}

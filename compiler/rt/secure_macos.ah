@@ -1,0 +1,145 @@
+//! TLS as macOS does it. The functions are only looked for when a program needs them, so that others
+//! do not start slower.
+
+use crate::os::other;
+use crate::tls::{Engine, MORE, OVER, untrusted};
+use crate::types::*;
+
+extern "C" {
+    fn dlopen(name: *const u8, how: i32) -> usize;
+    fn dlsym(library: usize, name: *const u8) -> usize;
+}
+
+const LIBRARY: &str = "/System/Library/Frameworks/Security.framework/Security\0";
+
+/// The address of a function, whose name ends with a zero. All of them are there on every macOS.
+fn find(name: &str) -> usize {
+    unsafe { dlsym(dlopen(LIBRARY.as_ptr(), 2), name.as_ptr()) }
+}
+
+/// Calls a function with up to four values. Those that it does not have do nothing.
+fn ask(name: &str, a: usize, b: usize, c: usize, d: usize) -> usize {
+    let f = find(name);
+    if f == 0 {
+        return LOST;
+    }
+    let f = unsafe { *(&f as *const usize as *const fn(usize, usize, usize, usize) -> usize) };
+    f(a, b, c, d)
+}
+
+/// `errSecUnimplemented`, which is -4
+const LOST: usize = usize::MAX - 3;
+const WOULD_WAIT: i32 = -9803;
+
+fn asked(name: &str, a: usize, b: usize, c: usize, d: usize) -> i32 {
+    signed((ask(name, a, b, c, d) & 0xffff_ffff) as i64)
+}
+
+fn signed(x: i64) -> i32 {
+    (if x >= 1 << 31 { x - (1 << 32) } else { x }) as i32
+}
+
+/// The library calls this for bytes from the other side.
+fn came(e: P, to: P, n: *mut usize) -> i32 {
+    unsafe {
+        let wanted = *n;
+        *n = (*(e as *mut Engine)).take(to, wanted);
+        if *n < wanted { WOULD_WAIT } else { 0 }
+    }
+}
+
+fn goes(e: P, from: *const u8, n: *mut usize) -> i32 {
+    unsafe { (*(e as *mut Engine)).put(from, *n) };
+    0
+}
+
+pub fn begin(e: &mut Engine) -> Result<(), i64> {
+    // The side that begins, over a stream
+    e.id = ask("SSLCreateContext\0", 0, 1, 0, 0);
+    if e.id == 0 || e.id == LOST {
+        e.id = 0;
+        return Err(other("the system has no TLS"));
+    }
+    let (
+        read,
+        write,
+    ): (fn(P, P, *mut usize) -> i32, fn(P, *const u8, *mut usize) -> i32) = (came, goes);
+    let read = unsafe { *(&read as *const fn(P, P, *mut usize) -> i32 as *const usize) };
+    let write = unsafe { *(&write as *const fn(P, *const u8, *mut usize) -> i32 as *const usize) };
+    let at = &mut *e as *mut Engine as usize;
+    let mut n = asked("SSLSetIOFuncs\0", e.id, read, write, 0);
+    if n == 0 {
+        n = asked("SSLSetConnection\0", e.id, at, 0, 0);
+    }
+    if n == 0 {
+        // The name decides which certificate is right, and the system compares them.
+        let (host, len) = (e.host.as_ptr() as usize, e.host.len() - 1);
+        n = asked("SSLSetPeerDomainName\0", e.id, host, len, 0);
+    }
+    if n == 0 {
+        // 8 is TLS 1.2
+        n = asked("SSLSetProtocolVersionMin\0", e.id, 8, 0, 0);
+    }
+    if n == 0 { Ok(()) } else { Err(why(n)) }
+}
+
+pub fn agree(e: &mut Engine) -> Result<i64, i64> {
+    match asked("SSLHandshake\0", e.id, 0, 0, 0) {
+        0 => Ok(1),
+        n if n == WOULD_WAIT => Ok(0),
+        n => Err(why(n)),
+    }
+}
+
+pub fn read(e: &mut Engine, to: P, most: usize) -> Result<i64, i64> {
+    let mut n: usize = 0;
+    let done = asked("SSLRead\0", e.id, to as usize, most, &mut n as *mut usize as usize);
+    if n > 0 {
+        return Ok(n as i64);
+    }
+    match done {
+        0 => Ok(MORE),
+        n if n == WOULD_WAIT => Ok(MORE),
+        // The other side said goodbye.
+        -9805 => Ok(OVER),
+        n => Err(why(n)),
+    }
+}
+
+pub fn write(e: &mut Engine, all: &[u8]) -> Result<(), i64> {
+    let mut at = 0;
+    while at < all.len() {
+        let mut n: usize = 0;
+        let from = unsafe { all.as_ptr().add(at) } as usize;
+        let out = &mut n as *mut usize as usize;
+        let done = asked("SSLWrite\0", e.id, from, all.len() - at, out);
+        if done != 0 {
+            return Err(why(done));
+        }
+        at += n;
+    }
+    Ok(())
+}
+
+pub fn finish(e: &mut Engine) {
+    ask("SSLClose\0", e.id, 0, 0, 0);
+}
+
+pub fn free(e: &mut Engine) {
+    if e.id != 0 {
+        ask("CFRelease\0", e.id, 0, 0, 0);
+        e.id = 0;
+    }
+}
+
+fn why(n: i32) -> i64 {
+    match n {
+        -9807 | -9812 | -9813 => untrusted("was not made by anyone whom this system trusts"),
+        -9808 => untrusted("has mistakes"),
+        -9814 => untrusted("is too old"),
+        -9815 => untrusted("is not valid yet"),
+        -9843 => untrusted("belongs to another name"),
+        -9805 | -9806 | -9816 => -4,
+        _ => other(&"no safe connection is possible (error {n} of macOS)"),
+    }
+}

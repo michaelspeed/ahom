@@ -1,0 +1,44 @@
+//! Asks servers on the internet, to see that TLS works and that it refuses wrong certificates. The
+//! other tests do not need a network, so this is run on its own.
+
+use std::http::get;
+use std::net::Net;
+use std::time::sleep;
+
+/// What a server answers. Networks fail now and then, so it is asked up to three times.
+fn asked(address: &str) -> String needs { Net } {
+    let mut out = String::new();
+    for i in 0..3 {
+        if i > 0 {
+            sleep(2000);
+        }
+        match try { get(address)? } {
+            Ok(
+                r,
+            ) => return "{r.status} with {if r.body.is_empty() { "nothing" } else { "a body" }}",
+            Err(e) => out = e.to_string(),
+        }
+        if out.contains("certificate") {
+            break;
+        }
+    }
+    out
+}
+
+fn main() {
+    let mut fine = true;
+    for address in ["https://github.com/robots.txt", "https://example.com"] {
+        let got = asked(address);
+        println("{address}: {got}");
+        fine = fine && got == "200 with a body";
+    }
+    for name in ["expired", "wrong.host", "self-signed", "untrusted-root"] {
+        let got = asked("https://{name}.badssl.com/");
+        println("{name}: {got}");
+        // The site may be away, but it must never seem to be right.
+        fine = fine && !got.contains("with");
+    }
+    if !fine {
+        panic("something is wrong with TLS here");
+    }
+}

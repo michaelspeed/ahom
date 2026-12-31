@@ -1,0 +1,300 @@
+//! TLS as Schannel of Windows does it.
+
+use crate::os::other;
+use crate::tls::{Engine, MORE, OVER, untrusted};
+use crate::types::*;
+
+extern "C" {
+    fn LoadLibraryA(name: *const u8) -> usize;
+    fn GetProcAddress(library: usize, name: *const u8) -> usize;
+}
+
+/// The address of a function, whose name ends with a zero.
+fn find(name: &str) -> usize {
+    unsafe { GetProcAddress(LoadLibraryA("secur32.dll\0".as_ptr()), name.as_ptr()) }
+}
+
+/// Calls a function with up to four values. Only the lower half of what it gives counts.
+fn ask(name: &str, a: usize, b: usize, c: usize, d: usize) -> u32 {
+    let f = find(name);
+    let f = unsafe { *(&f as *const usize as *const fn(usize, usize, usize, usize) -> usize) };
+    (f(a, b, c, d) & 0xffff_ffff) as u32
+}
+
+/// `SecBuffer`
+#[derive(Copy, Clone)]
+struct Part {
+    len: u32,
+    kind: u32,
+    at: usize,
+}
+
+/// `SecBufferDesc`
+struct Parts {
+    version: u32,
+    count: u32,
+    at: *mut Part,
+}
+
+const EMPTY: u32 = 0;
+const DATA: u32 = 1;
+const TOKEN: u32 = 2;
+const EXTRA: u32 = 5;
+const TRAILER: u32 = 6;
+const HEADER: u32 = 7;
+
+const NONE: Part = Part { len: 0, kind: 0, at: 0 };
+
+// Places in `Engine::also`. The first two take two each.
+const KEYS: usize = 0;
+const TALK: usize = 2;
+/// The size of what comes before the bytes and after them, together in one number.
+const FRAME: usize = 4;
+const MOST: usize = 5;
+
+// Values of `Engine::id`
+const HAS_KEYS: usize = 1;
+const HAS_TALK: usize = 2;
+
+const CONTINUE: u32 = 0x90312;
+const INCOMPLETE: u32 = 0x8009_0318;
+const EXPIRED: u32 = 0x90317;
+
+fn place(e: &mut Engine, at: usize) -> usize {
+    &mut e.also[at] as *mut usize as usize
+}
+
+pub fn begin(e: &mut Engine) -> Result<(), i64> {
+    // `SCHANNEL_CRED`: version 4, only TLS 1.2, and flags that let the system check the
+    // certificate, take no other keys, and leave out what is weak.
+    let mut how = [0 as u64; 10];
+    how[0] = 4;
+    how[7] = 0x800;
+    how[9] = 0x40_0030;
+    let f = find("AcquireCredentialsHandleA\0");
+    let f = unsafe {
+        *(&f as *const usize as *const fn(
+            usize,
+            *const u8,
+            usize,
+            usize,
+            P,
+            usize,
+            usize,
+            usize,
+            P,
+        ) -> usize)
+    };
+    let name = "Microsoft Unified Security Protocol Provider\0";
+    let mut until: u64 = 0;
+    let at = &mut until as *mut u64 as P;
+    // 2 is `SECPKG_CRED_OUTBOUND`
+    let keys = place(e, KEYS);
+    let n = (f(0, name.as_ptr(), 2, 0, how.as_mut_ptr() as P, 0, 0, keys, at) & 0xffff_ffff) as u32;
+    if n != 0 {
+        return Err(why(n));
+    }
+    e.id = HAS_KEYS;
+    Ok(())
+}
+
+/// Goes on with the exchange that begins or ends a connection. Gives what the system says, and how
+/// many bytes of what came it did not need.
+fn exchange(e: &mut Engine, reads: bool) -> (u32, usize) {
+    let left = e.came.len() - e.at;
+    let from = unsafe { e.came.as_ptr().add(e.at) } as usize;
+    let mut parts = [Part { len: left as u32, kind: TOKEN, at: from }, NONE];
+    let mut input = Parts { version: 0, count: 2, at: parts.as_mut_ptr() };
+    let mut token = [Part { len: 0, kind: TOKEN, at: 0 }];
+    let mut output = Parts { version: 0, count: 1, at: token.as_mut_ptr() };
+    let f = find("InitializeSecurityContextA\0");
+    let f = unsafe {
+        *(&f as *const usize as *const fn(
+            usize,
+            usize,
+            *const u8,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            P,
+            P,
+        ) -> usize)
+    };
+    let mut got: u64 = 0;
+    let mut until: u64 = 0;
+    let (keys, talk) = (place(e, KEYS), place(e, TALK));
+    let old = if e.id == HAS_TALK { talk } else { 0 };
+    let input_at = if reads { &mut input as *mut Parts as usize } else { 0 };
+    // Bytes in order without gaps or repeats, that nobody else can read, in memory of the system,
+    // with alerts, over a stream, and no keys of this side
+    let flags = 0xc19c;
+    let n = f(
+        keys,
+        old,
+        e.host.as_ptr(),
+        flags,
+        0,
+        0,
+        input_at,
+        0,
+        talk,
+        &mut output as *mut Parts as usize,
+        &mut got as *mut u64 as P,
+        &mut until as *mut u64 as P,
+    );
+    let n = (n & 0xffff_ffff) as u32;
+    if n < 0x8000_0000 {
+        e.id = HAS_TALK;
+    }
+    if token[0].at != 0 {
+        e.put(token[0].at as *const u8, token[0].len as usize);
+        ask("FreeContextBuffer\0", token[0].at, 0, 0, 0);
+    }
+    (n, if parts[1].kind == EXTRA { parts[1].len as usize } else { 0 })
+}
+
+/// Forgets what came but for the last bytes.
+fn keep(e: &mut Engine, rest: usize) {
+    e.at = e.came.len() - rest;
+    if rest == 0 {
+        e.came.clear();
+        e.at = 0;
+    }
+}
+
+pub fn agree(e: &mut Engine) -> Result<i64, i64> {
+    loop {
+        let begins = e.id == HAS_KEYS;
+        if !begins && e.at == e.came.len() {
+            return Ok(0);
+        }
+        let (n, rest) = exchange(e, !begins);
+        if n == INCOMPLETE {
+            return Ok(0);
+        }
+        if !begins {
+            keep(e, rest);
+        }
+        if n == 0 {
+            let mut sizes = [0 as u32; 6];
+            // 4 is `SECPKG_ATTR_STREAM_SIZES`
+            let to = sizes.as_mut_ptr() as usize;
+            let n = ask("QueryContextAttributesA\0", place(e, TALK), 4, to, 0);
+            if n != 0 {
+                return Err(why(n));
+            }
+            e.also[FRAME] = (sizes[0] as usize) << 32 | sizes[1] as usize;
+            e.also[MOST] = sizes[2] as usize;
+            return Ok(1);
+        }
+        if n != CONTINUE {
+            return Err(why(n));
+        }
+    }
+}
+
+pub fn read(e: &mut Engine, to: P, most: usize) -> Result<i64, i64> {
+    while e.at < e.came.len() {
+        let from = unsafe { e.came.as_ptr().add(e.at) } as usize;
+        let left = e.came.len() - e.at;
+        let mut parts = [Part { len: left as u32, kind: DATA, at: from }, NONE, NONE, NONE];
+        let mut all = Parts { version: 0, count: 4, at: parts.as_mut_ptr() };
+        let at = &mut all as *mut Parts as usize;
+        let n = ask("DecryptMessage\0", place(e, TALK), at, 0, 0);
+        match n {
+            0 => {}
+            INCOMPLETE => return Ok(MORE),
+            // The other side said goodbye.
+            EXPIRED => return Ok(OVER),
+            _ => return Err(why(n)),
+        }
+        let (mut got, mut rest) = (0, 0);
+        for p in &parts {
+            if p.kind == DATA {
+                got = p.len as usize;
+                if got > most {
+                    return Err(other("the other side sent too much at once"));
+                }
+                unsafe { crate::memory::copy(p.at as *const u8, to, got) };
+            } else if p.kind == EXTRA {
+                rest = p.len as usize;
+            }
+        }
+        keep(e, rest);
+        if got > 0 {
+            return Ok(got as i64);
+        }
+    }
+    Ok(MORE)
+}
+
+pub fn write(e: &mut Engine, all: &[u8]) -> Result<(), i64> {
+    let (before, after) = (e.also[FRAME] >> 32, e.also[FRAME] & 0xffff_ffff);
+    let mut at = 0;
+    while at < all.len() {
+        let left = all.len() - at;
+        let n = if left < e.also[MOST] { left } else { e.also[MOST] };
+        let size = before + n + after;
+        let room = crate::memory::obtain(size, 8);
+        let base = room as usize;
+        unsafe { crate::memory::copy(all.as_ptr().add(at), room.add(before), n) };
+        let mut parts = [
+            Part { len: before as u32, kind: HEADER, at: base },
+            Part { len: n as u32, kind: DATA, at: base + before },
+            Part { len: after as u32, kind: TRAILER, at: base + before + n },
+            NONE,
+        ];
+        let mut list = Parts { version: 0, count: 4, at: parts.as_mut_ptr() };
+        let list = &mut list as *mut Parts as usize;
+        let done = ask("EncryptMessage\0", place(e, TALK), 0, list, 0);
+        if done == 0 {
+            let len = parts[0].len as usize + parts[1].len as usize + parts[2].len as usize;
+            e.put(room as *const u8, len);
+        }
+        crate::memory::give_back(room, size);
+        if done != 0 {
+            return Err(why(done));
+        }
+        at += n;
+    }
+    Ok(())
+}
+
+pub fn finish(e: &mut Engine) {
+    if e.id != HAS_TALK {
+        return;
+    }
+    // `SCHANNEL_SHUTDOWN`
+    let mut what: u32 = 1;
+    let mut parts = [Part { len: 4, kind: TOKEN, at: &mut what as *mut u32 as usize }];
+    let mut all = Parts { version: 0, count: 1, at: parts.as_mut_ptr() };
+    if ask("ApplyControlToken\0", place(e, TALK), &mut all as *mut Parts as usize, 0, 0) == 0 {
+        exchange(e, false);
+    }
+}
+
+pub fn free(e: &mut Engine) {
+    if e.id == HAS_TALK {
+        ask("DeleteSecurityContext\0", place(e, TALK), 0, 0, 0);
+    }
+    if e.id != 0 {
+        ask("FreeCredentialsHandle\0", place(e, KEYS), 0, 0, 0);
+        e.id = 0;
+    }
+}
+
+fn why(n: u32) -> i64 {
+    match n {
+        0x8009_0325
+        | 0x800b_0109
+        | 0x800b_010a => { untrusted("was not made by anyone whom this system trusts") }
+        0x8009_0328 | 0x800b_0101 => untrusted("is too old"),
+        0x8009_0322 | 0x800b_010f => untrusted("belongs to another name"),
+        0x8009_0327 => untrusted("has mistakes"),
+        _ => other(&"no safe connection is possible (error {n} of Windows)"),
+    }
+}
