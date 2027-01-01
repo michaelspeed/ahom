@@ -2223,7 +2223,7 @@ impl Body {
                 params,
                 ret,
                 body,
-            } => { self.closure(*is_move, params, ret.as_ref(), body, wanted, span) }
+            } => { self.closure(*is_move, params, ret.as_deref(), body, wanted, span) }
             A::Question(e) => self.question(e, span),
             A::Catch(e, arms) => self.catch_expr(e, arms, wanted, span),
             A::Try(b) => self.try_expr(b, wanted, span),

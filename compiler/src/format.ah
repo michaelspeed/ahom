@@ -875,7 +875,9 @@ impl Formatter {
             }
             PatKind::Lit(l) => self.pat_lit(l),
             PatKind::Range { lo, hi, inclusive } => {
-                let mut end = |l: &Option<PatLit>| l.as_ref().map_or(text(""), |l| self.pat_lit(l));
+                let mut end = |l: &Option<
+                    Box<PatLit>,
+                >| l.as_ref().map_or(text(""), |l| self.pat_lit(l));
                 let (lo, hi) = (end(lo), end(hi));
                 cat(Vec::from([lo, text(if *inclusive { "..=" } else { ".." }), hi]))
             }

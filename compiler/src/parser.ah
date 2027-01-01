@@ -1348,7 +1348,7 @@ impl Parser {
             let inclusive = self.at("..=");
             self.bump();
             if inclusive || self.at_lit() || self.at("-") {
-                PatKind::Range { lo: None, hi: Some(self.pat_lit()?), inclusive }
+                PatKind::Range { lo: None, hi: Some(Box::new(self.pat_lit()?)), inclusive }
             } else {
                 PatKind::Rest
             }
@@ -1376,8 +1376,8 @@ impl Parser {
                 let inclusive = self.at("..=");
                 self.bump();
                 let open = !inclusive && !self.at_lit() && !self.at("-");
-                let hi = if open { None } else { Some(self.pat_lit()?) };
-                PatKind::Range { lo: Some(a), hi, inclusive }
+                let hi = if open { None } else { Some(Box::new(self.pat_lit()?)) };
+                PatKind::Range { lo: Some(Box::new(a)), hi, inclusive }
             } else {
                 PatKind::Lit(a)
             }
@@ -1676,7 +1676,10 @@ impl Parser {
             if self.at_word("as") {
                 self.bump();
                 let ty = self.ty()?;
-                lhs = Expr { kind: ExprKind::Cast(Box::new(lhs), ty), span: self.from(lo) };
+                lhs = Expr {
+                    kind: ExprKind::Cast(Box::new(lhs), Box::new(ty)),
+                    span: self.from(lo),
+                };
                 continue;
             }
             if min < COMPARE && self.at_word("is") {
@@ -2206,7 +2209,7 @@ impl Parser {
             return Ok(ExprKind::While { label, cond, body: self.block()? });
         }
         if self.eat_word("for") {
-            let pat = self.pat()?;
+            let pat = Box::new(self.pat()?);
             self.expect_word("in")?;
             let iter = Box::new(self.head_expr()?);
             return Ok(ExprKind::For { label, pat, iter, body: self.block()? });
@@ -2225,7 +2228,7 @@ impl Parser {
                 Ok((pat, ty))
             })?;
         }
-        let ret = if self.eat("->") { Some(self.ty()?) } else { None };
+        let ret = if self.eat("->") { Some(Box::new(self.ty()?)) } else { None };
         let body = if ret.is_some() {
             let lo = self.span();
             let block = self.code(false, Self::block)?;
@@ -2397,7 +2400,7 @@ pub fn with_status(f: &mut FnItem) {
     if !is_result || f.body.is_none() {
         return;
     }
-    let (body, ret) = (f.body.take().unwrap(), f.ret.take());
+    let (body, ret) = (f.body.take().unwrap(), f.ret.take().map(|t| Box::new(t)));
     let (span, at) = (body.span, ret.as_ref().map_or(body.span, |t| t.span));
     let expr = |kind: ExprKind, span: Span| Expr { kind, span };
     let path = |names: &[&str]| {

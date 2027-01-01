@@ -413,8 +413,8 @@ impl Eval {
                 _ => unsupported(p.span),
             },
             (PatKind::Range { lo, hi, inclusive }, Val::Int(v, _)) => {
-                let from = lo.as_ref().map(int);
-                let to = hi.as_ref().map(int);
+                let from = lo.as_deref().map(int);
+                let to = hi.as_deref().map(int);
                 if from == Some(None) || to == Some(None) {
                     return unsupported(p.span);
                 }

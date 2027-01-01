@@ -82,7 +82,7 @@ impl Body {
             },
             ast::PatKind::Range { lo, hi, inclusive } => {
                 // An open end stays `false` until the type is certain.
-                let mut end = |l: &Option<ast::PatLit>| match l {
+                let mut end = |l: &Option<Box<ast::PatLit>>| match l {
                     Some(l) => self.pat_lit(l, &ty),
                     None => Some(Lit::Bool(false)),
                 };
