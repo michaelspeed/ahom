@@ -235,6 +235,14 @@ A contract says what code promises, next to the code. It is checked while the pr
 - `std.weak` (now): `shared.downgrade()` gives a `Weak`, which leads to the value without keeping it: `upgrade()` gives one more owner, or `None` if the value has ended. `strong_count()` counts the owners, and `ptr_eq` tells whether two own the same value. `get_mut()` gives the value to change it if nothing else leads to it, `make_mut()` makes a copy first if something does, and `try_unwrap()` takes the value out if this is the last owner.
 - `std.shared_dyn` (now): a `Shared<T>` and a `Weak<T>` become a `Shared<dyn Trait>` and a `Weak<dyn Trait>` where that is needed, also inside of a struct or a list. So a service can have parts that are chosen when the program starts. `get` with arguments, and any `get` of a `dyn`, is that of the value.
 - `std.shared_lists` (now): a `Shared<str>` comes from a text, and a `Shared<[T]>` from a list, an array or `collect()`. Both hold the parts themselves, next to the counts. A `Shared` has `Ord` and `Hash` if its value has them.
+- `std.list_parts` (now): lists have `first_chunk`, `last_chunk` and `array_windows`, which give references to arrays, `rsplit`, `splitn`, `rsplitn` and `split_mut`, `select_nth_unstable` with `_by` and `_by_key`, and `capacity`. An array pattern without `..` tells how long an array is, as in `|[a, b]| a + b`.
+- `std.text_from_the_end` (now): text has `rmatches`, `rmatch_indices` and `rsplit_terminator`. A `&[char]` and a `&[char; N]` are patterns too.
+- `iter.compared` (now): iterators have `cmp`, `eq`, `ne`, `lt`, `le`, `gt` and `ge`, which compare item by item.
+- `iter.size_hint` (now): `size_hint` says how many items are left at least, and at most if that is known. An iterator that does not say it gives `(0, None)`.
+- `iter.groups` (now): iterators have `intersperse`, `array_chunks`, `map_windows` and `nth_back`.
+- `std.mul_add` (now): `a.mul_add(b, c)` is `a * b + c`, rounded only once, and the same on every system.
+- `std.peek_mut` (now): `peek_mut` of a `BinaryHeap` gives the greatest item to change it, which then moves to where it belongs, and `PeekMut::pop` takes it out.
+- `std.extract_if` (now): `extract_if` of a `HashMap` gives the entries for which a function holds, and takes each one out when it is asked for.
 - `std.sleep` (now): `sleep` takes a `Duration`, or a number of milliseconds. It never waits for less than that.
 - `std.error_owned` (now): an `Error` may not refer to anything that ends, so a `Box<dyn Error>` borrows from nobody.
 - `std.map_entry` (now): `entry` of a map gives an `Entry` of `std::collections::hash_map` or `btree_map`: either `Occupied`, where the value can be read, changed or removed, or `Vacant`, where one can be put in.

@@ -898,3 +898,94 @@ impl f32 {
         (self as f64).powi(n) as f32
     }
 }
+
+/// `a * b + c` for finite numbers that are not 0, rounded once to `digits` binary digits, or fewer
+/// if the last of them would stand for less than `2^least`.
+fn fused(a: f64, b: f64, c: f64, digits: i32, least: i32) -> f64 {
+    // The whole number `m`, moved so far up that bit 125 is the first, with `|x| = m * 2^n`.
+    let high = |m: u128, n: i32| {
+        let up = m.leading_zeros() as i32 - 2;
+        (m << up as u32, n - up)
+    };
+    let whole = |x: f64| {
+        let bits = x.to_bits();
+        let n = (bits >> 52 & 2047) as i32;
+        let m = (bits & 0xf_ffff_ffff_ffff) as u128;
+        if n == 0 { (m, -1074) } else { (m | 1 << 52, n - 1075) }
+    };
+    let ((ma, na), (mb, nb), (mc, nc)) = (whole(a), whole(b), whole(c));
+    let minus = a.is_sign_negative() != b.is_sign_negative();
+    let (mut x, mut n) = high(ma * mb, na + nb);
+    let (mut y, ny) = high(mc, nc);
+    let (mut minus, mut other) = (minus, c.is_sign_negative());
+    let mut apart = n - ny;
+    if apart < 0 {
+        (x, y) = (y, x);
+        (minus, other) = (other, minus);
+        n = ny;
+        apart = -apart;
+    }
+    // The last bit says whether anything was below it. Nothing is lost if the two are so near that
+    // their first digits could cancel out.
+    y = if apart > 126 {
+        1
+    } else {
+        y >> apart as u32 | (y & (1 << apart as u32) - 1 != 0) as u128
+    };
+    if minus == other {
+        x += y;
+    } else if x >= y {
+        x -= y;
+    } else {
+        x = y - x;
+        minus = other;
+    }
+    if x == 0 {
+        return 0.0;
+    }
+    let size = 128 - x.leading_zeros() as i32;
+    let last = (n + size - digits).max(least);
+    let down = last - n;
+    let m = if down <= 0 {
+        x << (-down) as u32
+    } else if down > 127 {
+        0
+    } else {
+        let (
+            m,
+            rest,
+            half,
+        ) = (x >> down as u32, x & (1 << down as u32) - 1, 1 << (down - 1) as u32);
+        if rest > half || rest == half && m & 1 == 1 { m + 1 } else { m }
+    };
+    // All of these are exact, except where the result is too large.
+    let out = scale(m as f64, last);
+    if minus { -out } else { out }
+}
+
+impl f64 {
+    /// `self * by + more`, rounded only once.
+    pub fn mul_add(self, by: f64, more: f64) -> f64 {
+        let plain = self * by;
+        if more.is_infinite() && self.is_finite() && by.is_finite() {
+            // The product is a number, even if an `f64` cannot hold it.
+            return more;
+        }
+        if self == 0.0 || by == 0.0 || !(self - self + by - by + more - more == 0.0) {
+            return plain + more;
+        }
+        if more == 0.0 { plain } else { fused(self, by, more, 53, -1074) }
+    }
+}
+
+impl f32 {
+    /// `self * by + more`, rounded only once.
+    pub fn mul_add(self, by: f32, more: f32) -> f32 {
+        let (a, b, c) = (self as f64, by as f64, more as f64);
+        // The product of two `f32` is exact as an `f64`.
+        if a * b == 0.0 || c == 0.0 || !(a - a + b - b + c - c == 0.0) {
+            return (a * b + c) as f32;
+        }
+        fused(a, b, c, 24, -149) as f32
+    }
+}

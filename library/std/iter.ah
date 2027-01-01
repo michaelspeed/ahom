@@ -26,6 +26,13 @@ impl<I: Iterator> Iterator for StepBy<I> {
         }
         self.items.nth(self.skip)
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let (step, first) = (self.skip + 1, self.first);
+        let count = |n: usize| if first { n.div_ceil(step) } else { n / step };
+        let (least, most) = self.items.size_hint();
+        (count(least), most.map(count))
+    }
 }
 
 impl<I: DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for StepBy<I> {
@@ -68,6 +75,16 @@ impl<I: Iterator> Iterator for Peekable<I> {
             Some(x) => x,
             None => self.items.next(),
         }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let more = match &self.seen {
+            Some(None) => return (0, Some(0)),
+            Some(_) => 1,
+            None => 0,
+        };
+        let (least, most) = self.items.size_hint();
+        (least.saturating_add(more), most.and_then(|n| n.checked_add(more)))
     }
 }
 
@@ -126,6 +143,10 @@ impl<I: Iterator, F: FnMut(&I::Item)> Iterator for Inspect<I, F> {
         let x = self.items.next()?;
         (self.f)(&x);
         Some(x)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.items.size_hint()
     }
 }
 
@@ -252,6 +273,10 @@ impl<T: Clone> Iterator for Repeat<T> {
     fn next(&mut self) -> Option<T> {
         Some(self.item.clone())
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (usize::MAX, None)
+    }
 }
 
 /// An iterator without items.
@@ -359,5 +384,132 @@ impl<I: Iterator> Iterator for Fuse<I> {
             self.items = None;
         }
         next
+    }
+}
+
+/// What `size_hint` gives for the items of a list.
+pub fn items_left<T>(items: &Items<T>) -> (usize, Option<usize>) {
+    (items.len(), Some(items.len()))
+}
+
+/// What `size_hint` gives for a range of numbers.
+pub fn numbers_left<T: Whole>(range: &Range<T>) -> (usize, Option<usize>) {
+    (range.len(), Some(range.len()))
+}
+
+/// The items of an iterator, with copies of one value between them.
+pub struct Intersperse<I: Iterator> {
+    items: I,
+    between: I::Item,
+    /// The item that comes after the value between, once there is one.
+    after: Option<I::Item>,
+    started: bool,
+}
+
+pub fn intersperse<I: Iterator>(items: I, between: I::Item) -> Intersperse<I> {
+    Intersperse { items, between, after: None, started: false }
+}
+
+impl<I: Iterator> Iterator for Intersperse<I>
+where
+    I::Item: Clone,
+{
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<I::Item> {
+        if let Some(x) = self.after.take() {
+            return Some(x);
+        }
+        let x = self.items.next()?;
+        if !self.started {
+            self.started = true;
+            return Some(x);
+        }
+        self.after = Some(x);
+        Some(self.between.clone())
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let (least, most) = self.items.size_hint();
+        let waits = self.after.is_some() as usize;
+        let first = !self.started as usize;
+        let count = |n: usize| n.checked_mul(2)?.checked_sub(first.min(n))?.checked_add(waits);
+        (count(least).unwrap_or(usize::MAX), most.and_then(count))
+    }
+}
+
+/// What `array_chunks` gives.
+pub struct ArrayChunks<I, const N: usize> {
+    items: I,
+}
+
+pub fn array_chunks<I: Iterator, const N: usize>(items: I) -> ArrayChunks<I, N> {
+    assert(N > 0);
+    ArrayChunks { items }
+}
+
+impl<I: Iterator, const N: usize> Iterator for ArrayChunks<I, N> {
+    type Item = [I::Item; N];
+
+    fn next(&mut self) -> Option<[I::Item; N]> {
+        let mut out = Vec::with_capacity(N);
+        while out.len() < N {
+            out.push(self.items.next()?);
+        }
+        out.into_array().ok()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let (least, most) = self.items.size_hint();
+        (least / N, most.map(|n| n / N))
+    }
+}
+
+/// What `map_windows` gives.
+pub struct MapWindows<I: Iterator, F, B, const N: usize> {
+    items: I,
+    f: F,
+    seen: Option<[I::Item; N]>,
+}
+
+pub fn map_windows<
+    I: Iterator,
+    F: FnMut(&[I::Item; N]) -> B,
+    B,
+    const N: usize,
+>(items: I, f: F) -> MapWindows<I, F, B, N> {
+    assert(N > 0);
+    MapWindows { items, f, seen: None }
+}
+
+impl<
+    I: Iterator,
+    F: FnMut(&[I::Item; N]) -> B,
+    B,
+    const N: usize,
+> Iterator for MapWindows<I, F, B, N> {
+    type Item = B;
+
+    fn next(&mut self) -> Option<B> {
+        if let Some(seen) = &mut self.seen {
+            let x = self.items.next()?;
+            seen.rotate_left(1);
+            seen[N - 1] = x;
+            return Some((self.f)(seen));
+        }
+        let mut first = Vec::with_capacity(N);
+        while first.len() < N {
+            first.push(self.items.next()?);
+        }
+        let first = first.into_array().ok()?;
+        let out = (self.f)(&first);
+        self.seen = Some(first);
+        Some(out)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let before = if self.seen.is_some() { 0 } else { N - 1 };
+        let (least, most) = self.items.size_hint();
+        (least.saturating_sub(before), most.map(|n| n.saturating_sub(before)))
     }
 }

@@ -1,0 +1,19 @@
+//# moves_on: run
+use std::collections::BinaryHeap;
+use std::collections::binary_heap::PeekMut;
+
+fn main() {
+    let mut h = BinaryHeap::from([3, 9, 5]);
+    if let Some(mut top) = h.peek_mut() {
+        *top = 1;
+    }
+    println("{h.peek():?}");
+    if let Some(top) = h.peek_mut() {
+        println("{PeekMut::pop(top)}");
+    }
+    println("{h.into_sorted_vec():?}");
+}
+
+//= Some(1)
+//= 1
+//= [3, 5]

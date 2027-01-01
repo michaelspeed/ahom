@@ -1,0 +1,21 @@
+//# matches: run
+fn main() {
+    println(
+        "{"abcabc".rmatches("bc").count()} {"a1b2".rmatches(|c: char| c.is_ascii_digit()).collect::<Vec<_>>():?} {"a.b.".rsplit_terminator('.').collect::<Vec<_>>():?}",
+    );
+    println(
+        "{"abcXXXabcYYYabc".rmatch_indices("abc"):?} {"aß".rmatch_indices(""):?} {"aaa".rmatches("aa").count()}",
+    );
+}
+
+//= 2 ["2", "1"] ["b", "a"]
+//= [(12, "abc"), (6, "abc"), (0, "abc")] [(3, ""), (1, ""), (0, "")] 1
+
+//# lists_of_characters: run
+fn main() {
+    println(
+        "{"a,b;c".split(&[',', ';'][..]).count()} {"a,b;c".split(&[',', ';']).count()} {"a,b;c".find(&[';', ','][..]):?}",
+    );
+}
+
+//= 3 3 Some(1)

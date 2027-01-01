@@ -2177,6 +2177,12 @@ impl<T: Ord> BinaryHeap<T> {
             return None;
         }
         let out = self.items.swap_remove(0);
+        self.sink();
+        Some(out)
+    }
+
+    /// Moves the first item down to where it belongs.
+    fn sink(&mut self) {
         let n = self.items.len();
         let mut at = 0;
         loop {
@@ -2193,7 +2199,6 @@ impl<T: Ord> BinaryHeap<T> {
             self.items.swap(at, below);
             at = below;
         }
-        Some(out)
     }
 
     /// The items, the smallest first.
@@ -2884,4 +2889,87 @@ impl<K, V> HashMap<K, V> {
 impl<T> HashSet<T> {
     /// Does nothing, since room is made when it is needed.
     pub fn reserve(&mut self, _: usize) {}
+}
+
+impl<T: Ord> BinaryHeap<T> {
+    /// The largest item, to change it. It moves to its new place when this ends.
+    pub fn peek_mut(&mut self) -> Option<PeekMut<T>> {
+        if self.items.is_empty() {
+            None
+        } else {
+            Some(PeekMut { heap: self, sink: BinaryHeap::sink })
+        }
+    }
+}
+
+/// What `peek_mut` of a `BinaryHeap` gives.
+pub struct PeekMut<T> {
+    heap: &mut BinaryHeap<T>,
+    /// A destructor knows nothing of the order of `T`.
+    sink: fn(&mut BinaryHeap<T>),
+}
+
+pub mod binary_heap {
+    pub use super::{BinaryHeap, PeekMut};
+}
+
+impl<T: Ord> PeekMut<T> {
+    /// Takes the item out.
+    pub fn pop(this: PeekMut<T>) -> T {
+        // The one that comes to its place moves on when `this` ends.
+        this.heap.items.swap_remove(0)
+    }
+}
+
+impl<T> Deref for PeekMut<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.heap.items[0]
+    }
+}
+
+impl<T> DerefMut for PeekMut<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.heap.items[0]
+    }
+}
+
+impl<T> Drop for PeekMut<T> {
+    fn drop(&mut self) {
+        (self.sink)(self.heap);
+    }
+}
+
+impl<K, V> HashMap<K, V> {
+    /// Takes out the entries for which `f` holds, one after the other, as they are asked for.
+    pub fn extract_if<F: FnMut(&K, &mut V) -> bool>(&mut self, f: F) -> Extracted<K, V, F> {
+        Extracted { map: self, at: 0, f }
+    }
+}
+
+/// What `extract_if` of a `HashMap` gives.
+pub struct Extracted<K, V, F> {
+    map: &mut HashMap<K, V>,
+    at: usize,
+    f: F,
+}
+
+impl<K: Hash + Eq, V, F: FnMut(&K, &mut V) -> bool> Iterator for Extracted<K, V, F> {
+    type Item = (K, V);
+
+    fn next(&mut self) -> Option<(K, V)> {
+        while self.at < self.map.items.len() {
+            let at = self.at;
+            self.at += 1;
+            if let Some(e) = &mut self.map.items[at] && (self.f)(&e.key, &mut e.value) {
+                return self.map.take_at(at);
+            }
+        }
+        None
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(self.map.len))
+    }
 }

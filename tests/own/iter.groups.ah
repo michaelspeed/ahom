@@ -1,0 +1,33 @@
+//# between_and_together: run
+fn main() {
+    println(
+        "{[1, 2, 3].into_iter().intersperse(0).collect::<Vec<_>>():?} {["a", "b"].into_iter().intersperse(", ").collect::<String>()}",
+    );
+    println(
+        "{(0..7).array_chunks::<3>().collect::<Vec<_>>():?} {(0..5).map_windows(|[a, b, c]| a + b * c).collect::<Vec<_>>():?}",
+    );
+    println(
+        "{"abcd".chars().map_windows(|w: &[char; 2]| w[0] as u32 + w[1] as u32).collect::<Vec<_>>():?}",
+    );
+}
+
+//= [1, 0, 2, 0, 3] a, b
+//= [[0, 1, 2], [3, 4, 5]] [2, 7, 14]
+//= [195, 197, 199]
+
+//# from_the_end: run
+fn main() {
+    println("{(0..10).nth_back(2):?} {[1, 2].iter().nth_back(2):?}");
+}
+
+//= Some(7) None
+
+//# owned_items: run
+fn main() {
+    let v = Vec::from(["a".to_string(), "b".into(), "c".into(), "d".into(), "e".into()]);
+    println("{v.clone().into_iter().array_chunks::<2>().collect::<Vec<_>>():?}");
+    println("{v.into_iter().map_windows(|[a, b]| a.clone() + b).collect::<Vec<_>>():?}");
+}
+
+//= [["a", "b"], ["c", "d"]]
+//= ["ab", "bc", "cd", "de"]
