@@ -2205,6 +2205,48 @@ fn also(input: &[u8], status: u8, output: &[u8]) {
     assert_eq!((got.len(), ran.status.code()), (wanted.len(), Some(status.into())), "{errors}");
 }
 
+/// A panic while a program is checked is no reason for the server in Ahom to stop. The editor is
+/// told once, each request has an answer, and the next text is checked as usual.
+#[test]
+fn the_server_goes_on_after_a_panic() {
+    // Checking such a sum needs more stack than there is.
+    let deep = format!("fn main() {{ let x = {}1; }}", "1 + ".repeat(200_000));
+    let mut sent = String::new();
+    let mut send = |m: String| sent += &format!("Content-Length: {}\r\n\r\n{m}", m.len());
+    let document = "\"textDocument\":{\"uri\":\"file:///deep.ah\"}";
+    for (i, text) in
+        ["fn main() {}", &deep, &deep, "fn main() { let y = missing; }"].iter().enumerate()
+    {
+        send(format!(
+            "{{\"method\":\"textDocument/didChange\",\"params\":{{{document},\
+             \"contentChanges\":[{{\"text\":\"{text}\"}}]}}}}"
+        ));
+        send(format!(
+            "{{\"id\":{i},\"method\":\"textDocument/hover\",\"params\":{{{document},\
+             \"position\":{{\"line\":0,\"character\":3}}}}}}"
+        ));
+    }
+    send("{\"id\":4,\"method\":\"shutdown\"}".into());
+    send("{\"method\":\"exit\"}".into());
+    // What the compiler in Rust makes cannot end such a sum, so this one is made by itself.
+    let server = made_by_itself(ahomc()).unwrap();
+    let mut c = Command::new(&server);
+    c.arg("lsp").env("AHOM_STD", root().canonicalize().unwrap().join("library"));
+    c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut server = c.spawn().unwrap();
+    let mut to = server.stdin.take().unwrap();
+    let writer = std::thread::spawn(move || drop(to.write_all(sent.as_bytes())));
+    let ran = server.wait_with_output().unwrap();
+    writer.join().unwrap();
+    let out = String::from_utf8_lossy(&ran.stdout);
+    assert_eq!(ran.status.code(), Some(0), "{out}");
+    assert_eq!(out.matches("window/showMessage").count(), 1, "{out}");
+    for id in 0..5 {
+        assert!(out.contains(&format!("\"id\":{id},")), "{id} has an answer: {out}");
+    }
+    assert!(out.contains("`missing` is not found"), "{out}");
+}
+
 /// Both servers say the same about every program, right or wrong, at some places in it.
 #[test]
 fn both_servers_agree_about_all_programs() {

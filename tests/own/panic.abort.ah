@@ -1,0 +1,48 @@
+//# too_deep_to_end: run
+struct Node {
+    next: Option<Box<Node>>,
+}
+
+fn nest(n: usize) -> Option<Box<Node>> {
+    let mut all = None;
+    for _ in 0..n {
+        all = Some(Box::new(Node { next: all }));
+    }
+    all
+}
+
+trait Link: Owned {
+    fn depth(&self) -> usize;
+}
+
+struct Any {
+    next: Option<Box<dyn Link>>,
+}
+
+impl Link for Any {
+    fn depth(&self) -> usize {
+        0
+    }
+}
+
+fn main() {
+    drop(nest(100_000));
+    scope {
+        spawn(|| println("{std::sync::catch_panic(|| drop(nest(8_000_000))).is_err()}"));
+    }
+    scope {
+        spawn(|| {
+            let r = std::sync::catch_panic(|| {
+                let mut all: Option<Box<dyn Link>> = None;
+                for _ in 0..8_000_000 {
+                    all = Some(Box::new(Any { next: all }));
+                }
+                drop(all);
+            });
+            println("{r.is_err()}");
+        });
+    }
+}
+
+//= true
+//= true

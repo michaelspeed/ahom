@@ -5,6 +5,7 @@ use crate::list::{push_bytes, push_char};
 use crate::memory::give_back;
 use crate::number::{high, number};
 use crate::pieces::{Whole, decode, whole};
+use crate::start::look_deep;
 use crate::types::*;
 use crate::unicode::{HIDDEN, LETTERS, NUMBERS};
 use crate::values::{Target, as_two, has, item, items, parts, target};
@@ -272,6 +273,7 @@ pub fn write(d: *const Desc, p: P, n: usize, debug: bool, out: &mut String) {
                 }
             }
             BOX | REF => {
+                look_deep();
                 let t = target(d, p);
                 write(t.d, t.p, t.n, debug, out);
             }

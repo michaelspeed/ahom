@@ -151,7 +151,7 @@
 
 ## Effects, failures and panics
 
-- `panic.abort` (now): a panic prints its message and position to standard error and ends the process with status 101, unless `catch_panic` stands around it. Nothing is unwound.
+- `panic.abort` (now): a panic prints its message and position to standard error and ends the process with status 101, unless `catch_panic` stands around it. Nothing is unwound. A stack that is full is a panic like any other, also when a value ends, is copied or is compared whose parts nest too deeply.
 - `panic.position` (now): a panic in the library is shown at the place in the program that called it. This costs nothing while there is no panic.
 - `panic.in_loops` (now): an index or a sum in a loop that does not fit panics in the turn where that happens, and all that came before it has happened. The compiler may ask before a loop what holds for all turns, but a program cannot tell.
 - `need.declare` (now): a function that uses a service, directly or through a call, lists it in `needs`. A closure can use what the function that makes it may use, and calling it needs nothing more.

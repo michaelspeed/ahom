@@ -24,6 +24,7 @@ use std::os::IoError;
 use std::path;
 use std::process::Programs;
 use std::random::Random;
+use std::sync::catch_panic;
 
 /// A longer message is refused.
 const MAX_MESSAGE: usize = 1 << 28;
@@ -43,7 +44,14 @@ pub fn serve(
     output: Output,
 ) -> u8 needs { Files, Env, Programs, Random, Stdio } {
     let mut input = Reader { input, held: Vec::new(), at: 0 };
-    let mut server = Server { std, output, texts: HashMap::new(), shown: Vec::new(), last: None };
+    let mut server = Server {
+        std,
+        output,
+        texts: HashMap::new(),
+        shown: Vec::new(),
+        last: None,
+        told: false,
+    };
     let mut asked_to_stop = false;
     while let Some(text) = input.message() {
         let Some(m) = Json::parse(&text) else { continue };
@@ -140,7 +148,12 @@ struct Server {
     /// Files for which the editor shows messages.
     shown: Vec<String>,
     last: Option<Program>,
+    /// Whether the editor knows that something here panicked.
+    told: bool,
 }
+
+/// An answer that is none, with its number in the protocol.
+type Refusal = (i32, String);
 
 /// How far a program is looked at.
 #[derive(Clone, Copy, Eq)]
@@ -197,7 +210,44 @@ impl Server {
             // Proofs can take a moment, which is too long while someone types.
             return self.check(&path, method != "textDocument/didChange");
         }
-        let result = match method {
+        // A mistake in the checker is no reason to leave the editor alone: the next text may be fine.
+        let this: &Server = self;
+        let (answer, wrong) = match catch_panic(|| this.answer(method, path, params)) {
+            Ok(answer) => (answer, None),
+            Err(e) => (Err((-32603, "the checker stopped: {e}")), Some(e.message)),
+        };
+        let sent = match answer {
+            Ok(result) => self.send(Vec::from([("id", id), ("result", result)])),
+            Err((code, message)) => {
+                let error = map([
+                    ("code", Json::Num(code as f64)),
+                    ("message", Json::Str(message)),
+                ]);
+                self.send(Vec::from([("id", id), ("error", error)]))
+            }
+        };
+        sent && wrong.is_none_or(|w| self.tell(&w))
+    }
+
+    /// Says once that something here panicked. Gives whether that could be sent, if it had to be.
+    fn tell(&mut self, why: &str) -> bool {
+        if replace(&mut self.told, true) {
+            return true;
+        }
+        let message = "Ahom made a mistake while it looked at this program, so some answers are \
+            missing: {why}. It goes on with the next change.";
+        let params = map([("type", number(1)), ("message", Json::Str(message))]);
+        self.send(Vec::from([("method", text("window/showMessage")), ("params", params)]))
+    }
+
+    /// The answer to a request.
+    fn answer(
+        &self,
+        method: &str,
+        path: Option<String>,
+        params: &Json,
+    ) -> Result<Json, Refusal> needs { Files, Env, Programs, Random, Stdio } {
+        Ok(match method {
             "initialize" => capabilities(),
             "shutdown" => Json::Null,
             "textDocument/formatting" => path.map_or(Json::Null, |p| self.format(&p)),
@@ -245,26 +295,10 @@ impl Server {
                     Some((path, at)) => self.rename(path, at as u32, new),
                     None => Err("there is no such place".to_string()),
                 };
-                match done {
-                    Ok(edits) => edits,
-                    Err(message) => {
-                        let error = map([
-                            ("code", Json::Num(-32803.0)),
-                            ("message", Json::Str(message)),
-                        ]);
-                        return self.send(Vec::from([("id", id), ("error", error)]));
-                    }
-                }
+                done.map_err(|message| (-32803, message))?
             }
-            _ => {
-                let error = map([
-                    ("code", Json::Num(-32601.0)),
-                    ("message", Json::Str("`{method}` is not supported")),
-                ]);
-                return self.send(Vec::from([("id", id), ("error", error)]));
-            }
-        };
-        self.send(Vec::from([("id", id), ("result", result)]))
+            _ => return Err((-32601, "`{method}` is not supported")),
+        })
     }
 
     fn text(&self, path: &str) -> Result<String, IoError> needs { Files } {
@@ -348,8 +382,12 @@ impl Server {
         prove: bool,
     ) -> bool needs { Files, Env, Programs, Random, Stdio } {
         let depth = if prove { Depth::Proofs } else { Depth::Whole };
-        let program = self.program(path, &HashMap::new(), depth);
-        let Some(program) = program else { return true };
+        let this: &Server = self;
+        let program = match catch_panic(|| this.program(path, &HashMap::new(), depth)) {
+            Ok(Some(program)) => program,
+            Ok(None) => return true,
+            Err(e) => return self.tell(&e.message),
+        };
         let mut all: BTreeMap<Vec<String>, (String, Vec<Json>)> = BTreeMap::new();
         for (_, f) in program.map.files().filter(|(_, f)| is_real(f)) {
             all.insert(parts(&f.name), (f.name.clone(), Vec::new()));

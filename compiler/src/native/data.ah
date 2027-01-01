@@ -143,6 +143,9 @@ pub struct Cx {
     pub has_watched: bool,
     /// Whether the runtime may call functions of the program for values of each struct and enum.
     pub glued: Vec<bool>,
+    /// Whether a value of each struct and enum may hold others of it, so that it nests as deep as
+    /// the program likes.
+    pub nested: Vec<bool>,
     /// Whether anything runs at the same time as something else.
     pub has_tasks: bool,
     /// Whether this is the runtime itself.
@@ -218,6 +221,7 @@ impl Cx {
             has_invariants: p.adts.iter().any(|a| a.invariant.is_some()),
             has_watched: p.fns.iter().any(|f| !f.contracts.is_empty() || f.own.is_some()),
             glued: glued(p),
+            nested: nested(p),
             has_tasks: p.fns.iter().any(|f| f.foreign.as_deref() == Some("ahom_sync_spawn")),
             is_runtime: false,
             own_symbols: HashMap::new(),
@@ -882,6 +886,46 @@ fn glued(p: &Program) -> Vec<bool> {
         }
     }
     out
+}
+
+/// The structs and enums that a value of this type has as its parts.
+fn owned_parts(ty: &Ty, out: &mut Vec<usize>) {
+    match ty {
+        Ty::Adt(id, _) => out.push(*id),
+        Ty::Slice(t) | Ty::Vec(t) | Ty::Box(t) | Ty::Iter(t) | Ty::Array(t, _) => owned_parts(t, out),
+        Ty::Tuple(ts) => ts.iter().for_each(|t| owned_parts(t, out)),
+        _ => {}
+    }
+}
+
+fn nested(p: &Program) -> Vec<bool> {
+    let (mut inner, mut out) = (Vec::new(), Vec::new());
+    for a in &p.adts {
+        let (mut all, mut open) = (Vec::new(), false);
+        for f in a.variants.iter().flat_map(|v| v.fields.iter()) {
+            owned_parts(&f.1, &mut all);
+            open = open || holds_any(&f.1);
+        }
+        inner.push(all);
+        out.push(open);
+    }
+    let groups = circles(&inner);
+    let mut sizes = HashMap::new();
+    groups.iter().for_each(|g| *sizes.entry(*g).or_insert(0) += 1);
+    for (i, all) in inner.iter().enumerate() {
+        if all.contains(&i) || *sizes.get(&groups[i]).unwrap() > 1 {
+            out[i] = true;
+        }
+    }
+    out
+}
+
+/// Whether a value of this type has a part that can be anything.
+pub fn holds_any(ty: &Ty) -> bool {
+    ty.any(|t| match t {
+        Ty::Dyn(..) => true,
+        _ => false,
+    })
 }
 
 /// Whether the runtime may call functions of the program for a value of this type.

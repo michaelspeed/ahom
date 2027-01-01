@@ -1,6 +1,7 @@
 //! What a type description says about a value: how it ends, and how it is copied.
 
 use crate::memory::{copy, give_back, obtain, room};
+use crate::start::look_deep;
 use crate::types::*;
 
 pub fn has(f: usize) -> bool {
@@ -145,6 +146,7 @@ pub fn end(d: *const Desc, p: P, deep: bool) {
                         give_back(t.p, room(t.n, (*of).size));
                     }
                     _ => {
+                        look_deep();
                         end(t.d, t.p, deep);
                         give_back(t.p, (*t.d).size);
                     }
@@ -220,7 +222,10 @@ fn led_to(t: Target, how: u32) -> P {
                 new
             }
             SLICE => many((*t.d).of, t.p, t.n, how),
-            _ => many(t.d, t.p, 1, how),
+            _ => {
+                look_deep();
+                many(t.d, t.p, 1, how)
+            }
         }
     }
 }
