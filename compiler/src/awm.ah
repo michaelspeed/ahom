@@ -52,6 +52,10 @@ hold a token instead of `awm login`.
 
 /// The longest line that says what a package is for.
 const MOST_ABOUT: usize = 200;
+/// Bytes in the README and the manifest of a package.
+const MOST_READ: usize = 200000;
+/// Bytes in the text that says what a package offers.
+const MOST_OFFERED: usize = 1000000;
 
 pub fn command(args: &[String]) -> u8 needs { Env, Files, Programs, Random, Stdin, Stdio } {
     let words: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
@@ -555,6 +559,17 @@ fn described(m: &Manifest) -> Done<()> {
     Ok(())
 }
 
+/// Everybody who looks at the package gets these texts.
+fn small(files: &[tar::Entry]) -> Done<()> {
+    for f in files {
+        let name = f.path.to_lowercase();
+        if (name == "readme.md" || name == MANIFEST) && f.bytes.len() > MOST_READ {
+            return Err("{f.path} has more than {MOST_READ / 1000} kB");
+        }
+    }
+    Ok(())
+}
+
 /// What the index will say about a new version, the versions before it, and what changed.
 fn released(
     from: &Place,
@@ -594,7 +609,7 @@ fn compare(
         return Ok(change);
     }
     for b in &change.breaks {
-        eprintln("BREAKS {b}");
+        eprintln("BREAKS {plain(b)}");
     }
     Err("this can break the code of others, and {m.version} after {before.text()} does not say so")
 }
@@ -612,6 +627,7 @@ fn receive(
     }
     let (m, files) = warehouse::opened(&packed, "the package")?;
     described(&m)?;
+    small(&files)?;
     let dir = path::join(out, "package");
     warehouse::lay(&dir, &files)?;
     let (_, offers) = library(&dir).ok_or(String::new())?;
@@ -640,6 +656,9 @@ fn receive(
         about.insert(name.to_string(), value);
     }
     let page = crate::doc::page(&m.name, &m.version, &offers);
+    if api.len() > MOST_OFFERED || page.len() > 4 * MOST_OFFERED {
+        return Err("the package offers more than the warehouse can show".to_string());
+    }
     let done = try {
         write_text(&path::join(out, "about.json"), &Json::Object(about).text())?;
         write_text(&path::join(out, "api"), &api)?;
@@ -715,10 +734,15 @@ fn login() -> Done<()> needs { Env, Files, Programs, Stdio } {
         waited += every;
         let (_, got) = ask(&server, "POST", "/login/done", None, id.as_bytes())?;
         if let Some(token) = got.get("token").as_str() {
+            // It becomes a line in a file, next to the tokens of other servers.
+            let fine = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+            if token.is_empty() || token.len() > 200 || !token.chars().all(fine) {
+                return Err("{server} does not answer like a warehouse");
+            }
             let file = token_file()?;
             let mut all = tokens(&file);
             all.retain(|t| t.0 != server);
-            all.push((server.clone(), plain(token)));
+            all.push((server.clone(), token.to_string()));
             keep_tokens(&file, &all)?;
             let name = plain(got.get("name").as_str().unwrap_or(""));
             println("signed in at {server} as {name}");
@@ -779,7 +803,11 @@ fn owner(method: &str, name: &str, person: &str) -> Done<()> needs { Env, Files,
         return Err("this needs the name of a package, and the name of a person".to_string());
     }
     let s = server()?;
-    ask(&s, method, &"/packages/{name}/owners/{person}", Some(&token(&s)?), &[])?;
+    let (_, got) = ask(&s, method, &"/packages/{name}/owners/{person}", Some(&token(&s)?), &[])?;
+    if got.get("state").as_str() == Some("invited") {
+        println("{person} is invited, and accepts with `awm owner add {name} {person}`");
+        return Ok(());
+    }
     let what = if method == "PUT" { "may publish" } else { "no longer publishes" };
     println("{person} {what} {name}");
     Ok(())
@@ -843,6 +871,18 @@ fn collect(home: &str) -> Done<Vec<tar::Entry>> needs { Files, Programs, Stdio }
     };
     names.sort();
     names.dedup();
+    let inner = |n: &String| n != MANIFEST && warehouse::is_manifest(n);
+    let others: Vec<
+        String,
+    > = names
+        .iter()
+        .filter(|n| inner(n))
+        .map(|n| { n[..n.len() - MANIFEST.len()].to_string() })
+        .collect();
+    for dir in &others {
+        println("left out, because it is a package of its own: {dir}");
+    }
+    names.retain(|n| !others.iter().any(|dir| n.starts_with(dir.as_str())));
     let (mut out, mut size) = (Vec::new(), 0);
     for name in names {
         let hidden = name.split("/").any(|p| p.starts_with("."));

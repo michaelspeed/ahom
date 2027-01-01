@@ -79,6 +79,7 @@ fn main() {
 use std::http::{self, HttpError, Limits, Response};
 use std::net::Net;
 use std::os::IoError;
+use std::time::sleep;
 
 fn ask(port: u16, text: &str) -> String needs { Net } fails { IoError } {
     let mut s = Net::connect(&"127.0.0.1:{port}")?;
@@ -111,6 +112,8 @@ fn main() fails { IoError } {
         "GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n6\r\n123456\r\n6\r\n",
         "GET / HTTP/1.1\r\nA: {"x".repeat(100)}",
         "GET / HTTP/1.1\r\nA:",
+        "GET / HTTP/1.1\r\nA\t: c\r\n\r\n",
+        "GET / HTTP/1.1\r\nTransfer-Encoding: chunked, gzip\r\n\r\n0\r\n\r\n",
     ];
     race {
         http::serve(&*l, &limits, |_| Response::text("fine")),
@@ -118,6 +121,21 @@ fn main() fails { IoError } {
             for r in requests {
                 println("{try { ask(l.port(), &r)? }:?}");
             }
+        },
+    }
+    limits.head = 10000;
+    limits.whole = 300;
+    race {
+        http::serve(&*l, &limits, |_| Response::text("fine")),
+        {
+            // A byte now and then does not hold a connection for ever.
+            let mut s = Net::connect(&"127.0.0.1:{l.port()}")?;
+            let mut sent = 0;
+            while sent < 100 && (try { s.write("G".as_bytes())? }).is_ok() {
+                sent += 1;
+                sleep(20);
+            }
+            println("{sent < 100}");
         },
     }
 }
@@ -131,3 +149,6 @@ fn main() fails { IoError } {
 //= Ok("HTTP/1.1 413 Content Too Large")
 //= Ok("HTTP/1.1 413 Content Too Large")
 //= Ok("nothing")
+//= Ok("HTTP/1.1 400 Bad Request")
+//= Ok("HTTP/1.1 400 Bad Request")
+//= true

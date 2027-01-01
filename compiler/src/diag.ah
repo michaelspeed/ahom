@@ -72,7 +72,9 @@ impl Diagnostic {
                 }
             }
         }
-        out
+        // What a terminal would obey can come from the source of somebody else.
+        let odd = |c: char| c.is_control() && c != '\n' && c != '\t';
+        String::from_chars(out.chars().map(|c| if odd(c) { '?' } else { c }))
     }
 }
 

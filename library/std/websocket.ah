@@ -90,7 +90,7 @@ impl WebSocket {
         let slash = if target.starts_with("/") { "" } else { "/" };
         let key = base64(&random_bytes(16));
         let head = "GET {slash}{target} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n";
-        let mut r = Reader { stream, bytes: Vec::new(), at: 0 };
+        let mut r = Reader { stream, bytes: Vec::new(), at: 0, until: 0, idle: 0 };
         r.send(head.as_bytes())?;
         let mut left = 65536;
         let Some(first) = r.line(&mut left)? else { fail HttpError::Io(IoError::Closed) };

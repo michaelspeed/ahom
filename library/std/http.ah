@@ -7,7 +7,7 @@ use super::json::{self, FromJson, Json, JsonError, ToJson};
 use super::net::{Listener, Net, Stream};
 use super::os::{IoError, call, text};
 use super::sync::{Lock, Shared, catch_panic};
-use super::time::sleep;
+use super::time::{Clock, sleep};
 use super::tls;
 pub use super::url::{decode, encode};
 
@@ -592,11 +592,13 @@ pub struct Limits {
     pub connections: usize,
     /// Milliseconds that a connection may be silent.
     pub idle: u64,
+    /// Milliseconds in which a request has to arrive, counted from its first byte.
+    pub whole: u64,
 }
 
 impl Limits {
     pub fn usual() -> Limits {
-        Limits { head: 65536, body: 10485760, connections: 1000, idle: 30000 }
+        Limits { head: 65536, body: 10485760, connections: 1000, idle: 30000, whole: 120000 }
     }
 }
 
@@ -605,11 +607,28 @@ pub(super) struct Reader {
     pub(super) stream: Box<dyn Stream>,
     pub(super) bytes: Vec<u8>,
     pub(super) at: usize,
+    /// When everything has to be here, by the ticks of the clock. 0 is never.
+    pub(super) until: u64,
+    /// Milliseconds that the other side may be silent until then.
+    pub(super) idle: u64,
+}
+
+fn ticks() -> u64 {
+    provide { Clock::host } {
+        Clock::ticks()
+    }
 }
 
 impl Reader {
     /// Waits for more bytes. Gives `false` at the end.
     pub(super) fn more(&mut self) -> bool fails { HttpError } {
+        if self.until != 0 {
+            let left = self.until.saturating_sub(ticks()) / 1000000;
+            if left == 0 {
+                fail HttpError::Io(IoError::TimedOut);
+            }
+            self.stream.set_patience(left.min(self.idle));
+        }
         let part = self.stream.read(16384) catch {
             e => fail HttpError::Io(e),
         };
@@ -674,7 +693,7 @@ impl Reader {
                 return out;
             }
             match line.split_once(":") {
-                Some((name, value)) if !name.is_empty() && !name.contains(" ") => {
+                Some((name, value)) if !name.is_empty() && !name.chars().any(|c| c <= ' ') => {
                     out.add(name, value.trim());
                 }
                 _ => fail HttpError::Malformed("a bad header".to_string()),
@@ -706,7 +725,8 @@ impl Reader {
         let sized = headers.count("content-length");
         if headers.get("Transfer-Encoding").is_some() {
             // Two answers to where the body ends would let someone hide a request in it.
-            if sized > 0 || !headers.lists("Transfer-Encoding", "chunked") {
+            let coding = headers.get("Transfer-Encoding").unwrap_or("").to_ascii_lowercase();
+            if sized > 0 || headers.count("transfer-encoding") > 1 || coding != "chunked" {
                 fail HttpError::Malformed("a body of unclear length".to_string());
             }
             loop {
@@ -749,6 +769,20 @@ impl Reader {
     /// The next request, or `None` if there is no other. Also says whether to go on after it, and
     /// whether the client is one of the old ones that do not know bodies in parts.
     fn request(&mut self, limits: &Limits) -> Option<(Request, bool, bool)> fails { HttpError } {
+        // Between two requests, a connection may be silent. In a request, a byte now and then is not
+        // enough.
+        if self.at == self.bytes.len() && !self.more()? {
+            return None;
+        }
+        self.until = ticks() + limits.whole * 1000000;
+        self.idle = limits.idle;
+        let request = self.arriving(limits)?;
+        self.until = 0;
+        self.stream.set_patience(limits.idle);
+        request
+    }
+
+    fn arriving(&mut self, limits: &Limits) -> Option<(Request, bool, bool)> fails { HttpError } {
         let mut left = limits.head;
         let Some(first) = self.line(&mut left)? else { return None };
         let parts: Vec<&str> = first.split(" ").collect();
@@ -805,7 +839,7 @@ impl Reader {
 fn converse<F: Fn(&Request) -> Response>(stream: Box<dyn Stream>, limits: &Limits, handler: &F) {
     let mut stream = stream;
     stream.set_patience(limits.idle);
-    let mut r = Reader { stream, bytes: Vec::new(), at: 0 };
+    let mut r = Reader { stream, bytes: Vec::new(), at: 0, until: 0, idle: 0 };
     let done = try {
         while let Some((request, stays, old)) = r.request(limits)? {
             // A mistake in the answer to one request is no reason to drop all others.
@@ -1044,7 +1078,13 @@ pub fn send(address: &str, request: &Request) -> Response needs { Net } fails { 
     let place = Place::parse(address, "http://", "https://")?;
     let other = asking(request);
     let bytes = written(&place, other.as_ref().unwrap_or(request), false)?;
-    let mut r = Reader { stream: place.connect(30000)?, bytes: Vec::new(), at: 0 };
+    let mut r = Reader {
+        stream: place.connect(30000)?,
+        bytes: Vec::new(),
+        at: 0,
+        until: 0,
+        idle: 0,
+    };
     r.send(&bytes)?;
     let answer = r.answer(&request.method, None)?.whole()?;
     if other.is_some() { unpacked(answer)? } else { answer }
@@ -1169,7 +1209,13 @@ impl Client {
                 Err(e) => fail e,
             }
         }
-        let mut r = Reader { stream: place.connect(self.patience)?, bytes: Vec::new(), at: 0 };
+        let mut r = Reader {
+            stream: place.connect(self.patience)?,
+            bytes: Vec::new(),
+            at: 0,
+            until: 0,
+            idle: 0,
+        };
         r.send(&bytes)?;
         r.answer(&request.method, Some((self.kept.clone(), of)))?
     }

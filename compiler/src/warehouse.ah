@@ -70,6 +70,9 @@ fn release(line: &str) -> Option<Release> {
         }
         uses.push((name.to_string(), Range::parse(range)?));
     }
+    if !list(asks).iter().all(|a| package::RIGHTS.contains(a)) {
+        return None;
+    }
     Some(Release {
         version: Version::parse(version)?,
         sum: sum.to_string(),
@@ -271,7 +274,16 @@ fn unpack(c: &Chosen, packed: &[u8]) -> Result<Vec<tar::Entry>, String> {
     if m.name != c.name || m.version != c.version.text() {
         return Err("the archive of {what} holds something else");
     }
+    // Its sum says nothing about what comes from Git or from a folder.
+    if needs(&m).is_none() {
+        return Err("{what} uses something that is not in the warehouse");
+    }
     Ok(files)
+}
+
+/// Whether a file is a manifest, also for a system that does not tell large letters from small ones.
+pub fn is_manifest(file: &str) -> bool {
+    file.split("/").last().unwrap_or("").to_lowercase() == MANIFEST
 }
 
 /// What is in the archive of a package.
@@ -287,6 +299,10 @@ pub fn opened(packed: &[u8], what: &str) -> Result<(Manifest, Vec<tar::Entry>), 
         Ok(f) => f,
         Err(e) => return Err("{what}: {e}"),
     };
+    // The closest manifest counts for a file, and only the one of the package is checked.
+    if let Some(f) = files.iter().find(|f| f.path != MANIFEST && is_manifest(&f.path)) {
+        return Err("{what} holds another package: {f.path}");
+    }
     let Some(m) = files.iter().find(|f| f.path == MANIFEST) else {
         return Err("{what} has no {MANIFEST}");
     };
