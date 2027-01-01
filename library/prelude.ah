@@ -2468,6 +2468,7 @@ pub mod std {
     pub mod random;
 
     pub mod sync;
+    pub mod tar;
 
     pub mod text;
     pub mod number;

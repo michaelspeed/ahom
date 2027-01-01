@@ -234,6 +234,7 @@ A contract says what code promises, next to the code. It is checked while the pr
 - `fmt.functions` (now): the `Debug` text of a function value is `fn`.
 - `std.more_methods` (now): numbers, lists, texts, `Option`, `Result`, times and collections have the methods that are known from Rust, as far as they make sense here.
 - `std.gzip` (now): `std::gzip` writes and reads gzip and DEFLATE. Reading needs a limit for the size of the result, and damaged data is an error. `Response::compressed` uses it for clients that ask for it, and `http::get` and `Client` ask for it and give the body as it was before.
+- `std.tar` (now): `std::tar` writes and reads archives of plain files. `read` refuses links, paths that lead out of their folder or differ between systems, and files that are there twice. The same files always give the same bytes.
 - `std.copies` (now): adding, filling and moving many items at once gives the same as one after the other.
 - `std.sorting` (now): sorting keeps equal items in their order, works for numbers of every size, and ends every item once.
 - `std.characters` (now): characters are found from both ends, added and changed in size the same whether they are ASCII or not, and a text can get room ahead.

@@ -1,0 +1,226 @@
+//! Many files in one, in the format of tar.
+//!
+//! `read` is meant for archives from others. It only takes plain files, with paths that stay inside
+//! of the folder where somebody puts them. Together with `std::gzip`, this is a `.tar.gz`.
+
+#[derive(Clone, Eq, Debug)]
+pub enum TarError {
+    /// This is not an archive, or only a part of it, or something changed on the way.
+    Broken,
+    /// A path that leads out of the folder, or that is not the same on every system.
+    BadPath(String),
+    /// Two files whose paths are the same, or only differ in large and small letters.
+    Twice(String),
+    /// A link, a device, or something else that is no plain file.
+    NotAFile(String),
+}
+
+impl Display for TarError {
+    fn to_string(&self) -> String {
+        match self {
+            TarError::Broken => "the archive is broken".to_string(),
+            TarError::BadPath(p) => "the archive holds the path {p:?}, which is not allowed",
+            TarError::Twice(p) => "the archive holds {p:?} twice",
+            TarError::NotAFile(p) => "{p:?} in the archive is no plain file",
+        }
+    }
+}
+
+impl super::error::Error for TarError {}
+
+/// A file in an archive. Its path has `/` between the names, on every system.
+#[derive(Clone, Eq, Debug)]
+pub struct Entry {
+    pub path: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Archives consist of blocks of this size.
+const BLOCK: usize = 512;
+/// Where the sum of a head is, which counts as spaces for itself.
+const SUM: usize = 148;
+
+/// Whether a path stays in its folder and means the same on every system.
+pub fn is_plain(path: &str) -> bool {
+    let odd = |c: char| (c as u32) < 32 || c as u32 == 127 || "\\:*?\"<>|".contains(c);
+    !path.is_empty()
+        && !path.chars().any(odd)
+        && path.split(
+            "/",
+        ).all(|p| {
+            !p.is_empty()
+                && p != "."
+                && p != ".."
+                && !p.ends_with(".")
+                && !p.ends_with(" ")
+                && !is_device(p)
+        })
+}
+
+/// Names that stand for devices on Windows, whatever comes after a dot.
+fn is_device(name: &str) -> bool {
+    let first = name.split(".").next().unwrap_or("").to_ascii_lowercase();
+    if ["con", "prn", "aux", "nul"].contains(&first.as_str()) {
+        return true;
+    }
+    let bytes = first.as_bytes();
+    bytes.len() == 4
+        && (first.starts_with("com") || first.starts_with("lpt"))
+        && bytes[3] >= 48
+        && bytes[3] <= 57
+}
+
+fn sum(head: &[u8]) -> u64 {
+    let mut out = 0u64;
+    for (i, b) in head.iter().enumerate() {
+        out += if i >= SUM && i < SUM + 8 { 32 } else { *b as u64 };
+    }
+    out
+}
+
+/// A number in the digits 0 to 7, with an end.
+fn octal(field: &[u8]) -> Option<u64> {
+    let mut out = 0u64;
+    let mut any = false;
+    for b in field {
+        match *b {
+            48..=55 => {
+                out = out.checked_mul(8)?.checked_add(*b as u64 - 48)?;
+                any = true;
+            }
+            32 if !any => {}
+            0 | 32 => break,
+            _ => return None,
+        }
+    }
+    if any { Some(out) } else { None }
+}
+
+fn text(field: &[u8]) -> Option<String> {
+    let end = field.iter().position(|b| *b == 0).unwrap_or(field.len());
+    String::from_utf8(&field[..end])
+}
+
+/// The files in an archive.
+pub fn read(data: &[u8]) -> Vec<Entry> fails { TarError } {
+    let mut out: Vec<Entry> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut at = 0;
+    loop {
+        if data.len() - at < BLOCK {
+            fail TarError::Broken;
+        }
+        let head = &data[at..at + BLOCK];
+        at += BLOCK;
+        // An empty block is the end.
+        if head.iter().all(|b| *b == 0) {
+            return out;
+        }
+        if octal(&head[SUM..SUM + 8]) != Some(sum(head)) {
+            fail TarError::Broken;
+        }
+        let (
+            Some(name),
+            Some(before),
+            Some(size),
+        ) = (text(&head[..100]), text(&head[345..500]), octal(&head[124..136])) else {
+            fail TarError::Broken;
+        };
+        // Only the newer format has the first part of long paths there.
+        let newer = head[257..262] == "ustar".as_bytes()[..];
+        let path = if newer && !before.is_empty() { "{before}/{name}" } else { name };
+        if size > (data.len() - at) as u64 {
+            fail TarError::Broken;
+        }
+        let size = size as usize;
+        let bytes = &data[at..at + size];
+        let whole = (size + BLOCK - 1) / BLOCK * BLOCK;
+        if whole > data.len() - at {
+            fail TarError::Broken;
+        }
+        at += whole;
+        match head[156] {
+            0 | 48 => {}
+            // Folders are made for the files in them.
+            53 => continue,
+            _ => fail TarError::NotAFile(path),
+        }
+        if !is_plain(&path) {
+            fail TarError::BadPath(path);
+        }
+        if !seen.insert(path.to_lowercase()) {
+            fail TarError::Twice(path);
+        }
+        out.push(Entry { path, bytes: bytes.to_vec() });
+    }
+}
+
+fn put(head: &mut [u8], at: usize, bytes: &[u8]) {
+    for (i, b) in bytes.iter().enumerate() {
+        head[at + i] = *b;
+    }
+}
+
+/// `digits` digits from 0 to 7.
+fn digits(n: u64, digits: usize) -> Vec<u8> {
+    let (mut out, mut n) = (Vec::new(), n);
+    for _ in 0..digits {
+        out.push((n % 8) as u8 + 48);
+        n /= 8;
+    }
+    out.reverse();
+    out
+}
+
+/// An archive of these files. The same files always give the same bytes, because it holds no times
+/// and no owners.
+pub fn write(files: &[Entry]) -> Vec<u8> fails { TarError } {
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for f in files {
+        if !is_plain(&f.path) {
+            fail TarError::BadPath(f.path.clone());
+        }
+        if !seen.insert(f.path.to_lowercase()) {
+            fail TarError::Twice(f.path.clone());
+        }
+        // A long path is cut at one of its `/`.
+        let path = f.path.as_bytes();
+        let mut cut = None;
+        if path.len() > 100 {
+            let fits = |i: &usize| path[*i] == 47 && *i <= 155 && path.len() - *i - 1 <= 100;
+            cut = (0..path.len()).find(fits);
+            if cut.is_none() {
+                fail TarError::BadPath(f.path.clone());
+            }
+        }
+        let mut head: Vec<u8> = (0..BLOCK).map(|_| 0u8).collect();
+        match cut {
+            Some(i) => {
+                put(&mut head, 0, &path[i + 1..]);
+                put(&mut head, 345, &path[..i]);
+            }
+            None => put(&mut head, 0, path),
+        }
+        put(&mut head, 100, "0000644".as_bytes());
+        put(&mut head, 108, "0000000".as_bytes());
+        put(&mut head, 116, "0000000".as_bytes());
+        put(&mut head, 124, &digits(f.bytes.len() as u64, 11));
+        put(&mut head, 136, &digits(0, 11));
+        head[156] = 48;
+        put(&mut head, 257, "ustar".as_bytes());
+        put(&mut head, 263, "00".as_bytes());
+        let all = digits(sum(&head), 6);
+        put(&mut head, SUM, &all);
+        head[SUM + 7] = 32;
+        out.extend_from_slice(&head);
+        out.extend_from_slice(&f.bytes);
+        while out.len() % BLOCK > 0 {
+            out.push(0);
+        }
+    }
+    for _ in 0..2 * BLOCK {
+        out.push(0);
+    }
+    out
+}

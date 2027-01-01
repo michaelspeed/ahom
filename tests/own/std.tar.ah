@@ -1,0 +1,93 @@
+//# there_and_back: run
+use std::tar::{Entry, read, write};
+
+fn file(path: &str, text: &str) -> Entry {
+    Entry { path: path.to_string(), bytes: text.as_bytes().to_vec() }
+}
+
+fn main() {
+    let long = "a_folder_with_a_long_name/".repeat(5) + "file.ah";
+    let all = [
+        file("ahom.toml", "[package]\n"),
+        file("src/lib.ah", &"x".repeat(1025)),
+        file("src/empty.ah", ""),
+        file(&long, "é"),
+    ];
+    let packed = write(&all).unwrap();
+    println("{packed.len()} {packed.len() % 512} {long.len()}");
+    println("{read(&packed).unwrap()[..] == all[..]}");
+    println("{write(&all).unwrap() == packed} {read(&write(&[]).unwrap()).unwrap().len()}");
+    // A change on the way, or a missing end, does not get through.
+    let mut other = packed.clone();
+    other[3] ^= 1;
+    println("{read(&other).unwrap_err()}");
+    println("{read(&packed[..1000]).unwrap_err()} {read(&[]).unwrap_err()}");
+}
+
+//= 5632 0 137
+//= true
+//= true 0
+//= the archive is broken
+//= the archive is broken the archive is broken
+
+//# what_is_refused: run
+use std::tar::{Entry, is_plain, read, write};
+
+/// An archive with one file, whose head is changed after that. The sum is made right again.
+fn changed(f: impl FnOnce(&mut [u8])) -> Vec<u8> {
+    let one = Entry { path: "0123456789".to_string(), bytes: Vec::from([1, 2, 3]) };
+    let mut out = write(&[one]).unwrap();
+    f(&mut out[..512]);
+    let mut sum = 0u64;
+    for i in 0..512 {
+        sum += if i >= 148 && i < 156 { 32 } else { out[i] as u64 };
+    }
+    for i in 0..6 {
+        out[153 - i] = (sum % 8) as u8 + 48;
+        sum /= 8;
+    }
+    out
+}
+
+fn named(path: &str) -> Vec<u8> {
+    changed(|h| {
+        for i in 0..100 {
+            h[i] = if i < path.len() { path.as_bytes()[i] } else { 0 };
+        }
+    })
+}
+
+fn main() {
+    for path in ["../up", "/etc/passwd", "a/../../b", "a//b", "C:evil", "a\\b", "nul.txt", "x/", "."] {
+        println("{read(&named(path)).unwrap_err()}");
+    }
+    println("{read(&named("a/b")).unwrap()[0].path}");
+    // A link, in both forms.
+    println("{read(&changed(|h| h[156] = 50)).unwrap_err()}");
+    println("{read(&changed(|h| h[156] = 49)).unwrap_err()}");
+    // More bytes than there are, and a number that does not fit.
+    println("{read(&changed(|h| h[124] = 55)).unwrap_err()}");
+    println("{read(&changed(|h| h[130] = 57)).unwrap_err()}");
+    let f = |p: &str| Entry { path: p.to_string(), bytes: Vec::new() };
+    println("{write(&[f("a/B"), f("A/b")]).unwrap_err()}");
+    println("{write(&[f("../a")]).unwrap_err()}");
+    println("{is_plain("com1")} {is_plain("com")} {is_plain("a.b/c_d-1")} {is_plain("")}");
+}
+
+//= the archive holds the path "../up", which is not allowed
+//= the archive holds the path "/etc/passwd", which is not allowed
+//= the archive holds the path "a/../../b", which is not allowed
+//= the archive holds the path "a//b", which is not allowed
+//= the archive holds the path "C:evil", which is not allowed
+//= the archive holds the path "a\\b", which is not allowed
+//= the archive holds the path "nul.txt", which is not allowed
+//= the archive holds the path "x/", which is not allowed
+//= the archive holds the path ".", which is not allowed
+//= a/b
+//= "0123456789" in the archive is no plain file
+//= "0123456789" in the archive is no plain file
+//= the archive is broken
+//= the archive is broken
+//= the archive holds "A/b" twice
+//= the archive holds the path "../a", which is not allowed
+//= false true true false
