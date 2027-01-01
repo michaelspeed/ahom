@@ -297,9 +297,18 @@ impl Vm {
     /// Stops a recursion before it fills the stack.
     fn room(&mut self, span: Span) -> Res<()> {
         self.burn(span)?;
+        self.look_deep("the stack is full; this recursion is too deep", span)
+    }
+
+    /// The same for the parts of a value, which take no fuel.
+    fn nest(&self, span: Span) -> Res<()> {
+        self.look_deep("the stack is full; this value nests too deeply", span)
+    }
+
+    fn look_deep(&self, message: &str, span: Span) -> Res<()> {
         let marker = 0u8;
         if (&marker as *const u8 as usize) < self.floor {
-            return stop("the stack is full; this recursion is too deep", span);
+            return stop(message, span);
         }
         Ok(())
     }

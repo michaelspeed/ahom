@@ -22,6 +22,8 @@ const FUEL: u64 = 100_000;
 const ALL_FUEL: u64 = 3_000_000;
 /// How often a smaller input is tried after a failure.
 const SHRINKS: usize = 1000;
+/// Calls and turns of loops for all of them. One recursion that fills the stack takes long.
+const SHRINK_FUEL: u64 = 2 * ALL_FUEL;
 /// How deep a made-up value may nest.
 const DEEPEST: usize = 4;
 
@@ -157,10 +159,13 @@ pub fn try_edges(
             continue;
         }
         let place = last.0;
+        let mut fuel = SHRINK_FUEL;
         let again = &mut |args: &[Value]| {
-            let mut fuel = FUEL;
+            if fuel == 0 {
+                return None;
+            }
             match edge_attempt(program, id, &x.with, args, errors, stack, &mut fuel) {
-                Some((r, hits)) if hits.last().is_some_and(|h| h.0 == place) => r.err(),
+                Some((r, hits)) if hits.last().is_some_and(|h| h.0 == place) => wrong(r),
                 _ => None,
             }
         };
@@ -288,17 +293,12 @@ fn trial(
             Some(Ok(())) => out.ran += 1,
             Some(Err(p)) if p.message == TOO_LONG => out.cut += 1,
             Some(Err(p)) => {
+                let mut fuel = SHRINK_FUEL;
                 let again = &mut |args: &[Value]| {
-                    let mut fuel = FUEL;
-                    attempt(
-                        program,
-                        args,
-                        errors,
-                        stack,
-                        admits,
-                        run,
-                        &mut fuel,
-                    ).and_then(|r| r.err())
+                    if fuel == 0 {
+                        return None;
+                    }
+                    attempt(program, args, errors, stack, admits, run, &mut fuel).and_then(wrong)
                 };
                 out.failure = Some(shrink(program, args, p, names, again));
                 return Some(out);
@@ -328,6 +328,11 @@ fn attempt(
     let result = allowed.then(|| ended(run(&mut vm, args)));
     *fuel -= start - vm.fuel.unwrap();
     result
+}
+
+/// How a run failed, unless it only took too long.
+fn wrong(r: Result<(), Panic>) -> Option<Panic> {
+    r.err().filter(|p| p.message != TOO_LONG)
 }
 
 /// Makes a failing input smaller for as long as it fails in the same place.

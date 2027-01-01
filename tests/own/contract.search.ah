@@ -36,3 +36,35 @@ fn low(n: i64) -> i64 fails { Odd }
 fn main() {
     println("{try { low(-1)? }.is_ok()}");
 }
+
+//# recursion_without_end: fails the stack is full; this recursion is too deep
+fn depth(n: u64) -> u64 {
+    depth(n) + 1
+}
+
+test "ends" (n: u8) {
+    assert(depth(n as u64) > 0);
+}
+
+fn main() {}
+
+//# values_that_nest_too_deeply: fails the stack is full; this value nests too deeply
+#[derive(Clone, Eq)]
+struct Node {
+    next: Option<Box<Node>>,
+}
+
+fn nest(n: u64) -> Node {
+    let mut all = Node { next: None };
+    for _ in 0..n {
+        all = Node { next: Some(Box::new(all)) };
+    }
+    all
+}
+
+test "are compared" (n: u8) {
+    let x = nest(n as u64 * 900);
+    assert(x == x.clone());
+}
+
+fn main() {}
