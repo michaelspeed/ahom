@@ -14,7 +14,7 @@ use crate::native::code::{
     FloatCC,
     IntCC,
     One,
-    Op,
+    Op, RARE,
     Signature,
     StackSlot,
     Step,
@@ -962,7 +962,7 @@ impl Asm {
 
     /// Remembers where the call that was just written comes from.
     fn called(&mut self, site: u32) {
-        let site = site & !DEEP;
+        let site = site & !(DEEP | RARE);
         if site != 0 {
             self.sites.push((self.here(), site));
         }

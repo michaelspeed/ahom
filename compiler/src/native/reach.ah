@@ -13,7 +13,7 @@ pub struct Reach {
 }
 
 /// All bits of a type.
-fn mask(t: Type) -> u64 {
+pub fn mask(t: Type) -> u64 {
     if t.bytes() == 8 { u64::MAX } else { (1u64 << (t.bytes() * 8)) - 1 }
 }
 
@@ -62,7 +62,7 @@ impl Reach {
 }
 
 /// The opposite question.
-fn opposite(cc: IntCC) -> IntCC {
+pub fn opposite(cc: IntCC) -> IntCC {
     match cc {
         IntCC::Equal => IntCC::NotEqual,
         IntCC::NotEqual => IntCC::Equal,

@@ -4,7 +4,7 @@ use crate::source::Span;
 use crate::check::with_sign;
 use crate::native::low;
 use crate::native::peeled;
-use crate::native::code::{IntCC, FloatCC, Type, Value, Two};
+use crate::native::code::{IntCC, FloatCC, RARE, Type, Value, Two};
 use crate::native::expr::Res;
 use crate::native::frame::{At, Gen, Want};
 use crate::native::layout::{is_unsized, reg};
@@ -889,6 +889,7 @@ impl Gen {
         self.copy_value(At::Mem(list, 0), spare, &Ty::String);
         let align = self.cx.layouts.of(&t).get().align;
         let args = [self.addr(spare), self.int(size as i64), self.int(align as i64)];
+        self.b.site |= RARE;
         self.rt("vec_grow", &args);
         self.copy_value(spare, At::Mem(list, 0), &Ty::String);
         self.b.jump(room, None);
