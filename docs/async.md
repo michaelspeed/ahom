@@ -25,7 +25,7 @@ A task that waits must not hold a thread of the system, and starting one must be
 - The first task and the others wake each other through the system. When other programs keep all processors busy (30 of them on ten processors), a message there and back took about 60 µs, and 6 µs with a thread for each task.
 - The system limits open files. Ten thousand connections need `ulimit -n` to allow them.
 - On Windows, the list of sockets goes to the system each time, which is slow for many thousands, and `connect` keeps a thread.
-- The code for Linux and Windows was only tried with `crates/ahom/tests/linux.c` and `windows.c`, which take the place of these systems on a Mac.
+- The tests run on real Linux, macOS and Windows systems for every push. On a Mac, `crates/ahom/tests/linux.c` and `windows.c` also take the place of the other two. The times below were only measured on a Mac.
 - Programs that were linked with the runtime in Rust still have a thread for each task.
 
 `AHOM_WORKERS=1` in the environment sets how many workers there are, which helps to find mistakes.
@@ -44,9 +44,8 @@ On an Apple computer with ten processors, which also did other work. Before mean
 | the same with the first task | 2.6 to 7.2 µs | 1.8 µs |
 | server with 2,500 idle connections | 90 MB | 85 MB |
 | server with 10,000 idle connections | stuck after about 5,500 | 335 MB |
-| echo over a socket, one client | 33 to 35 µs | 44 µs |
-| echo over a socket, 50 clients | 13.0 µs | 13.6 µs |
+| echo over a socket, one client | 33 to 35 µs | 41 µs |
+| echo over a socket, 50 clients | 13.0 µs | 13.3 µs |
 | 40 long computations | 2.26 s | 2.33 s |
-| the compiler makes itself | 5.55 s | 5.58 s |
 
-One client alone is about 30% slower. The reason is not known: it stayed the same when no second worker waited for the system at the same time.
+One client alone is about 20% slower. A part of it was a second worker that was woken for nothing, which no longer happens. What is left has not been explained.

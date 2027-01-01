@@ -3,3 +3,25 @@ fn main() {
     let t: String = [1, 2].iter().collect();
     println(&t);
 }
+
+//# behind_a_box: run
+fn numbers() -> Box<dyn Iterator<Item = u32>> {
+    Box::new(Vec::from([1u32, 2, 3]).into_iter())
+}
+
+struct Bag {
+    n: u32,
+}
+
+impl Bag {
+    fn collect(&self) -> u32 {
+        self.n
+    }
+}
+
+fn main() {
+    println("{numbers().collect::<Vec<u32>>():?} {numbers().sum::<u32>()}");
+    println("{numbers().product::<u32>()} {Box::new(Bag { n: 4 }).collect()}");
+}
+//= [1, 2, 3] 6
+//= 6 4

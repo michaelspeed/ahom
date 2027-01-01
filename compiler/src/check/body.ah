@@ -377,18 +377,21 @@ fn is_fixed(ck: &Checker, e: &Expr) -> bool {
         Ty::Param(..) | Ty::Infer(_) | Ty::Assoc(..) | Ty::Opaque(..) => true,
         _ => false,
     });
-    !open && (match &e.kind {
-        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Char(_) => true,
-        ExprKind::Str(_) => true,
-        ExprKind::Const(_, args) => args.is_empty() && ck.has(&e.ty, Cap::Copy, false),
-        ExprKind::Unary(_, of) | ExprKind::Repeat(of) | ExprKind::Unsize(of) => is_fixed(ck, of),
-        ExprKind::Ref(false, of) | ExprKind::Deref(of) => is_fixed(ck, of),
-        ExprKind::Tuple(es) | ExprKind::Array(es) => es.iter().all(|e| is_fixed(ck, e)),
-        ExprKind::Adt { adt, fields, base: None, .. } => {
-            !ck.has_destructor(*adt) && fields.iter().all(|f| is_fixed(ck, &f.1))
-        }
-        _ => false,
-    })
+    !open
+        && (match &e.kind {
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Char(_) => true,
+            ExprKind::Str(_) => true,
+            ExprKind::Const(_, args) => args.is_empty() && ck.has(&e.ty, Cap::Copy, false),
+            ExprKind::Unary(_, of)
+            | ExprKind::Repeat(of)
+            | ExprKind::Unsize(of) => is_fixed(ck, of),
+            ExprKind::Ref(false, of) | ExprKind::Deref(of) => is_fixed(ck, of),
+            ExprKind::Tuple(es) | ExprKind::Array(es) => es.iter().all(|e| is_fixed(ck, e)),
+            ExprKind::Adt { adt, fields, base: None, .. } => {
+                !ck.has_destructor(*adt) && fields.iter().all(|f| is_fixed(ck, &f.1))
+            }
+            _ => false,
+        })
 }
 
 /// What a constant refers to has to stay, so each `&value` in it becomes a `static` without a name.
@@ -4185,7 +4188,8 @@ impl Body {
             .map(|(_, t)| t.clone())
             .collect();
         self.later.extend(sized.into_iter().map(|t| Later::Sized(t, span)));
-        if self.ck.fns[id].in_trait.is_some() && crate::check::traits::needs_size(self.ck.fns[id].ast) {
+        if self.ck.fns[id].in_trait.is_some()
+                && crate::check::traits::needs_size(self.ck.fns[id].ast) {
             self.later.push(Later::Sized(targs[0].clone(), span));
         }
         // Whoever writes a call does not see the services that it passes on.
@@ -4309,7 +4313,12 @@ impl Body {
     fn is_iterator(&self, ty: &Ty) -> bool {
         match ty {
             Ty::Range(_) | Ty::Iter(_) => true,
-            Ty::Adt(..) | Ty::Param(..) | Ty::Assoc(..) | Ty::Opaque(..) | Ty::Ref(true, _) => {
+            Ty::Adt(..)
+            | Ty::Box(..)
+            | Ty::Param(..)
+            | Ty::Assoc(..)
+            | Ty::Opaque(..)
+            | Ty::Ref(true, _) => {
                 let tr = TraitRef { id: ITERATOR, args: Vec::new() };
                 !(match self.ck.solve(&self.ck.normalize(&self.full(ty)), &tr) {
                     Answer::No => true,
@@ -4640,7 +4649,11 @@ impl Body {
         let ExprKind::Deref(call) = &place.kind else { return None };
         let ExprKind::Call(_, of, args) = &call.kind else { return None };
         let (Ty::Adt(id, _), [at]) = (self.at(of.first()?), &args[..]) else { return None };
-        if self.ck.std_def("sync", "Shared") == Some(Def::Adt(id)) { Some(at.clone()) } else { None }
+        if self.ck.std_def("sync", "Shared") == Some(Def::Adt(id)) {
+            Some(at.clone())
+        } else {
+            None
+        }
     }
 
     pub fn borrow(&mut self, mut place: Expr, mutable: bool) -> Expr {
