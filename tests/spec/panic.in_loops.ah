@@ -382,3 +382,21 @@ fn main() {
 //= 10 38
 //= 3.0
 //= 3.0 3.0 0
+
+//# a_small_sum_that_wraps: panic :5:36: `-` overflows `u32`
+fn steps(n: u32, k: u32, list: &[u64]) -> u64 {
+    let (mut i, mut t) = (1u32, 0u32);
+    let mut sum = 0u64;
+    while t < n {
+        sum += list[t as usize] + (i - 1) as u64;
+        i = i.wrapping_add(k);
+        t += 1;
+    }
+    sum
+}
+
+fn main() {
+    println("{steps(3, 5, &[1, 2, 3, 4])}");
+    println("{steps(3, 4294967295, &[1, 2, 3, 4])}");
+}
+//= 21

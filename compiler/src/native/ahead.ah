@@ -688,6 +688,20 @@ impl Look {
         }
     }
 
+    /// Whether the sum that step `i` of a block makes always fits into its type. That it has a
+    /// largest value does not say so, since small types have one for all that they hold.
+    fn fits(&mut self, x: Value, y: Value, b: usize, i: usize) -> bool {
+        let t = self.code.type_of(x);
+        // How large it gets has nothing to do with the variables that are open here.
+        let open = take(&mut self.open);
+        let fits = match (self.most(x, b, i), self.most(y, b, i)) {
+            (Some(x), Some(y)) => self.join(Two::Add, x, y, t).is_some(),
+            _ => false,
+        };
+        self.open = open;
+        fits
+    }
+
     /// Whether a value is never below a number at step `at` of a block. In loops that is so if it
     /// starts like that and only grows.
     fn least(&mut self, v: Value, b: usize, at: usize, n: u64) -> bool {
@@ -710,13 +724,7 @@ impl Look {
             return match &code.blocks[b][i].op {
                 Op::One(One::Copy | One::UExtend, x) => self.least(*x, b, i, n),
                 // A sum that fits is not below its parts.
-                Op::Two(Two::Add, x, _) => {
-                    // How large it gets has nothing to do with the variables that are open here.
-                    let open = take(&mut self.open);
-                    let fits = self.most(v, b, i + 1).is_some();
-                    self.open = open;
-                    fits && self.least(*x, b, i, n)
-                }
+                Op::Two(Two::Add, x, y) => self.fits(*x, *y, b, i) && self.least(*x, b, i, n),
                 _ => false,
             };
         }
