@@ -1,0 +1,452 @@
+//! Checks a program again after the bodies of some functions have changed.
+//!
+//! A `Session` keeps all that is known about a program. What comes out for the body of a function
+//! depends on its own text, on the headers of the program, and on whether there are errors in the
+//! bodies before it (see `Checker::swayed`). So when one body changes, all others keep what came out
+//! for them. Whatever could change more than that is refused, and then the program has to be checked
+//! as a whole.
+//!
+//! What is known has places in it. These stay what they are: a new body gets a file of its own,
+//! whose text is that of the real file up to the body, and then the body. `Moves` turns places into
+//! those of the real files as they are now.
+
+use super::{Before, Checker, Errors, FnId, Step};
+use crate::ast::{Block, ClauseKind, File, Item, ItemKind};
+use crate::check::derive::lasting;
+use crate::check::mono::{self, Work};
+use crate::check::notes::{Book, Moved, Moves, Notes};
+use crate::check::region::Shared;
+use crate::check::{Library, with_std, without_guesses};
+use crate::diag::Diagnostic;
+use crate::parser;
+use crate::source::{FileId, SourceMap, Span};
+use std::collections::HashSet;
+
+/// What came out for one function, or for something else that has a body.
+struct Part {
+    of: Option<FnId>,
+    diags: Vec<Diagnostic>,
+    /// What the borrow checks said, if they looked at it.
+    flow: Option<Vec<Diagnostic>>,
+    before: Before,
+    swayed: bool,
+    declares: bool,
+    /// Whether its text changed since it was checked.
+    stale: bool,
+}
+
+/// All that is known about a program.
+pub struct Session {
+    // This refers to the trees and texts below, so it has to end first.
+    ck: Checker,
+    shared: Shared,
+    _prelude: Box<File>,
+    root: Box<File>,
+    /// The texts as they were first, those of `std`, and then those of new bodies.
+    map: Box<SourceMap>,
+    parts: Vec<Part>,
+    /// The position in `parts` of each function.
+    part_of: Vec<Option<usize>>,
+    /// Messages about headers, about types with conditions, and about `main`.
+    headers: Vec<Diagnostic>,
+    refined: Vec<Diagnostic>,
+    about_main: Vec<Diagnostic>,
+    refined_swayed: bool,
+    refined_after: Errors,
+    main: Option<FnId>,
+    /// What the borrow checks say about constants and examples.
+    others: Option<Vec<Diagnostic>>,
+    /// What was found in `std` for the program.
+    late: Option<Vec<Diagnostic>>,
+    /// How the program is put together, and the functions that changed since.
+    work: Option<Work>,
+    changed: Vec<FnId>,
+    moves: Moves,
+    /// The first files of other packages.
+    foreign: HashSet<FileId>,
+    /// Whether it was not possible to go back after trying something out.
+    lost: bool,
+}
+
+/// What came out of the first check.
+pub struct First {
+    pub session: Session,
+    /// Also has the source of the standard library.
+    pub map: SourceMap,
+    pub diags: Vec<Diagnostic>,
+    pub notes: Book,
+}
+
+/// What came out of another check.
+pub struct Change {
+    pub diags: Vec<Diagnostic>,
+    pub moves: Moves,
+    /// New notes, with the positions of the ones in the `Book` that they replace.
+    pub notes: Vec<(usize, Notes)>,
+}
+
+impl Session {
+    /// Checks a program for the first time. The library has to stay as long as the session.
+    pub fn new(std: &Library, mut map: SourceMap, root: File) -> First {
+        let prelude = Box::new(with_std(std, &mut map, None));
+        let (root, map) = (Box::new(root), Box::new(map));
+        let mut ck = Checker::new(lasting(std), lasting(&*map));
+        ck.notes = Some(Default::default());
+        ck.code = false;
+        ck.set_up(&*prelude, &*root);
+        let mut notes = Vec::from([ck.take_notes()]);
+        let steps = ck.bodies();
+        let n = ck.diags.len();
+        ck.check_refinements();
+        let (refined_swayed, refined_after) = (ck.swayed, Errors::of(&ck.diags[..n]));
+        let refined = ck.diags.split_off(n);
+        let bodies = ck.diags.split_off(ck.headed);
+        let headers = take(&mut ck.diags);
+        let mut bodies = bodies.into_iter();
+        let mut parts = Vec::new();
+        let mut part_of: Vec<Option<usize>> = Vec::new();
+        for (i, s) in steps.into_iter().enumerate() {
+            let Step { of, diags, notes: own, before, swayed, declares } = s;
+            notes.push(own);
+            let diags = bodies.by_ref().take(diags.1 - diags.0).collect();
+            parts.push(Part { of, diags, flow: None, before, swayed, declares, stale: false });
+            if let Some(id) = of {
+                while part_of.len() <= id {
+                    part_of.push(None);
+                }
+                part_of[id] = Some(i);
+            }
+        }
+        let main = ck.find_main(&*root);
+        let about_main = take(&mut ck.diags);
+        ck.note_items();
+        notes.push(ck.take_notes());
+        let shared = Shared::new(&ck);
+        let foreign = Checker::other_files(&*root);
+        let mut s = Session {
+            ck,
+            shared,
+            _prelude: prelude,
+            root,
+            map,
+            parts,
+            part_of,
+            headers,
+            refined,
+            about_main,
+            refined_swayed,
+            refined_after,
+            main,
+            others: None,
+            late: None,
+            work: None,
+            changed: Vec::new(),
+            moves: Moves::default(),
+            foreign,
+            lost: false,
+        };
+        let diags = s.finish();
+        let map = (*s.map).clone();
+        First { session: s, map, diags, notes: Book { parts: notes, moves: Moves::default() } }
+    }
+
+    /// Whether the program has functions that are to be proved.
+    pub fn proves(&self) -> bool {
+        self.ck.marks.values().any(|m| m.verified)
+    }
+
+    /// Takes a new text for a file. This only works if nothing but the body of one function has
+    /// changed, and it is one that `check` can look at again on its own. Otherwise this gives
+    /// `false`, and nothing has changed.
+    pub fn change(&mut self, file: FileId, old: &str, new: &str) -> bool {
+        if self.lost {
+            return false;
+        }
+        let Some((from, old_to, new_to)) = difference(old, new) else { return true };
+        let Some(id) = self.around(file, from, old_to) else { return false };
+        let Some(body) = self.ck.fns[id].ast.body.as_ref().map(|b| b.span) else { return false };
+        let (first, now) = (self.moves.first(body), self.moves.now(body));
+        let (lo, hi) = (now.lo as usize, now.hi as usize + new_to - old_to);
+        let mut text = self.map.file(first.file).text[..first.lo as usize].to_string();
+        text.push_str(&new[lo..hi]);
+        // A body that changed before has a file already.
+        let known = first.file != body.file;
+        let at = if known { body.file } else { FileId(self.map.files().count() as u32) };
+        let mut made = parser::parse_body(at, &text, first.lo as usize);
+        if made.is_none() {
+            return false;
+        }
+        // Nothing else refers to the old body. What was found out about it has places in it, but
+        // they are not used any more: `check` replaces it all.
+        let packages = self.root.packages.iter_mut().map(|p| &mut p.items);
+        if !once(&mut self.root.items).chain(packages).any(|items| put(items, body, &mut made)) {
+            return false;
+        }
+        if self.ck.fns[id].ast.body.as_ref().is_none_or(|b| b.span.file != at) {
+            return false;
+        }
+        if known {
+            self.map.change(at, text);
+        } else {
+            let name = self.map.file(first.file).name.clone();
+            self.map.add(name, text);
+        }
+        let len = (hi - lo) as u32;
+        self.moves.put(Moved { file: first.file, lo: first.lo, hi: first.hi, len, at });
+        if let Some(Some(i)) = self.part_of.get(id) {
+            self.parts[*i].stale = true;
+        }
+        if !self.changed.contains(&id) {
+            self.changed.push(id);
+        }
+        true
+    }
+
+    /// The only function whose body surrounds a part of a text, if its body can change.
+    fn around(&self, file: FileId, from: usize, to: usize) -> Option<FnId> {
+        let mut found = None;
+        for (id, f) in self.ck.fns.iter().enumerate() {
+            let Some(b) = &f.ast.body else { continue };
+            if self.moves.first(b.span).file != file {
+                continue;
+            }
+            let at = self.moves.now(b.span);
+            if (at.lo as usize) < from && to < at.hi as usize {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(id);
+            }
+        }
+        let id = found?;
+        let i = (*self.part_of.get(id)?)?;
+        (!self.parts[i].declares && self.is_plain(id)).then_some(id)
+    }
+
+    /// Whether nothing else depends on the body of a function, and it is as somebody wrote it.
+    fn is_plain(&self, id: FnId) -> bool {
+        let f = &self.ck.fns[id];
+        let Some(body) = &f.ast.body else { return false };
+        // The parser puts other code around some bodies, which has the place of the whole body or
+        // one outside of it.
+        let written = body.tail.as_ref().is_none_or(|e| {
+            e.span.file == body.span.file && e.span.lo > body.span.lo && e.span.hi < body.span.hi
+        });
+        let free = f.ast.clauses.iter().all(
+            |c| (match c.kind {
+                ClauseKind::Needs(_) | ClauseKind::Fails(_) => true,
+                _ => false,
+            }),
+        );
+        written
+            && free
+            && f.contract.is_none()
+            && f.opaque.is_empty()
+            && f.derived.is_none()
+            && !f.ast.is_const
+            && !self.ck.groups.iter().any(|g| g.check == id)
+    }
+
+    /// Checks what changed. Gives `None` if only a check of the whole program can tell what is
+    /// wrong now, and then the session is of no more use.
+    pub fn check(&mut self) -> Option<Change> {
+        let mut notes = Vec::new();
+        let mut now = Errors::of(&self.headers);
+        let impls = self.ck.before().impls;
+        for i in 0..self.parts.len() {
+            let p = &mut self.parts[i];
+            if p.stale || p.swayed && p.before.errors != now {
+                let id = p.of?;
+                p.before.errors = now;
+                if p.declares || p.before.impls != impls || !self.is_plain(id) {
+                    return None;
+                }
+                notes.push((i + 1, self.check_body(i, id)?));
+            }
+            let p = &mut self.parts[i];
+            p.before.errors = now;
+            if !p.diags.is_empty() {
+                let more = Errors::of(&p.diags);
+                now = Errors { any: now.any || more.any, other: now.other || more.other };
+            }
+        }
+        if self.refined_swayed && self.refined_after != now {
+            return None;
+        }
+        self.refined_after = now;
+        Some(Change { diags: self.finish(), moves: self.moves.clone(), notes })
+    }
+
+    /// What there is to know about a body if a file had another text, which `change` takes. In the end
+    /// everything is as it was.
+    pub fn try_out(&mut self, file: FileId, old: &str, new: &str) -> Option<Book> {
+        let stale = self.parts.iter().any(|p| p.stale);
+        if stale || old == new || !self.change(file, old, new) {
+            return None;
+        }
+        let i = self.parts.iter().position(|p| p.stale)?;
+        let id = self.parts[i].of?;
+        let notes = self.check_body(i, id);
+        let moves = self.moves.clone();
+        // Going back means to check the old body again.
+        self.lost = !self.change(file, new, old) || self.check_body(i, id).is_none();
+        Some(Book { parts: Vec::from([notes?]), moves })
+    }
+
+    /// Checks the body of a function. Gives `None` if that did more than it may.
+    fn check_body(&mut self, i: usize, id: FnId) -> Option<Notes> {
+        let ck = &mut self.ck;
+        let before = self.parts[i].before;
+        // All that matters about earlier messages is which kinds of errors there are.
+        ck.diags = before.errors.examples();
+        ck.broken = before.broken;
+        let sizes = ck.sizes();
+        ck.is_copy = true;
+        ck.check_fn(id);
+        ck.is_copy = false;
+        if replace(&mut ck.gave_up, false) || ck.sizes() != sizes {
+            return None;
+        }
+        let p = &mut self.parts[i];
+        p.diags = ck.diags.split_off(ck.begun);
+        p.swayed = ck.swayed;
+        p.stale = false;
+        p.flow = None;
+        ck.diags.clear();
+        // Calls of this function have to be looked at again when the program is put together.
+        if !self.changed.contains(&id) {
+            self.changed.push(id);
+        }
+        Some(ck.take_notes())
+    }
+
+    /// Does what only makes sense for a program without errors in its bodies, as far as it was not
+    /// done yet, and gives all messages.
+    fn finish(&mut self) -> Vec<Diagnostic> {
+        let mut out = self.headers.clone();
+        out.extend(self.parts.iter().flat_map(|p| &p.diags).cloned());
+        out.extend(self.refined.iter().cloned());
+        self.ck.const_cycles();
+        out.append(&mut self.ck.diags);
+        if !out.iter().any(Diagnostic::is_error) {
+            self.flows(&mut out);
+        }
+        out.extend(self.about_main.iter().cloned());
+        for d in &mut out {
+            self.place(d);
+        }
+        self.ck.diags = out;
+        self.ck.sort_diags();
+        let mut out = take(&mut self.ck.diags);
+        if !out.iter().any(Diagnostic::is_error) {
+            self.put_together(&mut out);
+        }
+        out.retain(|d| d.is_error() || !self.foreign.contains(&d.span.file));
+        without_guesses(&mut out);
+        out
+    }
+
+    /// Turns the places in a message into real ones.
+    fn place(&self, d: &mut Diagnostic) {
+        d.span = self.moves.now(d.span);
+        for (span, _) in &mut d.notes {
+            *span = span.map(|s| self.moves.now(s));
+        }
+    }
+
+    fn flows(&mut self, out: &mut Vec<Diagnostic>) {
+        let parts = &mut self.parts;
+        let open = parts.iter().filter(|p| p.flow.is_none()).filter_map(|p| p.of);
+        let mut ids: Vec<FnId> = open.collect();
+        ids.sort();
+        let of = &self.part_of;
+        let mut note = |id: FnId, d: Vec<Diagnostic>| {
+            if let Some(Some(i)) = of.get(id) {
+                parts[*i].flow = Some(d);
+            }
+        };
+        self.ck.flows_of(&self.shared, ids, &mut note);
+        for i in self.part_of.iter().filter_map(|i| *i) {
+            // Nobody hears of functions that have nothing wrong.
+            let found = self.parts[i].flow.get_or_insert_with(Vec::new);
+            out.extend(found.iter().cloned());
+        }
+        if self.others.is_none() {
+            let mut found = Vec::new();
+            self.ck.other_flows(&self.shared, &mut found);
+            self.others = Some(found);
+        }
+        out.extend(self.others.iter().flat_map(|o| o).cloned());
+        self.ck.enter(&[]);
+        self.ck.env.clear();
+    }
+
+    /// Looks at everything that the program uses, as `Checker::whole_program` does.
+    fn put_together(&mut self, out: &mut Vec<Diagnostic>) {
+        let Some(main) = self.main else { return };
+        if self.late.is_none() {
+            self.ck.check_opaque();
+            self.late = Some(take(&mut self.ck.diags));
+        }
+        let changed = take(&mut self.changed);
+        let mut work = None;
+        if let Some(mut w) = self.work.take() {
+            // This also keeps what nothing uses any more, which only matters if it is wrong.
+            w.again(&changed);
+            work = self.ck.all_work(w).ok();
+            self.ck.diags.clear();
+        }
+        if work.is_none() {
+            let mut w = mono::start(&self.ck, main);
+            w.only_look();
+            work = self.ck.all_work(w).ok();
+        }
+        self.work = work;
+        self.ck.take_notes();
+        out.extend(self.late.iter().flat_map(|l| l).cloned());
+        for mut d in take(&mut self.ck.diags) {
+            self.place(&mut d);
+            out.push(d);
+        }
+    }
+}
+
+/// The first and the last place where two texts differ: where that starts, and where it ends in the
+/// old and in the new one. All are between characters.
+fn difference(old: &str, new: &str) -> Option<(usize, usize, usize)> {
+    if old == new {
+        return None;
+    }
+    let (a, b) = (old.as_bytes(), new.as_bytes());
+    let most = a.len().min(b.len());
+    let mut from = 0;
+    while from < most && a[from] == b[from] {
+        from += 1;
+    }
+    while !old.is_char_boundary(from) || !new.is_char_boundary(from) {
+        from -= 1;
+    }
+    let mut same = 0;
+    while same < most - from && a[a.len() - 1 - same] == b[b.len() - 1 - same] {
+        same += 1;
+    }
+    while !old.is_char_boundary(a.len() - same) || !new.is_char_boundary(b.len() - same) {
+        same -= 1;
+    }
+    Some((from, a.len() - same, b.len() - same))
+}
+
+/// Gives the function whose body is at this place the new one. Gives whether there was one.
+fn put(items: &mut Vec<Item>, at: Span, new: &mut Option<Block>) -> bool {
+    items.iter_mut().any(|item| match &mut item.kind {
+        ItemKind::Fn(f) if f.body.as_ref().is_some_and(|b| b.span == at) => {
+            f.body = new.take();
+            true
+        }
+        ItemKind::Impl(i) => put(&mut i.members, at, new),
+        ItemKind::Trait(t) => put(&mut t.members, at, new),
+        ItemKind::Layer(l) => put(&mut l.fns, at, new),
+        ItemKind::Mod(m) => m.items.as_mut().is_some_and(|items| put(items, at, new)),
+        _ => false,
+    })
+}

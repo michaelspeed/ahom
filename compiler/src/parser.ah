@@ -14,6 +14,24 @@ pub fn parse(file: FileId, text: &str) -> Parsed {
     parse_with(file, text, false)
 }
 
+/// Parses the body of a function, which starts at `from` and takes all the rest of a text. Gives
+/// `None` if there is anything to say about it, or if it ends before the text does.
+pub fn parse_body(file: FileId, text: &str, from: usize) -> Option<Block> {
+    let lexed = lexer::lex_from(file, text, from);
+    if !lexed.diags.is_empty() {
+        return None;
+    }
+    let mut p = Parser::new(lexed.tokens);
+    // A body that is nested almost too deeply depends on what is around it.
+    p.depth = MAX_DEPTH / 5;
+    let body = p.block().ok()?;
+    let ends = (match p.tok() {
+        Tok::Eof => true,
+        _ => false,
+    });
+    (ends && p.diags.is_empty()).then_some(body)
+}
+
 /// A tree that still has `gen` and `yield`, and not what they stand for.
 pub fn parse_as_written(file: FileId, text: &str) -> Parsed {
     parse_with(file, text, true)

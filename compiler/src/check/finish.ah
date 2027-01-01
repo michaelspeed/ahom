@@ -36,7 +36,7 @@ impl Body {
         while self.extends_itself(None) {}
         // What is left depends on types that nothing else says anything about.
         // Report each unknown type once, and only if nothing else went wrong in this body.
-        let errors = self.ck.diags.iter().any(|d| d.is_error());
+        let errors = self.ck.is_wrong(|e| e.any);
         let mut reported: Vec<Span> = Vec::new();
         for v in 0..self.vars.len() {
             if self.vars[v].value.is_none() {
@@ -47,7 +47,7 @@ impl Body {
                         span,
                         "this type cannot be worked out",
                     ).help("write it down, as in `let x: Vec<u8> = ..`");
-                    self.ck.diags.push(d);
+                    self.ck.say_if_right(d, |e| e.any);
                     reported.push(span);
                 }
                 self.vars[v].value = Some(Ty::Error);
@@ -682,7 +682,7 @@ impl Body {
     }
 
     fn irrefutable(&mut self, p: &Pat, place: &str) {
-        if has_error(&p.ty) || self.has_errors() {
+        if has_error(&p.ty) || self.ck.is_wrong(|e| e.other) {
             return;
         }
         let row = Vec::from([lower(p)]);
@@ -699,16 +699,12 @@ impl Body {
             if place == "`let`" {
                 d = d.help("add `else {{ .. }}` for the other values, or use `match`");
             }
-            self.ck.diags.push(d);
+            self.ck.say_if_right(d, |e| e.other);
         }
     }
 
-    fn has_errors(&self) -> bool {
-        self.ck.diags.iter().any(|d| d.is_error() && d.code != "E0301" && d.code != "E0302")
-    }
-
     fn exhaustive(&mut self, ty: &Ty, arms: &[Arm], span: Span) {
-        if has_error(ty) || self.has_errors() {
+        if has_error(ty) || self.ck.is_wrong(|e| e.other) {
             return;
         }
         let adts = self.ck.take_shapes();
@@ -723,7 +719,7 @@ impl Body {
                     a.pat.span,
                     "this arm can never run",
                 ).help("the arms above it cover every value that it matches");
-                self.ck.diags.push(d);
+                self.ck.say_if_right(d, |e| e.other);
             }
             if a.guard.is_none() {
                 rows.push(row);
@@ -742,7 +738,7 @@ impl Body {
                 span,
                 message,
             ).help("add an arm for `{w[0]}`, or `_` for all other values");
-            self.ck.diags.push(d);
+            self.ck.say_if_right(d, |e| e.other);
         }
     }
 }

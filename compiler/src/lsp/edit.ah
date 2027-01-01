@@ -48,7 +48,7 @@ impl Server {
     /// Checks the program as if something stood at a place. What makes the text whole again is
     /// different each time, so this tries a few ends.
     fn with_mark(
-        &self,
+        &mut self,
         path: &str,
         at: usize,
     ) -> Option<(Program, FileId)> needs { Files, Env, Programs, Random, Stdio } {
@@ -64,13 +64,14 @@ impl Server {
             first = first.or(Some(text));
         }
         let new = HashMap::from([(path.to_string(), first?)]);
-        let program = self.program(path, &new, Depth::Broken)?;
+        let quick = self.try_out(path, &new);
+        let program = quick.or_else(|| self.program(path, &new, Depth::Broken))?;
         let id = file_of(&program.map, path)?;
         Some((program, id))
     }
 
     pub fn completion(
-        &self,
+        &mut self,
         path: &str,
         at: usize,
     ) -> Option<Json> needs { Files, Env, Programs, Random, Stdio } {
@@ -80,7 +81,7 @@ impl Server {
             before = &before[..before.len() - c.len_utf8()];
         }
         let (p, _) = self.with_mark(path, at)?;
-        let mut all: Vec<Json> = p.notes.choices.iter().map(|c| item(&p, c)).collect();
+        let mut all: Vec<Json> = p.notes.choices().map(|c| item(&p, &c)).collect();
         if ![".", ":", "\"", "'"].iter().any(|e| before.ends_with(e)) && !in_comment(&text, at) {
             let word = |w: &str| map([("label", json::text(w)), ("kind", number(14))]);
             all.extend(RESERVED.iter().chain(WORDS).map(|w| word(w)));
@@ -90,7 +91,7 @@ impl Server {
 
     /// The function whose arguments surround the place.
     pub fn signature(
-        &self,
+        &mut self,
         path: &str,
         at: usize,
     ) -> Option<Json> needs { Files, Env, Programs, Random, Stdio } {
@@ -170,9 +171,7 @@ impl Server {
         }
         let text = |s: Span| &p.map.file(s.file).text[s.lo as usize..s.hi as usize];
         let old = text(to).to_string();
-        let mut spans: Vec<
-            Span,
-        > = p.notes.links.iter().filter(|l| l.1 == to).map(|l| l.0).collect();
+        let mut spans: Vec<Span> = p.notes.links().filter(|l| l.1 == to).map(|l| l.0).collect();
         spans.push(to);
         spans.sort_by_key(|s| (s.file.0, s.lo));
         spans.dedup();
@@ -180,8 +179,8 @@ impl Server {
         spans.retain(|s| text(*s) == old);
         // In `Point { x }`, one name stands for a field and for a variable.
         let double = |s: Span| {
-            p.notes.links.iter().any(|l| l.0 == s && l.1 != to)
-                || s != to && p.notes.declared.contains(&s)
+            p.notes.links().any(|l| l.0 == s && l.1 != to)
+                || s != to && p.notes.declared().any(|d| d == s)
         };
         for both in ["{old}: {new}", "{new}: {old}"] {
             let mut texts = HashMap::new();
@@ -201,7 +200,7 @@ impl Server {
             // The same names have to lead to the same places as before.
             if tried.is_some_and(|t| {
                     !t.diags.iter().any(|d| d.is_error())
-                        && t.notes.links.len() == p.notes.links.len()
+                        && t.notes.links().count() == p.notes.links().count()
                 }) {
                 let changes = changes.into_entries().into_iter();
                 let changes = changes.map(|(_, (p, e))| (to_uri(&p), Json::List(e)));
@@ -214,7 +213,7 @@ impl Server {
     pub fn highlights(&self, p: &Program, file: FileId, at: u32) -> Option<Json> {
         let to = target(p, file, at)?;
         let f = p.map.file(file);
-        let mut all: Vec<Span> = p.notes.links.iter().filter(|l| l.1 == to).map(|l| l.0).collect();
+        let mut all: Vec<Span> = p.notes.links().filter(|l| l.1 == to).map(|l| l.0).collect();
         all.push(to);
         all.retain(|s| s.file == file);
         all.sort_by_key(|s| s.lo);
@@ -230,8 +229,8 @@ impl Server {
             && let Some((id, f)) = p.map.files().find(|(_, f)| same(&f.name, path)) {
             // Notes about an older text only help up to the first change.
             let same = f.text.bytes().zip(text.bytes()).take_while(|(a, b)| a == b).count();
-            let mine = p.notes.kinds.iter().filter(|(s, _)| s.file == id && s.hi as usize <= same);
-            kinds.extend(mine.map(|(s, k)| ((s.lo, s.hi), *k)));
+            let mine = p.notes.kinds().filter(|(s, _)| s.file == id && s.hi as usize <= same);
+            kinds.extend(mine.map(|(s, k)| ((s.lo, s.hi), k)));
         }
         let lexed = lex(FileId(0), &text);
         let mut all: Vec<
@@ -460,7 +459,7 @@ fn paint(tokens: &[Token], kinds: &HashMap<(u32, u32), Kind>, out: &mut Vec<(u32
 pub fn target(p: &Program, file: FileId, at: u32) -> Option<Span> {
     match link(&p.notes, file, at) {
         Some(l) => Some(l.1),
-        None => narrowest(p.notes.declared.iter().map(|d| (*d, d)), file, at).map(|d| d.0),
+        None => narrowest(p.notes.declared().map(|d| (d, ())), file, at).map(|d| d.0),
     }
 }
 

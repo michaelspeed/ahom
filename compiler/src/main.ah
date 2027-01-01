@@ -59,7 +59,7 @@ fn dev(args: &[String]) needs { Env, Files, Programs, Random, Stdio } {
     let args = if debug { &args[1..] } else { args };
     if args.len() < 2 {
         eprintln(
-            "usage: ahom dev tokens|tree|format|load|check|found|prove|outcomes FILE.., or ahom dev [--target NAME] [--debug] objects FOLDER FILE..",
+            "usage: ahom dev tokens|tree|format|load|check|found|prove|outcomes FILE.., or ahom dev follow SEED ROUNDS FILE.., or ahom dev [--target NAME] [--debug] objects FOLDER FILE..",
         );
         return;
     }
@@ -100,6 +100,9 @@ fn dev(args: &[String]) needs { Env, Files, Programs, Random, Stdio } {
             Err(message) => eprintln(&message),
         }
         return;
+    }
+    if args[0] == "follow" {
+        return follow_changes(&args[1..]);
     }
     if args[0] == "load" {
         return load_files(&args[1..]);
@@ -268,6 +271,29 @@ fn load_files(paths: &[String]) needs { Env, Files, Programs, Random, Stdio } {
                 }
             }
             Err(e) => eprintln("cannot read {path}: {e:?}"),
+        }
+    }
+}
+
+/// Changes programs in many ways, and compares what the language server says with what it says when
+/// it checks the whole program each time.
+fn follow_changes(args: &[String]) needs { Env, Files, Programs, Random, Stdio } {
+    let (
+        Some(seed),
+        Some(rounds),
+    ) = (
+        args.first().and_then(|a| a.parse()),
+        args.get(1).and_then(|a| a.parse()),
+    ) else { return eprintln("say where to start and how many changes to make") };
+    let std = match tools::library() {
+        Ok(std) => std,
+        Err(message) => return eprintln(&message),
+    };
+    for path in &args[2..] {
+        let copy = || check::Library { prelude: std.prelude.clone(), modules: std.modules.clone() };
+        match lsp::trial::follow(&copy, path, seed, rounds) {
+            Ok(parts) => println("{path}: {parts} of {rounds}"),
+            Err(message) => println("DIFFERENT {message}"),
         }
     }
 }

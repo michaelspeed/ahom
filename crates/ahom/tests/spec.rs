@@ -2284,6 +2284,39 @@ fn both_servers_agree_about_all_programs() {
     println!("{} programs and {count} questions have the same answers", all.len());
 }
 
+/// After a change, the server in Ahom only checks again what the change can have an effect on. That
+/// has to lead to the same answers. `AHOM_ROUNDS` and `AHOM_SEED` try more changes, or others.
+#[test]
+fn changes_are_checked_like_whole_programs() {
+    let f = Folder::new("changes");
+    let only = std::env::var("AHOM_CASE").unwrap_or_default();
+    let seed = std::env::var("AHOM_SEED").unwrap_or("1".to_string());
+    let rounds = std::env::var("AHOM_ROUNDS").unwrap_or("15".to_string());
+    let mut all: Vec<_> = all_cases().into_iter().chain(own_cases()).collect();
+    all.retain(|c| c.name.contains(&only));
+    let step = if only.is_empty() { 12 } else { 1 };
+    let some: Vec<_> = all.iter().step_by(step).collect();
+    let parts = each(some.len(), |i| {
+        let name = format!("{i}.ah");
+        f.write(&name, &some[i].source);
+        let ran = Command::new(ahomc())
+            .args(["dev", "follow", &seed, &rounds, &name])
+            .env("AHOM_STD", root().canonicalize().unwrap().join("library"))
+            .current_dir(&f.0)
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&ran.stdout).to_string();
+        let parts = out.strip_prefix(&format!("{name}: ")).and_then(|o| o.split_once(" of "));
+        let parts = parts.and_then(|p| p.0.parse::<usize>().ok());
+        parts.ok_or_else(|| format!("{}: {out}{}", some[i].name, String::from_utf8_lossy(&ran.stderr)))
+    });
+    let wrong: Vec<_> = parts.iter().filter_map(|p| p.as_ref().err()).collect();
+    assert!(wrong.is_empty(), "{} of {} differ\n{}", wrong.len(), some.len(), wrong[0]);
+    let parts: usize = parts.iter().flatten().sum();
+    println!("{} programs, and {parts} times only a part was checked again", some.len());
+    assert!(!only.is_empty() || parts > some.len());
+}
+
 /// The compiler in Ahom has to understand every program like this one does.
 #[test]
 fn both_compilers_agree() {

@@ -271,6 +271,25 @@ pub struct Work {
     main: usize,
 }
 
+impl Work {
+    /// Nobody wants the program, even if it has something to prove.
+    pub fn only_look(&mut self) {
+        self.keeps = false;
+    }
+
+    /// Looks at some functions again, for all types that they are used with.
+    pub fn again(&mut self, changed: &[FnId]) {
+        let mut all = Vec::new();
+        for ((id, args), at) in &self.fn_ids {
+            if changed.contains(id) {
+                all.push((*at, *id, args.clone()));
+            }
+        }
+        all.sort_by_key(|t| t.0);
+        self.todo.extend(all.into_iter().map(|(at, id, args)| Todo::Fn(at, id, args)));
+    }
+}
+
 /// Whether this is `if host_native() { .. }`, or has more conditions behind that one.
 fn for_native(e: &ExprKind) -> bool {
     let ExprKind::If(c, ..) = e else { return false };

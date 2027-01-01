@@ -64,6 +64,7 @@ impl Server {
             return None;
         }
         let tokens = lex(id, &file.text).tokens;
+        let types: Vec<(Span, &String)> = p.notes.types().filter(|t| t.0.file == id).collect();
         let word = |i: usize, w: &str| match tokens.get(i).map(|t| &t.tok) {
             Some(Tok::Ident { name, raw: false }) => name == w,
             _ => false,
@@ -89,7 +90,7 @@ impl Server {
                     && s.lo >= tokens[start].span.lo
                     && s.lo <= name.span.lo
             };
-            let Some((_, ty)) = p.notes.types.iter().find(|t| same(t.0)) else { continue };
+            let Some((_, ty)) = types.iter().find(|t| same(t.0)) else { continue };
             let mut label = ": {ty}";
             if label.chars().count() > 40 {
                 label = "{String::from_chars(label.chars().take(39))}…";

@@ -235,18 +235,15 @@ pub struct Lexed {
 }
 
 pub fn lex(file: FileId, text: &str) -> Lexed {
+    lex_from(file, text, 0)
+}
+
+/// Leaves out what comes before `pos`, where a token has to start.
+pub fn lex_from(file: FileId, text: &str, pos: usize) -> Lexed {
     let mut bytes = text.as_bytes().to_vec();
     bytes.extend([0u8; 4]);
     let marks = PUNCT.iter().map(|p| code(p)).collect();
-    let mut lx = Lexer {
-        file,
-        text,
-        bytes,
-        marks,
-        pos: 0,
-        comments: Vec::new(),
-        diags: Vec::new(),
-    };
+    let mut lx = Lexer { file, text, bytes, marks, pos, comments: Vec::new(), diags: Vec::new() };
     let mut tokens = Vec::new();
     while let Some(t) = lx.next() {
         tokens.push(t);

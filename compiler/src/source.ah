@@ -38,6 +38,7 @@ impl Debug for Span {
     }
 }
 
+#[derive(Clone)]
 pub struct SourceFile {
     pub name: String,
     pub text: String,
@@ -79,6 +80,7 @@ impl SourceFile {
     }
 }
 
+#[derive(Clone)]
 pub struct SourceMap {
     files: Vec<SourceFile>,
 }
@@ -100,6 +102,12 @@ impl SourceMap {
     pub fn add(&mut self, name: String, text: String) -> FileId {
         self.files.push(SourceFile::new(name, text));
         FileId(self.files.len() as u32 - 1)
+    }
+
+    /// Gives a file another text.
+    pub fn change(&mut self, id: FileId, text: String) {
+        let f = &mut self.files[id.0 as usize];
+        *f = SourceFile::new(f.name.clone(), text);
     }
 
     pub fn files(&self) -> impl Iterator<Item = (FileId, &SourceFile)> {

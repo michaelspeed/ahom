@@ -4,7 +4,7 @@
 use crate::check::choices::{Choice, Kind, kind_of};
 use crate::check::defs::{Checker, Def};
 use crate::check::ty::Ty;
-use crate::source::Span;
+use crate::source::{FileId, Span};
 use std::sync::Lock;
 
 #[derive(Default)]
@@ -18,6 +18,108 @@ pub struct Notes {
     pub kinds: Vec<(Span, Kind)>,
     /// What could stand at the marked place.
     pub choices: Vec<Choice>,
+}
+
+impl Notes {
+    pub fn append(&mut self, mut more: Notes) {
+        self.types.append(&mut more.types);
+        self.links.append(&mut more.links);
+        self.declared.append(&mut more.declared);
+        self.kinds.append(&mut more.kinds);
+        self.choices.append(&mut more.choices);
+    }
+}
+
+/// The notes about a program, in parts that can be replaced one by one. The places in them are turned
+/// into real ones when somebody asks.
+#[derive(Default)]
+pub struct Book {
+    pub parts: Vec<Notes>,
+    pub moves: Moves,
+}
+
+impl Book {
+    pub fn types(&self) -> impl Iterator<Item = (Span, &String)> {
+        self.parts.iter().flat_map(|p| &p.types).map(move |t| (self.moves.now(t.0), &t.1))
+    }
+
+    pub fn links(&self) -> impl Iterator<Item = (Span, Span)> {
+        let now = move |l: &(Span, Span)| (self.moves.now(l.0), self.moves.now(l.1));
+        self.parts.iter().flat_map(|p| &p.links).map(now)
+    }
+
+    pub fn declared(&self) -> impl Iterator<Item = Span> {
+        self.parts.iter().flat_map(|p| &p.declared).map(move |s| self.moves.now(*s))
+    }
+
+    pub fn kinds(&self) -> impl Iterator<Item = (Span, Kind)> {
+        self.parts.iter().flat_map(|p| &p.kinds).map(move |k| (self.moves.now(k.0), k.1))
+    }
+
+    pub fn choices(&self) -> impl Iterator<Item = Choice> {
+        let now = move |c: &Choice| {
+            let at = c.at.map(|(file, lo, hi)| {
+                let s = self.moves.now(Span { file: FileId(file), lo, hi });
+                (s.file.0, s.lo, s.hi)
+            });
+            Choice { at, ..c.clone() }
+        };
+        self.parts.iter().flat_map(|p| &p.choices).map(now)
+    }
+}
+
+/// The body of a function that was replaced. It was between `lo` and `hi` in its file at first, and
+/// now has `len` bytes there. Its own places are in the file `at`, and start at `lo` too.
+#[derive(Clone, Copy)]
+pub struct Moved {
+    pub file: FileId,
+    pub lo: u32,
+    pub hi: u32,
+    pub len: u32,
+    pub at: FileId,
+}
+
+/// Where the places in a program are after some bodies were replaced.
+#[derive(Clone, Default)]
+pub struct Moves {
+    all: Vec<Moved>,
+}
+
+impl Moves {
+    pub fn put(&mut self, m: Moved) {
+        self.all.retain(|x| x.at != m.at);
+        self.all.push(m);
+    }
+
+    /// The real place now.
+    pub fn now(&self, s: Span) -> Span {
+        if self.all.is_empty() {
+            return s;
+        }
+        if let Some(m) = self.all.iter().find(|m| m.at == s.file) {
+            let to = |at: u32| self.shift(m.file, m.lo, at);
+            return Span { file: m.file, lo: to(s.lo), hi: to(s.hi) };
+        }
+        let to = |at: u32| self.shift(s.file, at, at);
+        Span { file: s.file, lo: to(s.lo), hi: to(s.hi) }
+    }
+
+    /// Moves `at` by what was added before the place `before`.
+    fn shift(&self, file: FileId, before: u32, at: u32) -> u32 {
+        let mut out = at;
+        for m in self.all.iter().filter(|m| m.file == file && m.hi <= before) {
+            out = out + m.len - (m.hi - m.lo);
+        }
+        out
+    }
+
+    /// Where the body at a place was at first.
+    pub fn first(&self, body: Span) -> Span {
+        match self.all.iter().find(|m| m.at == body.file) {
+            Some(m) => Span { file: m.file, lo: m.lo, hi: m.hi },
+            None => body,
+        }
+    }
 }
 
 /// Nothing is collected while this is `None`. The lock is there because names are looked up through

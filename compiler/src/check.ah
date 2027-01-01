@@ -206,6 +206,28 @@ fn standard(items: &mut Vec<Item>, modules: &mut HashMap<String, Vec<Item>>) {
 /// point into it.
 pub fn check(std: &Library, map: &mut SourceMap, root: &File, how: Options) -> Checked {
     let wanted = if how.notes || how.whole { None } else { Some(reached(std, map)) };
+    let prelude = with_std(std, map, wanted);
+    let mut checker = Checker::new(std, map);
+    checker.notes = if how.notes { Some(Lock::new(Notes::default())) } else { None };
+    checker.whole = how.whole;
+    checker.prove = how.prove;
+    checker.offer = how.public;
+    checker.code = how.code;
+    let mut out = checker.run(&prelude, root);
+    without_guesses(&mut out.diags);
+    out
+}
+
+/// Removes messages that are only of use if there is nothing better to say.
+pub fn without_guesses(diags: &mut Vec<Diagnostic>) {
+    if diags.iter().any(|d| d.is_error() && d.message != flow::NO_VALUE) {
+        diags.retain(|d| d.message != flow::NO_VALUE);
+    }
+}
+
+/// The prelude with the modules of `std` in it, or only with those that are wanted. This adds their
+/// source to `map`.
+pub fn with_std(std: &Library, map: &mut SourceMap, wanted: Option<Vec<String>>) -> File {
     let id = map.add("<prelude>".to_string(), std.prelude.clone());
     let mut names = Vec::new();
     let mut texts = Vec::from([(id, std.prelude.as_str())]);
@@ -230,18 +252,7 @@ pub fn check(std: &Library, map: &mut SourceMap, root: &File, how: Options) -> C
         modules.insert(name, p.file.items);
     }
     standard(&mut prelude.file.items, &mut modules);
-    let mut checker = Checker::new(std, map);
-    checker.notes = if how.notes { Some(Lock::new(Notes::default())) } else { None };
-    checker.whole = how.whole;
-    checker.prove = how.prove;
-    checker.offer = how.public;
-    checker.code = how.code;
-    let mut out = checker.run(&prelude.file, root);
-    // This one is only of use if there is nothing better to say.
-    if out.diags.iter().any(|d| d.is_error() && d.message != flow::NO_VALUE) {
-        out.diags.retain(|d| d.message != flow::NO_VALUE);
-    }
-    out
+    prelude.file
 }
 
 /// The smaller of two values, and the first one if they are equal.

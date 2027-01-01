@@ -634,8 +634,10 @@ impl Body {
                 _ => false,
             });
         if row.is_empty() && !calm {
-            if !self.ck.diags.iter().any(Diagnostic::is_error) {
-                self.error("E0502", e.span, "this cannot fail, so there is nothing to catch");
+            if !self.ck.is_wrong(|e| e.any) {
+                let message = "this cannot fail, so there is nothing to catch";
+                let d = Diagnostic::error("E0502", e.span, message);
+                self.ck.say_if_right(d, |e| e.any);
             }
             return self.err(span);
         }

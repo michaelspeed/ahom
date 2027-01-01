@@ -1,6 +1,6 @@
 //! Reads a program's root file and every file that its `mod name;` items name.
 
-use crate::ast::{File, Item, ItemKind, Package};
+use crate::ast::{File, FnItem, Generics, Ident, Item, ItemKind, ModItem, Package};
 use crate::diag::Diagnostic;
 use crate::package::{self, MANIFEST, Manifest, Origin, Store};
 use crate::parser::{Parsed, parse};
@@ -23,6 +23,8 @@ pub struct Loaded {
     pub diags: Vec<Diagnostic>,
     /// What the packages are, in the order of those in `root`.
     pub found: Vec<Found>,
+    /// What `load_again` needs, if `load_with` read this.
+    pub before: Option<Before>,
 }
 
 /// A package that a program uses. The first one is the program itself.
@@ -33,9 +35,82 @@ pub struct Found {
     pub folder: String,
 }
 
+/// A file of a program that was read before. Only the modules that it names are there, which are all
+/// that is needed to find the other files.
+pub struct Known {
+    text: String,
+    items: Vec<Item>,
+}
+
+/// Files of a program that was read before, by their paths.
+pub struct Before {
+    files: HashMap<String, Known>,
+}
+
+impl Before {
+    /// Whether a file had this text.
+    pub fn same(&self, path: &str, text: &str) -> bool {
+        self.files.get(&path.to_string()).is_some_and(|k| k.text == text)
+    }
+
+    /// Notes that a file has another text, which names the same modules.
+    pub fn change(&mut self, path: &str, text: String) {
+        if let Some(k) = self.files.get_mut(&path.to_string()) {
+            k.text = text;
+        }
+    }
+}
+
+/// How much of what is known about a program still counts.
+#[derive(Clone, Copy, Eq)]
+pub enum Trust {
+    /// Only files with the same text are not read again.
+    Same,
+    /// The same modules are in all files, whatever their texts are now.
+    All,
+}
+
+/// Copies of the parts of a file that lead to other files, and its `main`.
+fn leading(items: &[Item], id: FileId) -> Vec<Item> {
+    let ident = |i: &Ident| {
+        let span = Span { file: id, ..i.span };
+        Ident { name: i.name.clone(), span }
+    };
+    let mut out = Vec::new();
+    for i in items {
+        let kind = match &i.kind {
+            ItemKind::Mod(
+                m,
+            ) => ItemKind::Mod(ModItem {
+                name: ident(&m.name),
+                items: m.items.as_ref().map(|i| leading(i, id)),
+            }),
+            ItemKind::Fn(
+                f,
+            ) if f.name.name
+                == "main" => ItemKind::Fn(FnItem {
+                is_const: f.is_const,
+                is_unsafe: f.is_unsafe,
+                is_gen: f.is_gen,
+                name: ident(&f.name),
+                generics: Generics::default(),
+                params: Vec::new(),
+                ret: None,
+                origin: Vec::new(),
+                clauses: Vec::new(),
+                body: None,
+            }),
+            _ => continue,
+        };
+        let span = Span { file: id, ..i.span };
+        out.push(Item { attrs: Vec::new(), vis: i.vis, kind, span });
+    }
+    out
+}
+
 /// Reads a program from the disk, and fetches the packages that it needs.
 pub fn load(path: &str) -> Result<Loaded, IoError> needs { Files, Env, Programs, Random, Stdio } {
-    load_all(path, &|p: &str| try { read_text(p)? }, true, None)
+    load_all(path, &|p: &str| try { read_text(p)? }, true, None, None)
 }
 
 /// Like `load`, but takes the newest version of a package that fits, or of all packages if the name
@@ -44,14 +119,25 @@ pub fn update(
     path: &str,
     name: &str,
 ) -> Result<Loaded, IoError> needs { Files, Env, Programs, Random, Stdio } {
-    load_all(path, &|p: &str| try { read_text(p)? }, true, Some(name))
+    load_all(path, &|p: &str| try { read_text(p)? }, true, Some(name), None)
 }
 
 pub fn load_with(
     path: &str,
     read: Reader,
 ) -> Result<Loaded, IoError> needs { Files, Env, Programs, Random, Stdio } {
-    load_all(path, read, false, None)
+    load_all(path, read, false, None, None)
+}
+
+/// Like `load_with`, for a program that was read before. Files that are still known do not get
+/// parsed, and have no other items than modules.
+pub fn load_again(
+    path: &str,
+    read: Reader,
+    before: &Before,
+    trust: Trust,
+) -> Result<Loaded, IoError> needs { Files, Env, Programs, Random, Stdio } {
+    load_all(path, read, false, None, Some((before, trust)))
 }
 
 fn load_all(
@@ -59,14 +145,22 @@ fn load_all(
     read: Reader,
     fetch: bool,
     newest: Option<&str>,
+    known: Option<(&Before, Trust)>,
 ) -> Result<Loaded, IoError> needs { Files, Env, Programs, Random, Stdio } {
     let text = read(path)?;
     let mut map = SourceMap::new();
     let id = map.add(path.to_string(), text.clone());
     let dir = path::parent(path).unwrap_or("").to_string();
-    let mut ahead = Ahead::of(path, text.clone(), &dir, 0, read);
-    let parsed = ahead.take(path, id).unwrap_or_else(|| parse(id, &text));
-    let mut loaded = Loaded { map, root: parsed.file, diags: parsed.diags, found: Vec::new() };
+    let mut ahead = Ahead::of(path, text.clone(), &dir, 0, read, known);
+    let mut before = (!fetch && known.is_none()).then(|| Before { files: HashMap::new() });
+    let parsed = ahead.tree(path, id, &text, &mut before);
+    let mut loaded = Loaded {
+        map,
+        root: parsed.file,
+        diags: parsed.diags,
+        found: Vec::new(),
+        before,
+    };
     let mut items = take(&mut loaded.root.items);
     loaded.modules(&mut items, &dir, read, &mut ahead);
     for i in items.iter_mut() {
@@ -80,7 +174,7 @@ fn load_all(
     }
     loaded.root.items = items;
     if let Some(home) = package::home(path) {
-        loaded.packages(&home, path, read, fetch, newest);
+        loaded.packages(&home, path, read, fetch, newest, known);
     }
     Ok(loaded)
 }
@@ -91,6 +185,7 @@ fn load_all(
 struct Ahead {
     texts: HashMap<String, String>,
     parsed: HashMap<(String, FileId), Parsed>,
+    known: Option<(&Before, Trust)>,
 }
 
 impl Ahead {
@@ -101,7 +196,11 @@ impl Ahead {
         dir: &str,
         first: usize,
         read: Reader,
-    ) -> Ahead needs { Files } {
+        known: Option<(&Before, Trust)>,
+    ) -> Ahead from known needs { Files } {
+        if known.is_some() {
+            return Ahead { texts: HashMap::new(), parsed: HashMap::new(), known };
+        }
         let mut all: Vec<(FileId, String, String)> = Vec::new();
         // The last ones are next. Files get their numbers in the order of the `mod` lines.
         let mut open: Vec<(String, String, Option<String>)> = Vec::new();
@@ -132,7 +231,7 @@ impl Ahead {
             let parsed = parse(id, &text);
             (id, path, text, parsed)
         });
-        let mut out = Ahead { texts: HashMap::new(), parsed: HashMap::new() };
+        let mut out = Ahead { texts: HashMap::new(), parsed: HashMap::new(), known };
         for (id, path, text, parsed) in parsed {
             out.texts.insert(path.clone(), text);
             out.parsed.insert((path, id), parsed);
@@ -145,9 +244,23 @@ impl Ahead {
         self.texts.remove(&path.to_string())
     }
 
-    /// Takes the tree of a file, if it got the number that was expected.
-    fn take(&mut self, path: &str, id: FileId) -> Option<Parsed> {
-        self.parsed.remove(&(path.to_string(), id))
+    /// Takes the tree of a file, if it got the number that was expected, and else parses it. `notes`
+    /// gets what `load_again` needs.
+    fn tree(&mut self, path: &str, id: FileId, text: &str, notes: &mut Option<Before>) -> Parsed {
+        if let Some((before, trust)) = self.known
+            && let Some(k) = before.files.get(&path.to_string())
+            && (trust == Trust::All || k.text == text) {
+            let span = Span::new(id, 0, text.len());
+            let items = leading(&k.items, id);
+            let file = File { items, span, packages: Vec::new(), uses: Vec::new() };
+            return Parsed { file, comments: Vec::new(), diags: Vec::new() };
+        }
+        let parsed = self.parsed.remove(&(path.to_string(), id)).unwrap_or_else(|| parse(id, text));
+        if let Some(b) = notes {
+            let items = leading(&parsed.file.items, id);
+            b.files.insert(path.to_string(), Known { text: text.to_string(), items });
+        }
+        parsed
     }
 }
 
@@ -226,6 +339,7 @@ impl Loaded {
         read: Reader,
         fetch: bool,
         newest: Option<&str>,
+        known: Option<(&Before, Trust)>,
     ) needs { Files, Env, Programs, Random, Stdio } {
         let Some(root) = self.manifest(home, None, read) else { return };
         let mut store = Store::new(home, fetch);
@@ -313,7 +427,7 @@ impl Loaded {
             let lib = if itself { own.clone() } else { path::join(folder, "src/lib.ah") };
             let mut items = Vec::new();
             if !itself || beside {
-                items = self.library(&lib, read);
+                items = self.library(&lib, read, known);
             }
             let version = manifests[i].as_ref().map_or(String::new(), |m| m.version.clone());
             self.found.push(Found {
@@ -348,16 +462,21 @@ impl Loaded {
         }
     }
 
-    fn library(&mut self, path: &str, read: Reader) -> Vec<Item> needs { Files } {
+    fn library(
+        &mut self,
+        path: &str,
+        read: Reader,
+        known: Option<(&Before, Trust)>,
+    ) -> Vec<Item> needs { Files } {
         let Ok(text) = read(path) else {
             let message = "this package is not a library, because it has no {path}";
             self.diags.push(Diagnostic::error("E0012", self.root.span, message));
             return Vec::new();
         };
         let dir = path::parent(path).unwrap_or("");
-        let mut ahead = Ahead::of(path, text.clone(), dir, self.map.files().count(), read);
+        let mut ahead = Ahead::of(path, text.clone(), dir, self.map.files().count(), read, known);
         let id = self.map.add(path.to_string(), text.clone());
-        let mut parsed = ahead.take(path, id).unwrap_or_else(|| parse(id, &text));
+        let mut parsed = ahead.tree(path, id, &text, &mut self.before);
         self.diags.append(&mut parsed.diags);
         self.modules(&mut parsed.file.items, dir, read, &mut ahead);
         parsed.file.items
@@ -412,16 +531,14 @@ impl Loaded {
         };
         if let Some(text) = ahead.text(path) {
             let id = self.map.add(path.to_string(), text);
-            let parsed = ahead.take(path, id);
-            let text = &self.map.file(id).text;
-            let mut parsed = parsed.unwrap_or_else(|| parse(id, text));
+            let mut parsed = ahead.tree(path, id, &self.map.file(id).text, &mut self.before);
             self.diags.append(&mut parsed.diags);
             return parsed.file.items;
         }
         match read(path) {
             Ok(text) => {
                 let id = self.map.add(path.to_string(), text.clone());
-                let mut parsed = parse(id, &text);
+                let mut parsed = ahead.tree(path, id, &text, &mut self.before);
                 self.diags.append(&mut parsed.diags);
                 parsed.file.items
             }

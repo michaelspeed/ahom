@@ -1,17 +1,20 @@
 //! The language server: errors, suggestions, layout, types, names and colours for an editor.
 //!
-//! Every change checks the whole program again, which takes milliseconds.
+//! After a change, only what it can have an effect on is checked again. See `check::defs::again`.
 
 mod edit;
 mod fix;
 pub mod json;
+pub mod trial;
 
 use crate::ast::{File, Item, ItemKind, TypeKind};
-use crate::check::notes::Notes;
+use crate::check::defs::again::{First, Session};
+use crate::check::derive::lasting;
+use crate::check::notes::Book;
 use crate::check::{self, Library};
 use crate::diag::Diagnostic;
 use crate::format;
-use crate::loader;
+use crate::loader::{self, Trust};
 use crate::package;
 use crate::parser;
 use crate::source::{FileId, SourceFile, SourceMap, Span};
@@ -43,7 +46,7 @@ pub fn serve(
     output: Output,
 ) -> u8 needs { Files, Env, Programs, Random, Stdio } {
     let mut input = Reader { input, held: Vec::new(), at: 0 };
-    let mut server = Server { std, output, texts: HashMap::new(), shown: Vec::new(), last: None };
+    let mut server = Server::new(std, output);
     let mut asked_to_stop = false;
     while let Some(text) = input.message() {
         let Some(m) = Json::parse(&text) else { continue };
@@ -129,17 +132,39 @@ impl Reader {
 struct Program {
     map: SourceMap,
     diags: Vec<Diagnostic>,
-    notes: Notes,
+    notes: Book,
+}
+
+/// What it takes to check the last program again after a small change.
+struct State {
+    session: Session,
+    /// The file that names all others, and how it was loaded.
+    root: String,
+    before: loader::Before,
+    packages: String,
 }
 
 struct Server {
-    std: Library,
+    /// This is about `last`, and refers to `std`, so it has to end first.
+    state: Option<State>,
+    std: Box<Library>,
     output: Output,
     /// What the editor holds, which is newer than the disk.
     texts: HashMap<String, String>,
     /// Files for which the editor shows messages.
     shown: Vec<String>,
     last: Option<Program>,
+    /// Whether to check everything after each change, which has to come out the same.
+    whole: bool,
+    /// How often that was not needed.
+    parts: usize,
+}
+
+/// What came out of a check after a change.
+enum Followed {
+    /// This does not parse, and the last program stays.
+    Broken(Program),
+    Last,
 }
 
 /// How far a program is looked at.
@@ -153,6 +178,19 @@ enum Depth {
 }
 
 impl Server {
+    fn new(std: Library, output: Output) -> Server {
+        Server {
+            state: None,
+            std: Box::new(std),
+            output,
+            texts: HashMap::new(),
+            shown: Vec::new(),
+            last: None,
+            whole: false,
+            parts: 0,
+        }
+    }
+
     /// Tells whether that worked, like everything that sends.
     fn send(&mut self, mut m: Vec<(&str, Json)>) -> bool {
         m.insert(0, ("jsonrpc", text("2.0")));
@@ -280,24 +318,17 @@ impl Server {
         &self,
         path: &str,
         new: &HashMap<String, String>,
-    ) -> Option<loader::Loaded> needs { Files, Env, Programs, Random, Stdio } {
+    ) -> Option<(String, loader::Loaded)> needs { Files, Env, Programs, Random, Stdio } {
         let read = |p: &str| match held(new, p) {
             Some(t) => Ok(t.clone()),
             None => self.text(p),
         };
-        let mut inner = path;
-        while let Some(dir) = path::parent(inner) {
-            inner = dir;
-            for root in ["src/main.ah", "main.ah", "src/lib.ah"] {
-                let root = path::join(dir, root);
-                if package::is_file(&root) && let Ok(l) = loader::load_with(&root, &read) {
-                    if file_of(&l.map, path).is_some() {
-                        return Some(l);
-                    }
-                }
+        for root in roots(path) {
+            if let Ok(l) = loader::load_with(&root, &read) && file_of(&l.map, path).is_some() {
+                return Some((root, l));
             }
         }
-        loader::load_with(path, &read).ok()
+        loader::load_with(path, &read).ok().map(|l| (path.to_string(), l))
     }
 
     /// Checks a program.
@@ -307,19 +338,157 @@ impl Server {
         new: &HashMap<String, String>,
         depth: Depth,
     ) -> Option<Program> needs { Files, Env, Programs, Random, Stdio } {
-        let mut l = self.load(path, new)?;
+        let (_, mut l) = self.load(path, new)?;
         if depth != Depth::Broken && l.diags.iter().any(|d| d.is_error()) {
-            return Some(Program { map: l.map, diags: l.diags, notes: Notes::default() });
+            return Some(Program { map: l.map, diags: l.diags, notes: Book::default() });
         }
         let mut how = check::Options::new();
         how.notes = true;
         how.code = false;
-        let checked = check::check(&self.std, &mut l.map, &l.root, how);
+        let checked = check::check(&*self.std, &mut l.map, &l.root, how);
         let mut diags = checked.diags;
         if depth == Depth::Proofs && let Some(p) = &checked.program {
             diags.append(&mut verify::prove_marked(p).diags);
         }
-        Some(Program { map: l.map, diags, notes: checked.notes })
+        let notes = Book { parts: Vec::from([checked.notes]), ..Book::default() };
+        Some(Program { map: l.map, diags, notes })
+    }
+
+    /// Checks a program after something in it may have changed, and keeps what is needed to do that
+    /// again soon.
+    fn follow(
+        &mut self,
+        path: &str,
+    ) -> Option<Followed> needs { Files, Env, Programs, Random, Stdio } {
+        if self.whole {
+            let program = self.program(path, &HashMap::new(), Depth::Whole)?;
+            if program.notes.parts.is_empty() {
+                return Some(Followed::Broken(program));
+            }
+            self.last = Some(program);
+            return Some(Followed::Last);
+        }
+        if let Some(done) = self.again(path) {
+            return Some(done);
+        }
+        let (root, mut l) = self.load(path, &HashMap::new())?;
+        if l.diags.iter().any(|d| d.is_error()) {
+            let program = Program { map: l.map, diags: l.diags, notes: Book::default() };
+            return Some(Followed::Broken(program));
+        }
+        // The old one is of no more use, and takes much memory.
+        self.state = None;
+        let packages = packages(&l);
+        let before = if l.diags.is_empty() { l.before.take() } else { None };
+        let First { session, map, diags, notes } = Session::new(lasting(&*self.std), l.map, l.root);
+        self.last = Some(Program { map, diags, notes });
+        // A message about a file that does parse would be lost.
+        self.state = before.map(|before| State { session, root, before, packages });
+        Some(Followed::Last)
+    }
+
+    /// The texts of the last program as they are now, if it still has the same files. Nothing else is
+    /// known about them. `new` has texts that are not in the editor yet.
+    fn load_again(
+        &self,
+        path: &str,
+        state: &State,
+        new: &HashMap<String, String>,
+    ) -> Option<loader::Loaded> needs { Files, Env, Programs, Random, Stdio } {
+        if state.root != roots(path).into_iter().next().unwrap_or_else(|| path.to_string()) {
+            return None;
+        }
+        let read = |p: &str| match held(new, p) {
+            Some(t) => Ok(t.clone()),
+            None => self.text(p),
+        };
+        let l = loader::load_again(&state.root, &read, &state.before, Trust::All).ok()?;
+        if !l.diags.is_empty()
+                || packages(&l) != state.packages
+                || file_of(&l.map, path).is_none() {
+            return None;
+        }
+        // The library comes after the files of the program.
+        let names = |map: &SourceMap| -> Vec<
+            String,
+        > {
+            map
+                .files()
+                .map(|(_, f)| f.name.clone())
+                .take_while(|n| !n.starts_with("<std"))
+                .collect()
+        };
+        let mut names_now = names(&l.map);
+        names_now.push("<prelude>".to_string());
+        if names_now == names(&self.last.as_ref()?.map) { Some(l) } else { None }
+    }
+
+    /// What there is to know about a place in the body of a function if a file had another text, and
+    /// all others are as they were.
+    fn try_out(
+        &mut self,
+        path: &str,
+        new: &HashMap<String, String>,
+    ) -> Option<Program> needs { Files, Env, Programs, Random, Stdio } {
+        let l = self.load_again(path, self.state.as_ref()?, new)?;
+        let last = self.last.as_ref()?;
+        let mut changed = l.map.files().filter(|(id, f)| last.map.file(*id).text != f.text);
+        let ((id, f), None) = (changed.next()?, changed.next()) else { return None };
+        // It is only put back once all of it is as it was.
+        let mut state = self.state.take()?;
+        let notes = state.session.try_out(id, &last.map.file(id).text, &f.text);
+        self.state = Some(state);
+        let notes = notes?;
+        let mut map = last.map.clone();
+        map.change(id, f.text.clone());
+        Some(Program { map, diags: Vec::new(), notes })
+    }
+
+    /// Does what `follow` does, if only the bodies of functions in the last program have changed, or
+    /// if there is an error in how a changed file is written.
+    fn again(
+        &mut self,
+        path: &str,
+    ) -> Option<Followed> needs { Files, Env, Programs, Random, Stdio } {
+        let mut state = self.state.take()?;
+        let l = self.load_again(path, &state, &HashMap::new())?;
+        let last = self.last.as_mut()?;
+        let (mut some, mut all) = (false, true);
+        for (id, f) in l.map.files() {
+            let old = last.map.file(id);
+            if old.text == f.text {
+                continue;
+            }
+            if state.session.change(id, &old.text, &f.text) {
+                state.before.change(&f.name, f.text.clone());
+                last.map.change(id, f.text.clone());
+                some = true;
+            } else {
+                all = false;
+            }
+        }
+        if some {
+            let change = state.session.check()?;
+            self.parts += 1;
+            last.diags = change.diags;
+            last.notes.moves = change.moves;
+            for (i, n) in change.notes {
+                last.notes.parts[i] = n;
+            }
+        }
+        if !all {
+            let read = |p: &str| self.text(p);
+            let l = loader::load_again(&state.root, &read, &state.before, Trust::Same).ok()?;
+            if !l.diags.iter().any(|d| d.is_error()) {
+                return None;
+            }
+            self.state = Some(state);
+            return Some(
+                Followed::Broken(Program { map: l.map, diags: l.diags, notes: Book::default() }),
+            );
+        }
+        self.state = Some(state);
+        Some(Followed::Last)
     }
 
     fn place(&self, path: &str, params: &Json) -> Option<usize> needs { Files } {
@@ -330,10 +499,10 @@ impl Server {
 
     /// Answers a question about a place in a text that is still being written.
     fn near(
-        &self,
+        &mut self,
         path: Option<String>,
         params: &Json,
-        f: &dyn Fn(&Server, &str, usize) -> Option<Json>,
+        f: &dyn Fn(&mut Server, &str, usize) -> Option<Json>,
     ) -> Json needs { Files } {
         let find = || -> Option<Json> {
             let path = path?;
@@ -347,9 +516,20 @@ impl Server {
         path: &str,
         prove: bool,
     ) -> bool needs { Files, Env, Programs, Random, Stdio } {
-        let depth = if prove { Depth::Proofs } else { Depth::Whole };
-        let program = self.program(path, &HashMap::new(), depth);
-        let Some(program) = program else { return true };
+        let broken = match self.follow(path) {
+            None => return true,
+            Some(Followed::Broken(program)) => Some(program),
+            Some(Followed::Last) => {
+                if prove && self.state.as_ref().is_none_or(|s| s.session.proves()) {
+                    let proved = self.program(path, &HashMap::new(), Depth::Proofs);
+                    if let (Some(last), Some(p)) = (&mut self.last, proved) {
+                        last.diags = p.diags;
+                    }
+                }
+                None
+            }
+        };
+        let Some(program) = broken.as_ref().or(self.last.as_ref()) else { return true };
         let mut all: BTreeMap<Vec<String>, (String, Vec<Json>)> = BTreeMap::new();
         for (_, f) in program.map.files().filter(|(_, f)| is_real(f)) {
             all.insert(parts(&f.name), (f.name.clone(), Vec::new()));
@@ -364,6 +544,10 @@ impl Server {
             if !all.contains_key(&parts(p)) {
                 all.insert(parts(p), (p.clone(), Vec::new()));
             }
+        }
+        // Those of the last program that parsed are of more use for questions.
+        if broken.is_some() && self.last.is_none() {
+            self.last = broken;
         }
         for (_, (path, diags)) in all.into_entries() {
             let shown = self.shown.iter().any(|p| same(p, &path));
@@ -383,10 +567,6 @@ impl Server {
             if !self.send(Vec::from([("method", method), ("params", params)])) {
                 return false;
             }
-        }
-        // Without notes, those of the last program that parsed are of more use.
-        if !program.notes.types.is_empty() || self.last.is_none() {
-            self.last = Some(program);
         }
         true
     }
@@ -436,7 +616,7 @@ impl Server {
         if let Some((from, to)) = link(&p.notes, file, at) {
             span = Some(from);
             let (header, docs) = declaration(p.map.file(to.file), to);
-            let local = p.notes.types.iter().find(|t| t.0 == from || t.0 == to);
+            let local = p.notes.types().find(|t| t.0 == from || t.0 == to);
             match local {
                 Some((s, ty)) if !is_item(&header) => {
                     let name = &p.map.file(s.file).text[s.lo as usize..s.hi as usize];
@@ -446,7 +626,7 @@ impl Server {
             }
             parts.extend((!docs.is_empty()).then_some(docs));
         } else {
-            let (s, ty) = narrowest(p.notes.types.iter().map(|t| (t.0, &t.1)), file, at)?;
+            let (s, ty) = narrowest(p.notes.types(), file, at)?;
             span.replace(s);
             parts.push(code(ty));
         }
@@ -461,7 +641,7 @@ impl Server {
     /// Everything that leads to the same declaration, and the declaration itself.
     fn references(&self, p: &Program, file: FileId, at: u32) -> Option<Json> {
         let to = edit::target(p, file, at)?;
-        let mut all: Vec<Span> = p.notes.links.iter().filter(|l| l.1 == to).map(|l| l.0).collect();
+        let mut all: Vec<Span> = p.notes.links().filter(|l| l.1 == to).map(|l| l.0).collect();
         all.push(to);
         all.sort_by_key(|s| (s.file.0, s.lo));
         all.dedup();
@@ -504,6 +684,27 @@ fn is_real(f: &SourceFile) -> bool {
     !f.name.starts_with("<")
 }
 
+/// Files that could be the first one of a program that a file belongs to, the nearest first.
+fn roots(path: &str) -> Vec<String> needs { Files } {
+    let mut out = Vec::new();
+    let mut inner = path;
+    while let Some(dir) = path::parent(inner) {
+        inner = dir;
+        let all = ["src/main.ah", "main.ah", "src/lib.ah"].into_iter().map(|f| path::join(dir, f));
+        out.extend(all.filter(|f| package::is_file(f)));
+    }
+    out
+}
+
+/// All that a loaded program has besides the texts of its files.
+fn packages(l: &loader::Loaded) -> String {
+    let all = l.root.packages.iter().map(|p| {
+        "{p.name:?} {p.version:?} {p.uses:?} {p.may_unsafe} {p.may_system}"
+    });
+    let all: Vec<String> = all.collect();
+    "{all:?} {l.root.uses:?} {l.found:?}"
+}
+
 /// The number of a file.
 fn file_of(map: &SourceMap, path: &str) -> Option<FileId> {
     map.files().find(|(_, f)| same(&f.name, path)).map(|f| f.0)
@@ -521,15 +722,13 @@ fn covers(s: Span, file: FileId, at: u32) -> bool {
     s.file == file && s.lo <= at && at <= s.hi
 }
 
-fn narrowest<
-    T,
->(all: impl Iterator<Item = (Span, &T)>, file: FileId, at: u32) -> Option<(Span, &T)> {
+fn narrowest<T>(all: impl Iterator<Item = (Span, T)>, file: FileId, at: u32) -> Option<(Span, T)> {
     // The first of the narrowest: coercions add others with the same span later.
     all.filter(|(s, _)| covers(*s, file, at)).min_by_key(|(s, _)| s.hi - s.lo)
 }
 
-fn link(notes: &Notes, file: FileId, at: u32) -> Option<(Span, Span)> {
-    narrowest(notes.links.iter().map(|l| (l.0, &l.1)), file, at).map(|(s, to)| (s, *to))
+fn link(notes: &Book, file: FileId, at: u32) -> Option<(Span, Span)> {
+    narrowest(notes.links(), file, at)
 }
 
 fn location(p: &Program, s: Span) -> Option<Json> {

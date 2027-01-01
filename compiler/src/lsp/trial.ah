@@ -1,0 +1,158 @@
+//! Tries out whether the server says the same after many small changes as one that checks the whole
+//! program each time.
+
+use super::{Library, Server};
+use super::json::{Json, map, number, text};
+use crate::lexer::lex;
+use crate::parser::parse;
+use crate::source::FileId;
+use std::env::Env;
+use std::fs::{Files, read_text};
+use std::process::Programs;
+use std::random::Random;
+use std::sync::Lock;
+
+/// Questions about a place, and ones about a whole file.
+const PLACES: [&str; 6] = [
+    "hover",
+    "definition",
+    "references",
+    "documentHighlight",
+    "completion",
+    "signatureHelp",
+];
+const FILES: [&str; 2] = ["inlayHint", "semanticTokens/full"];
+
+/// Numbers that look random, and are the same for the same start.
+struct Dice(u64);
+
+impl Dice {
+    /// A number below `n`.
+    fn roll(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((self.0 >> 33) % n as u64) as usize
+    }
+}
+
+/// Changes a program `rounds` times. Gives what the server said that differs, with the text that it
+/// was said about, or else how often only a part of the program was checked.
+pub fn follow(
+    std: &dyn Fn() -> Library,
+    path: &str,
+    seed: u64,
+    rounds: usize,
+) -> Result<usize, String> needs { Files, Env, Programs, Random, Stdio } {
+    let first = read_text(path) catch {
+        _ => return Err("cannot read {path}"),
+    };
+    let (one, two) = (Lock::new(String::new()), Lock::new(String::new()));
+    let mut to_one = |t: &str| {
+        one.with(|s| s.push_str(t));
+        true
+    };
+    let mut to_two = |t: &str| {
+        two.with(|s| s.push_str(t));
+        true
+    };
+    let mut quick = Server::new(std(), &mut to_one);
+    let mut whole = Server::new(std(), &mut to_two);
+    whole.whole = true;
+    let mut dice = Dice(seed);
+    // Going back to an earlier text is what makes errors go away again.
+    let mut before = Vec::from([first.clone()]);
+    for round in 0..rounds {
+        let new = match dice.roll(10) {
+            _ if round == 0 => first.clone(),
+            0..=2 if before.len() > 1 => {
+                before.pop();
+                before.last().unwrap().clone()
+            }
+            3 => {
+                before.truncate(1);
+                first.clone()
+            }
+            _ => {
+                let old = before.last().unwrap();
+                let mut new = changed(old, &mut dice);
+                // Most changes lead to something that does not parse, which says little.
+                for _ in 0..dice.roll(12) {
+                    if parse(FileId(0), &new).diags.is_empty() {
+                        break;
+                    }
+                    new = changed(old, &mut dice);
+                }
+                before.push(new.clone());
+                new
+            }
+        };
+        let mut asked = Vec::from([("textDocument/didChange", change(path, &new))]);
+        for _ in 0..4 {
+            let at = dice.roll(new.len() + 1);
+            let start = new.as_bytes()[..at].iter().rposition(|b| *b == 10).map_or(0, |i| i + 1);
+            let line = new.as_bytes()[..at].iter().filter(|b| **b == 10).count();
+            let place = map([("line", number(line)), ("character", number(at - start))]);
+            let what = PLACES[dice.roll(PLACES.len())];
+            asked.push((what, map([("textDocument", file(path)), ("position", place)])));
+        }
+        asked.extend(FILES.iter().map(|f| (*f, map([("textDocument", file(path))]))));
+        for (method, params) in asked {
+            let change = method.starts_with("textDocument/");
+            let method = if change { method.to_string() } else { "textDocument/{method}" };
+            let id = if change { Json::Null } else { number(round) };
+            let m = map([("params", params), ("id", id)]);
+            quick.message(&method, &m);
+            whole.message(&method, &m);
+            let got = one.with(|s| take(s));
+            let wanted = two.with(|s| take(s));
+            if got != wanted {
+                return Err(
+                    "{path}, seed {seed}, round {round}, {method}:\n{m}\nwanted {wanted}\ngot    {got}\n{new}",
+                );
+            }
+        }
+    }
+    Ok(quick.parts)
+}
+
+fn file(path: &str) -> Json {
+    map([("uri", Json::Str(super::to_uri(path)))])
+}
+
+fn change(path: &str, new: &str) -> Json {
+    let changes = Json::List(Vec::from([map([("text", text(new))])]));
+    map([("textDocument", file(path)), ("contentChanges", changes)])
+}
+
+/// A text with a small change that somebody could make on the way to something else.
+fn changed(old: &str, dice: &mut Dice) -> String {
+    let tokens = lex(FileId(0), old).tokens;
+    let spans: Vec<
+        (usize, usize),
+    > = tokens.iter().map(|t| (t.span.lo as usize, t.span.hi as usize)).collect();
+    let (lo, hi) = spans[dice.roll(spans.len())];
+    // Something of the same kind often makes sense there.
+    let kind = |s: &(usize, usize)| match old[s.0..s.1].chars().next() {
+        Some(c) if c.is_alphabetic() => 0,
+        Some(c) if c.is_ascii_digit() => 1,
+        _ => 2,
+    };
+    let like: Vec<
+        (usize, usize),
+    > = spans.iter().filter(|s| kind(s) == kind(&(lo, hi))).copied().collect();
+    let (from, to) = like[dice.roll(like.len())];
+    let other = &old[from..to];
+    let (before, this, after) = (&old[..lo], &old[lo..hi], &old[hi..]);
+    let start = before.rfind("\n").map_or(0, |i| i + 1);
+    let end = after.find("\n").map_or(old.len(), |i| hi + i + 1);
+    match dice.roll(14) {
+        0 => "{before}{after}",
+        1 => "{before}{this} {this}{after}",
+        2 | 3 | 10..=13 => "{before}{other}{after}",
+        4 => "{before}{this}x{after}",
+        5 => "{before}{this} /* ä */ {after}",
+        6 => "{&old[..start]}{&old[end..]}",
+        7 => "{&old[..end]}{&old[start..]}",
+        8 => "{before}{dice.roll(300)}{after}",
+        _ => "{before}{this};\n{after}",
+    }
+}

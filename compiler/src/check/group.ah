@@ -747,10 +747,11 @@ impl Body {
         };
         let Some(d) = self.ck.described.iter().find(|d| d.adt == adt).copied() else {
             // Whatever is wrong with its attribute was said there.
-            if !self.ck.diags.iter().any(Diagnostic::is_error) {
+            if !self.ck.is_wrong(|e| e.any) {
                 let message = "no attribute describes `{self.ck.adts[adt].name}`";
                 let help = "write one such as `#[controller(\"/\")]` on its `impl`";
-                self.ck.diags.push(Diagnostic::error("E0101", p.span, message).help(help));
+                let d = Diagnostic::error("E0101", p.span, message).help(help);
+                self.ck.say_if_right(d, |e| e.any);
             }
             return None;
         };

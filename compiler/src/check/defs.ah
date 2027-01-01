@@ -5,6 +5,7 @@ use super::derive::lasting;
 use super::dedup_by;
 use super::last_position;
 use std::collections::{Hash, HashMap, HashSet};
+use std::sync::Lock;
 use super::Checked;
 use crate::check::body;
 use crate::check::choices::marked;
@@ -19,8 +20,9 @@ use crate::check::traits::{Answer, Source, TraitDef, head, header_span};
 use crate::check::ty::{AdtId, Cap, IntTy, OWN_PARAMS, Pred, TraitId, TraitRef, Ty, home};
 use crate::ast::*;
 use crate::diag::Diagnostic;
-use crate::source::SourceMap;
-use crate::source::Span;
+use crate::source::{FileId, SourceMap, Span};
+
+pub mod again;
 
 pub type ModId = usize;
 pub const ROOT: ModId = 0;
@@ -386,22 +388,60 @@ struct Done {
     diags: Vec<Diagnostic>,
     dyn_checks: Vec<(TraitId, Vec<String>, Span)>,
     closures: Vec<ClosureDef>,
+    notes: Notes,
+    swayed: bool,
 }
 
-/// What a body can notice of the ones that were checked before it: whether there are errors, and
-/// ones about more than patterns, and how many `impl`s there are.
+/// What a body can notice of the ones that were checked before it.
 #[derive(Clone, Copy, Eq)]
 struct Before {
-    errors: bool,
-    other_errors: bool,
+    errors: Errors,
     impls: usize,
+    broken: bool,
+}
+
+/// Whether there are errors, and ones about more than patterns.
+#[derive(Clone, Copy, Default, Eq)]
+pub struct Errors {
+    pub any: bool,
+    pub other: bool,
+}
+
+impl Errors {
+    fn of(diags: &[Diagnostic]) -> Errors {
+        let other = |d: &Diagnostic| d.is_error() && d.code != "E0301" && d.code != "E0302";
+        Errors { any: diags.iter().any(Diagnostic::is_error), other: diags.iter().any(other) }
+    }
+
+    /// Messages for which `of` gives this.
+    fn examples(self) -> Vec<Diagnostic> {
+        let code = if self.other { "E0002" } else { "E0301" };
+        let one = self.any.then(|| Diagnostic::error(code, Span::default(), ""));
+        one.into_iter().collect()
+    }
+}
+
+/// What came out when one function, or something else that has a body, was checked.
+struct Step {
+    /// The function, if it is one.
+    of: Option<FnId>,
+    /// Where its messages start and end.
+    diags: (usize, usize),
+    notes: Notes,
+    before: Before,
+    /// See `Checker::swayed`.
+    swayed: bool,
+    /// Whether it declares items.
+    declares: bool,
 }
 
 /// Functions that were checked before their turn.
 struct Ahead {
     before: Before,
     done: HashMap<FnId, Done>,
-    /// How many messages and modules there were when `before` was last compared.
+    /// What there is before the function whose turn it is, and how many messages and modules there
+    /// were when this was found out.
+    now: Before,
     seen: (usize, usize),
 }
 
@@ -506,6 +546,14 @@ pub struct Checker {
     /// added to it, and `gave_up` then says that the function has to wait.
     is_copy: bool,
     gave_up: bool,
+    /// How many messages there were before the first body, and before the one that is checked.
+    headed: usize,
+    begun: usize,
+    /// Whether a body declares items that are wrong.
+    broken: bool,
+    /// Whether the last body said something that it only says if the ones before it have no errors,
+    /// or would have said it. All else that comes out does not depend on those.
+    swayed: bool,
 }
 
 /// What is known about whether a type can be part of itself.
@@ -639,6 +687,10 @@ impl Checker {
             contained: Vec::new(),
             is_copy: false,
             gave_up: false,
+            headed: 0,
+            begun: 0,
+            broken: false,
+            swayed: false,
             groups: Vec::new(),
             new_groups: Vec::new(),
             attributes: Vec::new(),
@@ -660,6 +712,56 @@ impl Checker {
     }
 
     pub fn run(mut self, prelude: &File, root: &File) -> Checked {
+        let root = lasting(root);
+        self.set_up(prelude, root);
+        let first = self.take_notes();
+        let steps = self.bodies();
+        self.check_refinements();
+        self.const_cycles();
+        self.flows();
+        let main = self.find_main(root);
+        self.sort_diags();
+        let failed = self.diags.iter().any(Diagnostic::is_error);
+        self.env.clear();
+        let mut program = None;
+        if !failed {
+            self.check_opaque();
+        }
+        if let Some(main) = main.filter(|_| !failed) {
+            program = self.whole_program(main);
+        }
+        self.note_items();
+        // What other packages do well enough is not up to this program.
+        let others = Self::other_files(root);
+        self.diags.retain(|d| d.is_error() || !others.contains(&d.span.file));
+        let mut notes = first;
+        for s in steps {
+            notes.append(s.notes);
+        }
+        notes.append(self.take_notes());
+        let public = self.offer.map_or(Vec::new(), |std| self.public(std));
+        // There is much to give back, which goes faster with several tasks.
+        crate::parallel::each(take(&mut self.fns), 64, |f| drop(f));
+        Checked { program, diags: self.diags, notes, public }
+    }
+
+    /// The first files of the packages that the program uses.
+    fn other_files(root: &File) -> HashSet<FileId> {
+        let others = root.packages.iter().skip(1).filter_map(|p| p.items.first());
+        HashSet::from(others.map(|i| i.span.file))
+    }
+
+    fn sort_diags(&mut self) {
+        self.diags.sort_by_key(|d| (d.span.file.0, d.span.lo));
+        // A refined type is checked again wherever it is used.
+        dedup_by(
+            &mut self.diags,
+            |a, b| a.code == b.code && a.span == b.span && a.message == b.message,
+        );
+    }
+
+    /// Declares everything outside of bodies, and reads all headers.
+    fn set_up(&mut self, prelude: &File, root: &File) {
         let (prelude, root) = (lasting(prelude), lasting(root));
         let variants = |c: &mut Self| {
             for (id, name) in [(0, "Option"), (1, "Result")] {
@@ -679,7 +781,7 @@ impl Checker {
             may: [true; 2],
         });
         self.declare(PRELUDE, &prelude.items);
-        variants(&mut self);
+        variants(self);
         self.headers();
         self.find_tasks();
         for p in &root.packages {
@@ -711,6 +813,18 @@ impl Checker {
         }
         self.headers();
         self.check_uses(ROOT);
+    }
+
+    /// Takes what an editor wants to know and was found so far.
+    fn take_notes(&self) -> Notes {
+        self.notes.as_ref().map_or(Notes::default(), |n| n.with(|n| take(n)))
+    }
+
+    /// Checks all bodies, and gives what came out for each, in the order in which that happened.
+    fn bodies(&mut self) -> Vec<Step> {
+        let mut steps = Vec::new();
+        self.headed = self.diags.len();
+        self.broken = Errors::of(&self.diags).any;
         let mut next = (0, 0, 0, 0);
         let mut ahead = self.ahead(0);
         // Bodies can declare more items, so the lists may grow.
@@ -718,91 +832,115 @@ impl Checker {
                 || next.1 < self.consts.len()
                 || next.2 < self.adts.len()
                 || next.3 < self.tests.len() {
+            let mut of = None;
+            let before = self.look_back(&mut ahead);
+            let mods = self.mods.len();
+            self.begun = self.diags.len();
+            self.swayed = false;
+            let mut notes = None;
             if next.0 < self.fns.len() {
-                if self.whole || !self.can_wait(next.0) {
-                    if !self.still_fits(&mut ahead) {
-                        ahead = self.ahead(next.0);
-                    }
-                    match ahead.done.remove(&next.0) {
-                        Some(d) => self.adopt(next.0, d),
-                        None => self.check_fn(next.0),
-                    }
-                }
+                let id = next.0;
                 next.0 += 1;
+                if !self.whole && self.can_wait(id) {
+                    continue;
+                }
+                of = Some(id);
+                if (before.impls, before.broken) != (ahead.before.impls, ahead.before.broken) {
+                    ahead = self.ahead(id);
+                }
+                let same = before.errors == ahead.before.errors;
+                match ahead.done.remove(&id) {
+                    Some(mut d) if same || !d.swayed => {
+                        self.swayed = d.swayed;
+                        notes = Some(take(&mut d.notes));
+                        self.adopt(id, d);
+                    }
+                    _ => self.check_fn(id),
+                }
             } else if next.2 < self.adts.len() {
-                self.adts[next.2].invariant = contract::check_invariants(&mut self, next.2);
+                self.adts[next.2].invariant = contract::check_invariants(self, next.2);
                 next.2 += 1;
             } else if next.3 < self.tests.len() {
                 let (module, test) = self.tests[next.3];
-                let test = contract::check_test(&mut self, module, test);
+                let test = contract::check_test(self, module, test);
                 self.examples.push(test);
                 next.3 += 1;
             } else {
                 if self.consts[next.1].out.is_none() {
-                    let out = body::check_const(&mut self, next.1);
+                    let out = body::check_const(self, next.1);
                     self.consts[next.1].out = Some(out);
                 }
                 next.1 += 1;
             }
+            steps.push(Step {
+                of,
+                diags: (self.begun, self.diags.len()),
+                notes: notes.unwrap_or_else(|| self.take_notes()),
+                before,
+                swayed: self.swayed,
+                declares: self.mods.len() != mods,
+            });
         }
+        steps
+    }
+
+    fn check_refinements(&mut self) {
+        self.begun = self.diags.len();
+        self.swayed = false;
         for id in 0..self.aliases.len() {
-            contract::check_refinement(&mut self, id);
+            contract::check_refinement(self, id);
         }
-        self.const_cycles();
-        self.flows();
-        let main = self.find_main(root);
-        self.diags.sort_by_key(|d| (d.span.file.0, d.span.lo));
-        // A refined type is checked again wherever it is used.
-        dedup_by(
-            &mut self.diags,
-            |a, b| a.code == b.code && a.span == b.span && a.message == b.message,
-        );
-        let failed = self.diags.iter().any(Diagnostic::is_error);
-        self.env.clear();
-        let mut program = None;
-        if !failed {
-            self.check_opaque();
+    }
+
+    /// Whether something is wrong that can have to do with the body that is checked: in itself, in a
+    /// header, or in an item that a body declares. `of` picks the errors that count.
+    pub fn is_wrong(&self, of: fn(&Errors) -> bool) -> bool {
+        let errors = |all: &[Diagnostic]| of(&Errors::of(all));
+        self.broken || errors(&self.diags[self.begun..])
+    }
+
+    /// Says something that is only of use if nothing is wrong in the bodies before this one.
+    pub fn say_if_right(&mut self, d: Diagnostic, of: fn(&Errors) -> bool) {
+        self.swayed = true;
+        if !of(&Errors::of(&self.diags[..self.begun])) {
+            self.diags.push(d);
         }
-        if let Some(main) = main.filter(|_| !failed) {
-            program = self.whole_program(main);
-        }
-        self.note_items();
-        // What other packages do well enough is not up to this program.
-        let others = root.packages.iter().skip(1).filter_map(|p| p.items.first());
-        let others = HashSet::from(others.map(|i| i.span.file));
-        self.diags.retain(|d| d.is_error() || !others.contains(&d.span.file));
-        let notes = self.notes.take().map_or(Notes::default(), |n| n.into_inner());
-        let public = self.offer.map_or(Vec::new(), |std| self.public(std));
-        // There is much to give back, which goes faster with several tasks.
-        crate::parallel::each(take(&mut self.fns), 64, |f| drop(f));
-        Checked { program, diags: self.diags, notes, public }
     }
 
     /// Puts the program together, and checks the functions of `std` on the way that it needs.
     fn whole_program(&mut self, main: FnId) -> Option<crate::check::tir::Program> {
-        let mut work = crate::check::mono::start(self, main);
+        let work = crate::check::mono::start(self, main);
+        let work = self.all_work(work).ok()?;
+        Some(crate::check::mono::finish(self, work))
+    }
+
+    /// Does all the work of putting a program together, unless there are errors.
+    fn all_work(
+        &mut self,
+        mut work: crate::check::mono::Work,
+    ) -> Result<crate::check::mono::Work, ()> {
         loop {
             work = match crate::check::mono::go_on(self, work) {
                 Ok(w) => w,
                 Err(d) => {
                     self.diags.push(d);
-                    return None;
+                    return Err(());
                 }
             };
             if work.missing.is_empty() {
-                return Some(crate::check::mono::finish(self, work));
+                return Ok(work);
             }
             let shared = crate::check::region::Shared::new(self);
             let mut found = Vec::new();
             for id in &work.missing {
                 self.check_fn(*id);
             }
-            self.flows_of(&shared, work.missing.clone(), &mut found);
+            self.flows_of(&shared, work.missing.clone(), &mut |_, mut d| found.append(&mut d));
             self.enter(&[]);
             self.env.clear();
             self.diags.extend(found);
             if self.diags.iter().any(Diagnostic::is_error) {
-                return None;
+                return Err(());
             }
         }
     }
@@ -821,38 +959,36 @@ impl Checker {
     }
 
     fn before(&self) -> Before {
-        let other = |d: &Diagnostic| d.is_error() && d.code != "E0301" && d.code != "E0302";
         let on_types: usize = self.impls.values().map(Vec::len).sum();
         Before {
-            errors: self.diags.iter().any(Diagnostic::is_error),
-            other_errors: self.diags.iter().any(other),
+            errors: Errors::of(&self.diags),
             impls: self.trait_impls.len() + on_types,
+            broken: self.broken,
         }
     }
 
-    /// Whether functions that were checked before their turn would still come out the same.
-    fn still_fits(&self, ahead: &mut Ahead) -> bool {
+    /// The same as `before`, which only changes when there are more messages or modules.
+    fn look_back(&self, ahead: &mut Ahead) -> Before {
         let now = (self.diags.len(), self.mods.len());
-        if now == ahead.seen {
-            return true;
+        if now != ahead.seen {
+            ahead.seen = now;
+            ahead.now = self.before();
         }
-        ahead.seen = now;
-        self.before() == ahead.before
+        ahead.now
     }
 
     /// Checks the functions from `first` on at the same time, each in a copy of all that is known.
     /// What comes out is used when it is their turn, so messages keep their order, and only as long
     /// as nothing that came before could have changed it. See `Before`.
     fn ahead(&self, first: FnId) -> Ahead {
+        let before = self.before();
         let mut out = Ahead {
-            before: self.before(),
+            before,
+            now: before,
             done: HashMap::new(),
             seen: (self.diags.len(), self.mods.len()),
         };
-        // An editor wants notes in order, and modules compare their messages with others.
-        if self.notes.is_some() {
-            return out;
-        }
+        // Modules compare their messages with others.
         let later = |id: &FnId| (self.whole || !self.can_wait(*id))
             && self.fns[*id].ast.body.is_some()
             && !self.groups.iter().any(|g| g.check == *id);
@@ -885,6 +1021,8 @@ impl Checker {
             diags: self.diags.split_off(diags),
             dyn_checks: take(&mut self.dyn_checks),
             closures: self.closures.take_from(id),
+            notes: self.take_notes(),
+            swayed: self.swayed,
         };
         assert(self.sizes() == sizes);
         (!replace(&mut self.gave_up, false)).then_some(done)
@@ -959,18 +1097,24 @@ impl Checker {
             described: self.described.clone(),
             new_described: self.new_described.clone(),
             tasks: self.tasks.clone(),
-            notes: None,
+            notes: self.notes.as_ref().map(|_| Lock::new(Notes::default())),
             std: self.std,
             derives: Vec::new(),
             marked: self.marked,
             contained: self.contained.clone(),
             is_copy: true,
             gave_up: false,
+            headed: self.headed,
+            begun: self.begun,
+            broken: self.broken,
+            swayed: false,
         }
     }
 
     fn check_fn(&mut self, id: FnId) {
         let outer = replace(&mut self.closures.at, id + 1);
+        self.begun = self.diags.len();
+        self.swayed = false;
         self.check_body(id);
         self.closures.at = outer;
     }
@@ -1010,7 +1154,7 @@ impl Checker {
         &mut self,
         shared: &crate::check::region::Shared,
         ids: Vec<FnId>,
-        found: &mut Vec<Diagnostic>,
+        found: &mut dyn FnMut(FnId, Vec<Diagnostic>),
     ) {
         self.enter(&[]);
         let demands = |f: &FnDef| !f.outer_preds.is_empty() || !f.preds.is_empty();
@@ -1051,9 +1195,15 @@ impl Checker {
                 Some(own) => {
                     let preds = self.fns[id].all_preds();
                     self.enter(&preds);
-                    self.flow_found(id, own, found);
+                    let mut all = Vec::new();
+                    self.flow_found(id, own, &mut all);
+                    found(id, all);
                 }
-                None => self.flow(shared, id, found),
+                None => {
+                    let mut all = Vec::new();
+                    self.flow(shared, id, &mut all);
+                    found(id, all);
+                }
             }
         }
     }
@@ -1102,22 +1252,27 @@ impl Checker {
         let mut found = Vec::new();
         let shared = crate::check::region::Shared::new(self);
         let all = (0..self.fns.len()).collect();
-        self.flows_of(&shared, all, &mut found);
+        self.flows_of(&shared, all, &mut |_, mut d| found.append(&mut d));
+        self.other_flows(&shared, &mut found);
+        self.diags.extend(found);
+    }
+
+    /// The same for values of constants and for examples.
+    fn other_flows(&mut self, shared: &crate::check::region::Shared, found: &mut Vec<Diagnostic>) {
         self.enter(&[]);
         for id in 0..self.consts.len() {
             let Some(mut body) = self.consts[id].out.take() else { continue };
             // A trait's constant may leave its value to each `impl`.
             if self.consts[id].ast.value.is_some() {
-                crate::check::flow::check_body(self, &shared, &mut body.expr, &mut found);
+                crate::check::flow::check_body(self, shared, &mut body.expr, found);
             }
             self.consts[id].out = Some(body);
         }
         let mut examples = take(&mut self.examples);
         for e in examples.iter_mut().filter_map(|e| e.body.as_mut()) {
-            crate::check::flow::check_body(self, &shared, e, &mut found);
+            crate::check::flow::check_body(self, shared, e, found);
         }
         self.examples = examples;
-        self.diags.extend(found);
     }
 
     /// The result of a closure, if its type is known.
@@ -1271,11 +1426,13 @@ impl Checker {
             return parent;
         }
         let id = self.add_module(parent, true);
+        let before = self.diags.len();
         for item in items {
             self.declare_item(id, item);
         }
         self.headers();
         self.check_uses(id);
+        self.broken |= Errors::of(&self.diags[before..]).any;
         id
     }
 
