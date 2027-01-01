@@ -652,16 +652,18 @@ impl Mono {
         let Some(tr) = f.in_trait else { return Callee::Fn(id, args) };
         let n = self.ck.traits[tr].generics.len();
         let of = TraitRef { id: tr, args: args[1..n].to_vec() };
-        if let Answer::Yes(Source::Impl(i, mut impl_args)) = self.ck.solve_impls(&args[0], &of)
-            && let Some(&f) = self.ck.trait_impls[i].fns.get(&f.name) {
-            impl_args.extend_from_slice(&args[n..]);
-            return Callee::Fn(f, impl_args);
-        }
+        // What the value behind a `dyn` has comes before an `impl<T> Trait for T`, which could be
+        // for the `dyn` type as well.
         if let Ty::Dyn(on, _) = &args[0]
             && let Some(
                 slot,
             ) = self.ck.table(on).iter().position(|(t, f)| *f == id && self.same(t, &of)) {
             return Callee::Dyn(slot);
+        }
+        if let Answer::Yes(Source::Impl(i, mut impl_args)) = self.ck.solve_impls(&args[0], &of)
+            && let Some(&f) = self.ck.trait_impls[i].fns.get(&f.name) {
+            impl_args.extend_from_slice(&args[n..]);
+            return Callee::Fn(f, impl_args);
         }
         if f.ast.body.is_some() { Callee::Fn(id, args) } else { Callee::Builtin }
     }

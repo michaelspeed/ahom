@@ -78,3 +78,45 @@ fn f(x: &dyn High) {
 }
 
 fn main() {}
+
+//# an_impl_for_all_types: run
+trait Kind {
+    fn kind(&self) -> String;
+}
+
+impl<T: Owned> Kind for T {
+    fn kind(&self) -> String {
+        "{size_of::<T>()}"
+    }
+}
+
+trait Part: Kind + Owned {
+    fn x(&self) -> i32;
+}
+
+impl Part for i64 {
+    fn x(&self) -> i32 {
+        1
+    }
+}
+
+impl Part for u16 {
+    fn x(&self) -> i32 {
+        1
+    }
+}
+
+fn ask(p: &dyn Part) -> String {
+    p.kind()
+}
+
+fn gen<T: Kind + ?Sized>(t: &T) -> String {
+    t.kind()
+}
+
+fn main() {
+    let b: Box<dyn Part> = Box::new(1u16);
+    println("{ask(&1i64)} {ask(&1u16)} {b.kind()} {(*b).kind()} {gen(&*b)}");
+}
+
+//= 8 2 16 2 2
