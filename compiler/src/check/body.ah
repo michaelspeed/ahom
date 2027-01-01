@@ -353,6 +353,44 @@ pub fn check_const(ck: &mut Checker, id: usize) -> tir::Body {
     body
 }
 
+/// Borrowed values that end too early, but are the same each time, as in `&[1, 2]` or `&None`. Each
+/// becomes a `static` without a name, and its error is taken back.
+pub fn keep_fixed(ck: &mut Checker, e: &mut Expr, late: &mut Vec<Diagnostic>) {
+    if let ExprKind::Ref(false, to) = &e.kind {
+        let about = |d: &Diagnostic| d.code == "E0408" && d.span == to.span;
+        if late.iter().any(about) && is_fixed(ck, to) {
+            // What is borrowed inside of it stays as well.
+            let inside = |s: Span| to.span.lo <= s.lo && s.hi <= to.span.hi;
+            late.retain(|d| d.code != "E0408" || !inside(d.span));
+            settle(ck, 0, e);
+            return;
+        }
+    }
+    for c in e.children() {
+        keep_fixed(ck, c, late);
+    }
+}
+
+/// Whether an expression has the same value each time, and nothing to do when that ends.
+fn is_fixed(ck: &Checker, e: &Expr) -> bool {
+    let open = e.ty.any(|t| match t {
+        Ty::Param(..) | Ty::Infer(_) | Ty::Assoc(..) | Ty::Opaque(..) => true,
+        _ => false,
+    });
+    !open && (match &e.kind {
+        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Char(_) => true,
+        ExprKind::Str(_) => true,
+        ExprKind::Const(_, args) => args.is_empty() && ck.has(&e.ty, Cap::Copy, false),
+        ExprKind::Unary(_, of) | ExprKind::Repeat(of) | ExprKind::Unsize(of) => is_fixed(ck, of),
+        ExprKind::Ref(false, of) | ExprKind::Deref(of) => is_fixed(ck, of),
+        ExprKind::Tuple(es) | ExprKind::Array(es) => es.iter().all(|e| is_fixed(ck, e)),
+        ExprKind::Adt { adt, fields, base: None, .. } => {
+            !ck.has_destructor(*adt) && fields.iter().all(|f| is_fixed(ck, &f.1))
+        }
+        _ => false,
+    })
+}
+
 /// What a constant refers to has to stay, so each `&value` in it becomes a `static` without a name.
 fn settle(ck: &mut Checker, id: usize, e: &mut Expr) {
     fn alone(e: &mut Expr) -> bool {
@@ -1888,9 +1926,15 @@ impl Body {
             }
             A::Unary(op, inner) => self.unary(*op, inner, wanted, span),
             A::Ref(m, inner) => {
+                let listed = (match &inner.kind {
+                    A::Array(_) | A::Repeat(..) => true,
+                    _ => false,
+                });
                 let w = match wanted.map(|t| self.at(t)) {
                     Some(Ty::Ref(_, t)) if !(match self.at(&t) {
-                        Ty::Slice(_) | Ty::Str => true,
+                        // The items know what is wanted from them.
+                        Ty::Slice(_) => !listed,
+                        Ty::Str => true,
                         _ => false,
                     }) => { Some(*t) }
                     _ => None,
@@ -2190,7 +2234,7 @@ impl Body {
 
     fn item_type(&mut self, wanted: Option<&Ty>, span: Span) -> Ty {
         match wanted.map(|t| self.at(t)) {
-            Some(Ty::Array(t, _)) => *t,
+            Some(Ty::Array(t, _) | Ty::Slice(t)) => *t,
             _ => self.any(span),
         }
     }
@@ -4140,6 +4184,9 @@ impl Body {
             .map(|(_, t)| t.clone())
             .collect();
         self.later.extend(sized.into_iter().map(|t| Later::Sized(t, span)));
+        if self.ck.fns[id].in_trait.is_some() && crate::check::traits::needs_size(self.ck.fns[id].ast) {
+            self.later.push(Later::Sized(targs[0].clone(), span));
+        }
         // Whoever writes a call does not see the services that it passes on.
         let own = self.ck.fns[id].ast.params.len();
         let params = params[..own].iter().map(|t| self.inst(t, targs, span)).collect();
@@ -4569,12 +4616,30 @@ impl Body {
                     return self.err(span);
                 }
             },
+            SelfKind::Shared(by_ref) => match self.sharing(&place) {
+                Some(at) if by_ref => at,
+                Some(Expr { kind: ExprKind::Ref(_, owner), .. }) => *owner,
+                _ => {
+                    let message = "`{name.name}` can only be called on a value in a `Shared`";
+                    let d = Diagnostic::error("E0207", name.span, message);
+                    self.ck.diags.push(d.help("`Shared::new(..)` puts it in one"));
+                    return self.err(span);
+                }
+            },
         };
         let mut out = Vec::from([recv]);
         out.extend(self.arguments(args, &params[1..], span));
         out.extend(self.given(&needs, span));
         self.progress();
         mk(ExprKind::Call(id, all, out), ret, span)
+    }
+
+    /// For what a `Shared` leads to, as `held` makes it, the reference to that `Shared`.
+    fn sharing(&self, place: &Expr) -> Option<Expr> {
+        let ExprKind::Deref(call) = &place.kind else { return None };
+        let ExprKind::Call(_, of, args) = &call.kind else { return None };
+        let (Ty::Adt(id, _), [at]) = (self.at(of.first()?), &args[..]) else { return None };
+        if self.ck.std_def("sync", "Shared") == Some(Def::Adt(id)) { Some(at.clone()) } else { None }
     }
 
     pub fn borrow(&mut self, mut place: Expr, mutable: bool) -> Expr {

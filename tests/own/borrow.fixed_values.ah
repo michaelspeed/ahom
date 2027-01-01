@@ -1,0 +1,110 @@
+//# kept: run
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Eq)]
+enum Json {
+    Null,
+    Num(f64),
+    Map(BTreeMap<String, Json>),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Style {
+    name: &static str,
+    sizes: [u8; 3],
+}
+
+const BASE: Style = Style { name: "base", sizes: [1, 2, 3] };
+
+fn null() -> &Json {
+    &Json::Null
+}
+
+fn get(m: &BTreeMap<String, Json>, k: &str) -> &Json from m {
+    m.get(k).unwrap_or(&Json::Null)
+}
+
+fn list(n: i32) -> &[i32] {
+    match n {
+        0 => &[],
+        1 => &[1],
+        _ => &[1, 2, -3],
+    }
+}
+
+fn style(s: Option<&Style>) -> &Style {
+    s.unwrap_or(&BASE)
+}
+
+fn deep() -> &[&[&str]] {
+    &[&["a", "b"], &["c"]]
+}
+
+fn kept(x: &static [i32]) -> usize {
+    x.len()
+}
+
+fn main() {
+    let m = BTreeMap::from([("a".to_string(), Json::Num(1.0))]);
+    println(
+        "{get(&m, "a"):?} {get(&m, "b"):?} {null():?} {list(0):?}{list(1):?}{list(7):?} {style(None):?} {deep():?}",
+    );
+    let x;
+    {
+        x = &5;
+    }
+    println("{x}");
+    let mut best = &0;
+    for i in &[3, 1, 9] {
+        if i > best {
+            best = i;
+        }
+    }
+    println("{best}");
+    let none = {
+        let n: &Option<String> = &None;
+        n
+    };
+    println("{none:?}");
+    println("{kept(&[1, 2])}");
+}
+
+//= Num(1.0) Null Null [][1][1, 2, -3] Style { name: "base", sizes: [1, 2, 3] } [["a", "b"], ["c"]]
+//= 5
+//= 9
+//= None
+//= 2
+
+//# with_a_destructor: error E0408 this value ends with the block
+struct D;
+
+impl Drop for D {
+    fn drop(&mut self) {}
+}
+
+fn f() -> &D {
+    &D
+}
+
+fn main() {}
+
+//# of_a_parameter: error E0408 this value ends with the block
+fn f(n: i32) -> &[i32] {
+    &[1, n]
+}
+
+fn main() {}
+
+//# of_a_call: error E0408 this value ends with the block
+fn f() -> &String {
+    &"a".to_string()
+}
+
+fn main() {}
+
+//# to_change: error E0408 this value ends with the block
+fn f() -> &mut i32 {
+    &mut 5
+}
+
+fn main() {}

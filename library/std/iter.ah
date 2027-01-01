@@ -1,5 +1,8 @@
 //! What the methods of `Iterator` return, and functions that make iterators.
 
+pub use super::super::{DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, IntoIterator};
+pub use super::super::{Iterator, Product, Sum};
+
 /// Every `step`-th item, from the first on.
 #[derive(Clone)]
 pub struct StepBy<I> {

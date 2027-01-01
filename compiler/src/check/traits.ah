@@ -692,6 +692,10 @@ impl Checker {
         for (t, bounds) in &g.wheres {
             let on = self.ty(t, within);
             for b in bounds {
+                // That is no trait, and `needs_size` finds it where it means something.
+                if is_word(t, "Self") && is_word(b, "Sized") {
+                    continue;
+                }
                 if let Some(p) = self.bound(&on, b, within) {
                     within.preds.append(&mut self.split(p));
                 }
@@ -1117,8 +1121,22 @@ impl Checker {
 fn not_dyn(ck: &Checker, id: TraitId) -> Option<String> {
     let mut names: Vec<(&String, &FnId)> = ck.traits[id].fns.iter().collect();
     names.sort_by_key(|f| f.1);
-    let mut needed = names.into_iter().filter(|f| ck.fns[*f.1].ast.body.is_none());
+    let counts = |f: &FnItem| f.body.is_none() && !needs_size(f);
+    let mut needed = names.into_iter().filter(|f| counts(ck.fns[*f.1].ast));
     needed.find_map(|(name, f)| not_in_table(ck, name, *f))
+}
+
+/// Whether a type is nothing but this name.
+fn is_word(t: &Type, word: &str) -> bool {
+    match &t.kind {
+        TypeKind::Path(p) => p.segments.len() == 1 && p.segments[0].ident.name == word,
+        _ => false,
+    }
+}
+
+/// Whether a trait's function says `where Self: Sized`, and so is not for `dyn` values.
+pub fn needs_size(f: &FnItem) -> bool {
+    f.generics.wheres.iter().any(|w| is_word(&w.0, "Self") && w.1.iter().any(|b| is_word(b, "Sized")))
 }
 
 /// Why a function cannot be called through a table, if that is so.
@@ -1132,6 +1150,9 @@ fn not_in_table(ck: &Checker, name: &str, f: FnId) -> Option<String> {
         }) => true,
         _ => false,
     });
+    if needs_size(ast) {
+        return Some("`{name}` needs a type with a size");
+    }
     if !by_ref {
         return Some("`{name}` does not take `&self` or `&mut self`");
     }

@@ -251,6 +251,9 @@ impl Body {
             Ty::Adt(id @ (OPTION | RESULT | TRIED), args) => (id, args),
             Ty::Error => return self.err(span),
             Ty::Never => return e,
+            Ty::Adt(id, args) if self.ck.is_control_flow(id) => {
+                return self.go_on(e, id, &args, span);
+            }
             other => {
                 let found = self.quote(&other);
                 let message = "`?` needs an `Option`, a `Result` or a call that fails, not {found}";
@@ -283,6 +286,48 @@ impl Body {
             arms.push(tir::Arm { pat: whole(i, Vec::from([pat])), guard: None, body });
         }
         mk(ExprKind::Match(Box::new(e), arms), args[0].clone(), span)
+    }
+
+    /// `?` after a `ControlFlow`: goes on with what `Continue` holds, or returns the `Break`.
+    fn go_on(&mut self, e: Expr, flow: usize, args: &[Ty], span: Span) -> Expr {
+        if let Some(Handler::Try { .. }) = self.handlers.last() {
+            self.error("E0502", span, "a `Break` is not a failure inside of `try`");
+            return self.err(span);
+        }
+        let Some(ret) = self.ret.clone() else {
+            self.error("E0002", span, "there is nothing to return from here");
+            return self.err(span);
+        };
+        if let Ty::Infer(_) = self.at(&ret) {
+            let of = self.any(span);
+            self.unify(&ret, &Ty::Adt(flow, Vec::from([args[0].clone(), of])));
+        }
+        let fits = match self.at(&ret) {
+            Ty::Adt(id, given) if id == flow => self.unify(&given[0], &args[0]),
+            Ty::Error => return self.err(span),
+            _ => false,
+        };
+        if !fits {
+            let (from, found) = (self.quote(&e.ty), self.quote(&ret));
+            let message = "this `?` needs a function that returns what breaks {from}, not {found}";
+            self.error("E0201", span, message);
+            return self.err(span);
+        }
+        let ty = e.ty.clone();
+        let (pat, good) = self.bound(&args[1], span);
+        let kind = PatKind::Variant(flow, 0, Vec::from([pat]));
+        let pat = Pat { kind, ty: ty.clone(), span };
+        let on = tir::Arm { pat, guard: None, body: good };
+        let (pat, value) = self.bound(&args[0], span);
+        let kind = PatKind::Variant(flow, 1, Vec::from([pat]));
+        let pat = Pat { kind, ty, span };
+        let mut out = variant(flow, 1, value, ret.clone());
+        if let Some(Handler::Row(row)) = self.handlers.first() {
+            out = variant(TRIED, 0, out, tried(ret, row));
+        }
+        let body = self.leave(Some(out), 0, false, span, ExprKind::Return);
+        let ends = tir::Arm { pat, guard: None, body };
+        mk(ExprKind::Match(Box::new(e), Vec::from([on, ends])), args[1].clone(), span)
     }
 
     fn give_none(&mut self, span: Span) -> Expr {

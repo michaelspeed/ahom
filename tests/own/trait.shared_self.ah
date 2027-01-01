@@ -1,0 +1,76 @@
+//# tree: run
+use std::sync::{Lock, Shared, Weak};
+
+struct Node {
+    name: String,
+    parent: Lock<Option<Weak<Node>>>,
+    kids: Lock<Vec<Shared<Node>>>,
+}
+
+impl Node {
+    fn new(name: &str) -> Shared<Self> {
+        Shared::new(Node { name: name.into(), parent: Lock::new(None), kids: Lock::default() })
+    }
+
+    /// A child needs to know its parent, so this needs the parent's `Shared`.
+    fn add(self: &Shared<Self>, kid: Shared<Node>) -> &Shared<Self> {
+        kid.parent.with(|p| *p = Some(Shared::downgrade(self)));
+        self.kids.with(|k| k.push(kid));
+        self
+    }
+
+    fn path(&self) -> String {
+        match self.parent.with(|p| p.as_ref().and_then(Weak::upgrade)) {
+            Some(p) => "{p.path()}/{self.name}",
+            None => self.name.clone(),
+        }
+    }
+
+    fn end(self: Shared<Self>) -> usize {
+        Shared::strong_count(&self)
+    }
+}
+
+trait Twice {
+    fn twice(self: &Shared<Self>) -> (Shared<Self>, Shared<Self>);
+}
+
+impl Twice for i32 {
+    fn twice(self: &Shared<Self>) -> (Shared<Self>, Shared<Self>) {
+        (self.clone(), self.clone())
+    }
+}
+
+fn main() {
+    let (root, etc, conf) = (Node::new("root"), Node::new("etc"), Node::new("conf"));
+    root.add(etc.clone()).add(Node::new("usr"));
+    Node::add(&etc, conf.clone());
+    println("{conf.path()} {root.kids.with(|k| k.len())}");
+    let by_ref = &root;
+    println("{by_ref.clone().end()} {root.end()}");
+    let n = Shared::new(5);
+    let (a, b) = n.twice();
+    println("{a} {b} {Shared::strong_count(&n)}");
+}
+
+//= root/etc/conf 2
+//= 2 1
+//= 5 5 3
+
+//# needs_a_shared: error E0207 can only be called on a value in a `Shared`
+use std::sync::Shared;
+
+struct Node {
+    n: i32,
+}
+
+impl Node {
+    fn keep(self: &Shared<Self>) -> Shared<Self> {
+        self.clone()
+    }
+}
+
+fn main() {
+    let n = Node { n: 1 };
+    n.keep();
+}

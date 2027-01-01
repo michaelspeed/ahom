@@ -155,6 +155,8 @@ pub enum ParamKind {
     SelfRef { mutable: bool },
     /// `self: Box<Self>`.
     SelfBox { mutable: bool },
+    /// `self: Shared<Self>`, or `self: &Shared<Self>`.
+    SelfShared { by_ref: bool },
     Typed(Pat, Type),
 }
 

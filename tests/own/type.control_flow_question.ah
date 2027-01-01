@@ -1,0 +1,73 @@
+//# tree: run
+use std::ops::ControlFlow;
+
+enum Tree {
+    Leaf(i32),
+    Node(Vec<Tree>),
+}
+
+impl Tree {
+    fn visit<B>(&self, f: &mut dyn FnMut(i32) -> ControlFlow<B>) -> ControlFlow<B> {
+        match self {
+            Tree::Leaf(n) => f(*n)?,
+            Tree::Node(all) => {
+                for t in all {
+                    t.visit(f)?;
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+fn twice(n: i32) -> ControlFlow<String, i32> {
+    if n > 9 { ControlFlow::Break("{n} is too much") } else { ControlFlow::Continue(2 * n) }
+}
+
+fn main() {
+    let t = Tree::Node(
+        Vec::from([Tree::Leaf(1), Tree::Node(Vec::from([Tree::Leaf(5)])), Tree::Leaf(7)]),
+    );
+    let mut seen = Vec::new();
+    let found = t.visit(
+        &mut |n| {
+            seen.push(n);
+            if n > 4 { ControlFlow::Break(n) } else { ControlFlow::Continue(()) }
+        },
+    );
+    println("{found:?} {seen:?}");
+    let all = |n: i32| {
+        defer println("left {n}");
+        let m = twice(twice(n)?)?;
+        ControlFlow::Continue(m + 1)
+    };
+    println("{all(2):?} {all(5):?}");
+}
+
+//= Break(5) [1, 5]
+//= left 2
+//= left 5
+//= Continue(9) Break("10 is too much")
+
+//# another_break: error E0201 this `?` needs a function that returns what breaks
+use std::ops::ControlFlow;
+
+fn f() -> ControlFlow<String> {
+    ControlFlow::Break("x".to_string())
+}
+
+fn g() -> ControlFlow<i32> {
+    f()?;
+    ControlFlow::Continue(())
+}
+
+fn main() {}
+
+//# nothing_to_return: error E0201 this `?` needs a function that returns what breaks
+use std::ops::ControlFlow;
+
+fn f() {
+    ControlFlow::<i32, ()>::Break(1)?;
+}
+
+fn main() {}

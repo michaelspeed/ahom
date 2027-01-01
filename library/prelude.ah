@@ -2331,6 +2331,11 @@ pub mod std {
 
     pub mod collections;
 
+    /// What makes values of one type from those of another.
+    pub mod convert {
+        pub use super::super::{AsRef, From, Into, TryFrom, TryInto};
+    }
+
     pub mod crypto;
 
     pub mod db;
@@ -2386,7 +2391,7 @@ pub mod std {
         pub use super::super::{AddAssign, BitAndAssign, BitOrAssign, BitXorAssign, DivAssign};
         pub use super::super::{MulAssign, RemAssign, ShlAssign, ShrAssign, SubAssign};
         pub use super::super::{Drop, Fn, FnMut, FnOnce, Index, IndexMut, Try};
-        pub use super::super::ControlFlow;
+        pub use super::super::{ControlFlow, Deref, DerefMut};
     }
 
     pub mod os;
@@ -2462,6 +2467,18 @@ pub trait Into<T> {
 impl<T> From<T> for T {
     fn from(x: T) -> T {
         x
+    }
+}
+
+impl<T, const N: usize> From<[T; N]> for Vec<T> {
+    fn from(items: [T; N]) -> Vec<T> {
+        items.into_iter().collect()
+    }
+}
+
+impl<T: Clone> From<&[T]> for Vec<T> {
+    fn from(items: &[T]) -> Vec<T> {
+        items.to_vec()
     }
 }
 

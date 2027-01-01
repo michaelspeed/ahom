@@ -513,7 +513,7 @@ impl Shared {
         // Nobody sees the layer that a service's function belongs to.
         let hidden = ck.of_service(id);
         if (match f.self_kind {
-                Some(SelfKind::Ref(_)) => true,
+                Some(SelfKind::Ref(_)) | Some(SelfKind::Shared(true)) => true,
                 _ => false,
             })
                 && !hidden {

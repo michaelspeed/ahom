@@ -122,7 +122,7 @@ pub fn expand(item: &Item, id: AdtId, of: &TraitItem, code: &[Item], span: Span)
                 });
                 t.has_self = t.by_ref
                     || (match first {
-                        Some(ParamKind::SelfValue { .. } | ParamKind::SelfBox { .. }) => true,
+                        Some(ParamKind::SelfValue { .. } | ParamKind::SelfBox { .. } | ParamKind::SelfShared { .. }) => true,
                         _ => false,
                     });
                 if let Some(b) = &mut f.body {

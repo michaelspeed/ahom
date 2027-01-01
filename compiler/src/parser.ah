@@ -227,26 +227,61 @@ impl Parser {
     }
 
     fn unexpected<T>(&mut self, wanted: &str) -> Res<T> {
-        if let Tok::Label(name) = self.tok() {
-            let message = "`'{name}` has no meaning here";
-            let after = self.pos > 0
-                && (match self.toks[self.pos - 1].tok {
-                    Tok::P(p) => p.text() == "&",
-                    _ => false,
-                });
-            let help = if name == "static" && after {
-                "write `&static str` in a field, a parameter or a result, and `&str` elsewhere"
-            } else if name == "static" {
-                "there are no lifetimes to write; what may not refer to anything that ends has the bound `Owned`"
-            } else {
-                "there are no lifetimes to write: `fn f(a: &str, b: &str) -> &str from a` says what a result refers to, where that is not clear"
-            };
-            self.diags.push(Diagnostic::error("E0002", self.span(), message).help(help));
+        if let Tok::Label(_) = self.tok() {
+            self.lifetime();
             return Err(Failed);
         }
         let found = describe(self.tok());
         // At the end of a line, the mistake is usually what is missing after the previous token.
         self.error(self.span(), "expected {wanted}, found {found}")
+    }
+
+    /// Says that there are no lifetimes to write, and goes on after the one that is here.
+    fn lifetime(&mut self) {
+        let Tok::Label(name) = self.tok() else { return };
+        let message = "`'{name}` has no meaning here";
+        let after = self.pos > 0
+            && (match self.toks[self.pos - 1].tok {
+                Tok::P(p) => p.text() == "&",
+                _ => false,
+            });
+        let help = if name == "static" && after {
+            "write `&static str` in a field, a parameter or a result, and `&str` elsewhere"
+        } else if name == "static" {
+            "there are no lifetimes to write; what may not refer to anything that ends has the bound `Owned`"
+        } else {
+            "there are no lifetimes to write: `fn f(a: &str, b: &str) -> &str from a` says what a result refers to, where that is not clear"
+        };
+        let mut d = Diagnostic::error("E0002", self.span(), message);
+        // Once is enough to explain it.
+        if !self.diags.iter().any(|d| d.notes.iter().any(|n| n.1 == help)) {
+            d = d.help(help);
+        }
+        self.diags.push(d);
+        self.bump();
+    }
+
+    /// Goes over lifetimes among type parameters or arguments, with what they have to outlive.
+    fn skip_lifetimes(&mut self) {
+        while self.at_lifetime() {
+            self.lifetime();
+            if self.eat(":") {
+                self.lifetime();
+                while self.eat("+") {
+                    self.lifetime();
+                }
+            }
+            if !self.eat(",") {
+                return;
+            }
+        }
+    }
+
+    fn at_lifetime(&self) -> bool {
+        (match self.tok() {
+            Tok::Label(_) => true,
+            _ => false,
+        })
     }
 
     fn error<T>(&mut self, span: Span, message: &str) -> Res<T> {
@@ -307,6 +342,9 @@ impl Parser {
         let old = replace(&mut self.no_struct, false);
         let mut out = Vec::new();
         let result = loop {
+            if close == ">" {
+                self.skip_lifetimes();
+            }
             if self.at(close)
                     || (close == ">"
                         && (is(self.tok(), ">>")
@@ -747,8 +785,8 @@ impl Parser {
                 TypeKind::Path(p) => p.segments.len() == 1 && p.segments[0].ident.name == "Self",
                 _ => false,
             });
-            let boxed = (match &ty.kind {
-                TypeKind::Path(p) if p.segments.len() == 1 && p.segments[0].ident.name == "Box" => {
+            let within = |t: &Type, owner: &str| (match &t.kind {
+                TypeKind::Path(p) if p.segments.len() == 1 && p.segments[0].ident.name == owner => {
                     (match &p.segments[0].args[..] {
                         [GenericArg::Type(t)] => this(t),
                         _ => false,
@@ -756,11 +794,18 @@ impl Parser {
                 }
                 _ => false,
             });
-            if !boxed {
-                let message = "`self` is written `self`, `&self`, `&mut self` or `self: Box<Self>`";
+            let shared = (match &ty.kind {
+                TypeKind::Ref(false, t) => within(t, "Shared"),
+                _ => false,
+            });
+            if shared || !mutable && within(&ty, "Shared") {
+                ParamKind::SelfShared { by_ref: shared }
+            } else if within(&ty, "Box") {
+                ParamKind::SelfBox { mutable }
+            } else {
+                let message = "`self` is written `self`, `&self`, `&mut self`, `self: Box<Self>` or `self: &Shared<Self>`";
                 return self.error(ty.span, message);
             }
-            ParamKind::SelfBox { mutable }
         } else {
             let pat = self.pat_single()?;
             self.expect(":")?;
@@ -842,6 +887,8 @@ impl Parser {
                         if p.eat("?") {
                             p.expect_word("Sized")?;
                             unsized = true;
+                        } else if p.at_lifetime() {
+                            p.lifetime();
                         } else {
                             bounds.push(p.ty()?);
                         }
@@ -872,11 +919,17 @@ impl Parser {
     }
 
     fn bounds(&mut self) -> Res<Vec<Type>> {
-        let mut out = Vec::from([self.ty()?]);
-        while self.eat("+") {
-            out.push(self.ty()?);
+        let mut out = Vec::new();
+        loop {
+            if self.at_lifetime() {
+                self.lifetime();
+            } else {
+                out.push(self.ty()?);
+            }
+            if !self.eat("+") {
+                return Ok(out);
+            }
         }
-        Ok(out)
     }
 
     fn struct_item(&mut self) -> Res<StructItem> {
@@ -1171,6 +1224,9 @@ impl Parser {
                 }
                 let of = Box::new(self.ty()?);
                 return Ok(Type { kind: TypeKind::Lasting(of), span: self.from(lo) });
+            }
+            if self.at_lifetime() {
+                self.lifetime();
             }
             let mutable = self.eat_word("mut");
             self.short = Some(lo);
@@ -2084,7 +2140,11 @@ impl Parser {
         };
         let d = Diagnostic::error("E0002", span, "`{name}!` is not a macro").help(help);
         self.diags.push(d);
-        Err(Failed)
+        // What follows is fine, so this goes on after it.
+        self.bump();
+        self.bump();
+        self.skip_tree();
+        Ok(ExprKind::Tuple(Vec::new()))
     }
 
     fn path_expr(&mut self) -> Res<ExprKind> {

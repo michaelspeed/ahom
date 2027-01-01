@@ -177,6 +177,8 @@ pub enum SelfKind {
     Value,
     Ref(bool),
     Boxed,
+    /// In a `Shared`, or behind a reference to one.
+    Shared(bool),
 }
 
 pub struct FnDef {
@@ -617,6 +619,11 @@ impl Checker {
         self.enter(&preds);
         let before = found.len();
         crate::check::flow::check_fn(self, shared, id, &mut f, found);
+        if found[before..].iter().any(|d| d.code == "E0408") {
+            let mut late = found.split_off(before);
+            body::keep_fixed(self, &mut f.body.expr, &mut late);
+            found.append(&mut late);
+        }
         Self::explain(&mut found[before..], self.fns[id].derived);
         self.suspect(&mut found[before..], id);
         self.fns[id].out = Some(f);
@@ -1759,6 +1766,11 @@ impl Checker {
         find(Ns::Value).or_else(|| find(Ns::Type))
     }
 
+    pub fn is_control_flow(&self, id: usize) -> bool {
+        let found = self.mods[PRELUDE].items.get(&(Ns::Type, "ControlFlow".to_string()));
+        found.is_some_and(|f| f.0 == Def::Adt(id))
+    }
+
     /// The number of a trait of the prelude.
     pub fn known(&self, name: &str) -> TraitId {
         let here = |t: &TraitDef| t.module == PRELUDE && t.name == name;
@@ -2520,6 +2532,17 @@ impl Checker {
                 ParamKind::SelfValue { .. } => (SelfKind::Value, self_ty.clone()),
                 ParamKind::SelfBox { .. } => {
                     (SelfKind::Boxed, self_ty.clone().map(|t| Ty::Box(Box::new(t))))
+                }
+                ParamKind::SelfShared { by_ref } => {
+                    let Some(Def::Adt(shared)) = self.std_def("sync", "Shared") else {
+                        self.error("E0101", p.span, "`Shared` is not found");
+                        return;
+                    };
+                    let ty = self_ty.clone().map(|t| {
+                        let ty = Ty::Adt(shared, Vec::from([t]));
+                        if *by_ref { ty.shared() } else { ty }
+                    });
+                    (SelfKind::Shared(*by_ref), ty)
                 }
                 ParamKind::SelfRef {
                     mutable,

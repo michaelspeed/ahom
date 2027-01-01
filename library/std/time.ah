@@ -6,8 +6,29 @@ extern "C" {
     fn ahom_sync_sleep(ms: u64) -> bool;
 }
 
-/// Waits. Gives `false`, and ends early, if this task belongs to a `race` that is decided.
-pub fn sleep(ms: u64) -> bool {
+/// How long to wait: a `Duration`, or a number of milliseconds.
+pub trait Wait {
+    fn as_wait(self) -> u64;
+}
+
+impl<T: Whole> Wait for T {
+    fn as_wait(self) -> u64 {
+        let none: T = Default::default();
+        if self < none { 0 } else { self.try_to::<u64>().unwrap_or(u64::MAX) }
+    }
+}
+
+impl Wait for Duration {
+    /// Never less than what was asked for.
+    fn as_wait(self) -> u64 {
+        self.nanos.div_ceil(1000000)
+    }
+}
+
+/// Waits for a `Duration`, or for some milliseconds. Gives `false`, and ends early, if this task
+/// belongs to a `race` that is decided.
+pub fn sleep<W: Wait>(time: W) -> bool {
+    let ms = time.as_wait();
     unsafe { ahom_sync_sleep(ms) }
 }
 
@@ -120,7 +141,6 @@ impl Duration {
         self.nanos / 1000
     }
 
-    /// What `sleep` takes.
     pub fn as_millis(self) -> u64 {
         self.nanos / 1000000
     }
