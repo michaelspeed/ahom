@@ -3002,6 +3002,12 @@ impl Checker {
                 })
                     && self.has(t, cap, params)
             }
+            Ty::Box(t) if cap == Cap::Clone => match &**t {
+                // The box is what makes a copy of them possible.
+                Ty::Str => true,
+                Ty::Slice(t) => self.has(t, cap, params),
+                t => self.has(t, cap, params),
+            },
             Ty::Box(t) => cap != Cap::Copy && self.has(t, cap, params),
             Ty::Range(_) => (match cap {
                 Cap::Clone | Cap::Debug | Cap::Eq => true,

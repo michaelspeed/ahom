@@ -134,9 +134,20 @@ pub fn end(d: *const Desc, p: P, deep: bool) {
             ARRAY => end_all((*d).of, p, (*d).n, deep),
             BOX => {
                 let t = target(d, p);
-                if !t.p.is_null() {
-                    end(t.d, t.p, deep);
-                    give_back(t.p, (*t.d).size);
+                if t.p.is_null() {
+                    return;
+                }
+                match (*t.d).kind {
+                    STR => give_back(t.p, t.n),
+                    SLICE => {
+                        let of = (*t.d).of;
+                        end_all(of, t.p, t.n, deep);
+                        give_back(t.p, room(t.n, (*of).size));
+                    }
+                    _ => {
+                        end(t.d, t.p, deep);
+                        give_back(t.p, (*t.d).size);
+                    }
                 }
             }
             REF => {
@@ -199,6 +210,21 @@ fn many(d: *const Desc, from: P, n: usize, how: u32) -> P {
     }
 }
 
+/// A copy of what a box or a reference leads to.
+fn led_to(t: Target, how: u32) -> P {
+    unsafe {
+        match (*t.d).kind {
+            STR => {
+                let new = obtain(t.n, 1);
+                copy(t.p, new, t.n);
+                new
+            }
+            SLICE => many((*t.d).of, t.p, t.n, how),
+            _ => many(t.d, t.p, 1, how),
+        }
+    }
+}
+
 fn duplicate_all(d: *const Desc, from: P, to: P, n: usize, how: u32) {
     unsafe {
         let size = (*d).size;
@@ -242,7 +268,7 @@ pub fn duplicate(d: *const Desc, from: P, to: P, how: u32) {
                 let t = target(d, from);
                 copy(from, to, size);
                 if !t.p.is_null() {
-                    *(to as *mut P) = many(t.d, t.p, 1, how);
+                    *(to as *mut P) = led_to(t, how);
                 }
             }
             ITER => {
@@ -279,15 +305,7 @@ pub fn duplicate(d: *const Desc, from: P, to: P, how: u32) {
                 if t.p.is_null() {
                     return;
                 }
-                *(to as *mut P) = match (*t.d).kind {
-                    STR => {
-                        let new = obtain(t.n, 1);
-                        copy(t.p, new, t.n);
-                        new
-                    }
-                    SLICE => many((*t.d).of, t.p, t.n, how),
-                    _ => many(t.d, t.p, 1, how),
-                };
+                *(to as *mut P) = led_to(t, how);
             }
             _ => copy(from, to, size),
         }

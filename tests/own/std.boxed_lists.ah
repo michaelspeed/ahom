@@ -1,0 +1,132 @@
+//# all_ways: run
+#[derive(Debug, Clone, Eq, Ord, Hash, Default)]
+struct S {
+    name: Box<str>,
+    all: Box<[String]>,
+    n: Box<[()]>,
+}
+
+fn main() {
+    let mut m = std::collections::HashMap::new();
+    let s = S {
+        name: "ab".into(),
+        all: ["x", "y"].iter().map(|s| s.to_string()).collect(),
+        n: Box::new([(), ()]),
+    };
+    let t = s.clone();
+    println("{s == t} {s < S::default()} {S::default():?} {s:?} {s.n.len()}");
+    m.insert(s.name.clone(), s.clone());
+    m.insert(t.name, s);
+    println("{m.len()} {m.get(&"ab".into()).is_some()}");
+    let S { name, all, .. } = m.into_values().next().unwrap();
+    let mut name = name.into_string();
+    name.push_str("c");
+    println("{name}");
+    let mut v: Vec<String> = all.into();
+    v.push("z".to_string());
+    println("{v:?}");
+    let b = v.into_boxed_slice();
+    println("{b.len()} {b[1]} {&b[1..]:?}");
+    let mut b = b;
+    b[0] = "q".to_string();
+    for x in &mut b {
+        x.push_str("!");
+    }
+    for x in &b {
+        println("{x}");
+    }
+    for x in b {
+        println("own {x}");
+    }
+    let mut e: Vec<String> = Vec::with_capacity(10);
+    e.push("t".to_string());
+    e.pop();
+    let e = e.into_boxed_slice();
+    println("{e:?} {e.len()}");
+    let d: Box<
+        [Box<dyn Fn() -> i32>],
+    > = Box::new([Box::new(|| 1) as Box<dyn Fn() -> i32>, Box::new(|| 2)]);
+    println("{d.iter().map(|f| f()).sum::<i32>()}");
+    let t: String = "abc".to_string().into_boxed_str().into();
+    println("{t}");
+    let q: Box<str> = "héé".into();
+    println("{q.len()} {q.chars().count()} {q.to_uppercase()} {q}");
+    let big: Box<[u64]> = vec_of(1000);
+    println("{big.iter().sum::<u64>()}");
+    let one: Box<[[String; 2]]> = Box::new([["a".to_string(), "b".to_string()]]);
+    println("{one.clone():?}");
+}
+
+fn vec_of(n: u64) -> Box<[u64]> {
+    (0..n).collect()
+}
+
+//= true false S { name: "", all: [], n: [] } S { name: "ab", all: ["x", "y"], n: [(), ()] } 2
+//= 1 true
+//= abc
+//= ["x", "y", "z"]
+//= 3 y ["y", "z"]
+//= q!
+//= y!
+//= z!
+//= own q!
+//= own y!
+//= own z!
+//= [] 0
+//= 3
+//= abc
+//= 5 3 HÉÉ héé
+//= 499500
+//= [["a", "b"]]
+
+//# coerced: run
+fn sum(b: Box<[i32]>) -> i32 {
+    b.iter().sum()
+}
+
+struct Shapes {
+    all: Box<[Box<dyn Fn() -> i32>]>,
+}
+
+fn main() {
+    println("{sum(Box::new([1, 2, 3]))} {sum(Box::new([7; 3]))} {sum(Box::new([]))}");
+    let b: Box<[i32; 2]> = Box::new([4, 5]);
+    println("{sum(b)}");
+    let n = 5;
+    let s = Shapes { all: Box::new([Box::new(|| 1), Box::new(move || n)]) };
+    println("{s.all.iter().map(|f| f()).sum::<i32>()}");
+    println("{size_of::<Box<str>>()} {size_of::<Box<[u8]>>()}");
+}
+
+//= 6 21 0
+//= 9
+//= 6
+//= 16 16
+
+//# part_outlives: error E0408 does not live long enough
+fn main() {
+    let r = {
+        let b: Box<[i32]> = Box::new([1, 2]);
+        &b[..]
+    };
+    println("{r:?}");
+}
+
+//# items_outlive: error E0408 `t` does not live long enough
+fn main() {
+    let s = "x".to_string();
+    let b: Box<[&str]> = {
+        let t = "y".to_string();
+        Box::new([s.as_str(), t.as_str()])
+    };
+    println("{b:?}");
+}
+
+//# no_copies: error E0205 does not have `Clone`
+struct NoCopy;
+
+fn main() {
+    let b: Box<[NoCopy]> = Box::new([NoCopy]);
+    let c = b.clone();
+    println("{c.len()}");
+}

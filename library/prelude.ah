@@ -2648,6 +2648,7 @@ pub mod std {
 
 pub use std::collections::{BTreeMap, BTreeSet, BinaryHeap, Hash, HashMap, HashSet, Hasher, Reverse};
 pub use std::collections::VecDeque;
+pub use std::list::{IntoText, IntoVec};
 pub use std::io::{Stdio, eprint, eprintln, print, println};
 pub use std::number::Whole;
 pub use std::sync::spawn;

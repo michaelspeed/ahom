@@ -1588,3 +1588,161 @@ impl<T> Vec<T> {
         }
     }
 }
+
+// Lists and texts in boxes, which take a word less than a `Vec` or a `String`.
+
+/// How a box with a list or a text looks in memory.
+struct Wide {
+    at: *mut u8,
+    len: usize,
+}
+
+impl<T> Vec<T> {
+    /// The items in a box, which cannot grow. They stay where they are.
+    pub fn into_boxed_slice(self) -> Box<[T]> {
+        // An empty list may still have room, which an empty box would not give back.
+        let mut all = if self.is_empty() { Vec::new() } else { self };
+        let wide = Wide { at: all.as_mut_ptr() as *mut u8, len: all.len() };
+        unsafe {
+            // This is how a list looks that was moved away.
+            (&mut all as *mut Vec<T> as *mut Bare).write(Bare { at: 0usize as *mut u8, room: 0, len: 0 });
+            (&wide as *const Wide as *const Box<[T]>).read()
+        }
+    }
+}
+
+/// `into_vec` of a `Box<[T]>`.
+pub trait IntoVec<T> {
+    /// The items as a list that can grow. They stay where they are.
+    fn into_vec(self) -> Vec<T>;
+}
+
+impl<T> IntoVec<T> for Box<[T]> {
+    fn into_vec(self) -> Vec<T> {
+        let mut all = self;
+        let len = all.len();
+        let bare = Bare { at: all.as_mut_ptr() as *mut u8, room: len, len };
+        unsafe {
+            (&mut all as *mut Box<[T]> as *mut Wide).write(Wide { at: 0usize as *mut u8, len: 0 });
+            (&bare as *const Bare as *const Vec<T>).read()
+        }
+    }
+}
+
+impl String {
+    /// The text in a box, which cannot grow.
+    pub fn into_boxed_str(self) -> Box<str> {
+        let bytes = self.into_bytes().into_boxed_slice();
+        let mut all = bytes;
+        let wide = Wide { at: all.as_mut_ptr(), len: all.len() };
+        unsafe {
+            (&mut all as *mut Box<[u8]> as *mut Wide).write(Wide { at: 0usize as *mut u8, len: 0 });
+            (&wide as *const Wide as *const Box<str>).read()
+        }
+    }
+}
+
+/// `into_string` of a `Box<str>`.
+pub trait IntoText {
+    /// The text as one that can grow.
+    fn into_string(self) -> String;
+}
+
+impl IntoText for Box<str> {
+    fn into_string(self) -> String {
+        let mut all = self;
+        let bare = Bare { at: all.as_ptr() as *mut u8, room: all.len(), len: all.len() };
+        unsafe {
+            (&mut all as *mut Box<str> as *mut Wide).write(Wide { at: 0usize as *mut u8, len: 0 });
+            (&bare as *const Bare as *const String).read()
+        }
+    }
+}
+
+impl<T> From<Vec<T>> for Box<[T]> {
+    fn from(items: Vec<T>) -> Box<[T]> {
+        items.into_boxed_slice()
+    }
+}
+
+impl<T: Clone> From<&[T]> for Box<[T]> {
+    fn from(items: &[T]) -> Box<[T]> {
+        items.to_vec().into_boxed_slice()
+    }
+}
+
+impl<T, const N: usize> From<[T; N]> for Box<[T]> {
+    fn from(items: [T; N]) -> Box<[T]> {
+        Vec::from(items).into_boxed_slice()
+    }
+}
+
+impl<T> From<Box<[T]>> for Vec<T> {
+    fn from(items: Box<[T]>) -> Vec<T> {
+        items.into_vec()
+    }
+}
+
+impl<T> FromIterator<T> for Box<[T]> {
+    fn from_iter<I: Iterator<Item = T>>(items: I) -> Box<[T]> {
+        let all: Vec<T> = items.collect();
+        all.into_boxed_slice()
+    }
+}
+
+impl<T> IntoIterator for Box<[T]> {
+    type Item = T;
+    type Iter = Items<T>;
+
+    fn into_iter(self) -> Items<T> {
+        self.into_vec().into_iter()
+    }
+}
+
+impl<T> IntoIterator for &Box<[T]> {
+    type Item = &T;
+    type Iter = Items<&T>;
+
+    fn into_iter(self) -> Items<&T> {
+        self.iter()
+    }
+}
+
+impl<T> IntoIterator for &mut Box<[T]> {
+    type Item = &mut T;
+    type Iter = Items<&mut T>;
+
+    fn into_iter(self) -> Items<&mut T> {
+        self.iter_mut()
+    }
+}
+
+impl<T> Default for Box<[T]> {
+    fn default() -> Box<[T]> {
+        Vec::new().into_boxed_slice()
+    }
+}
+
+impl From<&str> for Box<str> {
+    fn from(text: &str) -> Box<str> {
+        text.to_string().into_boxed_str()
+    }
+}
+
+impl From<String> for Box<str> {
+    fn from(text: String) -> Box<str> {
+        text.into_boxed_str()
+    }
+}
+
+impl From<Box<str>> for String {
+    fn from(text: Box<str>) -> String {
+        text.into_string()
+    }
+}
+
+impl Default for Box<str> {
+    fn default() -> Box<str> {
+        String::new().into_boxed_str()
+    }
+}

@@ -1069,6 +1069,16 @@ impl Body {
             }
             _ => None,
         };
+        if let (Ty::Box(goal), Ty::Box(inner)) = (&to, &from)
+            && let (Ty::Slice(of), Ty::Array(one, _)) = (self.at(goal), self.at(inner)) {
+            let span = e.span;
+            // `Box<[Box<dyn Shape>]>` is made where the items are made.
+            if !self.unify(&of, &one) {
+                self.mismatch(span, wanted, &from);
+                return self.err(span);
+            }
+            return mk(ExprKind::Unsize(Box::new(e)), to, span);
+        }
         if let Some((goal, inner)) = ends && let Ty::Dyn(..) = self.at(&goal) {
             self.close_number(&inner);
             if self.up(&inner, &goal)

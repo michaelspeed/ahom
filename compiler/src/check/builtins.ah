@@ -229,6 +229,14 @@ impl Body {
                     let e = self.coerce(e, t);
                     return mk(ExprKind::Builtin(b, Vec::from([e])), ty.clone(), span);
                 }
+                // The items of a `Box<[T]>` know what is wanted from them, and are an array first.
+                if let (Some(Ty::Box(list)), [one]) = (wanted.map(|w| self.full(w)), args)
+                    && let Ty::Slice(_) = *list
+                    && let ast::ExprKind::Array(_) | ast::ExprKind::Repeat(..) = one.kind {
+                    let e = self.expr(one, Some(&list));
+                    let e = self.coerce(e, t);
+                    return mk(ExprKind::Builtin(b, Vec::from([e])), ty.clone(), span);
+                }
                 (Vec::from([(**t).clone()]), ty.clone())
             }
             (Builtin::IntMax(_) | Builtin::IntMin(_), _) => {

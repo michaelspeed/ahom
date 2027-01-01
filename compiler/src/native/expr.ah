@@ -931,6 +931,12 @@ impl Gen {
                 self.store(at.add(8), p.meta.expect("only these are not in a register"));
             }
             ExprKind::Unsize(inner) => {
+                if let Ty::Box(list) = &inner.ty && let Ty::Array(_, n) = &**list {
+                    self.expr(inner, Want::Mem(at))?;
+                    let n = self.int(n.len().unwrap() as i64);
+                    self.store(at.add(8), n);
+                    return Ok(());
+                }
                 let (from, ty) = self.operand(inner)?;
                 let Ty::Ref(_, to) = &ty else { return Err(refuse("an odd conversion")) };
                 if is_unsized(to) {
