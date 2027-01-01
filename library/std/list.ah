@@ -1605,7 +1605,9 @@ impl<T> Vec<T> {
         let wide = Wide { at: all.as_mut_ptr() as *mut u8, len: all.len() };
         unsafe {
             // This is how a list looks that was moved away.
-            (&mut all as *mut Vec<T> as *mut Bare).write(Bare { at: 0usize as *mut u8, room: 0, len: 0 });
+            (&mut all as *mut Vec<
+                T,
+            > as *mut Bare).write(Bare { at: 0usize as *mut u8, room: 0, len: 0 });
             (&wide as *const Wide as *const Box<[T]>).read()
         }
     }

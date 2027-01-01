@@ -416,8 +416,10 @@ impl Walk {
         match &c.kind {
             ClauseKind::Needs(ts) => each("needs", ts),
             ClauseKind::Fails(ts) => each("fails", ts),
-            // Neither changes what a caller can do.
-            ClauseKind::Example(_) | ClauseKind::Decreases(_) => Vec::new(),
+            // None of these changes what a caller can do.
+            ClauseKind::Example(_)
+            | ClauseKind::Decreases(_)
+            | ClauseKind::EdgeWith(..) => { Vec::new() }
             _ => Vec::from([one_line(&ck.source(c.span))]),
         }
     }

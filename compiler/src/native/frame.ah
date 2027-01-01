@@ -1090,14 +1090,11 @@ impl Gen {
         let p = self.task();
         let floor = self.b.steady(p, Known::Floor as i32 * 8);
         let full = self.b.icmp(IntCC::UnsignedLessThan, sp, floor);
-        self.guard(
-            full,
-            |g| {
-                let (p, n) = g.text("the stack is full; this value nests too deeply");
-                let nowhere = g.int(0);
-                g.rt("panic", &[p, n, nowhere]);
-            },
-        );
+        self.guard(full, |g| {
+            let (p, n) = g.text("the stack is full; this value nests too deeply");
+            let nowhere = g.int(0);
+            g.rt("panic", &[p, n, nowhere]);
+        });
     }
 
     /// Before a call that may lead to the library: a panic there is shown at this place.

@@ -845,10 +845,20 @@ impl Parser {
                 ClauseKind::Example(self.head_expr()?)
             } else if self.eat_word("edge") {
                 let name = self.ident()?;
+                let layers = if self.eat_word("provide") {
+                    self.expect("{{")?;
+                    Some(self.with_struct(true, |p| p.list("}}", Self::expr))?)
+                } else {
+                    None
+                };
                 self.expect(":")?;
                 let when = self.head_expr()?;
                 self.expect("=>")?;
-                ClauseKind::Edge(name, when, self.edge_end()?)
+                let end = self.edge_end()?;
+                match layers {
+                    Some(layers) => ClauseKind::EdgeWith(layers, name, when, end),
+                    None => ClauseKind::Edge(name, when, end),
+                }
             } else {
                 return Ok(out);
             };

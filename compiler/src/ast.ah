@@ -189,6 +189,8 @@ pub enum ClauseKind {
     Example(Expr),
     /// A kind of input that needs care, and what comes out for it.
     Edge(Ident, Expr, EdgeEnd),
+    /// An edge that only says something about calls with these layers.
+    EdgeWith(Vec<Expr>, Ident, Expr, EdgeEnd),
 }
 
 #[derive(Clone, Debug)]

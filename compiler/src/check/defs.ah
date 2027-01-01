@@ -1112,6 +1112,13 @@ impl Checker {
             }
             self.consts[id].out = Some(body);
         }
+        for id in 0..self.fns.len() {
+            let Some(mut c) = self.fns[id].contract.take() else { continue };
+            for g in &mut c.given {
+                crate::check::flow::check_body(self, &shared, &mut g.layers.make, &mut found);
+            }
+            self.fns[id].contract = Some(c);
+        }
         let mut examples = take(&mut self.examples);
         for e in examples.iter_mut().filter_map(|e| e.body.as_mut()) {
             crate::check::flow::check_body(self, &shared, e, &mut found);

@@ -892,7 +892,11 @@ fn glued(p: &Program) -> Vec<bool> {
 fn owned_parts(ty: &Ty, out: &mut Vec<usize>) {
     match ty {
         Ty::Adt(id, _) => out.push(*id),
-        Ty::Slice(t) | Ty::Vec(t) | Ty::Box(t) | Ty::Iter(t) | Ty::Array(t, _) => owned_parts(t, out),
+        Ty::Slice(t)
+        | Ty::Vec(t)
+        | Ty::Box(t)
+        | Ty::Iter(t)
+        | Ty::Array(t, _) => owned_parts(t, out),
         Ty::Tuple(ts) => ts.iter().for_each(|t| owned_parts(t, out)),
         _ => {}
     }

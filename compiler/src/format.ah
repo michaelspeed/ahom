@@ -588,8 +588,15 @@ impl Formatter {
                 }
                 ClauseKind::Decreases(e) => ("decreases ", self.expr(e), true),
                 ClauseKind::Example(e) => ("example ", self.expr(e), true),
-                ClauseKind::Edge(name, when, end) => {
-                    let mut d = Vec::from([self.name(name), text(": "), self.expr(when)]);
+                ClauseKind::Edge(name, when, end) | ClauseKind::EdgeWith(_, name, when, end) => {
+                    let mut d = Vec::from([self.name(name)]);
+                    if let ClauseKind::EdgeWith(layers, ..) = &c.kind {
+                        let layers = layers.iter().map(|e| self.expr(e)).collect();
+                        d.push(text(" provide "));
+                        d.push(commas("{{", layers, "}}", true));
+                    }
+                    d.push(text(": "));
+                    d.push(self.expr(when));
                     d.push(text(" => "));
                     match end {
                         EdgeEnd::Holds(e) => d.push(self.expr(e)),

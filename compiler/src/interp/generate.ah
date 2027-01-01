@@ -5,10 +5,10 @@
 
 use super::contract::{Trace, snapshot};
 use super::value::{Place, Value};
-use super::{Panic, Res, Vm, Writer, ended, ops};
+use super::{Frame, Panic, Res, Vm, Writer, ended, ops};
 use crate::check::{repeat, without_sign, with_sign};
 use std::sync::Shared;
-use crate::check::tir::{EdgeCheck, Example, Expr, ExprKind, FnId, Program, Subject};
+use crate::check::tir::{EdgeCheck, Example, Expr, ExprKind, FnId, Program, Subject, Trying};
 use crate::source::Span;
 use crate::check::ty::{IntTy, Ty};
 
@@ -120,6 +120,8 @@ pub fn try_edges(
         }
     };
     let f = &program.fns[id];
+    // What comes after these are services.
+    let given = &f.params[..f.params.len() - x.with.as_ref().map_or(0, |w| w.services.len())];
     let seed = x.name.bytes().fold(0xcbf2_9ce4_8422_2325
         ^ seed, |h, b| { (h ^ b as u64).wrapping_mul(0x100_0000_01b3) });
     let mut maker = Maker { program, state: seed, known: known(program, id) };
@@ -128,11 +130,13 @@ pub fn try_edges(
         if fuel == 0 || out.reached.iter().all(|n| *n >= OFTEN) {
             break;
         }
-        let Some(args) = every(f.params.iter().map(|p| maker.value(&p.ty, 0))) else {
+        let Some(args) = every(given.iter().map(|p| maker.value(&p.ty, 0))) else {
             out.skipped = Some("no values can be made for its parameters".to_string());
             return out;
         };
-        let Some((result, hits)) = edge_attempt(program, id, &args, errors, stack, &mut fuel) else {
+        let Some(
+            (result, hits),
+        ) = edge_attempt(program, id, &x.with, &args, errors, stack, &mut fuel) else {
             continue;
         };
         let Err(p) = result else {
@@ -155,7 +159,7 @@ pub fn try_edges(
         let place = last.0;
         let again = &mut |args: &[Value]| {
             let mut fuel = FUEL;
-            match edge_attempt(program, id, args, errors, stack, &mut fuel) {
+            match edge_attempt(program, id, &x.with, args, errors, stack, &mut fuel) {
                 Some((r, hits)) if hits.last().is_some_and(|h| h.0 == place) => r.err(),
                 _ => None,
             }
@@ -174,6 +178,7 @@ type Hits = Vec<(Span, String, Vec<FnId>)>;
 fn edge_attempt(
     program: &Program,
     id: FnId,
+    with: &Option<Trying>,
     args: &[Value],
     errors: Writer,
     stack: usize,
@@ -184,8 +189,25 @@ fn edge_attempt(
     let mut vm = Vm::new(program, &mut sink, &mut errors, stack);
     let start = FUEL.min(*fuel);
     vm.fuel = Some(start);
-    let args: Vec<Value> = args.iter().map(snapshot).collect();
+    let mut args: Vec<Value> = args.iter().map(snapshot).collect();
     let allowed = args.iter().all(|v| vm.sound(v)) && vm.admits(id, &args);
+    // Each run starts with new layers.
+    let mut frame: Frame = repeat(&None, with.as_ref().map_or(0, |w| w.locals));
+    if let (Some(w), true) = (with, allowed) {
+        if let Err(p) = ended(vm.eval(&w.make, &mut frame).map(drop)) {
+            return Some((Err(p), Vec::new()));
+        }
+        let mut layers = Vec::new();
+        for s in &w.services {
+            let v = frame[*s].as_ref().expect("it was made").get().with(|v| v.clone());
+            if let Value::Ref(p) = &v {
+                let first = p.root.get().with(|v| snapshot(v));
+                layers.push((p.root.clone(), first));
+            }
+            args.push(v);
+        }
+        vm.watch.given = Some((w.edge, layers));
+    }
     vm.watch.trace = Some(Trace::default());
     let span = program.fns[id].body.expr.span;
     let result = allowed.then(|| ended(vm.call(id, args, span).map(drop)));

@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use crate::check::defs::Checker;
 use crate::check::tir::*;
 use crate::check::traits::{Answer, Source};
+use crate::check::tir;
 use crate::check::ty::{AdtId, Cap, DROP, ITERATOR, IntTy, TraitRef, Ty, trait_op};
 use crate::diag::Diagnostic;
 use crate::source::Span;
@@ -553,18 +554,30 @@ impl Mono {
         out
     }
 
-    /// The edges that a call of the function can belong to.
-    fn edges_of(&self, id: FnId, out: &mut Vec<(String, String, Span)>) {
+    /// The edges that a call of the function can belong to. Of those with layers of their own, it
+    /// notes the place, and where they are found.
+    fn edges_of(
+        &self,
+        id: FnId,
+        out: &mut Vec<(String, String, Span)>,
+        given: &mut Vec<(FnId, usize)>,
+    ) {
         let ck = self.ck;
         let f = &ck.fns[id];
         let of_trait = self.w.implements.get(&id).and_then(|&i| {
             let tr = ck.trait_impls[i].of_trait.as_ref().unwrap();
-            ck.traits[tr.id].fns.get(&f.name.as_str()).and_then(|w| ck.fns[*w].contract.as_ref())
+            ck.traits[tr.id].fns.get(&f.name.as_str()).map(|w| *w)
         });
-        for c in of_trait.into_iter().chain(&f.contract) {
+        for from in of_trait.into_iter().chain([id]) {
+            let Some(c) = &ck.fns[from].contract else { continue };
             for e in &c.edges {
                 if !out.iter().any(|o| o.2 == e.span) {
                     out.push((f.name.clone(), e.name.clone(), e.span));
+                }
+            }
+            for i in 0..c.given.len() {
+                if !given.contains(&(from, i)) {
+                    given.push((from, i));
                 }
             }
         }
@@ -573,7 +586,9 @@ impl Mono {
     /// The functions that have edges, or call one that has.
     fn edge_checks(&mut self, main: FnId) -> Vec<EdgeCheck> {
         let ck = self.ck;
-        let some = |c: &Option<Contract>| c.as_ref().is_some_and(|c| !c.edges.is_empty());
+        let some = |c: &Option<
+            Contract,
+        >| c.as_ref().is_some_and(|c| !c.edges.is_empty() || !c.given.is_empty());
         if !ck.fns.iter().any(|f| some(&f.contract)) {
             return Vec::new();
         }
@@ -582,14 +597,18 @@ impl Mono {
             if !ck.is_own(f.module) || f.in_trait.is_some() || id == main || self.of_layer(id) {
                 continue;
             }
-            let mut edges = Vec::new();
-            self.edges_of(id, &mut edges);
+            let (mut edges, mut given) = (Vec::new(), Vec::new());
+            self.edges_of(id, &mut edges, &mut given);
             if let Some(code) = &f.out {
                 let mut called = Vec::new();
                 calls(&mut code.body.expr.clone(), &mut called);
                 for c in called {
-                    self.edges_of(c, &mut edges);
+                    self.edges_of(c, &mut edges, &mut given);
                 }
+            }
+            if !f.needs.is_empty() && !given.is_empty() {
+                self.edges_with(id, edges, &given, &mut out);
+                continue;
             }
             if edges.is_empty() {
                 continue;
@@ -607,15 +626,65 @@ impl Mono {
                 names: self.param_names(id),
                 id: at,
                 edges,
+                with: None,
             });
         }
         out
+    }
+
+    /// Tries a function that uses services once with the layers of each edge that has some. What
+    /// holds for any layers is tried with the first ones.
+    fn edges_with(
+        &mut self,
+        id: FnId,
+        edges: Vec<(String, String, Span)>,
+        given: &[(FnId, usize)],
+        out: &mut Vec<EdgeCheck>,
+    ) {
+        let ck = self.ck;
+        let f = &ck.fns[id];
+        let mut edges = edges;
+        for (from, i) in given {
+            let of = &ck.fns[*from].name;
+            let g = &ck.fns[*from].contract.as_ref().expect("it has edges").given[*i];
+            let offer = |n: &usize| g.layers.offers.iter().find(|o| o.0 == *n).map(|o| o.1);
+            let missing = f.needs.iter().find(|n| offer(n).is_none());
+            let at = match (missing, self.stand_in(id)) {
+                (
+                    Some(n),
+                    _,
+                ) => { Err("it uses `{ck.services[*n].name}`, which the edge does not provide") }
+                (None, None) => Err("no types are known that it works with".to_string()),
+                (None, Some(args)) => Ok(self.function(id, args)),
+            };
+            let with = at.is_ok().then(|| {
+                let mut make = g.layers.make.clone();
+                self.expr(&mut make, &[]);
+                let services = f.needs.iter().filter_map(offer).collect();
+                Trying { edge: g.edge.span, make, locals: g.layers.locals, services }
+            });
+            let mut all = Vec::from([(of.clone(), g.edge.name.clone(), g.edge.span)]);
+            if at.is_ok() {
+                all.append(&mut edges);
+            }
+            let (name, names) = (f.name.clone(), self.param_names(id));
+            out.push(EdgeCheck { name, names, id: at, edges: all, with });
+        }
+        if !edges.is_empty() {
+            let (name, names) = (f.name.clone(), self.param_names(id));
+            let why = Err("it uses services that no edge provides".to_string());
+            out.push(EdgeCheck { name, names, id: why, edges, with: None });
+        }
     }
 
     fn contract(&mut self, c: &Contract, args: &[Ty]) -> Contract {
         let mut c = c.clone();
         c.params.iter_mut().for_each(|p| self.pat(p, args));
         c.exprs().into_iter().for_each(|e| self.expr(e, args));
+        for g in &mut c.given {
+            g.olds.iter_mut().for_each(|o| self.expr(&mut o.1, args));
+            g.ends.exprs().into_iter().for_each(|e| self.expr(e, args));
+        }
         c
     }
 
