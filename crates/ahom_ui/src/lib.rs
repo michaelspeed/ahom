@@ -9,6 +9,7 @@ mod text;
 mod window;
 
 /// Programs without windows have this alone.
+#[cfg(feature = "runtime")]
 #[path = "../../ahom_native/src/rt.rs"]
 mod rt;
 
@@ -17,6 +18,11 @@ use std::cell::RefCell;
 use std::slice::from_raw_parts;
 use text::{Font, Texts};
 use window::Shown;
+
+unsafe extern "C" {
+    /// Of the runtime, whichever it is.
+    fn ahom_push_str(to: *mut u8, text: *const u8, len: usize);
+}
 
 /// Everything that lasts between two calls. It is never borrowed while Ahom code runs.
 #[derive(Default)]
@@ -175,14 +181,14 @@ pub unsafe extern "C" fn ahom_ui_copy(text: *const u8, len: usize) {
 
 /// Moves the text of the clipboard into an empty `String`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ahom_ui_paste(to: *mut rt::List) {
+pub unsafe extern "C" fn ahom_ui_paste(to: *mut u8) {
     let text = host(|h| {
         if h.clipboard.is_none() {
             h.clipboard = arboard::Clipboard::new().ok();
         }
         h.clipboard.as_mut().and_then(|c| c.get_text().ok()).unwrap_or_default()
     });
-    unsafe { to.write(rt::owned(text)) };
+    unsafe { ahom_push_str(to, text.as_ptr(), text.len()) };
 }
 
 // Text

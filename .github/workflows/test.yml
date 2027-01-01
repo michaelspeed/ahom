@@ -76,3 +76,12 @@ jobs:
         run: |
           target/release/ahom build examples/tasks/src/window.ah -o window
           target/release/ahom build examples/counter.ah -o counter
+      # As in a release. This replaces the library that `ahom` in Rust uses, so it comes last.
+      - name: Programs with windows link without Rust
+        if: ${{ !cancelled() }}
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then ui=ahom_ui.lib; else ui=libahom_ui.a; fi
+          cargo build --release -p ahom_ui --no-default-features
+          cp "target/release/$ui" own/lib/
+          own/bin/ahom build examples/tasks/src/window.ah -o window
+          own/bin/ahom build examples/counter.ah -o counter

@@ -1,9 +1,11 @@
-# Makes the files that `install.sh` downloads, for each tag such as `v0.1.0`.
+# Makes the files that `install.sh` downloads, for each tag such as `v0.1.0`. They are published
+# together, once all of them are made and tried. Started by hand, it only makes and tries them.
 name: release
 
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -11,6 +13,7 @@ permissions:
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
@@ -26,10 +29,10 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       TAG: ${{ github.ref_name }}
-      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
       - name: Check that the tag names this version
+        if: github.ref_type == 'tag'
         run: grep -qx "version = \"${TAG#v}\"" Cargo.toml
       - name: Let Ahom make itself
         run: |
@@ -42,7 +45,7 @@ jobs:
         if: matrix.target != 'aarch64-apple-darwin'
         run: |
           if [ "$RUNNER_OS" = Windows ]; then ui=ahom_ui.lib; else ui=libahom_ui.a; fi
-          cargo build --release -p ahom_ui
+          cargo build --release -p ahom_ui --no-default-features
           cp "target/release/$ui" ahom/lib/
       - name: Pack
         run: |
@@ -55,7 +58,26 @@ jobs:
           ahom/bin/ahom new hello
           ahom/bin/ahom run hello
           ahom/bin/ahom build examples/counter.ah -o counter
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ahom-${{ matrix.target }}
+          path: ahom-${{ matrix.target }}.tar.gz*
+          if-no-files-found: error
+  publish:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
       - name: Publish
         run: |
-          gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --generate-notes || true
-          gh release upload "$TAG" "ahom-$TARGET.tar.gz" "ahom-$TARGET.tar.gz.sha256" --clobber
+          sha256sum -c *.sha256
+          gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --draft --generate-notes
+          gh release upload "$TAG" *.tar.gz *.sha256 --clobber
+          gh release edit "$TAG" --draft=false --prerelease=false --latest

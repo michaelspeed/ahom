@@ -4,12 +4,17 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
-# Programs with windows link this in the place of the usual runtime, which it contains.
+# Programs of the compiler in Rust link this in the place of the usual runtime, which it contains.
+# Those of the compiler in Ahom have the runtime in Ahom, and link this without the feature.
 [lib]
 crate-type = ["staticlib"]
 # It needs a program around it.
 test = false
 doctest = false
+
+[features]
+default = ["runtime"]
+runtime = []
 
 [dependencies]
 accesskit = "0.25.2"

@@ -127,7 +127,7 @@ const FRAMEWORKS: [&str; 5] = [
     "Foundation",
 ];
 
-/// The same for the one in Rust.
+/// The same for the one in Rust on macOS.
 const WINDOW_FRAMEWORKS: [&str; 10] = [
     "AppKit",
     "ApplicationServices",
@@ -139,6 +139,20 @@ const WINDOW_FRAMEWORKS: [&str; 10] = [
     "Foundation",
     "Metal",
     "QuartzCore",
+];
+
+/// And on the other systems.
+const LINUX_LIBRARIES: [&str; 3] = ["-lgcc_s", "-lutil", "-lrt"];
+const WINDOWS_LIBRARIES: [&str; 9] = [
+    "user32.lib",
+    "gdi32.lib",
+    "imm32.lib",
+    "dwmapi.lib",
+    "uxtheme.lib",
+    "ole32.lib",
+    "ntdll.lib",
+    "userenv.lib",
+    "dbghelp.lib",
 ];
 
 /// Runs the linker of the system, or the one that the variable `AHOM_LINKER` names, which can be
@@ -155,24 +169,20 @@ fn link_file(
         f.foreign.as_ref().is_some_and(|n| n.starts_with("ahom_ui_"))
     });
     let library = if windows { tools::window_library(spare_ui, target)? } else { None };
-    // The library for windows in Rust has a runtime of its own.
-    let theirs = windows && library.is_none();
-    let runtime = if theirs {
+    let microsoft = target.system == System::Windows;
+    // The library for windows in Rust, which the other systems use.
+    let mut theirs: Option<String> = None;
+    if windows && library.is_none() {
         if target != Target::own() {
             return Err("programs with windows cannot be made for this target here".to_string());
         }
-        match tools::own("libahom_ui.a") {
-            Some(path) => path,
-            None => {
-                return Err(
-                    "programs with windows need `libahom_ui.a`, which is not next to `ahom`".to_string(),
-                );
-            }
+        let name = if microsoft { "ahom_ui.lib" } else { "libahom_ui.a" };
+        theirs = tools::own(name);
+        if theirs.is_none() {
+            return Err("programs with windows need `{name}`, which is not next to `ahom`");
         }
-    } else {
-        tools::runtime(spare, target)?
-    };
-    let microsoft = target.system == System::Windows;
+    }
+    let runtime = tools::runtime(spare, target)?;
     let (linker, places) = match Env::var("AHOM_LINKER") {
         Some(l) => (l, Vec::new()),
         None if microsoft && target == Target::own() => tools::microsoft_linker()?,
@@ -208,11 +218,18 @@ fn link_file(
         }
     }
     args.extend(names.iter().map(|n| n.as_str()));
-    if theirs {
-        for name in WINDOW_FRAMEWORKS {
-            args.extend(["-framework", name]);
+    if let Some(l) = &theirs {
+        args.push(l);
+        match target.system {
+            System::MacOs => {
+                for name in WINDOW_FRAMEWORKS {
+                    args.extend(["-framework", name]);
+                }
+                args.extend(["-lobjc", "-liconv"]);
+            }
+            System::Linux => args.extend(LINUX_LIBRARIES),
+            System::Windows => args.extend(WINDOWS_LIBRARIES),
         }
-        args.extend(["-lobjc", "-liconv"]);
     }
     match target.system {
         System::MacOs => {
