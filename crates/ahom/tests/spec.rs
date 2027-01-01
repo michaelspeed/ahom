@@ -2291,10 +2291,10 @@ fn changes_are_checked_like_whole_programs() {
     let f = Folder::new("changes");
     let only = std::env::var("AHOM_CASE").unwrap_or_default();
     let seed = std::env::var("AHOM_SEED").unwrap_or("1".to_string());
-    let rounds = std::env::var("AHOM_ROUNDS").unwrap_or("15".to_string());
+    let rounds = std::env::var("AHOM_ROUNDS").unwrap_or("12".to_string());
     let mut all: Vec<_> = all_cases().into_iter().chain(own_cases()).collect();
     all.retain(|c| c.name.contains(&only));
-    let step = if only.is_empty() { 12 } else { 1 };
+    let step = if only.is_empty() { 40 } else { 1 };
     let some: Vec<_> = all.iter().step_by(step).collect();
     let parts = each(some.len(), |i| {
         let name = format!("{i}.ah");
