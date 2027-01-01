@@ -62,3 +62,64 @@ fn main() {
 fn main() {
     2.pow(31);
 }
+
+//# in_a_recursion: panic `*` overflows `u64`
+fn power(n: u64) -> u64 {
+    if n == 0 { 1 } else { power(n - 1) * 10 }
+}
+
+fn main() {
+    println("{power(19)}");
+    println("{power(20)}");
+}
+//= 10000000000000000000
+
+//# masks_and_turns: run
+fn mix(x: u64, y: u64) -> u64 {
+    let a = (x & 0xff00ff00ff00ff00) ^ (y | 0x7ffffffffffffffe);
+    let b = (x ^ x >> 7).wrapping_add(y >> 3);
+    let c = x.rotate_left(13) ^ y.rotate_right(1);
+    let d = x.wrapping_mul(40).wrapping_sub(y.wrapping_mul(9));
+    a ^ b.rotate_left(32) ^ c ^ d
+}
+
+fn small(x: u32, y: u8) -> u32 {
+    (x ^ x >> 5).rotate_left(7) ^ (y.rotate_right(3) as u32) ^ (x & 0xffff0000)
+}
+
+fn main() {
+    let (mut x, mut y) = (1u64, 2u64);
+    for _ in 0..100 {
+        x = mix(x, y);
+        y = mix(y, x) ^ small((x & 0xffffffff) as u32, (y & 255) as u8) as u64;
+    }
+    println("{x} {y}");
+    println("{0u64.leading_zeros()} {1u64.leading_zeros()} {u64::MAX.leading_zeros()} {0u8.leading_zeros()} {0u16.trailing_zeros()} {40u32.trailing_zeros()} {0u64.trailing_zeros()}");
+}
+
+//= 11623167782387209233 12646744272068352293
+//= 64 63 0 8 16 3 64
+
+//# three_ways: run
+fn name(a: i64, b: i64) -> &str {
+    match a.cmp(&b) {
+        Ordering::Less => "less",
+        Ordering::Equal => "equal",
+        Ordering::Greater => "greater",
+    }
+}
+
+fn flags(a: u64, b: u64) -> (bool, bool, bool, bool) {
+    let c = a.cmp(&b);
+    (c == Ordering::Less, c == Ordering::Equal, c == Ordering::Greater, c != Ordering::Less)
+}
+
+fn main() {
+    println("{name(-1, 1)} {name(1, -1)} {name(i64::MIN, i64::MAX)} {name(5, 5)}");
+    println("{flags(0, u64::MAX):?} {flags(u64::MAX, 0):?} {flags(7, 7):?}");
+    println("{3u64.cmp(&4) == Ordering::Less} {(-3i8).cmp(&-4) == Ordering::Less}");
+}
+
+//= less greater less equal
+//= (true, false, false, false) (false, false, true, true) (false, true, false, true)
+//= true false

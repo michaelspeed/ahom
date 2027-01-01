@@ -331,6 +331,12 @@ fn bench(f: impl Fn()) -> ! {
     std::process::exit(0)
 }
 
+/// What `leading_zeros` of the library calls.
+#[unsafe(no_mangle)]
+pub extern "C" fn ahom_raw_zeros(n: u64) -> usize {
+    n.leading_zeros() as usize
+}
+
 /// Which test to run.
 #[unsafe(no_mangle)]
 pub extern "C" fn ahom_picked() -> usize {

@@ -7,6 +7,7 @@
 use crate::check::repeat;
 use std::collections::HashMap;
 use crate::native::low;
+use crate::native::arm64::{pattern, quick};
 use crate::native::reach::{self, Reach};
 use crate::native::code::{Block, Code, DEEP, IntCC, One, Op, Step, Two, Type, Value, compare};
 
@@ -226,7 +227,10 @@ fn straight(code: &mut Code) -> bool {
                 let Some(last) = code.blocks[b].last() else { break };
                 let (to, answer) = match (&last.op, end) {
                     (Op::Jump(to), Exit::Always) => (to.0 as usize, None),
-                    (Op::Branch(v, to, _), Exit::Yes) => {
+                    (
+                        Op::Branch(v, to, _),
+                        Exit::Yes,
+                    ) => {
                         (to.0 as usize, if is_flag(code, b, *v) { Some((*v, 1)) } else { None })
                     }
                     (Op::Branch(v, _, to), Exit::No) => (to.0 as usize, Some((*v, 0))),
@@ -435,9 +439,9 @@ fn shallow(code: &mut Code) {
         let steps = &code.blocks[b];
         // The look is the end of its block, unless other steps came in between.
         let Some(Op::Branch(full, _, ok)) = steps.last().map(|s| &s.op) else { continue };
-        let Some(Step { op: Op::Int(IntCC::UnsignedLessThan, sp, _), out, .. }) =
-            steps.iter().rev().nth(1)
-        else {
+        let Some(
+            Step { op: Op::Int(IntCC::UnsignedLessThan, sp, _), out, .. },
+        ) = steps.iter().rev().nth(1) else {
             continue;
         };
         let called = steps[at..].iter().any(|s| s.is_call());
@@ -1271,14 +1275,18 @@ fn result(code: &Code, held: &[Held], s: &Step) -> Held {
     let of = |v: Value| held[v.0 as usize];
     match &s.op {
         Op::Const(n) => Held::Number(*n),
-        Op::One(op @ (One::Copy | One::UExtend), v) => {
+        Op::One(
+            op @ (One::Copy | One::UExtend),
+            v,
+        ) => {
             if *op == One::Copy && code.type_of(*v).is_float() { Held::Anything } else { of(*v) }
         }
         Op::Int(cc, a, b) => match (of(*a), of(*b)) {
             (Held::Nothing, _) | (_, Held::Nothing) => Held::Nothing,
-            (Held::Number(x), Held::Number(y)) => {
-                Held::Number(compare(*cc, x, y, code.type_of(*a).bytes() * 8) as u64)
-            }
+            (
+                Held::Number(x),
+                Held::Number(y),
+            ) => { Held::Number(compare(*cc, x, y, code.type_of(*a).bytes() * 8) as u64) }
             _ => Held::Anything,
         },
         Op::Two(op @ (Two::And | Two::Or | Two::Xor), a, b) => match (of(*a), of(*b)) {
@@ -1653,6 +1661,8 @@ fn is_costly(op: &Op, n: u64) -> bool {
         Op::Two(op, ..) => match op {
             Two::Add | Two::Sub => n >= 4096 && n.wrapping_neg() >= 4096,
             Two::Shl | Two::UShr | Two::SShr => false,
+            Two::And | Two::Or | Two::Xor => n >= 1 << 31 || pattern(n).is_none(),
+            Two::Mul => quick(n).is_none(),
             _ => true,
         },
         Op::Over(op, ..) => *op == Two::Mul,

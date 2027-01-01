@@ -1,7 +1,8 @@
 //! Writes the instructions of ARM processors with 64 bits.
 //!
 //! Registers 0 to 7 pass arguments and results. 8, 16 and 17, and the last three for floats, only
-//! hold something within one step. `alloc.ah` gives the others to values.
+//! hold something within one step. `alloc.ah` gives the others to values, also those that pass
+//! arguments. That is why the arguments of a call all move at once.
 
 use crate::native::bits_of;
 use crate::native::layout::up;
@@ -37,8 +38,30 @@ const F1: u32 = 30;
 
 pub fn registers() -> Registers {
     Registers {
-        ints: Vec::from([9, 10, 11, 12, 13, 14, 15]),
-        floats: Vec::from([16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28]),
+        ints: Vec::from([9, 10, 11, 12, 13, 14, 15, 7, 6, 5, 4, 3, 2, 1, 0]),
+        floats: Vec::from([
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            25,
+            26,
+            27,
+            28,
+            7,
+            6,
+            5,
+            4,
+            3,
+            2,
+            1,
+            0,
+        ]),
         kept_ints: Vec::from([19, 20, 21, 22, 23, 24, 25, 26, 27, 28]),
         kept_floats: Vec::from([8, 9, 10, 11, 12, 13, 14, 15]),
     }
@@ -73,6 +96,60 @@ fn args_of(system: System, sig: &Signature) -> (Vec<Arg>, u64) {
         }
     }
     (out, up(stack, 16))
+}
+
+/// For each value the register that saves a copy: the one of an argument or a result.
+fn wishes(m: &Module, system: System, sig: &Signature, code: &Code) -> Vec<Option<u8>> {
+    let mut out: Vec<Option<u8>> = repeat(&None, code.types.len());
+    let mut wish = |v: Value, a: Arg| {
+        let r = match a {
+            Arg::Int(r) | Arg::Float(r) => r,
+            Arg::Stack(_) => return,
+        };
+        if out[v.0 as usize].is_none() {
+            out[v.0 as usize] = Some(r as u8);
+        }
+    };
+    let first = |v: Value| if code.type_of(v).is_float() { Arg::Float(0) } else { Arg::Int(0) };
+    let second = |v: Value| if code.type_of(v).is_float() { Arg::Float(0) } else { Arg::Int(1) };
+    let own = args_of(system, sig).0;
+    for steps in &code.blocks {
+        for s in steps {
+            let (places, args) = match &s.op {
+                Op::Param(i) => {
+                    if let Some(v) = s.out {
+                        wish(v, own[*i]);
+                    }
+                    continue;
+                }
+                Op::Second => {
+                    if let Some(v) = s.out {
+                        wish(v, second(v));
+                    }
+                    continue;
+                }
+                Op::Return(Some(v)) => {
+                    wish(*v, first(*v));
+                    continue;
+                }
+                Op::Both(a, b) => {
+                    wish(*a, first(*a));
+                    wish(*b, second(*b));
+                    continue;
+                }
+                Op::Call(f, args) => (args_of(system, &m.funcs[f.0].sig).0, args),
+                Op::CallPtr(sig, _, args) => (args_of(system, sig).0, args),
+                _ => continue,
+            };
+            for (v, a) in args.iter().zip(&places) {
+                wish(*v, *a);
+            }
+            if let Some(v) = s.out {
+                wish(v, first(v));
+            }
+        }
+    }
+    out
 }
 
 /// A jump whose distance is not known yet.
@@ -113,11 +190,28 @@ struct Asm {
     start: u64,
     /// The sum or difference whose flags are there.
     flags: Option<Value>,
+    /// The place and the parts of an instruction that reads or writes 8 bytes, if the next one may
+    /// become a pair with it.
+    single: Option<(usize, Single)>,
+    /// The number that `T1` holds.
+    large: Option<u64>,
+    /// Values that are the stack pointer, and are only compared.
+    stacks: Vec<Value>,
+}
+
+/// Reads or writes 8 bytes at `n` and `at`.
+#[derive(Copy, Clone)]
+struct Single {
+    write: bool,
+    float: bool,
+    r: u32,
+    n: u32,
+    at: i64,
 }
 
 /// Writes a function.
 pub fn write(m: &Module, system: System, sig: &Signature, code: &Code) -> Written {
-    let homes = homes(code, &registers(), &[]);
+    let homes = homes(code, &registers(), &wishes(m, system, sig, code));
     // The arguments of calls are at the bottom, then values, then the pieces of the stack.
     let mut at = 0;
     let mut reads = repeat(&(0 as u32), code.types.len());
@@ -168,7 +262,12 @@ pub fn write(m: &Module, system: System, sig: &Signature, code: &Code) -> Writte
         start: 0,
         ends: Vec::new(),
         flags: None,
+        single: None,
+        large: None,
+        stacks: Vec::new(),
     };
+    a.homes.skip(code);
+    a.find_stacks();
     a.function();
     let mut bytes: Vec<u8> = Vec::new();
     for w in &a.words {
@@ -225,6 +324,58 @@ fn cond_float(cc: FloatCC) -> u32 {
     }
 }
 
+/// How `and`, `or` and `xor` write a number themselves: as ones next to each other in a part of 2 to
+/// 64 bits, which are turned, and then repeated. Other numbers give `None`.
+pub fn pattern(n: u64) -> Option<u32> {
+    if n == 0 || n == u64::MAX {
+        return None;
+    }
+    let mut size: u32 = 64;
+    let mut part = n;
+    while size > 2 {
+        let half = size / 2;
+        let low = part & (1 << half) - 1;
+        if part >> half != low {
+            break;
+        }
+        (size, part) = (half, low);
+    }
+    let all = if size == 64 { u64::MAX } else { (1 << size) - 1 };
+    // The ones are in one piece if what is left after them, or the zeros, are.
+    let ones = part.count_ones();
+    let run = |x: u64| x & (x + (x & x.wrapping_neg())) == 0;
+    let first = if part >> (size - 1) & 1 == 0 {
+        if !run(part) {
+            return None;
+        }
+        part.trailing_zeros()
+    } else {
+        let gap = !part & all;
+        if !run(gap) {
+            return None;
+        }
+        // They go on at the lowest bit.
+        (gap.trailing_zeros() + gap.count_ones()) % size
+    };
+    let turn = (size - first) % size;
+    let kind = if size == 64 { 1 << 22 } else { (!(size * 2 - 1) & 0x3f) << 10 };
+    Some(kind | turn << 16 | (ones - 1) << 10)
+}
+
+/// The shifts for a product with a number like 3, 5 or 24: the number itself and this many times
+/// twice of it, and then all of that.
+pub fn quick(n: u64) -> Option<(u32, u32)> {
+    if n == 0 {
+        return None;
+    }
+    let low = n.trailing_zeros();
+    let odd = n >> low;
+    if odd < 3 || odd > 17 || (odd - 1) & (odd - 2) != 0 || low > 12 {
+        return None;
+    }
+    Some(((odd - 1).trailing_zeros(), low))
+}
+
 /// The bit that says that an instruction is for 64 bits.
 fn wide(t: Type) -> u32 {
     if t == Type::I64 { 1 << 31 } else { 0 }
@@ -237,7 +388,17 @@ fn double(t: Type) -> u32 {
 
 impl Asm {
     fn put(&mut self, w: u32) {
+        // Nearly all instructions have the register that they write here.
+        if w & 31 == T1 {
+            self.large = None;
+        }
         self.words.push(w);
+    }
+
+    /// What comes now can be reached from elsewhere, or has to stay an instruction of its own.
+    fn fresh(&mut self) {
+        self.single = None;
+        self.large = None;
     }
 
     /// How many bytes there are.
@@ -253,6 +414,9 @@ impl Asm {
     // Numbers and addresses
 
     fn number(&mut self, d: u32, v: u64) {
+        if d == T1 && self.large == Some(v) {
+            return;
+        }
         let part = |i: u32| (v >> (i * 16) & 0xffff) as u32;
         let full = (0..4).filter(|i| part(*i as u32) == 0xffff).count();
         let none = (0..4).filter(|i| part(*i as u32) == 0).count();
@@ -275,6 +439,9 @@ impl Asm {
             } else {
                 self.put(0xf280_0000 | i << 21 | p << 5 | d);
             }
+        }
+        if d == T1 {
+            self.large = Some(v);
         }
     }
 
@@ -324,6 +491,9 @@ impl Asm {
             Type::F64 => 3 << 30 | 1 << 26,
         };
         let load: u32 = if write { 0 } else { 1 << 22 };
+        if size == 8 && self.pair(Single { write, float: t == Type::F64, r, n, at }) {
+            return;
+        }
         if at >= 0 && at % size == 0 && at / size < 4096 {
             self.put(0x3900_0000 | kind | load | (at / size) as u32 << 10 | n << 5 | r);
         } else if at >= -256 && at < 256 {
@@ -334,6 +504,33 @@ impl Asm {
             self.add(T1, n, at);
             self.memory(write, t, r, T1, 0);
         }
+    }
+
+    /// Makes one instruction of this one and the one before it, if they are for neighbours.
+    fn pair(&mut self, s: Single) -> bool {
+        let now = self.words.len();
+        let before = self.single.take();
+        self.single = Some((now, s));
+        let Some((i, b)) = before else { return false };
+        let (low, high) = if b.at < s.at { (b, s) } else { (s, b) };
+        let same = b.write == s.write && b.float == s.float && b.n == s.n;
+        if i + 1 != now || !same || low.at + 8 != high.at || low.at % 8 != 0 {
+            return false;
+        }
+        // The first one may not change the address of the second one.
+        if low.at < -512 || low.at > 504 || (!s.write && (b.r == s.r || (!s.float && b.r == s.n))) {
+            return false;
+        }
+        let kind: u32 = if s.float { 0x6d00_0000 } else { 0xa900_0000 };
+        let load: u32 = if s.write { 0 } else { 1 << 22 };
+        let bits = (bits_of(low.at / 8) & 0x7f) as u32;
+        self.words.pop();
+        self.single = None;
+        self.put(kind | load | bits << 15 | high.r << 10 | s.n << 5 | low.r);
+        if high.r == T1 {
+            self.large = None;
+        }
+        true
     }
 
     /// Reads or writes memory at `n`, and `m` times the size of the value.
@@ -492,14 +689,18 @@ impl Asm {
         }
         self.save(true);
         self.start = self.here();
+        self.single = None;
+        self.take_params();
         for i in 0..self.homes.order.len() {
             let b = self.homes.order[i];
             self.starts[b.0 as usize] = self.words.len();
+            self.fresh();
             let next = self.homes.order.get(i + 1).copied();
             let steps = &self.code.blocks[b.0 as usize];
             let places = self.code.places.get(b.0 as usize);
             for j in 0..steps.len() {
                 if let Some(all) = places {
+                    self.single = None;
                     self.lines.push((self.here(), all[j]));
                 }
                 // A comparison that only the jump after it reads is a part of that.
@@ -519,7 +720,11 @@ impl Asm {
                         continue;
                     }
                 }
-                if !joined {
+                if !joined && !self.turns(steps, j) && !self.shifts(steps, j) {
+                    if j > 0 && self.shifts(steps, j - 1) {
+                        self.shifted(steps, j);
+                        continue;
+                    }
                     let before = if j > 0 { Some(&steps[j - 1]) } else { None };
                     self.second = (match steps.get(j + 1) {
                         Some(Step { op: Op::Second, out, .. }) => *out,
@@ -564,19 +769,114 @@ impl Asm {
         }
     }
 
+    /// Whether a step is a shift that becomes a part of the next one, which alone reads it. Nothing
+    /// comes between them, so the register with the value to shift still holds it.
+    fn shifts(&self, steps: &[Step], i: usize) -> bool {
+        let Some(
+            Step { op: Op::Two(Two::Shl | Two::UShr, a, n), out: Some(v), .. },
+        ) = steps.get(i) else {
+            return false;
+        };
+        let t = self.code.type_of(*a);
+        let full = t == Type::I64 || t == Type::I32;
+        let known = self.code.known(*a).is_some() || self.code.known(*n).is_none();
+        if !full || known || self.reads[v.0 as usize] != 1 {
+            return false;
+        }
+        match steps.get(i + 1).map(|s| &s.op) {
+            Some(Op::Two(Two::And | Two::Or | Two::Xor, x, y)) => x == v || y == v,
+            Some(Op::Two(op @ (Two::Add | Two::Sub), x, y)) => {
+                // With a check, both steps are made in another way.
+                let checked = match steps.get(i + 2).map(|s| &s.op) {
+                    Some(Op::Over(..)) => true,
+                    _ => false,
+                };
+                !checked && (y == v || *op == Two::Add && x == v)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether this step and the next two turn the bits of a value around: `x << n | x >> 64 - n`.
+    fn turns(&self, steps: &[Step], i: usize) -> bool {
+        let (Some(a), Some(b), Some(c)) = (steps.get(i), steps.get(i + 1), steps.get(i + 2)) else {
+            return false;
+        };
+        let (
+            Op::Two(one, x, n),
+            Op::Two(other, y, m),
+            Op::Two(Two::Or | Two::Xor, p, q),
+        ) = (&a.op, &b.op, &c.op) else {
+            return false;
+        };
+        let both = (*one == Two::Shl && *other == Two::UShr)
+            || (*one == Two::UShr && *other == Two::Shl);
+        if !both || x != y || !self.shifts(steps, i + 1) {
+            return false;
+        }
+        let bits = self.code.type_of(*x).bytes() * 8;
+        let whole = match (self.code.known(*n), self.code.known(*m)) {
+            (Some(n), Some(m)) => n % bits + m % bits == bits,
+            _ => false,
+        };
+        let out = a.out.expect("it gives a value");
+        let used = a.out == Some(*p) && b.out == Some(*q) || a.out == Some(*q) && b.out == Some(*p);
+        whole && used && self.reads[out.0 as usize] == 1
+    }
+
+    /// A step together with the shift before it.
+    fn shifted(&mut self, steps: &[Step], i: usize) {
+        let (Op::Two(op, x, y), Some(out)) = (&steps[i].op, steps[i].out) else { return };
+        let Op::Two(shift, a, n) = &steps[i - 1].op else { return };
+        if self.reads[out.0 as usize] == 0 {
+            return;
+        }
+        let t = self.code.type_of(*a);
+        let bits = t.bytes() as u32 * 8;
+        let n = self.code.known(*n).expect("it was asked for") as u32 % bits;
+        let d = self.target(out);
+        let from = self.int(*a, T1);
+        if i > 1 && self.turns(steps, i - 2) {
+            let down = if *shift == Two::UShr { n } else { bits - n };
+            let w: u32 = if t == Type::I64 { 0x93c0_0000 } else { 0x1380_0000 };
+            self.op(w | down << 10, d, from, from);
+        } else {
+            let other = if steps[i - 1].out == Some(*y) { *x } else { *y };
+            let w: u32 = match op {
+                Two::And => 0x0a00_0000,
+                Two::Or => 0x2a00_0000,
+                Two::Xor => 0x4a00_0000,
+                Two::Add => 0x0b00_0000,
+                _ => 0x4b00_0000,
+            };
+            let kind: u32 = if *shift == Two::UShr { 1 << 22 } else { 0 };
+            let x = self.int(other, T0);
+            self.op(w | wide(t) | kind | n << 10, d, x, from);
+        }
+        self.done(out);
+    }
+
     /// Saves the registers that have to stay as they are, or brings them back.
     fn save(&mut self, write: bool) {
+        let count = self.homes.kept.len() as u64;
+        // Pairs do not reach far.
+        let near = count < 3 || self.saved + count * 8 <= 512;
+        let (base, first) = if near { (SP, self.saved as i64) } else { (T1, 0) };
+        if !near {
+            self.add(T1, SP, self.saved as i64);
+        }
         for i in 0..self.homes.kept.len() {
-            let at = (self.saved + i as u64 * 8) as i64;
+            let at = first + i as i64 * 8;
             match self.homes.kept[i] {
-                Home::Int(r) => self.memory(write, Type::I64, r as u32, SP, at),
-                Home::Float(r) => self.memory(write, Type::F64, r as u32, SP, at),
+                Home::Int(r) => self.memory(write, Type::I64, r as u32, base, at),
+                Home::Float(r) => self.memory(write, Type::F64, r as u32, base, at),
                 _ => {}
             }
         }
     }
 
     fn jump(&mut self, to: Block, next: Option<Block>) {
+        let to = self.homes.lead(to);
         if Some(to) != next {
             self.jumps.push(Jump { at: self.words.len(), to, short: false });
             self.put(0x1400_0000);
@@ -586,6 +886,7 @@ impl Asm {
     /// Goes to `yes` with this instruction, and else to `no`. The instruction with `flip` changed
     /// does so in all other cases.
     fn branch(&mut self, w: u32, flip: u32, yes: Block, no: Block, next: Option<Block>) {
+        let (yes, no) = (self.homes.lead(yes), self.homes.lead(no));
         let (w, yes, no) = if Some(yes) == next { (w ^ flip, no, yes) } else { (w, yes, no) };
         if self.long {
             // Over a jump that reaches everything.
@@ -598,9 +899,30 @@ impl Asm {
         self.jump(no, next);
     }
 
+    /// Finds the values for which the stack pointer itself can be compared.
+    fn find_stacks(&mut self) {
+        for b in &self.homes.order {
+            let steps = &self.code.blocks[b.0 as usize];
+            for (i, s) in steps.iter().enumerate() {
+                let (Op::StackPointer, Some(v)) = (&s.op, s.out) else { continue };
+                let compared = steps[i..].iter().any(|s| match &s.op {
+                    Op::Int(_, a, b) => *a == v && *b != v && self.code.known(*b).is_none(),
+                    _ => false,
+                });
+                if compared && self.reads[v.0 as usize] == 1 {
+                    self.stacks.push(v);
+                }
+            }
+        }
+    }
+
     /// Compares two integers.
     fn compare(&mut self, cc: IntCC, a: Value, b: Value) {
         let t = self.code.type_of(a);
+        if !self.stacks.is_empty() && self.stacks.contains(&a) {
+            let y = self.int(b, T1);
+            return self.op(0xeb20_6000, ZERO, SP, y);
+        }
         if let Some(n) = self.code.known(b) {
             if t == Type::I64 || t == Type::I32 || !is_signed(cc) {
                 let n = if t == Type::I32 && n >> 31 == 1 { n | 0xffff_ffff_0000_0000 } else { n };
@@ -689,6 +1011,23 @@ impl Asm {
                 return;
             }
         }
+        if let Some(n) = self.code.known(b) {
+            let w: u32 = match op {
+                Two::And => 0x9200_0000,
+                Two::Or => 0xb200_0000,
+                Two::Xor => 0xd200_0000,
+                _ => 0,
+            };
+            if w != 0 {
+                if let Some(n) = pattern(n) {
+                    let x = self.int(a, T0);
+                    return self.put(w | n | x << 5 | d);
+                }
+            }
+            if op == Two::Mul && !small && self.times(n, a, d, big) {
+                return;
+            }
+        }
         match op {
             Two::SDiv | Two::SRem => {
                 let (x, y) = (self.signed(a, T0), self.signed(b, T1));
@@ -743,6 +1082,20 @@ impl Asm {
                 }
             }
         }
+    }
+
+    /// Multiplies with a number like 3, 5 or 24, which is faster with shifts.
+    fn times(&mut self, n: u64, a: Value, d: u32, big: u32) -> bool {
+        let Some((high, low)) = quick(n) else { return false };
+        let x = self.int(a, T0);
+        let to = if low == 0 { d } else { T0 };
+        self.op(0x0b00_0000 | big | high << 10, to, x, x);
+        if low > 0 {
+            let bits: u32 = if big == 0 { 32 } else { 64 };
+            let wide: u32 = if big == 0 { 0x5300_0000 } else { 0xd340_0000 };
+            self.op(wide | (bits - low) << 16 | (bits - 1 - low) << 10, d, T0, 0);
+        }
+        true
     }
 
     /// Finds out whether a sum, a difference or a product does not fit. Gives the condition that
@@ -870,6 +1223,10 @@ impl Asm {
                     self.trim(to, d, d);
                 }
             }
+            One::Zeros => {
+                let r = self.int(v, T0);
+                self.op(0xdac0_1000, d, r, 0);
+            }
             One::FConvert => {
                 let r = self.float(v, F0);
                 if from == to {
@@ -908,8 +1265,78 @@ impl Asm {
         self.slots[s.0 as usize] as i64 + at as i64
     }
 
-    /// Puts the arguments of a call where the function looks for them.
-    fn pass(&mut self, sig: &Signature, args: &[Value]) {
+    /// Moves values between registers, all at once: from the second one of each pair to the first.
+    fn shuffle(&mut self, float: bool, all: Vec<(u32, u32)>) {
+        let mut all = all;
+        all.retain(|m| m.0 != m.1);
+        while !all.is_empty() {
+            // One that nobody reads anymore can be written. In a circle, one value steps aside.
+            let free = all.iter().position(|m| !all.iter().any(|n| n.1 == m.0));
+            let (to, from) = match free {
+                Some(i) => all.remove(i),
+                None => (if float { F0 } else { T0 }, all[0].0),
+            };
+            if float {
+                self.fmov(to, from)
+            } else {
+                self.mov(to, from)
+            }
+            if free.is_none() {
+                for m in all.iter_mut() {
+                    if m.1 == from {
+                        m.1 = to;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Puts the parameters where the values are that stand for them.
+    fn take_params(&mut self) {
+        let mut all: Vec<(Arg, Value)> = Vec::new();
+        for s in &self.code.blocks[0] {
+            if let (Op::Param(i), Some(v)) = (&s.op, s.out) {
+                if self.reads[v.0 as usize] != 0 {
+                    all.push((self.params[*i], v));
+                }
+            }
+        }
+        let (mut ints, mut floats): (Vec<(u32, u32)>, Vec<(u32, u32)>) = (Vec::new(), Vec::new());
+        for (from, v) in &all {
+            let t = self.code.type_of(*v);
+            match (*from, self.home(*v)) {
+                (Arg::Int(r), Home::Int(d)) => ints.push((d as u32, r)),
+                (Arg::Float(r), Home::Float(d)) => floats.push((d as u32, r)),
+                (Arg::Int(r), _) => {
+                    self.trim(t, T0, r);
+                    self.done(*v);
+                }
+                (Arg::Float(r), _) => {
+                    self.fmov(F0, r);
+                    self.done(*v);
+                }
+                _ => {}
+            }
+        }
+        self.shuffle(false, ints);
+        self.shuffle(true, floats);
+        for (from, v) in &all {
+            let (t, d) = (self.code.type_of(*v), self.target(*v));
+            match (*from, self.home(*v)) {
+                // Nobody promises that there are zeros above small numbers.
+                (Arg::Int(_), Home::Int(_)) => if t != Type::I64 { self.trim(t, d, d) },
+                (Arg::Stack(at), _) => {
+                    self.memory(false, t, d, FP, 16 + at as i64);
+                    self.done(*v);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Puts the arguments of a call where the function looks for them, and the address of the code
+    /// in `T2`, if that is no number in the instruction.
+    fn pass(&mut self, sig: &Signature, args: &[Value], code: Option<Value>) {
         let (places, _) = args_of(self.system, sig);
         // Those on the stack go first, because they may pass through a register.
         for (v, p) in args.iter().zip(&places) {
@@ -919,19 +1346,39 @@ impl Asm {
                 self.memory(true, t, r, SP, *at as i64);
             }
         }
+        if let Some(p) = code {
+            self.int_to(T2, p);
+        }
+        let (mut ints, mut floats): (Vec<(u32, u32)>, Vec<(u32, u32)>) = (Vec::new(), Vec::new());
         for (i, v) in args.iter().enumerate() {
-            match places[i] {
-                Arg::Int(r) => {
+            if self.code.known(*v).is_some() {
+                continue;
+            }
+            match (places[i], self.home(*v)) {
+                (Arg::Int(d), Home::Int(r)) => ints.push((d, r as u32)),
+                (Arg::Float(d), Home::Float(r)) => floats.push((d, r as u32)),
+                _ => {}
+            }
+        }
+        self.shuffle(false, ints);
+        self.shuffle(true, floats);
+        for (i, v) in args.iter().enumerate() {
+            let moved = self.code.known(*v).is_none();
+            match (places[i], self.home(*v)) {
+                (Arg::Int(d), home) => {
+                    match home {
+                        Home::Int(_) if moved => {}
+                        _ => self.int_to(d, *v),
+                    }
                     if sig.params[i].signed {
                         // C wants to see the sign in 32 bits.
-                        let x = self.signed(*v, T0);
-                        self.trim(Type::I32, r, x);
-                    } else {
-                        self.int_to(r, *v);
+                        let bits = self.code.type_of(*v).bytes() as u32 * 8;
+                        self.op(0x1300_0000 | (bits - 1) << 10, d, d, 0);
                     }
                 }
-                Arg::Float(r) => self.float_to(r, *v),
-                Arg::Stack(_) => {}
+                (Arg::Float(_), Home::Float(_)) if moved => {}
+                (Arg::Float(d), _) => self.float_to(d, *v),
+                _ => {}
             }
         }
     }
@@ -968,21 +1415,40 @@ impl Asm {
         }
     }
 
-    /// The second result comes first, because the place for the first one may be its register.
+    /// Each result may belong into the register of the other one.
     fn results(&mut self, out: Option<Value>) {
-        if let Some(v) = self.second {
-            self.result(Some(v), 1);
+        let Some(v) = self.second else { return self.result(out, 0) };
+        let mut first = 0;
+        if let (Home::Int(0), Some(_)) = (self.home(v), out) {
+            self.mov(T2, 0);
+            first = T2;
         }
-        self.result(out, 0);
+        // Its place is never the one that the first result leaves.
+        self.result(Some(v), 1);
+        self.result(out, first);
     }
 
     fn step(&mut self, s: &Step, before: Option<&Step>, next: Option<Block>) {
         match &s.op {
+            Op::Param(_) => return,
             Op::Jump(b) => return self.jump(*b, next),
             Op::Branch(v, yes, no) => {
                 if let Some(c) = before {
                     if self.joins(c, s) {
                         let cond = match &c.op {
+                            Op::Int(
+                                cc @ (IntCC::Equal | IntCC::NotEqual),
+                                a,
+                                b,
+                            ) if self.code.known(*b) == Some(0) => {
+                                let r = self.int(*a, T0);
+                                let w: u32 = if *cc == IntCC::Equal {
+                                    0xb400_0000
+                                } else {
+                                    0xb500_0000
+                                };
+                                return self.branch(w | r, 1 << 24, *yes, *no, next);
+                            }
                             Op::Int(cc, a, b) => {
                                 self.compare(*cc, *a, *b);
                                 cond_int(*cc)
@@ -1009,11 +1475,22 @@ impl Asm {
                 return;
             }
             Op::Both(a, b) => {
-                // Neither is in one of these registers, which only hold parameters and results.
-                for (r, v) in [(0 as u32, *a), (1 as u32, *b)] {
+                let pair = [(0 as u32, *a), (1 as u32, *b)];
+                let mut moves: Vec<(u32, u32)> = Vec::new();
+                for (r, v) in pair {
+                    match self.home(v) {
+                        Home::Int(from) if self.code.known(v).is_none() => {
+                            moves.push((r, from as u32));
+                        }
+                        _ => {}
+                    }
+                }
+                let moved: Vec<u32> = moves.iter().map(|m| m.0).collect();
+                self.shuffle(false, moves);
+                for (r, v) in pair {
                     if self.code.type_of(v).is_float() {
                         self.float_to(0, v)
-                    } else {
+                    } else if !moved.contains(&r) {
                         self.int_to(r, v)
                     }
                 }
@@ -1044,17 +1521,18 @@ impl Asm {
                 return self.op(0xc89f_fc00, r, p, 0);
             }
             Op::Call(f, args) => {
-                self.pass(&self.m.funcs[f.0].sig, args);
+                self.pass(&self.m.funcs[f.0].sig, args, None);
                 let at = self.words.len() as u64 * 4;
                 self.relocs.push(Reloc { at, fill: Fill::Call, to: Symbol::Func(*f) });
                 self.put(0x9400_0000);
+                self.fresh();
                 self.called(s.site);
                 return self.results(s.out);
             }
             Op::CallPtr(sig, p, args) => {
-                self.pass(sig, args);
-                let p = self.base(*p, T1);
-                self.op(0xd63f_0000, 0, p, 0);
+                self.pass(sig, args, Some(*p));
+                self.op(0xd63f_0000, 0, T2, 0);
+                self.fresh();
                 self.called(s.site);
                 return self.results(s.out);
             }
@@ -1067,11 +1545,6 @@ impl Asm {
         let d = self.target(out);
         let t = self.code.type_of(out);
         match &s.op {
-            Op::Param(i) => match self.params[*i] {
-                Arg::Int(r) => self.trim(t, d, r),
-                Arg::Float(r) => self.fmov(d, r),
-                Arg::Stack(at) => self.memory(false, t, d, FP, 16 + at as i64),
-            },
             Op::One(op, v) => self.one(*op, *v, out),
             Op::Two(op, a, b) => self.two(*op, *a, *b, out),
             Op::Int(cc, a, b) => {
@@ -1124,7 +1597,12 @@ impl Asm {
                 let p = self.base(*p, T1);
                 self.op(0xc8df_fc00, d, p, 0);
             }
-            Op::StackPointer => self.put(0x9100_03e0 | d),
+            Op::StackPointer => {
+                if self.stacks.contains(&out) {
+                    return;
+                }
+                self.put(0x9100_03e0 | d);
+            }
             Op::Task(first) => {
                 // What `pthread_getspecific` does. A thread that is no task counts as the first.
                 self.address(T1, Symbol::Data(*first));

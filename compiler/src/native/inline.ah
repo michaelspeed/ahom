@@ -16,9 +16,13 @@ pub struct Body {
 }
 
 /// Functions with at most this many steps are put into others.
-const SMALL: usize = 30;
+const SMALL: usize = 45;
 /// Those that are called from a single place can be larger.
 const ONLY: usize = 400;
+/// A function that calls itself is put into itself once, if it is no longer than this and does so
+/// in at most so many places.
+const AGAIN: usize = 50;
+const PLACES: usize = 3;
 /// Functions do not grow beyond this.
 const LARGE: usize = 3000;
 
@@ -130,8 +134,41 @@ impl Seen {
             improve(&mut code);
             first = code.front(own.id, &own.sig);
         }
+        if recursive && self.again(i, &mut code) {
+            improve(&mut code);
+        }
         let shape = Shape { steps: code.len(), fits: !recursive && code.returns() };
         Made { code, shape, front: first }
+    }
+}
+
+impl Seen {
+    /// Puts a function into itself, so that it needs half the calls.
+    fn again(&self, i: usize, code: &mut Code) -> bool {
+        // Each call needs more of the stack then, which may not be much.
+        let room: u64 = code.slots.iter().map(|s| s.0).sum();
+        if code.len() > AGAIN || room > 64 {
+            return false;
+        }
+        let mut places: Vec<(usize, usize)> = Vec::new();
+        for (b, steps) in code.blocks.iter().enumerate() {
+            for (at, s) in steps.iter().enumerate() {
+                if let Op::Call(id, _) = &s.op {
+                    if self.places.get(id).copied() == Some(i) && !code.stops(b) {
+                        places.push((b, at));
+                    }
+                }
+            }
+        }
+        if places.is_empty() || places.len() > PLACES {
+            return false;
+        }
+        let own = code.clone();
+        // What comes after a call moves to another block, so the last ones go first.
+        while let Some((b, at)) = places.pop() {
+            code.take_in(b, at, &own);
+        }
+        true
     }
 }
 

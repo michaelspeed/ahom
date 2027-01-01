@@ -316,43 +316,72 @@ fn turn(x: u64, up: u64, down: usize) -> u64 {
     x.wrapping_mul(up) | x >> down
 }
 
+/// The last bytes of a text, those behind its whole words, as a number.
+unsafe fn rest(p: *const u8, len: usize) -> u64 {
+    let n = len & 7;
+    unsafe {
+        let down = 8 * (8 - n) & 63;
+        if n == 0 {
+            0
+        } else if len > 8 {
+            *(p.add(len - 8) as *const u64) >> down
+        } else if n >= 4 {
+            // Both halves may have some bytes in common.
+            let high = (*(p.add(n - 4) as *const u32) as u64).wrapping_mul(1 << 32);
+            *(p as *const u32) as u64 | high >> down
+        } else {
+            let middle = *p.add(n / 2) as u64;
+            let last = (*p.add(n - 1) as u64).wrapping_mul(1 << 56);
+            *p as u64 | last >> down | if n == 3 { middle * 256 } else { 0 }
+        }
+    }
+}
+
+/// The numbers that `SipHash` mixes.
+struct Mix {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+}
+
+impl Mix {
+    fn add(&mut self, w: u64) {
+        let d = self.d ^ w;
+        let a = self.a.wrapping_add(self.b);
+        let b = turn(self.b, 1 << 13, 51) ^ a;
+        let a = turn(a, 1 << 32, 32);
+        let c = self.c.wrapping_add(d);
+        let d = turn(d, 1 << 16, 48) ^ c;
+        let a = a.wrapping_add(d);
+        self.d = turn(d, 1 << 21, 43) ^ a;
+        let c = c.wrapping_add(b);
+        self.b = turn(b, 1 << 17, 47) ^ c;
+        self.c = turn(c, 1 << 32, 32);
+        self.a = a ^ w;
+    }
+}
+
 /// `SipHash` with one round for each word and three at the end.
 #[export_name = "ahom_hash"]
 fn hash(before: u64, ptr: *const u8, len: usize) -> u64 {
-    let mut a: u64 = 0x736f_6d65_7073_6575;
-    let mut b: u64 = 0x646f_7261_6e64_6f6d;
-    let mut c: u64 = 0x6c79_6765_6e65_7261;
-    let mut d: u64 = 0x7465_6462_7974_6573;
-    let whole = len / 8;
-    // What came before, the words, the rest with the length, and then nothing three times.
-    for i in 0..whole + 5 {
-        let mut w: u64 = 0;
-        if i == 0 {
-            w = before;
-        } else if i <= whole {
-            w = unsafe { *(ptr.add((i - 1) * 8) as *const u64) };
-        } else if i == whole + 1 {
-            w = ((len + 8) as u64 & 0xff) << 56;
-            for j in whole * 8..len {
-                w |= unsafe { *ptr.add(j) as u64 } << ((j & 7) * 8);
-            }
-        } else if i == whole + 2 {
-            c ^= 0xff;
-        }
-        d ^= w;
-        a = a.wrapping_add(b);
-        b = turn(b, 1 << 13, 51) ^ a;
-        a = turn(a, 1 << 32, 32);
-        c = c.wrapping_add(d);
-        d = turn(d, 1 << 16, 48) ^ c;
-        a = a.wrapping_add(d);
-        d = turn(d, 1 << 21, 43) ^ a;
-        c = c.wrapping_add(b);
-        b = turn(b, 1 << 17, 47) ^ c;
-        c = turn(c, 1 << 32, 32);
-        a ^= w;
+    let mut m = Mix {
+        a: 0x736f_6d65_7073_6575,
+        b: 0x646f_7261_6e64_6f6d,
+        c: 0x6c79_6765_6e65_7261,
+        d: 0x7465_6462_7974_6573,
+    };
+    m.add(before);
+    for i in 0..len / 8 {
+        m.add(unsafe { *(ptr as *const u64).add(i) });
     }
-    a ^ b ^ c ^ d
+    // With the length of this and of what came before.
+    m.add((len.wrapping_add(8) as u64).wrapping_mul(1 << 56) | unsafe { rest(ptr, len) });
+    m.c ^= 0xff;
+    m.add(0);
+    m.add(0);
+    m.add(0);
+    m.a ^ m.b ^ m.c ^ m.d
 }
 
 #[export_name = "ahom_seed"]
