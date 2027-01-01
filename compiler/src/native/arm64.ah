@@ -526,6 +526,8 @@ impl Asm {
                         _ => None,
                     });
                     self.step(&steps[j], before, next);
+                    // Only the step right after the sum can use its flags.
+                    self.flags = None;
                 }
             }
         }
