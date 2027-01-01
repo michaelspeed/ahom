@@ -286,3 +286,59 @@ fn main() {
 
 //= true true
 //= true true
+
+//# lists_of_all_lengths: run
+/// Equal items keep their order, whatever the length and the size of the items.
+fn main() {
+    let mut s: u32 = 9;
+    let mut next = || {
+        s = (s * 1103 + 12345) % 65536;
+        s
+    };
+    let mut fine = true;
+    for n in (0..80).chain([127, 128, 200, 1000]) {
+        for kinds in [3, 50, 65536] {
+            let list: Vec<(u32, u32)> = (0..n).map(|i| (next() % kinds, i)).collect();
+            let mut a = list.clone();
+            a.sort_by(|x, y| x.0.cmp(&y.0));
+            fine = fine && a.windows(2).all(|w| w[0] < w[1]);
+            let mut b = list.clone();
+            b.sort_by_key(|x| kinds - x.0);
+            fine = fine
+                && b.windows(2).all(|w| (kinds - w[0].0, w[0].1) < (kinds - w[1].0, w[1].1));
+            let mut c: Vec<([u32; 9], u32)> = list.iter().map(|x| ([x.0; 9], x.1)).collect();
+            c.sort_by_key(|x| x.0[8]);
+            fine = fine && c.iter().map(|x| x.1).eq(a.iter().map(|x| x.1));
+            let mut d: Vec<String> = list.iter().map(|x| "{x.0}").collect();
+            d.sort_by(|x, y| y.cmp(x));
+            fine = fine && d.len() == n as usize && d.windows(2).all(|w| w[0] >= w[1]);
+        }
+    }
+    println("{fine}");
+}
+
+//= true
+
+//# an_order_that_contradicts_itself: run
+/// Nobody knows where the items go then, but all of them are still there.
+fn main() {
+    let mut fine = true;
+    for n in 0..150u64 {
+        let mut all: Vec<String> = (0..n).map(|i| "{i}").collect();
+        let mut s = n + 1;
+        all.sort_by(|_, _| {
+            s = (s * 1103 + 12345) % 65536;
+            if s % 2 == 0 { Ordering::Less } else { Ordering::Greater }
+        });
+        all.sort_by_key(|x| x.parse::<u64>().unwrap());
+        fine = fine && all.iter().enumerate().all(|(i, x)| *x == "{i}");
+        all.sort_by(|_, _| Ordering::Less);
+        fine = fine && all.len() == n as usize;
+        all.sort();
+        all.dedup();
+        fine = fine && all.len() == n as usize;
+    }
+    println("{fine}");
+}
+
+//= true

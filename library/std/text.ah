@@ -924,7 +924,8 @@ fn few(digits: &str) -> Option<i64> {
         if digit > 9 {
             return None;
         }
-        out = out * 10 + digit as i64;
+        // So few digits always fit.
+        out = out.wrapping_mul(10).wrapping_add(digit as i64);
     }
     Some(out)
 }
