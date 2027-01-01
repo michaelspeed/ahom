@@ -899,7 +899,9 @@ fn both<A, B: Owned>(a: A, f: fn(&String) -> (B, B)) -> (A, B) {
 }
 
 fn main() {
-    println("{H { f: String::len }.ask()} {plain(String::len)} {on(String::len)} {both("a", |s| (1, s.len())):?}");
+    println(
+        "{H { f: String::len }.ask()} {plain(String::len)} {on(String::len)} {both("a", |s| (1, s.len())):?}",
+    );
 }
 
 //= 4 5 5 ("a", 5)
