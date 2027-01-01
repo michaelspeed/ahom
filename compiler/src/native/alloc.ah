@@ -4,7 +4,7 @@
 //! that would cost the most on the stack choose first.
 
 use crate::check::repeat;
-use crate::native::code::{Block, Code, One, Op, Step, Value};
+use crate::native::code::{Block, Code, One, Op, Step, Two, Type, Value};
 
 /// The registers that values can have, in the order in which they are taken.
 pub struct Registers {
@@ -406,8 +406,10 @@ pub fn homes(code: &Code, regs: &Registers, wishes: &[Option<u8>]) -> Homes {
             }
         }
         let mut at = last + 1;
-        for s in code.blocks[b.0 as usize].iter().rev() {
+        let steps = &code.blocks[b.0 as usize];
+        for (j, s) in steps.iter().enumerate().rev() {
             at -= 2;
+            let gone = if j > 0 { taken_before(code, &steps[j - 1], s) } else { None };
             if let Some(v) = s.out {
                 let v = v.0 as usize;
                 all[v].uses += cost;
@@ -415,7 +417,7 @@ pub fn homes(code: &Code, regs: &Registers, wishes: &[Option<u8>]) -> Homes {
                 open[v] = NEVER;
             }
             s.reads(|v| {
-                if code.known(v).is_none() {
+                if code.known(v).is_none() && Some(v) != gone {
                     let v = v.0 as usize;
                     all[v].uses += cost;
                     if open[v] == NEVER {
@@ -480,6 +482,18 @@ pub fn homes(code: &Code, regs: &Registers, wishes: &[Option<u8>]) -> Homes {
         }
     }
     Homes { order: code_order, at: homes, spills: ends.len(), kept }
+}
+
+/// A sum and the question whether it fits are made by one instruction. So the question does not need
+/// the first number any more, and the sum can take its register.
+fn taken_before(code: &Code, sum: &Step, s: &Step) -> Option<Value> {
+    match (&sum.op, &s.op) {
+        (Op::Two(Two::Add | Two::Sub, x, _), Op::Over(_, _, a, b, v)) => {
+            let whole = code.type_of(*a) == Type::I64 || code.type_of(*a) == Type::I32;
+            if whole && x == a && a != b && sum.out == Some(*v) { Some(*a) } else { None }
+        }
+        _ => None,
+    }
 }
 
 /// For each value that is a copy, the value that it comes from. A copy costs nothing if both have

@@ -9,9 +9,10 @@ use std::collections::HashMap;
 use crate::native::ahead::ahead;
 use crate::native::low;
 use crate::native::reach::{self, Reach, opposite};
-use crate::native::code::{Block, Code, DEEP, IntCC, One, Op, Step, Two, Type, Value, compare};
+use crate::native::code::{Block, Code, DEEP, IntCC, KINDS, One, Op, Step, Two, Type, Value, compare};
 
 pub fn improve(code: &mut Code) {
+    code.unmark();
     shallow(code);
     settle(code);
     simplify(code);
@@ -48,6 +49,7 @@ pub fn improve(code: &mut Code) {
 /// What only makes sense for code that no other code takes in any more, and that is not improved
 /// again: after this, values may be written in more than one place.
 pub fn finish(code: &mut Code) {
+    code.unmark();
     let order = forwards(code);
     let loops = has_loop(code, &order);
     if loops {
@@ -750,6 +752,13 @@ fn fold(code: &mut Code, s: &mut Step, flags: &mut [bool]) {
             (Some(_), None) => Op::Int(cc.turned(), *b, *a),
             _ => return,
         },
+        Op::Over(op @ (Two::Add | Two::Sub), false, a, b, _) => match (known(*a), known(*b)) {
+            (Some(x), Some(y)) if code.type_of(*a) == Type::I64 => {
+                let over = if *op == Two::Add { x > u64::MAX - y } else { x < y };
+                Op::One(One::Copy, code.iconst(Type::I8, over as i64))
+            }
+            _ => return,
+        },
         // A product with a number fits up to a limit.
         Op::Over(Two::Mul, false, a, b, _) => {
             let (v, n) = match (known(*a), known(*b)) {
@@ -980,9 +989,11 @@ fn key(kind: u64, a: u64, b: u64, more: u64) -> Key {
 struct Seen {
     all: HashMap<Key, Value>,
     log: Vec<Key>,
-    /// Another number whenever memory or a variable may have changed.
-    memory: u64,
+    /// Another number whenever memory of this kind or a variable may have changed.
+    memory: [u64; KINDS],
     versions: Vec<u64>,
+    /// The names of values in keys.
+    from: Vec<u64>,
     /// For values that turned out to be another one, that one.
     same: Vec<Option<Value>>,
     last: u64,
@@ -990,6 +1001,8 @@ struct Seen {
     start: u64,
     /// The limits of values, for one version of each.
     limits: Vec<Option<(u64, Reach)>>,
+    /// The versions that were there before.
+    former: Vec<(usize, u64)>,
     /// The limits that were there before.
     older: Vec<(usize, Option<(u64, Reach)>)>,
     /// The questions that were asked, with the versions of what they are about.
@@ -1006,6 +1019,18 @@ impl Seen {
     fn new_number(&mut self) -> u64 {
         self.last += 1;
         self.last
+    }
+
+    /// Memory of these kinds may have changed.
+    fn forget(&mut self, kinds: u32) {
+        if kinds != 0 {
+            let n = self.new_number();
+            for k in 0..KINDS {
+                if kinds >> k & 1 == 1 {
+                    self.memory[k] = n;
+                }
+            }
+        }
     }
 
     fn find(&self, k: Key) -> Option<Value> {
@@ -1065,6 +1090,23 @@ impl Seen {
                 self.limit(*v, asked.versions[2].1, r);
             }
             _ => {}
+        }
+    }
+
+    /// A variable gets another value, with this number.
+    fn write(&mut self, v: Value, n: u64) {
+        let v = v.0 as usize;
+        let old = self.versions[v];
+        if old != n {
+            self.former.push((v, old));
+            self.versions[v] = n;
+        }
+    }
+
+    fn undo_versions(&mut self, to: usize) {
+        while self.former.len() > to {
+            let (v, old) = self.former.pop().expect("there are more");
+            self.versions[v] = old;
         }
     }
 
@@ -1443,12 +1485,14 @@ fn share(code: &mut Code) {
     let mut seen = Seen {
         all: HashMap::new(),
         log: Vec::new(),
-        memory: 0,
+        memory: [0; KINDS],
         versions: repeat(&(0 as u64), count),
         last: 0,
         start: 0,
+        from: (0..count).map(|v| v as u64).collect(),
         same: repeat(&None, count),
         limits: repeat(&None, count),
+        former: Vec::new(),
         older: Vec::new(),
         asked: repeat(&None, count),
     };
@@ -1461,14 +1505,15 @@ fn share(code: &mut Code) {
         }
     }
     let mut blocks = take(&mut code.blocks);
-    seen.memory = seen.new_number();
+    seen.forget(u32::MAX);
     // What each block starts with: how much of the log counts, and the state of memory. The answer
     // is what the last jump knows.
     struct Turn {
         b: usize,
         log: usize,
         older: usize,
-        memory: u64,
+        former: usize,
+        memory: [u64; KINDS],
         start: u64,
         answer: Option<(Value, bool)>,
     }
@@ -1477,13 +1522,15 @@ fn share(code: &mut Code) {
         b: 0,
         log: 0,
         older: 0,
+        former: 0,
         memory: seen.memory,
-        start: seen.memory,
+        start: seen.memory[0],
         answer: None,
     });
     while let Some(t) = work.pop() {
         seen.undo(t.log);
         seen.undo_limits(t.older);
+        seen.undo_versions(t.former);
         if ways[t.b] == 1 || t.b == 0 && ways[0] == 0 {
             (seen.memory, seen.start) = (t.memory, t.start);
         } else {
@@ -1491,14 +1538,14 @@ fn share(code: &mut Code) {
             match changed(code, &blocks, &before, gate[t.b], t.b) {
                 Some((writes, memory)) => {
                     seen.start = t.start;
-                    for v in writes {
-                        seen.versions[v.0 as usize] = seen.new_number();
-                    }
-                    seen.memory = if memory { seen.new_number() } else { t.memory };
+                    let n = seen.new_number();
+                    writes.into_iter().for_each(|v| seen.write(v, n));
+                    seen.memory = t.memory;
+                    seen.forget(memory);
                 }
                 None => {
-                    seen.memory = seen.new_number();
-                    seen.start = seen.memory;
+                    seen.forget(u32::MAX);
+                    seen.start = seen.memory[0];
                 }
             }
         }
@@ -1523,21 +1570,22 @@ fn share(code: &mut Code) {
             };
             let (log, older) = (seen.log.len(), seen.older.len());
             let (memory, start) = (seen.memory, seen.start);
-            work.push(Turn { b: *n, log, older, memory, start, answer });
+            let former = seen.former.len();
+            work.push(Turn { b: *n, log, older, former, memory, start, answer });
         }
     }
     code.blocks = blocks;
 }
 
-/// What the ways from `gate` to a block change: these variables, and maybe the memory. Gives nothing
-/// if that would take long to find out.
+/// What the ways from `gate` to a block change: these variables, and these kinds of memory. Gives
+/// nothing if that would take long to find out.
 fn changed(
     code: &Code,
     blocks: &[Vec<Step>],
     before: &[Vec<usize>],
     gate: usize,
     to: usize,
-) -> Option<(Vec<Value>, bool)> {
+) -> Option<(Vec<Value>, u32)> {
     if gate == NOBODY {
         return None;
     }
@@ -1554,24 +1602,16 @@ fn changed(
         work.extend_from_slice(&before[b]);
     }
     let mut writes = Vec::new();
-    let mut memory = false;
+    let mut memory = 0u32;
     for b in found {
         for s in &blocks[b] {
             if let Some(v) = s.out && code.changes[v.0 as usize] {
                 writes.push(v);
             }
-            memory |= writes_memory(&s.op);
+            memory |= s.changes();
         }
     }
     Some((writes, memory))
-}
-
-fn writes_memory(op: &Op) -> bool {
-    match op {
-        Op::Store(..) | Op::StackStore(..) | Op::StoreAt(..) => true,
-        Op::Call(..) | Op::CallPtr(..) | Op::AtomicLoad(_) | Op::AtomicStore(..) => true,
-        _ => false,
-    }
 }
 
 /// The blocks that may follow.
@@ -1638,7 +1678,8 @@ fn look(code: &mut Code, steps: &mut [Step], seen: &mut Seen, lasting: &[bool]) 
         // A value for a key: known ones by their bits, and variables with their version.
         let part = |v: Value| match code.known(v) {
             Some(n) => Some((n, 1 as u64)),
-            None if lasting[v.0 as usize] => Some((v.0 as u64, 0 as u64)),
+            // A copy of a variable counts as what that held then.
+            None if lasting[v.0 as usize] => Some((seen.from[v.0 as usize], 0 as u64)),
             None if code.changes[v.0 as usize] => {
                 Some((v.0 as u64 | (seen.version(code, v) + 1) << 32, 0 as u64))
             }
@@ -1683,7 +1724,7 @@ fn look(code: &mut Code, steps: &mut [Step], seen: &mut Seen, lasting: &[bool]) 
             Op::Load(p, at) => match (part(*p), s.out) {
                 (Some((x, 0)), Some(out)) => {
                     let place = (*at as i64 + (1 << 32)) as u64 * 8 + code.type_of(out) as u64;
-                    Some(key(LOAD, x, seen.memory, place))
+                    Some(key(LOAD, x, seen.memory[s.site as usize], place))
                 }
                 _ => None,
             },
@@ -1696,12 +1737,20 @@ fn look(code: &mut Code, steps: &mut [Step], seen: &mut Seen, lasting: &[bool]) 
             Op::Data(id) => Some(key(DATA, id.0 as u64, 0, 0)),
             _ => None,
         };
-        if writes_memory(&s.op) {
-            seen.memory = seen.new_number();
-        }
+        seen.forget(s.changes());
         let Some(out) = s.out else { continue };
+        if let (Op::One(One::Copy, v), true) = (&s.op, lasting[out.0 as usize]) {
+            if code.type_of(*v) == code.type_of(out) && code.known(*v).is_none() {
+                seen.from[out.0 as usize] = if code.changes[v.0 as usize] {
+                    v.0 as u64 | (seen.version(code, *v) + 1) << 32
+                } else {
+                    seen.from[v.0 as usize]
+                };
+            }
+        }
         if code.changes[out.0 as usize] {
-            seen.versions[out.0 as usize] = seen.new_number();
+            let n = seen.new_number();
+            seen.write(out, n);
             if let Some(r) = reach {
                 seen.limit(out, seen.versions[out.0 as usize], r);
             }

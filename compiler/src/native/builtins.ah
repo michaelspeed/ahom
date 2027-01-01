@@ -4,10 +4,10 @@ use crate::source::Span;
 use crate::check::with_sign;
 use crate::native::low;
 use crate::native::peeled;
-use crate::native::code::{IntCC, FloatCC, RARE, Type, Value, Two};
+use crate::native::code::{IntCC, FloatCC, LIST, RARE, Type, Value, Two};
 use crate::native::expr::Res;
 use crate::native::frame::{At, Gen, Want};
-use crate::native::layout::{is_unsized, reg};
+use crate::native::layout::{is_unsized, kind, reg};
 use crate::check::tir::{BinOp, Builtin as B, Expr, ExprKind, TextPart};
 use crate::check::ty::{IntTy, Ty};
 
@@ -245,7 +245,17 @@ impl Gen {
                 // The runtime says what is wrong.
                 self.guard(bad, all);
                 let (x, y) = (self.item(first, i, &t), self.item(first, j, &t));
-                if !self.exchange(x, y, &t) {
+                if let Some(r) = reg(&t) {
+                    let now = [x, y].map(|at| {
+                        let v = self.load(at, r);
+                        self.b.mark(kind(&t));
+                        v
+                    });
+                    for (at, v) in [(x, now[1]), (y, now[0])] {
+                        self.store(at, v);
+                        self.b.mark(kind(&t));
+                    }
+                } else if !self.exchange(x, y, &t) {
                     all(self);
                 }
                 return Ok(self.unit(want));
@@ -880,7 +890,9 @@ impl Gen {
         let size = self.size(&t);
         let (room, full) = (self.b.create_block(), self.b.create_block());
         let len = self.b.load(Type::I64, list, 16);
+        self.b.mark(LIST);
         let cap = self.b.load(Type::I64, list, 8);
+        self.b.mark(LIST);
         let more = self.b.icmp(IntCC::UnsignedLessThan, len, cap);
         self.b.brif(more, room, full);
         self.b.switch_to_block(full);
@@ -895,16 +907,19 @@ impl Gen {
         self.b.jump(room, None);
         self.b.switch_to_block(room);
         let first = self.b.load(Type::I64, list, 0);
+        self.b.mark(LIST);
         let to = self.item(first, len, &t);
         match reg(&t) {
             Some(r) => {
                 let v = self.load(at, r);
                 self.store(to, v);
+                self.b.mark(kind(&t));
             }
             None => self.copy_value(at, to, &t),
         }
         let len = self.b.iadd_imm(len, 1);
         self.b.store(len, list, 16);
+        self.b.mark(LIST);
     }
 
     /// Moves the last item of a list to `out`. Gives 0 if there is none.

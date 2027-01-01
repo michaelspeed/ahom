@@ -7,8 +7,12 @@
 //!
 //! Nothing here looks for the steps in which a number grows. It is enough that a question in the loop
 //! holds on the way to a check, and that larger numbers only make larger sums and products.
+//!
+//! What the first turn reads for sure, and no turn changes, is read before the loop as well. Most of
+//! that are the addresses and lengths of lists behind references.
 
 use crate::check::repeat;
+use std::collections::HashMap;
 use crate::native::code::{Block, Code, IntCC, One, Op, RARE, Step, Two, Type, Value};
 use crate::native::improve::{after, comes_from, gates, rounds, writes};
 use crate::native::low;
@@ -42,7 +46,8 @@ enum Ask {
     Less(usize, usize),
     /// A sum or a product fits into 64 bits.
     Fits(usize),
-    /// The step at this place of a block, which only reads what stays the same, gives this answer.
+    /// The step at this place of a block, which only reads what stays the same, gives this answer. Or
+    /// it does so in the first turn.
     Same(usize, usize, bool),
 }
 
@@ -62,8 +67,13 @@ struct Look {
     writes: &[u32],
     head: usize,
     inside: Vec<bool>,
-    /// The values that the loop writes.
+    /// The values that the loop writes, apart from those that are the same in each turn.
     own: Vec<bool>,
+    /// The steps that can be taken before the loop, for the first turn or for all: the block and the
+    /// place there.
+    early: HashMap<u32, (usize, usize)>,
+    /// Those that read memory, and give the same in each turn.
+    reads: Vec<(usize, usize)>,
     terms: Vec<Term>,
     asks: Vec<Ask>,
     /// Variables at the start of a turn, while it is looked for what the turn makes of them.
@@ -96,9 +106,9 @@ pub fn ahead(code: &mut Code, order: &[usize]) -> bool {
 
 /// Does it for one loop.
 fn one(code: &mut Code, head: usize, blocks: &[usize], before: &[Vec<usize>]) -> bool {
-    let checks = blocks.iter().any(|b| after(&code.blocks[*b]).iter().any(|n| {
-        n.is_some_and(|n| code.stops(n.0 as usize))
-    }));
+    let checks = blocks.iter().any(
+        |b| after(&code.blocks[*b]).iter().any(|n| { n.is_some_and(|n| code.stops(n.0 as usize)) }),
+    );
     if !checks {
         return false;
     }
@@ -120,6 +130,8 @@ fn one(code: &mut Code, head: usize, blocks: &[usize], before: &[Vec<usize>]) ->
         head,
         inside,
         own,
+        early: HashMap::new(),
+        reads: Vec::new(),
         terms: Vec::new(),
         asks: Vec::new(),
         open: Vec::new(),
@@ -128,6 +140,7 @@ fn one(code: &mut Code, head: usize, blocks: &[usize], before: &[Vec<usize>]) ->
     // The checks that are not needed: always, or if all answers are good.
     let mut always: Vec<(usize, Block)> = Vec::new();
     let mut maybe: Vec<(usize, Block)> = Vec::new();
+    look.first_turn(blocks);
     for b in blocks {
         let steps = &look.code.blocks[*b];
         let Some(Op::Branch(v, yes, no)) = steps.last().map(|s| &s.op) else { continue };
@@ -155,6 +168,7 @@ fn one(code: &mut Code, head: usize, blocks: &[usize], before: &[Vec<usize>]) ->
         }
     }
     let (terms, asks) = (take(&mut look.terms), take(&mut look.asks));
+    let (early, reads) = (take(&mut look.early), take(&mut look.reads));
     for (b, on) in &always {
         jump(code, *b, *on);
     }
@@ -167,8 +181,35 @@ fn one(code: &mut Code, head: usize, blocks: &[usize], before: &[Vec<usize>]) ->
             lead(&mut code.blocks[b], |n| if n == head { first.0 as usize } else { n });
         }
     }
-    let last = ask(code, first, head, &terms, &asks);
-    let copies = copy(code, blocks, &writes);
+    let mut made = Made { terms: &terms, early: &early, values: HashMap::new(), done: Vec::new() };
+    made.done.resize(terms.len(), None);
+    let last = ask(code, first, head, &mut made, &asks);
+    // What was read before the loop is not read again.
+    let mut known: Vec<(usize, usize, Value)> = Vec::new();
+    for (b, i) in reads {
+        let v = code.blocks[b][i].out.expect("it reads something");
+        known.push((b, i, made.value(code, v)));
+    }
+    code.jump(Block(head as u32), None);
+    // What only tells the mistakes of this loop has copies as well, so that it needs nothing from
+    // the loop as it was.
+    let mut whole = blocks.to_vec();
+    for b in blocks {
+        for n in after(&code.blocks[*b]) {
+            let Some(n) = n else { continue };
+            let n = n.0 as usize;
+            if code.stops(n)
+                    && !whole.contains(&n)
+                    && before[n].iter().all(|b| blocks.contains(b)) {
+                whole.push(n);
+            }
+        }
+    }
+    let copies = copy(code, &whole, &writes);
+    for (b, i, v) in known {
+        let b = copies.iter().find(|c| c.0 == b).expect("the whole loop has copies").1;
+        code.blocks[b][i].op = Op::One(One::Copy, v);
+    }
     for (b, on) in maybe {
         let to = copies.iter().find(|c| c.0 == on.0 as usize).map_or(on, |c| Block(c.1 as u32));
         let b = copies.iter().find(|c| c.0 == b).expect("the whole loop has copies").1;
@@ -241,8 +282,9 @@ fn copy(code: &mut Code, blocks: &[usize], writes: &[u32]) -> Vec<(usize, usize)
         }
     }
     let start = code.blocks.len();
-    let out: Vec<(usize, usize)> =
-        blocks.iter().enumerate().map(|(i, b)| (*b, start + i)).collect();
+    let out: Vec<
+        (usize, usize),
+    > = blocks.iter().enumerate().map(|(i, b)| (*b, start + i)).collect();
     for b in blocks {
         let mut steps = code.blocks[*b].clone();
         for s in steps.iter_mut() {
@@ -256,12 +298,20 @@ fn copy(code: &mut Code, blocks: &[usize], writes: &[u32]) -> Vec<(usize, usize)
     out
 }
 
+/// What was written before the loop so far.
+struct Made {
+    terms: &[Term],
+    early: &HashMap<u32, (usize, usize)>,
+    /// The new values for those of the loop.
+    values: HashMap<u32, Value>,
+    done: Vec<Option<Value>>,
+}
+
 /// Writes the questions from block `first` on, and gives the last block of them. A bad answer leads
 /// to the loop as it was.
-fn ask(code: &mut Code, first: Block, head: usize, terms: &[Term], asks: &[Ask]) -> usize {
+fn ask(code: &mut Code, first: Block, head: usize, made: &mut Made, asks: &[Ask]) -> usize {
     code.switch_to_block(first);
     let bad = Block(head as u32);
-    let mut made: Vec<Option<Value>> = repeat(&None, terms.len());
     let mut last = first;
     for a in asks {
         let next = code.create_block();
@@ -271,26 +321,32 @@ fn ask(code: &mut Code, first: Block, head: usize, terms: &[Term], asks: &[Ask])
                     Ask::Less(..) => IntCC::UnsignedLessThan,
                     _ => IntCC::UnsignedLessThanOrEqual,
                 };
-                let (x, y) = (term(code, terms, &mut made, *x), term(code, terms, &mut made, *y));
+                let (x, y) = (made.term(code, *x), made.term(code, *y));
                 let good = code.icmp(cc, x, y);
                 code.brif(good, next, bad);
             }
             Ask::Fits(t) => {
-                let (op, x, y) = match terms[*t] {
+                let (op, x, y) = match made.terms[*t] {
                     Term::Sum(x, y) => (Two::Add, x, y),
                     Term::Product(x, y) => (Two::Mul, x, y),
                     _ => panic("everything else fits"),
                 };
-                let (x, y) = (term(code, terms, &mut made, x), term(code, terms, &mut made, y));
+                let (x, y) = (made.term(code, x), made.term(code, y));
                 let (v, over) = code.checked(op, false, x, y);
-                made[*t] = Some(v);
+                made.done[*t] = Some(v);
                 code.brif(over, bad, next);
             }
             Ask::Same(b, i, good) => {
-                let (steps, from) = (code.blocks[*b][..*i + 1].to_vec(), *i);
-                let answer = match &steps[from].op {
-                    Op::Int(cc, x, y) => code.icmp(*cc, *x, *y),
-                    Op::Over(op, signed, x, y, _) => code.checked(*op, *signed, *x, *y).1,
+                let op = code.blocks[*b][*i].op.clone();
+                let answer = match &op {
+                    Op::Int(cc, x, y) => {
+                        let (x, y) = (made.value(code, *x), made.value(code, *y));
+                        code.icmp(*cc, x, y)
+                    }
+                    Op::Over(op, signed, x, y, _) => {
+                        let (x, y) = (made.value(code, *x), made.value(code, *y));
+                        code.checked(*op, *signed, x, y).1
+                    }
                     _ => panic("it is a question"),
                 };
                 if *good { code.brif(answer, next, bad) } else { code.brif(answer, bad, next) }
@@ -299,42 +355,66 @@ fn ask(code: &mut Code, first: Block, head: usize, terms: &[Term], asks: &[Ask])
         code.switch_to_block(next);
         last = next;
     }
-    code.jump(bad, None);
     last.0 as usize
 }
 
-/// Writes the steps for a number.
-fn term(code: &mut Code, terms: &[Term], made: &mut Vec<Option<Value>>, t: usize) -> Value {
-    if let Some(v) = made[t] {
-        return v;
+impl Made {
+    /// What a value of the loop is in the first turn.
+    fn value(&mut self, code: &mut Code, v: Value) -> Value {
+        if let Some(new) = self.values.get(&v.0) {
+            return *new;
+        }
+        let Some((b, i)) = self.early.get(&v.0).copied() else { return v };
+        let mut s = code.blocks[b][i].clone();
+        let mut from: Vec<Value> = Vec::new();
+        s.reads(|v| from.push(v));
+        let new: Vec<Value> = from.iter().map(|v| self.value(code, *v)).collect();
+        let mut at = 0;
+        s.rename(|_| {
+            at += 1;
+            new[at - 1]
+        });
+        let out = code.take_step(code.type_of(v), s);
+        self.values.insert(v.0, out);
+        out
     }
-    let v = match terms[t] {
-        Term::Number(n) => code.iconst(Type::I64, low(n as i128)),
-        Term::Given(v) => if code.type_of(v) == Type::I64 { v } else { code.uextend(Type::I64, v) },
-        Term::Below(x) => {
-            let x = term(code, terms, made, x);
-            code.iadd_imm(x, -1)
+
+    /// Writes the steps for a number.
+    fn term(&mut self, code: &mut Code, t: usize) -> Value {
+        if let Some(v) = self.done[t] {
+            return v;
         }
-        Term::Sum(x, y) => {
-            let (x, y) = (term(code, terms, made, x), term(code, terms, made, y));
-            code.iadd(x, y)
-        }
-        Term::Product(x, y) => {
-            let (x, y) = (term(code, terms, made, x), term(code, terms, made, y));
-            code.imul(x, y)
-        }
-        Term::Right(x, n) => {
-            let (x, n) = (term(code, terms, made, x), code.iconst(Type::I64, n as i64));
-            code.ushr(x, n)
-        }
-        Term::Larger(x, y) => {
-            let (x, y) = (term(code, terms, made, x), term(code, terms, made, y));
-            let more = code.icmp(IntCC::UnsignedGreaterThan, x, y);
-            code.select(more, x, y)
-        }
-    };
-    made[t] = Some(v);
-    v
+        let v = match self.terms[t] {
+            Term::Number(n) => code.iconst(Type::I64, low(n as i128)),
+            Term::Given(v) => {
+                let v = self.value(code, v);
+                if code.type_of(v) == Type::I64 { v } else { code.uextend(Type::I64, v) }
+            }
+            Term::Below(x) => {
+                let x = self.term(code, x);
+                code.iadd_imm(x, -1)
+            }
+            Term::Sum(x, y) => {
+                let (x, y) = (self.term(code, x), self.term(code, y));
+                code.iadd(x, y)
+            }
+            Term::Product(x, y) => {
+                let (x, y) = (self.term(code, x), self.term(code, y));
+                code.imul(x, y)
+            }
+            Term::Right(x, n) => {
+                let (x, n) = (self.term(code, x), code.iconst(Type::I64, n as i64));
+                code.ushr(x, n)
+            }
+            Term::Larger(x, y) => {
+                let (x, y) = (self.term(code, x), self.term(code, y));
+                let more = code.icmp(IntCC::UnsignedGreaterThan, x, y);
+                code.select(more, x, y)
+            }
+        };
+        self.done[t] = Some(v);
+        v
+    }
 }
 
 impl Look {
@@ -350,6 +430,111 @@ impl Look {
     /// Whether a value is written in one place only, which comes before all that read it.
     fn once(&self, v: Value) -> bool {
         self.writes[v.0 as usize] == 1 && !self.code.changes[v.0 as usize]
+    }
+
+    // The first turn
+
+    /// Follows the first turn as long as its way is known, and finds what it reads that stays the
+    /// same.
+    fn first_turn(&mut self, blocks: &[usize]) {
+        // What the loop changes in memory. Lists that get more room are not those that it reads,
+        // since the code for that says what it does to them.
+        let mut changes = 0u32;
+        for b in blocks {
+            let rare = self.code.is_rare(*b);
+            for s in self.steps(*b) {
+                let own = match &s.op {
+                    Op::Call(..) => s.site & RARE != 0,
+                    Op::StackStore(..) => rare,
+                    _ => false,
+                };
+                changes |= if own { 1 } else { s.changes() };
+            }
+        }
+        // Variables that still are what they were before the loop.
+        let mut old = repeat(&true, self.own.len());
+        let mut b = self.head;
+        let mut sure = true;
+        // Questions after the last read are not for this.
+        let mut needed = 0;
+        for _ in 0..blocks.len() {
+            let code = self.code;
+            let steps = &code.blocks[b][..];
+            for (i, s) in steps.iter().enumerate() {
+                let Some(out) = s.out else { continue };
+                if !self.once(out) {
+                    old[out.0 as usize] = false;
+                    continue;
+                }
+                let (mut same, mut first) = (true, true);
+                s.reads(|v| {
+                    let stays = self.stays(v);
+                    same = same && stays;
+                    let begins = self.early.contains_key(&v.0)
+                        || code.changes[v.0 as usize] && old[v.0 as usize];
+                    first = first && (stays || begins);
+                });
+                match &s.op {
+                    Op::Two(Two::UDiv | Two::URem | Two::SDiv | Two::SRem, ..) => continue,
+                    Op::One(..) | Op::Two(..) | Op::Data(_) if first => {}
+                    Op::Load(..) if same && sure && changes >> s.site & 1 == 0 => {
+                        self.reads.push((b, i));
+                        needed = self.asks.len();
+                    }
+                    _ => continue,
+                }
+                self.early.insert(out.0, (b, i));
+                if same {
+                    self.own[out.0 as usize] = false;
+                }
+            }
+            let (to, good) = match steps.last().map(|s| &s.op) {
+                Some(Op::Jump(to)) => (to.0 as usize, None),
+                Some(Op::Branch(v, yes, no)) => {
+                    let (x, y) = (yes.0 as usize, no.0 as usize);
+                    match (self.inside[x], self.inside[y]) {
+                        (true, false) => (x, Some((*v, true, code.stops(y)))),
+                        (false, true) => (y, Some((*v, false, code.stops(x)))),
+                        _ => break,
+                    }
+                }
+                _ => break,
+            };
+            if let Some((v, good, check)) = good && sure {
+                let count = self.asks.len();
+                self.work = WORK;
+                let at = steps.len() - 1;
+                sure = check && self.is(v, b, at, good);
+                if !sure {
+                    self.asks.truncate(count);
+                    sure = self.begins(v, b, at, good, &old);
+                }
+            }
+            if to == self.head || !sure {
+                break;
+            }
+            b = to;
+        }
+        self.asks.truncate(needed);
+    }
+
+    /// Asks a question of the first turn before the loop, if that can be done.
+    fn begins(&mut self, v: Value, b: usize, at: usize, good: bool, old: &[bool]) -> bool {
+        let code = self.code;
+        let Some(at) = code.blocks[b][..at].iter().rposition(|s| s.out == Some(v)) else {
+            return false;
+        };
+        let (Op::Int(_, x, y) | Op::Over(_, _, x, y, _)) = &code.blocks[b][at].op else {
+            return false;
+        };
+        for v in [*x, *y] {
+            let begins = code.changes[v.0 as usize] && old[v.0 as usize];
+            if !self.stays(v) && !begins && !self.early.contains_key(&v.0) {
+                return false;
+            }
+        }
+        self.ask(Ask::Same(b, at, good));
+        true
     }
 
     // Numbers before the loop
@@ -386,7 +571,9 @@ impl Look {
         }
         let out = match (self.terms[x], self.terms[y]) {
             (Term::Number(a), Term::Number(b)) => {
-                let fits = if op == Two::Add { a <= u64::MAX - b } else {
+                let fits = if op == Two::Add {
+                    a <= u64::MAX - b
+                } else {
                     a == 0 || b <= u64::MAX / a
                 };
                 if !fits {
@@ -409,9 +596,9 @@ impl Look {
                 return self.join(op, a, n, t);
             }
             _ => {
-                let out = self.add(if op == Two::Add { Term::Sum(x, y) } else {
-                    Term::Product(x, y)
-                });
+                let out = self.add(
+                    if op == Two::Add { Term::Sum(x, y) } else { Term::Product(x, y) },
+                );
                 self.ask(Ask::Fits(out));
                 out
             }
@@ -491,10 +678,72 @@ impl Look {
                 };
                 self.join(op, x, y, t).is_some()
             }
+            Op::Over(Two::Sub, false, x, y, _) if !good => match self.code.known(y) {
+                Some(n) => self.least(x, b, at, n),
+                None => false,
+            },
             Op::Two(Two::Or, x, y) if !good => self.is(x, b, at, false) && self.is(y, b, at, false),
             Op::Two(Two::And, x, y) if good => self.is(x, b, at, true) && self.is(y, b, at, true),
             _ => false,
         }
+    }
+
+    /// Whether a value is never below a number at step `at` of a block. In loops that is so if it
+    /// starts like that and only grows.
+    fn least(&mut self, v: Value, b: usize, at: usize, n: u64) -> bool {
+        if let Some(own) = self.code.known(v) {
+            return own >= n;
+        }
+        if self.stays(v) {
+            let (n, v) = (self.add(Term::Number(n)), self.given(v));
+            return self.at_most(n, v, false);
+        }
+        if self.work == 0 {
+            return false;
+        }
+        self.work -= 1;
+        if self.above(v, b, at) >= n {
+            return true;
+        }
+        let code = self.code;
+        if let Some(i) = code.blocks[b][..at].iter().rposition(|s| s.out == Some(v)) {
+            return match &code.blocks[b][i].op {
+                Op::One(One::Copy | One::UExtend, x) => self.least(*x, b, i, n),
+                // A sum that fits is not below its parts.
+                Op::Two(Two::Add, x, _) => {
+                    // How large it gets has nothing to do with the variables that are open here.
+                    let open = take(&mut self.open);
+                    let fits = self.most(v, b, i + 1).is_some();
+                    self.open = open;
+                    fits && self.least(*x, b, i, n)
+                }
+                _ => false,
+            };
+        }
+        if b == self.head {
+            if self.open.contains(&v) {
+                return true;
+            }
+            let (low, first) = (self.add(Term::Number(n)), self.given(v));
+            if !self.at_most(low, first, false) {
+                return false;
+            }
+        }
+        if b == self.head {
+            self.open.push(v);
+        }
+        let before = self.before;
+        let mut holds = true;
+        for p in &before[b] {
+            if self.inside[*p] {
+                let at = self.steps(*p).len() - 1;
+                holds = holds && self.least(v, *p, at, n);
+            }
+        }
+        if b == self.head {
+            self.open.pop();
+        }
+        holds
     }
 
     // How large values get
@@ -567,7 +816,8 @@ impl Look {
         match (a, b) {
             (Most::Unknown, _) | (_, Most::Unknown) => Most::Unknown,
             (Most::Before, Most::Before) => Most::Before,
-            (Most::Before, Most::Term(t, _)) | (Most::Term(t, _), Most::Before) => Most::Term(t, true),
+            (Most::Before, Most::Term(t, _))
+            | (Most::Term(t, _), Most::Before) => Most::Term(t, true),
             (Most::Term(x, p), Most::Term(y, q)) => Most::Term(self.larger(x, y), p || q),
         }
     }
@@ -606,9 +856,9 @@ impl Look {
         let op = self.steps(b)[i].op.clone();
         match op {
             Op::One(One::Copy | One::UExtend, x) => self.limit(x, b, i),
-            Op::Int(..) | Op::Float(..) | Op::Over(..) => {
-                Most::Term(self.add(Term::Number(1)), false)
-            }
+            Op::Int(..)
+            | Op::Float(..)
+            | Op::Over(..) => { Most::Term(self.add(Term::Number(1)), false) }
             Op::Select(_, x, y) => {
                 let (x, y) = (self.limit(x, b, i), self.limit(y, b, i));
                 self.either(x, y)
@@ -660,6 +910,10 @@ impl Look {
                 },
             },
             Op::Two(Two::Sub, x, _) if self.holds(v, b, i, at) => self.limit(x, b, i),
+            Op::Two(Two::Sub, x, y) => match self.code.known(y) {
+                Some(n) if n <= self.above(x, b, i) => self.limit(x, b, i),
+                _ => Most::Unknown,
+            },
             _ => Most::Unknown,
         }
     }
@@ -673,11 +927,43 @@ impl Look {
             return false;
         }
         match (&steps[i + 1].op, &steps[i + 2].op) {
-            (Op::Over(Two::Sub, false, _, _, d), Op::Branch(q, yes, _)) => {
-                *d == v && steps[i + 1].out == Some(*q) && self.code.stops(yes.0 as usize)
-            }
+            (
+                Op::Over(Two::Sub, false, _, _, d),
+                Op::Branch(q, yes, _),
+            ) => { *d == v && steps[i + 1].out == Some(*q) && self.code.stops(yes.0 as usize) }
             _ => false,
         }
+    }
+
+    /// A number that a value is not below at step `at` of a block, by the questions on the only way
+    /// there.
+    fn above(&self, v: Value, b: usize, at: usize) -> u64 {
+        let code = self.code;
+        let (mut b, mut at) = (b, at);
+        for _ in 0..6 {
+            if code.blocks[b][..at].iter().any(|s| s.out == Some(v)) {
+                return 0;
+            }
+            let [p] = &self.before[b][..] else { return 0 };
+            let steps = &code.blocks[*p][..];
+            let n = steps.len() - 1;
+            if let Op::Branch(q, yes, no) = &steps[n].op && yes != no {
+                let i = steps.iter().rposition(|s| s.out == Some(*q));
+                if let Some(i) = i && let Op::Int(cc, x, y) = &steps[i].op {
+                    let cc = if yes.0 as usize == b { *cc } else { opposite(*cc) };
+                    if let Some(n) = code.known(*y) && self.same(v, *x, steps, i) {
+                        match cc {
+                            IntCC::UnsignedGreaterThan if n < 1 << 32 => return n + 1,
+                            IntCC::UnsignedGreaterThanOrEqual => return n,
+                            IntCC::NotEqual if n == 0 => return 1,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            (b, at) = (*p, n);
+        }
+        0
     }
 
     /// What the question at the end of a block says about a value on the way to the next one.
@@ -695,7 +981,9 @@ impl Look {
             IntCC::UnsignedLessThanOrEqual => (*x, *y, false),
             IntCC::UnsignedGreaterThan => (*y, *x, true),
             IntCC::UnsignedGreaterThanOrEqual => (*y, *x, false),
-            IntCC::Equal => if self.same(v, *x, steps, at) { (*x, *y, false) } else {
+            IntCC::Equal => if self.same(v, *x, steps, at) {
+                (*x, *y, false)
+            } else {
                 (*y, *x, false)
             },
             _ => return None,
