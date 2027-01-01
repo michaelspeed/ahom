@@ -96,6 +96,7 @@
 - `expr.is_names` (now): the names of `x is Some(y)` can be used in what `&&` joins after it. In the condition of an `if` or a `while`, and in the guard of a `match`, they also reach the code that follows.
 - `expr.char_range` (now): `'a'..='z'` and `'a'..'z'` give the characters in between, which can be walked from both ends. Numbers that do not stand for a character are left out.
 - `fn.closures_as_one_type` (now): each closure has a type of its own. Where an array, an `if` or a `match` gives one of several closures, and nobody said which type it has, they become plain functions, so they cannot use variables from outside.
+- `fn.closure_traits` (now): a closure is `Owned`, `Steady`, `Copy` or `Clone` if what it uses allows that. This counts as well where only the bounds of an `impl` ask for it, as in `impl<F: Fn() + Owned> Job for F`.
 - `expr.question_in_closure` (now): `?` on an `Option` in a closure whose result nobody said makes that an `Option`, and `?` on a `Result` makes it a `Result` with this failure.
 - `expr.collect_and_ask` (now): `collect::<C>()` makes a `C` where its result is used at once as well, as in `collect::<Option<Vec<_>>>()?`.
 - `expr.of_type` (now): `<T as Trait>::name` is a function, constant or type that `T` has from `Trait`, and `<T>::name` is what `T::name` would be for a type with a simple name.

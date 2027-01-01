@@ -1,0 +1,103 @@
+//# owned_through_an_impl: error E0205 `closure` does not have `Run`
+trait Run: Owned {
+    fn run(&self) -> String;
+}
+
+impl<F: Fn() -> String + Owned> Run for F {
+    fn run(&self) -> String {
+        self()
+    }
+}
+
+fn make() -> Box<dyn Run> {
+    let s = "gone".to_string();
+    Box::new(|| s.clone())
+}
+
+fn main() {
+    println("{make().run()}");
+}
+
+//# copy: error E0205 `closure` does not have `Copy`
+fn twice<F: Fn() -> usize + Copy>(f: F) -> usize {
+    let a = f;
+    let b = f;
+    a() + b()
+}
+
+fn main() {
+    let s = "one owner".to_string();
+    println("{twice(move || s.len())}");
+}
+
+//# copy_through_an_impl: error E0205 `closure` does not have `Twice`
+trait Twice {
+    fn twice(self) -> usize;
+}
+
+impl<F: Fn() -> usize + Copy> Twice for F {
+    fn twice(self) -> usize {
+        let a = self;
+        let b = self;
+        a() + b()
+    }
+}
+
+fn main() {
+    let s = "one owner".to_string();
+    println("{(move || s.len()).twice()}");
+}
+
+//# repeated: error E0205 `closure` does not have `Copy`
+fn main() {
+    let s = "one owner".to_string();
+    let f = move || s.len();
+    let all = [f; 2];
+    println("{(all[0])()}");
+}
+
+//# fine: run
+trait Run: Owned {
+    fn run(&self) -> String;
+}
+
+impl<F: Fn() -> String + Owned> Run for F {
+    fn run(&self) -> String {
+        self()
+    }
+}
+
+trait Twice {
+    fn twice(self) -> usize;
+}
+
+impl<F: Fn() -> usize + Copy> Twice for F {
+    fn twice(self) -> usize {
+        let a = self;
+        let b = self;
+        a() + b()
+    }
+}
+
+fn make() -> Box<dyn Run> {
+    let s = "kept".to_string();
+    Box::new(move || s.clone())
+}
+
+fn main() {
+    println("{make().run()}");
+    let s = "abc".to_string();
+    println("{(|| s.len()).twice()}");
+    let n = 4usize;
+    let all = [move || n; 2];
+    println("{(all[0])() + (all[1])()}");
+    let t = "x".to_string();
+    let f = move || t.len();
+    let g = f.clone();
+    println("{f() + g()}");
+}
+
+//= kept
+//= 6
+//= 8
+//= 2

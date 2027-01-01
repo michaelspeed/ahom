@@ -1,11 +1,11 @@
 //! The last pass over a body, when every type is known.
 
-use crate::check::body::{Body, KindOf, Later, VarKind};
+use crate::check::body::{Body, KindOf, Later, VarKind, holds_closure};
 use crate::check::capture::Uses;
 use crate::check::exhaust::{Cx, P, lower};
 use crate::check::tir::{self, Arm, Bind, Expr, ExprKind, FnKind, Lit, Pat, PatKind, Stmt, TextPart};
 use crate::check::traits::Answer;
-use crate::check::ty::{Cap, FN, FN_MUT, IntTy, Ty};
+use crate::check::ty::{Cap, FN, FN_MUT, IntTy, TraitRef, Ty};
 use crate::ast::{BinOp, UnOp};
 use crate::diag::Diagnostic;
 use crate::source::Span;
@@ -67,6 +67,7 @@ impl Body {
 
     pub fn check_kinds(&mut self) {
         for (ty, tr, span) in take(&mut self.marks) {
+            let (ty, tr) = (self.ck.normalize(&self.full(&ty)), self.full_ref(&tr));
             if let Answer::No = self.ck.solve(&ty, &tr) {
                 self.refused(&ty, &tr, span);
             }
@@ -145,6 +146,10 @@ impl Body {
             Later::Has(ty, cap, span, why) => {
                 let ty = self.full(&ty);
                 if self.ck.has(&ty, cap, false) {
+                    if holds_closure(&ty) {
+                        let (id, _) = Cap::ALL.iter().enumerate().find(|c| c.1.1 == cap).unwrap();
+                        self.marks.push((ty, TraitRef { id, args: Vec::new() }, span));
+                    }
                     return;
                 }
                 let name = self.ck.show(&ty);
