@@ -4,6 +4,7 @@ use super::derive::lasting;
 use super::least;
 use super::ty::is_call;
 use std::collections::{HashMap};
+use crate::check::region::chosen_in;
 use crate::check::repeat;
 use crate::check::defs::{Checker, Def, FnDef, Generic, ImplDef, ModId, Ns, PathError, TyScope};
 use crate::check::tir::{Bind, ConstId, FnId};
@@ -1127,6 +1128,19 @@ impl Checker {
             }
         }
         let outer = self.enter(&preds);
+        // Who uses the trait does not see that `B` in `fn(&T) -> B` was chosen before.
+        let said = self.trait_impls[at].assoc.values();
+        let said: Vec<Ty> = [&ty].into_iter().chain(&tr.args).chain(said).cloned().collect();
+        let owned = |i: usize| self.env.iter().any(|p| match &p.ty {
+            Ty::Param(j, _) => *j == i && self.owned_trait(p.tr.id),
+            _ => false,
+        });
+        let open = |t: &Ty| chosen_in(self, t).into_iter().any(|i| !owned(i));
+        if said.iter().any(open) {
+            let message = "a function type in an `impl` cannot have a result with a type parameter that may be borrowed";
+            let d = Diagnostic::error("E0409", span, message);
+            self.diags.push(d.help("ask for `Owned`, as in `impl<B: Owned>`"));
+        }
         let full: Vec<Ty> = once(ty.clone()).chain(tr.args.clone()).collect();
         let supers = self.traits[tr.id].supers.clone();
         let bounds = self.traits[tr.id].assoc.iter().flat_map(|a| a.1.clone()).collect();

@@ -284,6 +284,62 @@ fn hides(ck: &Checker, ty: &Ty, seen: &mut Vec<AdtId>) -> bool {
     }
 }
 
+/// The type parameters in the results of functions in a type that take references, as in
+/// `fn(&T) -> B`. Whoever calls one relies on `B` being chosen before.
+pub fn chosen_in(ck: &Checker, decl: &Ty) -> Vec<usize> {
+    let mut found = Vec::new();
+    let refs = |t: &Ty| t.any(|t| match t {
+        Ty::Ref(..) | Ty::Iter(_) => true,
+        Ty::Dyn(tr, _) => !ck.owned_trait(tr.id),
+        Ty::Adt(id, _) => can_hold(ck, &Ty::Adt(*id, Vec::new()), &mut Vec::new()),
+        _ => false,
+    });
+    decl.map(
+        &mut |t| {
+            match t {
+                Ty::Fn(ps, r) if ps.iter().any(refs) => found.push((**r).clone()),
+                Ty::Dyn(
+                    tr,
+                    assoc,
+                ) if (FN..=FN_ONCE).contains(&tr.id) && tr.args.iter().any(refs) => {
+                    found.extend(assoc.iter().map(|a| a.1.clone()));
+                }
+                _ => {}
+            }
+            None
+        },
+    );
+    let mut out = Vec::new();
+    for r in &found {
+        r.map(
+            &mut |t| {
+                if let Ty::Param(i, _) = t {
+                    out.push(*i);
+                }
+                None
+            },
+        );
+    }
+    out
+}
+
+/// Whether a type has a function in it that can be called.
+pub fn has_calls(ty: &Ty) -> bool {
+    ty.any(|t| match t {
+        Ty::Fn(..) => true,
+        Ty::Dyn(tr, _) => (FN..=FN_ONCE).contains(&tr.id),
+        _ => false,
+    })
+}
+
+/// Whether something in a value can be changed through a shared reference, as in a `Lock`.
+pub fn shares(ck: &Checker, ty: &Ty) -> bool {
+    ty.any(|t| match t {
+        Ty::Adt(id, _) => puts_in(ck, *id).1,
+        _ => false,
+    })
+}
+
 /// Whether something can be put into a type through what it holds, and whether that is so even
 /// without a `&mut` in it.
 fn puts_in(ck: &Checker, id: AdtId) -> (bool, bool) {
@@ -1495,42 +1551,77 @@ impl Flow {
         }
     }
 
-    /// Whether `e` goes where a function is wanted whose result is a type parameter, as in
-    /// `f: fn(&T) -> B`, and gives something there that only lasts for one call. The one who calls
-    /// it relies on `B` being chosen before. `tys` are the type arguments of the declaration.
-    pub fn gives_late(&mut self, decl: &Ty, tys: &[Ty], e: &Expr) -> bool {
+    /// Whether `decl`, with `tys` for its type parameters, has a function in it whose result is such
+    /// a parameter, as in `fn(&T) -> B`, and stands for something that only lasts for one call.
+    fn late_in(&mut self, decl: &Ty, tys: &[Ty]) -> bool {
+        let chosen = chosen_in(self.ck, decl);
+        // What is a type parameter here as well was chosen before.
+        chosen.into_iter().any(|i| tys.get(i).is_some_and(|t| self.from_params(t).contains(&false)))
+    }
+
+    /// Whether someone who has a value of the type `decl` can change a function in it that belongs
+    /// to someone else, who relies on what `late_in` says.
+    fn lends(&mut self, decl: &Ty, tys: &[Ty]) -> bool {
+        if tys.is_empty() {
+            return false;
+        }
         let ck = self.ck;
         let mut found = Vec::new();
         decl.map(
             &mut |t| {
                 match t {
-                    Ty::Fn(ps, r) => found.push((ps.clone(), (**r).clone())),
-                    Ty::Dyn(tr, assoc) if (FN..=FN_ONCE).contains(&tr.id) => {
-                        found.extend(assoc.iter().map(|a| (tr.args.clone(), a.1.clone())));
+                    Ty::Ref(m, held) if *m || shares(ck, held) => found.push((**held).clone()),
+                    Ty::Adt(id, args) if !args.is_empty() && puts_in(ck, *id).0 => {
+                        found.extend(args.iter().cloned());
+                    }
+                    Ty::Opaque(..) => {
+                        for p in ck.own_bounds(t) {
+                            found.extend(p.tr.args.iter().cloned());
+                            found.extend(p.assoc.iter().map(|a| a.1.clone()));
+                        }
                     }
                     _ => {}
                 }
                 None
             },
         );
-        let mut chosen = Vec::new();
-        for (ps, r) in &found {
-            if ps.iter().any(|p| self.shared.has_own(ck, p)) {
-                r.map(
-                    &mut |t| {
-                        if let Ty::Param(i, _) = t {
-                            chosen.push(*i);
-                        }
-                        None
-                    },
-                );
-            }
+        found.iter().any(|t| self.late_in(t, tys))
+    }
+
+    /// The same for what a function gives back, and for what it does with the functions that it
+    /// gets: these could change what they are lent, and what they give back is taken for more than
+    /// it is.
+    pub fn call_lends(&mut self, id: FnId, tys: &[Ty]) -> bool {
+        if tys.is_empty() {
+            return false;
         }
-        // What is a type parameter here as well was chosen before.
-        let late = chosen.into_iter().any(
-            |i| tys.get(i).is_some_and(|t| self.from_params(t).contains(&false)),
-        );
-        if !late {
+        let f = &self.ck.fns[id];
+        if self.lends(&f.ret, tys) {
+            return true;
+        }
+        let preds = f.all_preds();
+        preds.iter().any(|p| {
+            p.tr.args.iter().any(|t| self.lends(t, tys))
+                || p.assoc.iter().any(|a| self.late_in(&a.1, tys))
+        })
+    }
+
+    /// The same for a field of a struct or enum, which is used as it is, or with `changed` in a way
+    /// that can change it.
+    pub fn field_lends(&mut self, ty: &Ty, variant: usize, i: usize, changed: bool) -> bool {
+        let Ty::Adt(id, tys) = ty else { return false };
+        if tys.is_empty() {
+            return false;
+        }
+        let decl = &self.ck.adts[*id].variants[variant].fields[i].ty;
+        self.lends(decl, tys) || changed && self.late_in(decl, tys)
+    }
+
+    /// Whether `e` goes where a function is wanted whose result is a type parameter, as in
+    /// `f: fn(&T) -> B`, and gives something there that only lasts for one call. The one who calls
+    /// it relies on `B` being chosen before. `tys` are the type arguments of the declaration.
+    pub fn gives_late(&mut self, decl: &Ty, tys: &[Ty], e: &Expr) -> bool {
+        if tys.is_empty() || !self.late_in(decl, tys) {
             return false;
         }
         let mut at = e;
@@ -1555,14 +1646,13 @@ impl Flow {
     /// The same for what gets into a part of a struct, as in `h.f = e`. Whoever can change the part
     /// could put in anything that has its type, so `&mut h.f` counts as well.
     pub fn part_gives_late(&mut self, place: &Expr, e: &Expr) -> bool {
-        let calls = place.ty.any(|t| match t {
-            Ty::Fn(..) => true,
-            Ty::Dyn(tr, _) => (FN..=FN_ONCE).contains(&tr.id),
-            _ => false,
-        });
+        let calls = has_calls(&place.ty);
         let mut at = place;
         while calls {
-            let (ExprKind::Field(inner, _) | ExprKind::Index(inner, _)) = &at.kind else { break };
+            let (ExprKind::Field(inner, _)
+            | ExprKind::Index(inner, _)
+            | ExprKind::Slice(inner, _)
+            | ExprKind::Deref(inner)) = &at.kind else { break };
             if let (ExprKind::Field(_, i), Ty::Adt(id, tys)) = (&at.kind, &inner.ty)
                 && !self.ck.adts[*id].is_enum
                     && self.gives_late(&self.ck.adts[*id].variants[0].fields[*i].ty, tys, e) {

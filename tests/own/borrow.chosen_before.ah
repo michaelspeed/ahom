@@ -154,3 +154,720 @@ fn main() {
 }
 
 //= 15 2 bc
+
+//# through_a_pattern: error E0409 only lasts for one call
+use std::sync::Lock;
+
+fn some(s: &String) -> Option<&String> {
+    Some(s)
+}
+
+struct Holder<B> {
+    f: fn(&String) -> B,
+    last: B,
+}
+
+fn call<B>(h: &Holder<B>) -> B {
+    let short = "a text that ends here and is long".to_string();
+    (h.f)(&short)
+}
+
+fn main() {
+    let long = "long".to_string();
+    let mut h = Holder { f: |_| None, last: Some(&long) };
+    {
+        let Holder { f, .. } = &mut h;
+        *f = some;
+    }
+    let kept = call(&h);
+    let other = "something else entirely, also long".to_string();
+    println("{kept:?} {other}");
+}
+
+//# through_if_let: error E0409 only lasts for one call
+use std::sync::Lock;
+
+fn some(s: &String) -> Option<&String> {
+    Some(s)
+}
+
+struct Holder<B> {
+    f: fn(&String) -> B,
+    last: B,
+}
+
+fn call<B>(h: &Holder<B>) -> B {
+    let short = "a text that ends here and is long".to_string();
+    (h.f)(&short)
+}
+
+fn main() {
+    let long = "long".to_string();
+    let mut h = Holder { f: |_| None, last: Some(&long) };
+    if let Holder { f, last: Some(_) } = &mut h {
+        *f = some;
+    }
+    let kept = call(&h);
+    let other = "something else entirely, also long".to_string();
+    println("{kept:?} {other}");
+}
+
+//# through_a_tuple: error E0409 only lasts for one call
+use std::sync::{Lock, Shared};
+
+fn some(s: &String) -> Option<&String> {
+    Some(s)
+}
+
+fn none<B>(s: &String) -> Option<B> {
+    let _ = s;
+    None
+}
+
+struct Holder<B> {
+    f: (fn(&String) -> Option<B>, u8),
+    last: B,
+}
+
+fn make<B>(last: B) -> Holder<B> {
+    let first: fn(&String) -> Option<B> = none;
+    Holder { f: (first, 1), last }
+}
+
+fn call<B>(h: &Holder<B>) -> Option<B> {
+    let short = "a text that ends here and is long".to_string();
+    (h.f.0)(&short)
+}
+
+fn main() {
+    let long = "long".to_string();
+    let mut h = make(&long);
+    {
+        let Holder { f: (f, _), .. } = &mut h;
+        *f = some;
+    }
+    let kept = call(&h);
+    let other = "something else entirely, also long".to_string();
+    println("{kept:?} {other}");
+}
+
+//# in_a_box: error E0409 only lasts for one call
+use std::sync::{Lock, Shared};
+
+fn some(s: &String) -> Option<&String> {
+    Some(s)
+}
+
+fn none<B>(s: &String) -> Option<B> {
+    let _ = s;
+    None
+}
+
+struct Holder<B> {
+    f: Box<fn(&String) -> Option<B>>,
+    last: B,
+}
+
+fn make<B>(last: B) -> Holder<B> {
+    let first: fn(&String) -> Option<B> = none;
+    Holder { f: Box::new(first), last }
+}
+
+fn call<B>(h: &Holder<B>) -> Option<B> {
+    let short = "a text that ends here and is long".to_string();
+    (*h.f)(&short)
+}
+
+fn main() {
+    let long = "long".to_string();
+    let mut h = make(&long);
+    *h.f = some;
+    let kept = call(&h);
+    let other = "something else entirely, also long".to_string();
+    println("{kept:?} {other}");
+}
+
+//# in_a_list: error E0409 only lasts for one call
+use std::sync::{Lock, Shared};
+
+fn some(s: &String) -> Option<&String> {
+    Some(s)
+}
+
+fn none<B>(s: &String) -> Option<B> {
+    let _ = s;
+    None
+}
+
+struct Holder<B> {
+    f: Vec<fn(&String) -> Option<B>>,
+    last: B,
+}
+
+fn make<B>(last: B) -> Holder<B> {
+    let first: fn(&String) -> Option<B> = none;
+    Holder { f: Vec::from([first]), last }
+}
+
+fn call<B>(h: &Holder<B>) -> Option<B> {
+    let short = "a text that ends here and is long".to_string();
+    (h.f[0])(&short)
+}
+
+fn main() {
+    let long = "long".to_string();
+    let mut h = make(&long);
+    h.f[0] = some;
+    let kept = call(&h);
+    let other = "something else entirely, also long".to_string();
+    println("{kept:?} {other}");
+}
+
+//# items_of_a_list: error E0409 only lasts for one call
+use std::sync::{Lock, Shared};
+
+fn some(s: &String) -> Option<&String> {
+    Some(s)
+}
+
+fn none<B>(s: &String) -> Option<B> {
+    let _ = s;
+    None
+}
+
+struct Holder<B> {
+    f: Vec<fn(&String) -> Option<B>>,
+    last: B,
+}
+
+fn make<B>(last: B) -> Holder<B> {
+    let first: fn(&String) -> Option<B> = none;
+    Holder { f: Vec::from([first]), last }
+}
+
+fn call<B>(h: &Holder<B>) -> Option<B> {
+    let short = "a text that ends here and is long".to_string();
+    (h.f[0])(&short)
+}
+
+fn main() {
+    let long = "long".to_string();
+    let mut h = make(&long);
+    for f in h.f.iter_mut() {
+        *f = some;
+    }
+    let kept = call(&h);
+    let other = "something else entirely, also long".to_string();
+    println("{kept:?} {other}");
+}
+
+//# in_a_lock: error E0409 only lasts for one call
+use std::sync::{Lock, Shared};
+
+fn some(s: &String) -> Option<&String> {
+    Some(s)
+}
+
+fn none<B>(s: &String) -> Option<B> {
+    let _ = s;
+    None
+}
+
+struct Holder<B> {
+    f: Lock<fn(&String) -> Option<B>>,
+    last: B,
+}
+
+fn make<B>(last: B) -> Holder<B> {
+    let first: fn(&String) -> Option<B> = none;
+    Holder { f: Lock::new(first), last }
+}
+
+fn call<B>(h: &Holder<B>) -> Option<B> {
+    let short = "a text that ends here and is long".to_string();
+    h.f.with(|f| (*f)(&short))
+}
+
+fn main() {
+    let long = "long".to_string();
+    let mut h = make(&long);
+    h.f.with(|f| *f = some);
+    let kept = call(&h);
+    let other = "something else entirely, also long".to_string();
+    println("{kept:?} {other}");
+}
+
+//# in_a_lock_by_pattern: error E0409 only lasts for one call
+use std::sync::{Lock, Shared};
+
+fn some(s: &String) -> Option<&String> {
+    Some(s)
+}
+
+fn none<B>(s: &String) -> Option<B> {
+    let _ = s;
+    None
+}
+
+struct Holder<B> {
+    f: Lock<fn(&String) -> Option<B>>,
+    last: B,
+}
+
+fn make<B>(last: B) -> Holder<B> {
+    let first: fn(&String) -> Option<B> = none;
+    Holder { f: Lock::new(first), last }
+}
+
+fn call<B>(h: &Holder<B>) -> Option<B> {
+    let short = "a text that ends here and is long".to_string();
+    h.f.with(|f| (*f)(&short))
+}
+
+fn main() {
+    let long = "long".to_string();
+    let mut h = make(&long);
+    {
+        let Holder { f, .. } = &h;
+        f.with(|f| *f = some);
+    }
+    let kept = call(&h);
+    let other = "something else entirely, also long".to_string();
+    println("{kept:?} {other}");
+}
+
+//# in_a_shared_lock: error E0409 only lasts for one call
+use std::sync::{Lock, Shared};
+
+fn some(s: &String) -> Option<&String> {
+    Some(s)
+}
+
+fn none<B>(s: &String) -> Option<B> {
+    let _ = s;
+    None
+}
+
+struct Holder<B> {
+    f: Shared<Lock<fn(&String) -> Option<B>>>,
+    last: B,
+}
+
+fn make<B>(last: B) -> Holder<B> {
+    let first: fn(&String) -> Option<B> = none;
+    Holder { f: Shared::new(Lock::new(first)), last }
+}
+
+fn call<B>(h: &Holder<B>) -> Option<B> {
+    let short = "a text that ends here and is long".to_string();
+    h.f.with(|f| (*f)(&short))
+}
+
+fn main() {
+    let long = "long".to_string();
+    let mut h = make(&long);
+    {
+        let l = h.f.clone();
+        l.with(|f| *f = some);
+    }
+    let kept = call(&h);
+    let other = "something else entirely, also long".to_string();
+    println("{kept:?} {other}");
+}
+
+//# lent_by_a_function: error E0409 only lasts for one call
+use std::sync::Lock;
+
+fn some(s: &String) -> Option<&String> {
+    Some(s)
+}
+
+struct Holder<B> {
+    f: fn(&String) -> B,
+    last: B,
+}
+
+fn part<B>(h: &mut Holder<B>) -> &mut fn(&String) -> B {
+    &mut h.f
+}
+
+fn call<B>(h: &Holder<B>) -> B {
+    let short = "a text that ends here and is long".to_string();
+    (h.f)(&short)
+}
+
+fn main() {
+    let long = "long".to_string();
+    let mut h = Holder { f: |_| None, last: Some(&long) };
+    *part(&mut h) = some;
+    let kept = call(&h);
+    let other = "something else entirely, also long".to_string();
+    println("{kept:?} {other}");
+}
+
+//# lent_in_a_struct: error E0409 only lasts for one call
+use std::sync::Lock;
+
+fn some(s: &String) -> Option<&String> {
+    Some(s)
+}
+
+struct Holder<B> {
+    f: fn(&String) -> B,
+    last: B,
+}
+
+struct Part<T> {
+    at: &mut T,
+}
+
+fn part<B>(h: &mut Holder<B>) -> Part<fn(&String) -> B> {
+    Part { at: &mut h.f }
+}
+
+fn call<B>(h: &Holder<B>) -> B {
+    let short = "a text that ends here and is long".to_string();
+    (h.f)(&short)
+}
+
+fn main() {
+    let long = "long".to_string();
+    let mut h = Holder { f: |_| None, last: Some(&long) };
+    {
+        let p = part(&mut h);
+        *p.at = some;
+    }
+    let kept = call(&h);
+    let other = "something else entirely, also long".to_string();
+    println("{kept:?} {other}");
+}
+
+//# lent_by_a_field: error E0409 only lasts for one call
+use std::sync::Lock;
+
+fn some(s: &String) -> Option<&String> {
+    Some(s)
+}
+
+struct Holder<B> {
+    f: fn(&String) -> B,
+    last: B,
+}
+
+struct Hand<B> {
+    at: &mut fn(&String) -> B,
+}
+
+fn hand<B>(h: &mut Holder<B>) -> Hand<B> {
+    Hand { at: &mut h.f }
+}
+
+fn call<B>(h: &Holder<B>) -> B {
+    let short = "a text that ends here and is long".to_string();
+    (h.f)(&short)
+}
+
+fn main() {
+    let long = "long".to_string();
+    let mut h = Holder { f: |_| None, last: Some(&long) };
+    {
+        let p = hand(&mut h);
+        let at = p.at;
+        *at = some;
+    }
+    let kept = call(&h);
+    let other = "something else entirely, also long".to_string();
+    println("{kept:?} {other}");
+}
+
+//# lent_to_a_closure: error E0409 only lasts for one call
+use std::sync::Lock;
+
+fn some(s: &String) -> Option<&String> {
+    Some(s)
+}
+
+struct Holder<B> {
+    f: fn(&String) -> B,
+    last: B,
+}
+
+fn lend<B>(h: &mut Holder<B>, f: impl FnOnce(&mut fn(&String) -> B)) {
+    f(&mut h.f)
+}
+
+fn call<B>(h: &Holder<B>) -> B {
+    let short = "a text that ends here and is long".to_string();
+    (h.f)(&short)
+}
+
+fn main() {
+    let long = "long".to_string();
+    let mut h = Holder { f: |_| None, last: Some(&long) };
+    lend(&mut h, |f| *f = some);
+    let kept = call(&h);
+    let other = "something else entirely, also long".to_string();
+    println("{kept:?} {other}");
+}
+
+//# given_back_by_a_closure: error E0409 only lasts for one call
+use std::sync::{Lock, Shared};
+
+fn some(s: &String) -> Option<&String> {
+    Some(s)
+}
+
+fn none<B>(s: &String) -> Option<B> {
+    let _ = s;
+    None
+}
+
+struct Holder<B> {
+    f: fn(&String) -> Option<B>,
+    last: B,
+}
+
+fn make<B>(last: B) -> Holder<B> {
+    let first: fn(&String) -> Option<B> = none;
+    Holder { f: first, last }
+}
+
+fn ask<B>(x: B, f: impl FnOnce() -> fn(&String) -> Option<B>) -> Option<B> {
+    let _ = x;
+    let short = "a text that ends here, as well".to_string();
+    f()(&short)
+}
+
+fn twice(long: &String) needs { Stdio } {
+    let kept = ask(long, || some);
+    let other = "something else, and that is long".to_string();
+    println("{kept:?} {other}");
+}
+
+fn call<B>(h: &Holder<B>) -> Option<B> {
+    let short = "a text that ends here and is long".to_string();
+    (h.f)(&short)
+}
+
+fn main() {
+    let long = "long".to_string();
+    let mut h = make(&long);
+
+    let kept = call(&h);
+    let other = "something else entirely, also long".to_string();
+    println("{kept:?} {other}");
+    twice(&long);
+}
+
+//# behind_dyn: error E0409 only lasts for one call
+use std::sync::Lock;
+
+fn some(s: &String) -> Option<&String> {
+    Some(s)
+}
+
+struct Holder<B> {
+    f: Box<dyn Fn(&String) -> B>,
+    last: B,
+}
+
+fn call<B>(h: &Holder<B>) -> B {
+    let short = "a text that ends here and is long".to_string();
+    (h.f)(&short)
+}
+
+fn main() {
+    let long = "long".to_string();
+    let mut h = Holder { f: Box::new(|_| None), last: Some(&long) };
+    {
+        let Holder { f, .. } = &mut h;
+        *f = Box::new(some);
+    }
+    let kept = call(&h);
+    let other = "something else entirely, also long".to_string();
+    println("{kept:?} {other}");
+}
+
+//# in_an_associated_type: error E0409 may be borrowed
+use std::sync::Lock;
+
+fn some(s: &String) -> Option<&String> {
+    Some(s)
+}
+
+struct Holder<B> {
+    f: fn(&String) -> B,
+    last: B,
+}
+
+trait Parts {
+    type T;
+    fn part(&mut self) -> &mut Self::T;
+}
+
+impl<B> Parts for Holder<B> {
+    type T = fn(&String) -> B;
+
+    fn part(&mut self) -> &mut fn(&String) -> B {
+        &mut self.f
+    }
+}
+
+fn call<B>(h: &Holder<B>) -> B {
+    let short = "a text that ends here and is long".to_string();
+    (h.f)(&short)
+}
+
+fn main() {
+    let long = "long".to_string();
+    let mut h = Holder { f: |_| None, last: Some(&long) };
+    *h.part() = some;
+    let kept = call(&h);
+    let other = "something else entirely, also long".to_string();
+    println("{kept:?} {other}");
+}
+
+//# impl_for_functions: error E0409 may be borrowed
+use std::sync::{Lock, Shared};
+
+fn some(s: &String) -> Option<&String> {
+    Some(s)
+}
+
+fn none<B>(s: &String) -> Option<B> {
+    let _ = s;
+    None
+}
+
+struct Holder<B> {
+    f: fn(&String) -> Option<B>,
+    last: B,
+}
+
+fn make<B>(last: B) -> Holder<B> {
+    let first: fn(&String) -> Option<B> = none;
+    Holder { f: first, last }
+}
+
+trait Run<B> {
+    fn run(&self) -> Option<B>;
+}
+
+impl<B> Run<B> for fn(&String) -> Option<B> {
+    fn run(&self) -> Option<B> {
+        let short = "a text that ends here, as well".to_string();
+        (*self)(&short)
+    }
+}
+
+fn call<B>(h: &Holder<B>) -> Option<B> {
+    let short = "a text that ends here and is long".to_string();
+    (h.f)(&short)
+}
+
+fn main() {
+    let long = "long".to_string();
+    let mut h = make(&long);
+    let g: fn(&String) -> Option<&String> = some;
+    let x: Option<&String> = g.run();
+    println("{x:?}");
+    let kept = call(&h);
+    let other = "something else entirely, also long".to_string();
+    println("{kept:?} {other}");
+}
+
+//# harmless_through_a_pattern: run
+use std::sync::Lock;
+
+fn some(s: &String) -> Option<&String> {
+    Some(s)
+}
+
+struct Holder<B> {
+    f: fn(&String) -> B,
+    last: B,
+}
+
+fn len(s: &String) -> usize {
+    s.len()
+}
+
+fn call<B>(h: &Holder<B>) -> B {
+    let short = "a text that ends here and is long".to_string();
+    (h.f)(&short)
+}
+
+fn main() {
+    let long = "long".to_string();
+    let mut h = Holder { f: |_| 0, last: long.len() };
+    {
+        let Holder { f, .. } = &mut h;
+        *f = len;
+    }
+    let kept = call(&h);
+    let other = "something else entirely, also long".to_string();
+    println("{kept:?} {other}");
+}
+
+//= 33 something else entirely, also long
+
+//# only_read: run
+use std::sync::{Lock, Shared};
+
+fn some(s: &String) -> Option<&String> {
+    Some(s)
+}
+
+fn none<B>(s: &String) -> Option<B> {
+    let _ = s;
+    None
+}
+
+struct Holder<B> {
+    f: Vec<fn(&String) -> Option<B>>,
+    last: B,
+}
+
+fn make<B>(last: B) -> Holder<B> {
+    let first: fn(&String) -> Option<B> = none;
+    Holder { f: Vec::from([first]), last }
+}
+
+fn call<B>(h: &Holder<B>) -> Option<B> {
+    let short = "a text that ends here and is long".to_string();
+    (h.f[0])(&short)
+}
+
+fn main() {
+    let long = "long".to_string();
+    let mut h = make(&long);
+    println("{h.f.len()} {(h.f[0])(&long):?}");
+    let Holder { f, .. } = &h;
+    println("{f.len()}");
+    let kept = call(&h);
+    let other = "something else entirely, also long".to_string();
+    println("{kept:?} {other}");
+}
+
+//= 1 None
+//= 1
+//= None something else entirely, also long
+
+//# impl_for_functions_with_owned_results: run
+trait Ask<B> {
+    fn ask(&self) -> B;
+}
+
+impl<B: Owned> Ask<B> for fn(&String) -> B {
+    fn ask(&self) -> B {
+        let short = "four".to_string();
+        (*self)(&short)
+    }
+}
+
+fn main() {
+    let f: fn(&String) -> usize = String::len;
+    println("{f.ask()}");
+}
+
+//= 4

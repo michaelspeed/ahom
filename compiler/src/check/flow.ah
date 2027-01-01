@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use crate::check::repeat;
 use crate::check::defs::Checker;
-use crate::check::region::{rest, Region, Regs, Shared, Slot};
+use crate::check::region::{has_calls, rest, Region, Regs, Shared, shares, Slot};
 use crate::check::tir::{
     self,
     Arm,
@@ -480,6 +480,9 @@ impl Flow {
                 p
             }
             ExprKind::Field(inner, i) => {
+                if has_calls(&ty) && self.field_lends(&inner.ty, 0, *i, false) {
+                    self.short.push(e.span);
+                }
                 let p = self.place(inner);
                 self.field(&p, &inner.ty, 0, *i, &ty)
             }
@@ -558,7 +561,9 @@ impl Flow {
         }
         match &mut e.kind {
             ExprKind::Ref(m, inner) => {
-                if *m && self.part_gives_late(inner, inner) {
+                if has_calls(&inner.ty)
+                        && (*m || shares(self.ck, &inner.ty))
+                        && self.part_gives_late(inner, inner) {
                     self.short.push(inner.span);
                 }
                 let p = self.place(inner);
@@ -642,6 +647,9 @@ impl Flow {
                     if self.gives_late(decl, targs, e) {
                         self.short.push(e.span);
                     }
+                }
+                if self.call_lends(*id, targs) {
+                    self.short.push(span);
                 }
                 let out = self.call(*id, targs, &vs, &tys, &ty);
                 self.returned(&ty, out)
@@ -1284,6 +1292,30 @@ impl Flow {
         }
     }
 
+    /// Whether a pattern gives a name to something, and whether that can be changed through it.
+    fn takes(&self, pat: &Pat) -> Option<bool> {
+        let most = |ps: &mut dyn Iterator<Item = &Pat>| ps.filter_map(|p| self.takes(p)).max();
+        match &pat.kind {
+            PatKind::Wild | PatKind::Lit(_) | PatKind::Range(..) => None,
+            PatKind::Bind(_, how, sub) => {
+                let own = match how {
+                    Bind::Ref(m) => *m || shares(self.ck, &pat.ty),
+                    _ => false,
+                };
+                let inner = sub.as_ref().and_then(|p| self.takes(p));
+                Some(own || inner == Some(true))
+            }
+            PatKind::Deref(p) => self.takes(p),
+            PatKind::Tuple(ps)
+            | PatKind::Variant(_, _, ps)
+            | PatKind::Or(ps) => { most(&mut ps.iter()) }
+            PatKind::Slice(front, back) => {
+                let back = back.iter().flat_map(|(m, b)| m.iter().map(|m| &**m).chain(b));
+                most(&mut front.iter().chain(back))
+            }
+        }
+    }
+
     /// Gives the names in a pattern their values.
     fn bind(&mut self, pat: &Pat, p: &Place, moves: bool) {
         match &pat.kind {
@@ -1306,6 +1338,14 @@ impl Flow {
             }
             PatKind::Deref(sub) => self.bind(sub, &self.target(p, &pat.ty), moves),
             PatKind::Tuple(_) | PatKind::Variant(..) | PatKind::Slice(..) => {
+                if let PatKind::Variant(_, variant, subs) = &pat.kind {
+                    for (i, sub) in subs.iter().enumerate() {
+                        let Some(changed) = self.takes(sub) else { continue };
+                        if has_calls(&sub.ty) && self.field_lends(&pat.ty, *variant, i, changed) {
+                            self.short.push(sub.span);
+                        }
+                    }
+                }
                 let whole = moves && p.exact == p.path.len() && self.ck.is_linear(&pat.ty);
                 for (sub, p) in self.parts(pat, p) {
                     self.bind(sub, &p, moves);

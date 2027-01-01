@@ -228,7 +228,7 @@ pub struct FnDef {
 
 impl FnDef {
     /// The bounds that are in force inside of it.
-    fn all_preds(&self) -> Vec<Pred> {
+    pub fn all_preds(&self) -> Vec<Pred> {
         self.outer_preds.iter().chain(&self.preds).cloned().collect()
     }
 
