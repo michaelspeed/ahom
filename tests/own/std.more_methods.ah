@@ -1,0 +1,205 @@
+//# numbers: run
+use std::number::Whole;
+
+fn mean<T: Whole>(xs: &[T]) -> T {
+    let mut t = T::default();
+    let mut n = T::default();
+    for x in xs {
+        t += *x;
+        n += T::highest() / T::highest();
+    }
+    t / n
+}
+
+fn main() {
+    println(
+        "{5u8.count_zeros()} {(-1i16).leading_ones()} {7u32.trailing_ones()} {1u8.reverse_bits()} {0x1234u16.swap_bytes():x} {(-2i8).rotate_left(1)} {0x0fi32.rotate_right(4):x} {1i32.checked_shl(32):?} {1i32.checked_shl(31):?} {(-8i32).checked_shr(1):?} {1u8.wrapping_shl(9)} {(-8i64).wrapping_shr(65)}",
+    );
+    println(
+        "{1000i32.ilog2()} {1000u64.ilog10()} {999i64.ilog10()} {81u8.ilog(3)} {0i32.checked_ilog2():?} {99i32.isqrt()} {(-7i32).midpoint(4)} {(-7i32).midpoint(-4)} {i32::MAX.midpoint(i32::MAX - 2)} {250u8.midpoint(253)} {7u32.next_multiple_of(4)} {250u8.checked_next_multiple_of(100):?} {12u8.is_multiple_of(4)} {i32::MIN.is_multiple_of(-1)} {200u8.checked_next_power_of_two():?} {100u8.checked_next_power_of_two():?}",
+    );
+    println(
+        "{3u8.wrapping_pow(7)} {(-3i32).wrapping_pow(3)} {i8::MIN.wrapping_div(-1)} {i8::MIN.wrapping_rem(-1)} {i8::MIN.wrapping_abs()} {7i8.wrapping_div(2)} {(-1i32).cast_unsigned()} {u8::MAX.cast_signed()} {(-10i8).saturating_pow(3)} {10i8.saturating_pow(3)} {10u8.saturating_pow(3)} {2i32.overflowing_pow(31):?} {(-7i32).checked_div_euclid(2):?} {(-7i32).checked_rem_euclid(2):?} {i8::MIN.saturating_neg()} {i8::MIN.overflowing_neg():?} {mean(&[1i128, 2, 6])} {mean(&[3u8, 5])} {i16::lowest()} {u64::highest()}",
+    );
+    println(
+        "{4.0.recip()} {(-0.0f64).is_sign_positive()} {1e-310f64.is_subnormal()} {1e-310f64.is_normal()} {1.0f32.is_normal()} {(-7.5f64).rem_euclid(2.0)} {(-7.5f64).div_euclid(2.0)} {[0.5, 1.5, 2.5, -0.5, -1.5, 2.4].map(|x: f64| x.round_ties_even()):?} {1.0.midpoint(4.0)} {f64::from_be_bytes(1.5f64.to_be_bytes())} {f32::from_le_bytes((-1.5f32).to_le_bytes())}",
+    );
+    println(
+        "{1u8.wrapping_shl(9)} {1u8.unbounded_shl(9)} {(-8i64).wrapping_shr(65)} {(-8i64).unbounded_shr(99)} {8u32.unbounded_shr(32)} {1u128.wrapping_shl(129)} {(-0.5f64).round_ties_even()} {1i32.unbounded_shl(31)} {u64::MAX.wrapping_shl(4) == u64::MAX - 15} {5u16.rotate_left(15)} {5u16.rotate_right(1)}",
+    );
+    println(
+        "{3.0.exp2()} {1.0f64.asinh() > 0.8813735} {0.0.acosh().is_nan()} {2.0f32.acosh()} {0.5f64.atanh() < 0.5493062} {f32::NAN.is_nan()} {f32::MAX.to_bits():x} {f32::MIN_POSITIVE.to_bits():x} {f32::EPSILON.to_bits():x} {f32::NEG_INFINITY}",
+    );
+}
+
+//= 6 16 3 128 3412 -3 f0000000 None Some(-2147483648) Some(-4) 2 -4
+//= 9 3 2 4 None 9 -1 -5 2147483646 251 8 None true true None Some(128)
+//= 139 -27 -128 0 -128 3 4294967295 -1 -128 127 255 (-2147483648, true) Some(-4) Some(1) 127 (-128, true) 3 4 -32768 18446744073709551615
+//= 0.25 false true false true 0.5 -4.0 [0.0, 2.0, 2.0, -0.0, -2.0, 2.0] 2.5 1.5 -1.5
+//= 2 0 -4 -1 0 2 -0.0 -2147483648 true 32770 32770
+//= 8.0 true true 1.316958 true true 7f7fffff 800000 34000000 -inf
+
+//# lists: run
+fn main() {
+    let mut v = Vec::from([1, 1, 2, 3, 3, 3]);
+    println(
+        "{v.chunk_by(|a, b| a == b).collect::<Vec<_>>():?} {v.rchunks(4).collect::<Vec<_>>():?} {v.split_inclusive(|x| *x == 2).collect::<Vec<_>>():?} {v.is_sorted_by_key(|x| -x)}",
+    );
+    v.sort_by_cached_key(|x| (-x, 0));
+    println("{v:?} {v.strip_prefix(&[3, 3]):?} {v.strip_suffix(&[2]):?}");
+    if let Some((a, rest)) = v.split_first_mut() {
+        *a += rest[0];
+        rest[1] = 0;
+    }
+    if let Some((z, rest)) = v.split_last_mut() {
+        *z = rest.len() as i32;
+    }
+    println("{v:?}");
+    let mut n = 0;
+    v.fill_with(|| {
+        n += 1;
+        n * n
+    });
+    v.copy_within(0..2, 3);
+    println("{v:?} {v.pop_if(|x| *x == 36):?} {v.pop_if(|x| *x == 9):?}");
+    v.resize_with(7, Default::default);
+    println("{v.splice(1..3, [7, 8, 9]):?} {v:?}");
+    v.extend_from_within(..2);
+    println("{v:?}");
+    let (mut a, mut b) = ([1, 2], [3, 4]);
+    a.swap_with_slice(&mut b);
+    println("{a:?} {b:?} {a.as_slice().len()}");
+    a.as_mut_slice()[0] = 9;
+    println("{a:?}");
+}
+
+//= [[1, 1], [2], [3, 3, 3]] [[2, 3, 3, 3], [1, 1]] [[1, 1, 2], [3, 3, 3]] false
+//= [3, 3, 3, 2, 1, 1] Some([3, 2, 1, 1]) None
+//= [6, 3, 0, 2, 1, 5]
+//= [1, 4, 9, 1, 4, 36] Some(36) None
+//= [4, 9] [1, 7, 8, 9, 1, 4, 0, 0]
+//= [1, 7, 8, 9, 1, 4, 0, 0, 1, 7]
+//= [3, 4] [1, 2] 2
+//= [9, 4]
+
+//# texts_and_choices: run
+fn main() {
+    let t = "Grüße, \u{1F600}\n";
+    println(
+        "{t.is_ascii()} {t.floor_char_boundary(3)} {" a\t b ".split_ascii_whitespace().collect::<Vec<_>>():?} [{"  x y ".trim_ascii()}] {t.escape_default()} {t.escape_debug()} {'ä'.escape_unicode()} {'\''.escape_default()} {'"'.escape_default()} {'\\'.escape_default()}",
+    );
+    let u: Vec<u16> = t.encode_utf16().collect();
+    println(
+        "{u.len()} {String::from_utf16(&u) == Some(t.to_string())} {String::from_utf16(&u[..8]):?} {'\u{1F600}'.len_utf16()}",
+    );
+    let mut s = String::from("hello world");
+    println("{s.split_off(8)} {s.drain(..2)} {s}");
+    s.replace_range(1..3, "-+-");
+    println(
+        "{s} {'a'.eq_ignore_ascii_case(&'A')} {b'z'.eq_ignore_ascii_case(&b'Z')} {'\t'.is_ascii_control()} {'a'.is_ascii_graphic()}",
+    );
+    let mut o: Option<i32> = None;
+    *o.get_or_insert_default() += 2;
+    println("{o:?} {o.map_or_default(|x| x * 2)} {Some((1, 'a')).unzip():?}");
+    let r: Result<i32, String> = Ok(1);
+    let e: Result<i32, String> = Err("bad".into());
+    println(
+        "{r.clone().and(e.clone()):?} {e.clone().or(r.clone()):?} {e.clone().map_or_else(|e| e.len() as i32, |x| x)} {r.iter().count()} {e.clone().expect_err("no")} {[r.clone(), e, r].into_iter().flatten().sum::<i32>()} {Ok::<_, i32>(Ok::<i32, i32>(3)).flatten():?} {Ok::<&i32, ()>(&4).copied():?}",
+    );
+    println(
+        "{[1, 2].iter().cmp(&[1, 3]):?} {[1, 2].iter().cmp(&[1]):?} {(0..5).is_sorted()} {[3, 1].iter().is_sorted()} {["a", "bb"].iter().is_sorted_by_key(|s| s.len())}",
+    );
+    let mut k = 0;
+    let mut odd = std::iter::from_fn(|| {
+        k += 1;
+        if k % 2 == 0 { None } else { Some(k) }
+    }).fuse();
+    println("{odd.next():?} {odd.next():?} {odd.next():?}");
+}
+
+//= false 2 ["a", "b"] [x y] Gr\u{fc}\u{df}e, \u{1f600}\n Grüße, 😀\n \u{e4} \' \" \\
+//= 10 true None 2
+//= rld he llo wo
+//= l-+- wo true true true true
+//= Some(2) 4 (Some(1), Some('a'))
+//= Err("bad") Ok(1) 3 1 bad 2 Ok(3) Ok(4)
+//= Less Greater true false true
+//= Some(1) None None
+
+//# times_and_owners: run
+use std::sync::Shared;
+use std::time::{Duration, Instant};
+
+fn main() {
+    let d = Duration::from_micros(1500250);
+    println(
+        "{d.subsec_millis()} {d.subsec_micros()} {d.subsec_nanos()} {d.as_millis_f64()} {d.mul_f64(2.0)} {d.checked_sub(Duration::from_secs(2)):?} {d.abs_diff(Duration::from_secs(2))} {d.div_duration_f64(Duration::from_micros(750125))} {d.saturating_mul(u64::MAX) > d}",
+    );
+    let i = Instant::now();
+    println(
+        "{i.checked_add(Duration::from_secs(1)).unwrap().checked_duration_since(i):?} {i.checked_duration_since(i + Duration::from_nanos(1)):?}",
+    );
+    let sh = Shared::new("x".to_string());
+    let w = sh.downgrade();
+    let sh2 = sh.clone();
+    println("{sh.weak_count()} {sh.unwrap_or_clone()} {sh2.into_inner():?} {w.upgrade():?}");
+}
+
+//= 500 500250 500250000 1500.25 3.0005s None 499.75ms 2.0 true
+//= Some(1s) None
+//= 1 x Some("x") None
+
+//# collections: run
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet, VecDeque};
+
+fn main() {
+    let mut hs = HashSet::from(["a".to_string(), "b".to_string()]);
+    println(
+        "{hs.get(&"a".to_string()):?} {hs.take(&"a".to_string()):?} {hs.replace("b".into()):?} {hs.drain().count()} {hs.len()}",
+    );
+    let mut m: BTreeMap<i32, char> = (0..6).zip("abcdef".chars()).collect();
+    let mut hi = m.split_off(&3);
+    hi.insert(0, 'z');
+    println("{m:?} {hi:?}");
+    m.append(&mut hi);
+    println("{m:?} {hi.len()} {m.get_key_value(&4):?} {m.remove_entry(&4):?}");
+    if let Some(mut e) = m.first_entry() {
+        *e.get_mut() = 'A';
+    }
+    println(
+        "{m.last_entry().map(|e| e.remove()):?} {m.clone().into_keys().collect::<Vec<_>>():?} {m.into_values().collect::<String>()}",
+    );
+    let mut bs = BTreeSet::from([1, 5, 9]);
+    let mut more = bs.split_off(&5);
+    println("{bs:?} {more:?}");
+    bs.append(&mut more);
+    println("{bs:?} {bs.get(&5):?} {bs.take(&9):?} {bs.replace(1):?}");
+    let mut q: VecDeque<i32> = (0..6).collect();
+    q.rotate_left(2);
+    q.push_front(7);
+    println(
+        "{q:?} {q.range(1..3).collect::<Vec<_>>():?} {q.drain(1..3).collect::<Vec<_>>():?} {q:?} {q.swap_remove_back(0):?} {q.swap_remove_front(2):?} {q:?}",
+    );
+    q.reserve(50);
+    q.resize(5, 8);
+    println("{q:?}");
+    q.truncate(0);
+    q.extend([1, 3, 5]);
+    println("{q.binary_search(&3):?} {q.binary_search(&4):?}");
+    let mut h = BinaryHeap::from([3, 1, 4, 1, 5]);
+    let mut g = BinaryHeap::from([9, 2]);
+    h.append(&mut g);
+    h.retain(|x| x % 2 == 1);
+    println("{h.clone().into_sorted_vec():?} {h.pop():?} {h.drain().count()} {g.is_empty()}");
+}
+
+//= Some("a") Some("a") Some("b") 1 0
+//= {0: 'a', 1: 'b', 2: 'c'} {0: 'z', 3: 'd', 4: 'e', 5: 'f'}
+//= {0: 'z', 1: 'b', 2: 'c', 3: 'd', 4: 'e', 5: 'f'} 0 Some((4, 'e')) Some((4, 'e'))
+//= Some('f') [0, 1, 2, 3] Abcd
+//= {1} {5, 9}
+//= {1, 5, 9} Some(5) Some(9) Some(1)
+//= [7, 2, 3, 4, 5, 0, 1] [2, 3] [2, 3] [7, 4, 5, 0, 1] Some(7) Some(5) [4, 1, 0]
+//= [4, 1, 0, 8, 8]
+//= Ok(1) Err(2)
+//= [1, 1, 3, 5, 9] Some(9) 4 true

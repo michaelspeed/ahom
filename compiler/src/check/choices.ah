@@ -125,8 +125,10 @@ pub fn from_rust(name: &str) -> Option<&str> {
         "RefCell"
         | "Cell"
         | "Mutex"
-        | "RwLock"
         | "cell" => { "`std::sync::Lock` lets several owners change a value: `x.with(|v| ..)`" }
+        "RwLock" => {
+            "a `Lock<Shared<T>>` does that: `x.get()` is a value to read without holding the lock"
+        }
         "OnceCell"
         | "OnceLock"
         | "LazyLock"

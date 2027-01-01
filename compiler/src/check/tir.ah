@@ -568,6 +568,8 @@ pub enum Builtin {
     HostEnd,
     /// How large the value is that a raw pointer leads to.
     HostSize,
+    /// Whether this runs as machine code, where the library can work on the memory itself.
+    HostNative,
     /// A `String` that borrows a text. Nothing frees it, and only `&` reaches it.
     View,
     /// These become calls of `panic` as soon as they are checked.
@@ -676,7 +678,8 @@ impl Builtin {
             | HostNumber
             | HostType
             | HostEnd
-            | HostSize => true,
+            | HostSize
+            | HostNative => true,
             _ => false,
         })
     }

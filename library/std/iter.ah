@@ -339,3 +339,25 @@ impl<T, F> Drop for Started<T, F> {
         }
     }
 }
+
+/// What `fuse` gives.
+#[derive(Clone)]
+pub struct Fuse<I> {
+    items: Option<I>,
+}
+
+pub fn fuse<I: Iterator>(items: I) -> Fuse<I> {
+    Fuse { items: Some(items) }
+}
+
+impl<I: Iterator> Iterator for Fuse<I> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<I::Item> {
+        let next = self.items.as_mut()?.next();
+        if next.is_none() {
+            self.items = None;
+        }
+        next
+    }
+}

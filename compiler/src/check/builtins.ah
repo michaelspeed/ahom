@@ -181,6 +181,7 @@ impl Body {
             (Builtin::HostNumber, _) => (Vec::from([self.any(span)]), Ty::Bool),
             (Builtin::HostEnd, _) => (Vec::from([self.any(span)]), Ty::unit()),
             (Builtin::HostSize, _) => (Vec::from([self.any(span)]), Ty::Int(IntTy::Usize)),
+            (Builtin::HostNative, _) => (Vec::new(), Ty::Bool),
             (Builtin::HostType, _) => (Vec::from([self.any(span)]), Ty::Int(IntTy::U64)),
             (Builtin::HostBits, _) => (Vec::from([self.any(span)]), self.any(span)),
             (Builtin::Panic, _) => (Vec::from([Ty::str_ref()]), Ty::Never),

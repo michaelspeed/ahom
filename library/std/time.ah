@@ -161,6 +161,66 @@ impl Duration {
     pub fn saturating_sub(self, other: Duration) -> Duration {
         Duration { nanos: self.nanos.saturating_sub(other.nanos) }
     }
+
+    pub fn as_secs_f32(self) -> f32 {
+        self.as_secs_f64() as f32
+    }
+
+    pub fn as_millis_f64(self) -> f64 {
+        self.nanos as f64 / 1000000.0
+    }
+
+    /// The milliseconds behind the whole seconds.
+    pub fn subsec_millis(self) -> u32 {
+        (self.nanos % 1000000000 / 1000000) as u32
+    }
+
+    pub fn subsec_micros(self) -> u32 {
+        (self.nanos % 1000000000 / 1000) as u32
+    }
+
+    pub fn subsec_nanos(self) -> u32 {
+        (self.nanos % 1000000000) as u32
+    }
+
+    /// The difference, whichever is longer.
+    pub fn abs_diff(self, other: Duration) -> Duration {
+        Duration { nanos: self.nanos.abs_diff(other.nanos) }
+    }
+
+    pub fn checked_add(self, other: Duration) -> Option<Duration> {
+        Some(Duration { nanos: self.nanos.checked_add(other.nanos)? })
+    }
+
+    /// The difference, or `None` if `other` is longer.
+    pub fn checked_sub(self, other: Duration) -> Option<Duration> {
+        Some(Duration { nanos: self.nanos.checked_sub(other.nanos)? })
+    }
+
+    pub fn saturating_add(self, other: Duration) -> Duration {
+        Duration { nanos: self.nanos.saturating_add(other.nanos) }
+    }
+
+    pub fn saturating_mul(self, by: u64) -> Duration {
+        Duration { nanos: self.nanos.saturating_mul(by) }
+    }
+
+    pub fn mul_f64(self, by: f64) -> Duration
+        requires by >= 0.0
+    {
+        Duration { nanos: (self.nanos as f64 * by).round() as u64 }
+    }
+
+    pub fn div_f64(self, by: f64) -> Duration
+        requires by > 0.0
+    {
+        Duration { nanos: (self.nanos as f64 / by).round() as u64 }
+    }
+
+    /// How often `other` fits in.
+    pub fn div_duration_f64(self, other: Duration) -> f64 {
+        self.nanos as f64 / other.nanos as f64
+    }
 }
 
 impl Add for Duration {
@@ -254,6 +314,24 @@ impl Instant {
     /// The time from `other` to this one, or nothing if `other` was later.
     pub fn duration_since(self, other: Instant) -> Duration {
         Duration { nanos: self.at.saturating_sub(other.at) }
+    }
+
+    /// The time from `other` to this one, or `None` if `other` was later.
+    pub fn checked_duration_since(self, other: Instant) -> Option<Duration> {
+        Some(Duration { nanos: self.at.checked_sub(other.at)? })
+    }
+
+    /// The same as `duration_since`, which never goes below nothing here.
+    pub fn saturating_duration_since(self, other: Instant) -> Duration {
+        self.duration_since(other)
+    }
+
+    pub fn checked_add(self, d: Duration) -> Option<Instant> {
+        Some(Instant { at: self.at.checked_add(d.nanos)? })
+    }
+
+    pub fn checked_sub(self, d: Duration) -> Option<Instant> {
+        Some(Instant { at: self.at.checked_sub(d.nanos)? })
     }
 }
 

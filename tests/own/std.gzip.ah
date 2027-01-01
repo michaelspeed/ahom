@@ -1,0 +1,147 @@
+//# there_and_back: run
+use std::gzip::{compress, decompress, deflate, inflate};
+
+fn main() fails { std::gzip::GzipError } {
+    let mut noise = Vec::new();
+    let mut x: u32 = 7;
+    for _ in 0..70000 {
+        x = x.wrapping_mul(1103515245).wrapping_add(12345);
+        noise.push((x >> 16 & 255) as u8);
+    }
+    let words: String = (0..9000).map(|i| "item {i % 700}, ").collect();
+    for data in [Vec::new(), Vec::from([5]), Vec::filled(100000, 1), words.into_bytes(), noise] {
+        let small = compress(&data);
+        let same = decompress(&small, data.len())? == data
+            && inflate(&deflate(&data), data.len())? == data;
+        println("{data.len()} {same} {small.len() < data.len() / 4}");
+    }
+}
+
+//= 0 true false
+//= 1 true false
+//= 100000 true true
+//= 88570 true true
+//= 70000 true false
+
+//# of_others: run
+use std::crypto::from_base64;
+use std::gzip::{decompress, inflate};
+
+fn main() {
+    let bytes = |t: &str| from_base64(t).unwrap();
+    let named: Result<
+        Vec<u8>,
+        _,
+    > = decompress(&bytes("H4sICAUAAAAA/25vdGVzLnR4dADLycxLVcjPS+XKGWXQkgEAQqMmn2gBAAA="), 1000);
+    println("{named.unwrap().len()}");
+    let two: Result<
+        Vec<u8>,
+        _,
+    > = decompress(
+        &bytes("H4sIAAAAAAAA/0vLLCou0VEAAATPzvEHAAAAH4sIAAAAAAAA/ytOTc7PSwEAaREftgYAAAA="),
+        1000,
+    );
+    println("{String::from_utf8(&two.unwrap()):?}");
+    let stored: Result<Vec<u8>, _> = inflate(&bytes("AQgA9/9hcyBpdCBpcw=="), 1000);
+    println("{String::from_utf8(&stored.unwrap()):?}");
+}
+
+//= 360
+//= Some("first, second")
+//= Some("as it is")
+
+//# damaged_or_too_large: run
+use std::gzip::{compress, decompress};
+
+fn main() {
+    let good = compress("a text, a text, a text and another one".repeat(50).as_bytes());
+    let mut wrong = 0;
+    for i in 0..good.len() {
+        // These say when and where it was made.
+        if i >= 4 && i < 10 {
+            continue;
+        }
+        let mut bad = good.clone();
+        bad[i] ^= 64;
+        let r: Result<Vec<u8>, _> = decompress(&bad, 10000);
+        let short: Result<Vec<u8>, _> = decompress(&good[..i], 10000);
+        // The bits after the last code say nothing.
+        if r.is_ok_and(|b| decompress(&good, 10000).ok() != Some(b)) || short.is_ok() {
+            wrong += 1;
+        }
+    }
+    println("{wrong}");
+    let r: Result<Vec<u8>, _> = decompress(&good, 1899);
+    println("{r:?}");
+    let r: Result<Vec<u8>, _> = decompress(&good, 1900);
+    println("{r.is_ok()}");
+}
+
+//= 0
+//= Err(TooLarge)
+//= true
+
+//# in_http: run
+use std::http::{self, Client, Limits, Request, Response};
+use std::net::Net;
+use std::gzip::decompress;
+
+fn answer(r: &Request) -> Response {
+    let seen = r.headers.get("Accept-Encoding").unwrap_or("none").to_string();
+    match r.path.as_str() {
+        "/big" => Response::text(
+            &"{seen} ".repeat(1000),
+        ).with_header("ETag", "\"1\"").compressed(r),
+        "/small" => Response::text("{seen}").compressed(r),
+        "/bad" => Response::text("no gzip").with_header("Content-Encoding", "gzip"),
+        _ => Response::new(404),
+    }
+}
+
+fn main() {
+    let listener = match try { Net::listen("127.0.0.1:0")? } {
+        Ok(l) => l,
+        Err(e) => panic("{e}"),
+    };
+    let port = listener.port();
+    let at = |p: &str| "http://127.0.0.1:{port}{p}";
+    race {
+        http::serve(&*listener, &Limits::usual(), answer),
+        {
+            let c = Client::new();
+            let show = |r: Result<Response, http::HttpError>| match r {
+                Ok(
+                    r,
+                ) => println(
+                    "{r.status} {r.body.len()} {r.body_text().map(|t| t[..t.len().min(9)].to_string()):?} {r.headers.get("Content-Encoding"):?} {r.headers.get("Vary"):?} {r.headers.get("ETag"):?}",
+                ),
+                Err(e) => println("{e}"),
+            };
+            show(c.get(&at("/big")));
+            show(c.get(&at("/small")));
+            show(c.get(&at("/bad")));
+            show(http::get(&at("/big")));
+            for how in ["gzip;q=0", "br, *", "identity", "GZIP;q=0.5, br"] {
+                let r: Result<
+                    Response,
+                    _,
+                > = c.send(&at("/big"), &Request::get("/").with_header("Accept-Encoding", how));
+                if let Ok(r) = r {
+                    let b: Result<Vec<u8>, _> = decompress(&r.body, 100000);
+                    println(
+                        "{how}: {r.headers.get("Content-Encoding"):?} {r.body.len()} {b.map(|b| b.len()):?}",
+                    );
+                }
+            }
+        },
+    }
+}
+
+//= 200 5000 Some("gzip gzip") None Some("Accept-Encoding") Some("W/\"1\"")
+//= 200 4 Some("gzip") None None None
+//= the other side sent the compressed data is broken
+//= 200 5000 Some("gzip gzip") None Some("Accept-Encoding") Some("W/\"1\"")
+//= gzip;q=0: None 9000 Err(Broken)
+//= br, *: Some("gzip") 52 Ok(6000)
+//= identity: None 9000 Err(Broken)
+//= GZIP;q=0.5, br: Some("gzip") 85 Ok(15000)

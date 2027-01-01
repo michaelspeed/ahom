@@ -72,7 +72,7 @@ impl Cache {
                 &"{hex((h >> 64) as u64, 16)}{hex((h & 0xffff_ffff_ffff_ffff) as u64, 16)}\n",
             );
         }
-        let bytes: Vec<u8> = text.bytes().collect();
+        let bytes: Vec<u8> = text.as_bytes().to_vec();
         try {
             if let Some(dir) = path::parent(file) {
                 Files::make_folder(dir)?;
@@ -328,7 +328,7 @@ impl<Z: Fn() -> Started> Solver<Z> {
         const END: &str = "--ahom--";
         let p = self.process.as_mut().unwrap();
         let said = try {
-            p.write(&"{text}(echo \"{END}\")\n".bytes().collect())?;
+            p.write("{text}(echo \"{END}\")\n".as_bytes())?;
             let mut out: Vec<u8> = Vec::new();
             loop {
                 let more = p.read(1 << 16)?;

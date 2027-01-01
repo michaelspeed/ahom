@@ -611,7 +611,7 @@ impl Parser {
                         }
                     }
                 }
-                let default = if p.eat("=") { Some(p.ty()?) } else { None };
+                let default = if p.eat("=") { Some(GenericArg::Type(p.ty()?)) } else { None };
                 Ok(GenericParam { name, bounds, default, const_ty: None, r#unsized: unsized_ })
             })?;
         }

@@ -17,7 +17,7 @@ use crate::native::object::{
 
 /// A name that takes up 16 bytes.
 fn name16(to: &mut Vec<u8>, name: &str) {
-    to.extend_from_slice(&name.bytes().collect());
+    to.extend_from_slice(name.as_bytes());
     for _ in name.len()..16 {
         to.push(0);
     }
@@ -214,7 +214,7 @@ pub fn write(m: &Module, processor: Processor) -> Vec<u8> {
         };
         push_u32(&mut symbols, strings.len() as u32);
         strings.push('_' as u8);
-        strings.extend_from_slice(&name.bytes().collect());
+        strings.extend_from_slice(name.as_bytes());
         strings.push(0);
         let (section, value) = at.unwrap_or((0, 0));
         // Whether it is here, and whether others know it.

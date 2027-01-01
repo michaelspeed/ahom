@@ -26,7 +26,7 @@ struct Symbols {
 impl Symbols {
     /// Adds a symbol, and gives its number. Its section is 0 if it is in another file.
     fn add(&mut self, name: &str, public: bool, code: bool, section: u16, at: u64) -> usize {
-        let name: Vec<u8> = name.bytes().collect();
+        let name: Vec<u8> = name.as_bytes().to_vec();
         if name.len() <= 8 {
             let from = self.bytes.len();
             self.bytes.extend_from_slice(&name);
@@ -122,7 +122,7 @@ pub fn write(m: &Module) -> Vec<u8> {
         (".bss\0\0\0\0", &[], &[], m.room, 0xc050_0080),
     ];
     for (name, bytes, fills, size, flags) in sections {
-        heads.extend_from_slice(&name.bytes().collect());
+        heads.extend_from_slice(name.as_bytes());
         push_u32(&mut heads, 0);
         push_u32(&mut heads, 0);
         push_u32(&mut heads, size as u32);

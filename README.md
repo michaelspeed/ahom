@@ -1,4 +1,9 @@
-<h1 align="center">Ahom</h1>
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg">
+    <img src="docs/logo-light.svg" alt="Ahom" width="224" height="96">
+  </picture>
+</h1>
 
 <p align="center">
   <b>A fast, native language that runs your edge cases before your users do.</b><br>

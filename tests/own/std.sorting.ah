@@ -1,0 +1,105 @@
+//# equal_items_keep_their_order: run
+fn main() {
+    let mut wrong = 0;
+    for n in [0, 1, 2, 7, 8, 9, 15, 16, 17, 100, 1000, 4097] {
+        let items: Vec<(u32, String)> = (0..n).map(|i| ((i * 7919 % 13) as u32, "{i}")).collect();
+        let mut a = items.clone();
+        a.sort_by(|x, y| y.0.cmp(&x.0));
+        let good = a.windows(
+            2,
+        ).all(
+            |w| w[0].0 > w[1].0
+                || w[0].0 == w[1].0 && w[0].1.parse::<i32>() < w[1].1.parse::<i32>(),
+        );
+        let mut b = items.clone();
+        b.sort_by_key(|x| x.0);
+        b.reverse();
+        let mut c: Vec<u32> = items.iter().map(|x| x.0).collect();
+        c.sort();
+        c.reverse();
+        let same = a.iter().map(|x| x.0).eq(b.iter().map(|x| x.0)) && a.iter().map(|x| x.0).eq(c);
+        if !good || !same {
+            wrong += 1;
+        }
+    }
+    println("{wrong}");
+}
+
+//= 0
+
+//# numbers_of_all_sizes: run
+fn main() {
+    let of = |i: i64| i * 7919 % 251 - 125;
+    let mut a: Vec<i8> = (0..300).map(|i| of(i) as i8).collect();
+    let mut b: Vec<i16> = (0..300).map(|i| (of(i) * 99) as i16).collect();
+    let mut c: Vec<i32> = (0..300).map(|i| (of(i) * 9999999) as i32).collect();
+    let mut d: Vec<i64> = (0..300).map(|i| of(i) * 99999999999).collect();
+    let mut e: Vec<i128> = (0..300).map(|i| of(i) as i128 * 99999999999999999999).collect();
+    let mut f: Vec<u8> = (0..300).map(|i| (of(i) + 125) as u8).collect();
+    let mut g: Vec<u64> = (0..300).map(|i| u64::MAX - (of(i) + 125) as u64).collect();
+    let mut h: Vec<f64> = (0..300).map(|i| of(i) as f64 / 2.0).collect();
+    a.sort();
+    b.sort();
+    c.sort();
+    d.sort();
+    e.sort();
+    f.sort();
+    g.sort();
+    h.sort_by(|x, y| x.total_cmp(y));
+    println(
+        "{a.is_sorted()} {b.is_sorted()} {c.is_sorted()} {d.is_sorted()} {e.is_sorted()} {f.is_sorted()} {g.is_sorted()} {h.windows(2).all(|w| w[0] <= w[1])}",
+    );
+    println("{a[0]} {a[299]} {f[299]} {g[299] == u64::MAX} {h[0]} {d[0]}");
+}
+
+//= true true true true true true true true
+//= -125 125 250 true -62.5 -12499999999875
+
+//# every_item_ends_once: run
+use std::sync::Atomic;
+static ENDS: Atomic<i32> = Atomic::new(0);
+
+struct Item(i32);
+
+impl Drop for Item {
+    fn drop(&mut self) {
+        ENDS.fetch_add(self.0);
+    }
+}
+
+fn main() {
+    for n in [5, 9, 16, 17, 200] {
+        ENDS.store(0);
+        let mut all: Vec<Item> = (0..n).map(|i| Item(i * 37 % n)).collect();
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        let high = all.split_off(3);
+        println("{ENDS.load()} {all[2].0} {high[0].0} {high.len()}");
+        drop(all);
+        drop(high);
+        println("{ENDS.load() == n * (n - 1) / 2}");
+    }
+}
+
+//= 0 2 3 2
+//= true
+//= 0 2 3 6
+//= true
+//= 0 2 3 13
+//= true
+//= 0 2 3 14
+//= true
+//= 0 2 3 197
+//= true
+
+//# while_checking: passes
+fn order(n: u32) -> u32
+    example order(3) == 123
+    example order(20) == 1
+{
+    let mut v: Vec<u32> = (1..=n).rev().collect();
+    v.sort_by(|a, b| a.cmp(b));
+    let rest = v.split_off(1);
+    if n == 3 { v[0] * 100 + rest[0] * 10 + rest[1] } else { v[0] }
+}
+
+fn main() {}

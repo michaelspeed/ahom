@@ -59,6 +59,7 @@ pub fn call(b: B, mut args: Vec<Value>, ty: &Ty) -> Res {
     };
     let words = |vs: Vec<&str>| Value::Iter(vs.into_iter().map(|s| Value::Str(s.into())).collect());
     Ok(match b {
+        B::HostNative => Value::Bool(false),
         B::HostEnd
         | B::HostSize
         | B::SizeOf

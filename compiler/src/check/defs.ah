@@ -1059,7 +1059,11 @@ impl Checker {
 
     fn no_defaults(&mut self, g: &Generics) {
         if let Some(d) = g.params.iter().find_map(|p| p.default.as_ref()) {
-            self.error("E0002", d.span, "only the parameters of a type or trait can have defaults");
+            self.error(
+                "E0002",
+                d.span(),
+                "only the parameters of a type or trait can have defaults",
+            );
         }
     }
 
@@ -1095,7 +1099,7 @@ impl Checker {
             let generics = self.names_only(ast);
             let of = generics[args.len()].of;
             let mut inner = TyScope::new(module, &generics);
-            let ty = self.generic_arg(&GenericArg::Type(d.clone()), of, &mut inner);
+            let ty = self.generic_arg(d, of, &mut inner);
             args.push(ty.subst(args));
         }
     }
@@ -1547,6 +1551,7 @@ impl Checker {
                     "host_type" => Builtin::HostType,
                     "host_end" => Builtin::HostEnd,
                     "host_size" => Builtin::HostSize,
+                    "host_native" => Builtin::HostNative,
                     "host_print" => Builtin::Print,
                     "host_eprint" => Builtin::Eprint,
                     "panic" => Builtin::Panic,
@@ -2304,7 +2309,7 @@ impl Checker {
         for (p, g) in g.params.iter().zip(&generics) {
             if let Some(d) = &p.default {
                 let mut within = TyScope::new(module, &generics);
-                self.generic_arg(&GenericArg::Type(d.clone()), g.of, &mut within);
+                self.generic_arg(d, g.of, &mut within);
             }
         }
         let mut within = TyScope::new(module, &generics);

@@ -90,6 +90,7 @@ pub(crate) const STD: &[(&str, &str)] = &[
     ("form", include_str!("../../../library/std/form.ah")),
     ("format", include_str!("../../../library/std/format.ah")),
     ("fs", include_str!("../../../library/std/fs.ah")),
+    ("gzip", include_str!("../../../library/std/gzip.ah")),
     ("http", include_str!("../../../library/std/http.ah")),
     ("io", include_str!("../../../library/std/io.ah")),
     ("json", include_str!("../../../library/std/json.ah")),

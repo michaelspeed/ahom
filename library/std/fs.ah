@@ -79,7 +79,7 @@ pub layer Files::host {
     }
 
     fn rename(from: &str, to: &str) fails { IoError } {
-        call(6, from, &to.bytes().collect(), 0)?;
+        call(6, from, to.as_bytes(), 0)?;
     }
 
     fn make_folder(path: &str) fails { IoError } {
@@ -183,5 +183,15 @@ pub fn read_text(path: &str) -> String needs { Files } fails { IoError } {
 
 /// Makes a file that holds a text, or replaces what it holds.
 pub fn write_text(path: &str, text: &str) needs { Files } fails { IoError } {
-    Files::write(path, &text.bytes().collect())?;
+    Files::write(path, text.as_bytes())?;
+}
+
+/// The bytes of a whole file.
+pub fn read(path: &str) -> Vec<u8> needs { Files } fails { IoError } {
+    Files::read(path)?
+}
+
+/// Makes a file that holds these bytes, or replaces what it holds.
+pub fn write(path: &str, bytes: &[u8]) needs { Files } fails { IoError } {
+    Files::write(path, bytes)?;
 }

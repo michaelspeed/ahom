@@ -138,7 +138,7 @@ fn signed(to: &mut Vec<u8>, v: i64) {
 }
 
 fn text(to: &mut Vec<u8>, s: &str) {
-    to.extend_from_slice(&s.bytes().collect());
+    to.extend_from_slice(s.as_bytes());
     to.push(0);
 }
 

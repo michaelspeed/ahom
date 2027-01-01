@@ -31,7 +31,7 @@ pub fn number(n: usize) -> Json {
 
 impl Json {
     pub fn parse(text: &str) -> Option<Json> {
-        let mut p = Parser { text, bytes: text.bytes().collect(), at: 0 };
+        let mut p = Parser { text, bytes: text.as_bytes().to_vec(), at: 0 };
         let v = p.value(0)?;
         p.space();
         (p.at == text.len()).then_some(v)

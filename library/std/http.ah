@@ -2,6 +2,7 @@
 
 pub use super::form::{Field, Form};
 use super::format::digits;
+use super::gzip::{GzipError, compress, decompress};
 use super::json::{self, FromJson, Json, JsonError, ToJson};
 use super::net::{Listener, Net, Stream};
 use super::os::{IoError, call, text};
@@ -395,6 +396,36 @@ impl Response {
     pub fn with_cookie(self, cookie: &Cookie) -> Response {
         let mut out = self;
         out.headers.add("Set-Cookie", &cookie.text());
+        out
+    }
+
+    /// The same answer with a smaller body, if the client knows gzip and this is worth it: for text
+    /// of at least a kilobyte. A body that `stream` makes stays as it is.
+    ///
+    /// Do not use it for an answer that holds both a secret and something that others could put in
+    /// the request: the size would tell them how much of it is the same.
+    pub fn compressed(self, request: &Request) -> Response {
+        let mut out = self;
+        if out.rest.code.is_some()
+                || out.body.len() < 1024
+                || out.status == 206
+                || out.headers.get("Content-Encoding").is_some()
+                || !out.headers.get("Content-Type").is_some_and(|t| is_text(t)) {
+            return out;
+        }
+        // Caches have to know that others get another answer.
+        if !out.headers.lists("Vary", "accept-encoding") {
+            out.headers.add("Vary", "Accept-Encoding");
+        }
+        if knows_gzip(&request.headers) {
+            out.body = compress(&out.body);
+            out.headers.set("Content-Encoding", "gzip");
+            // It names the exact bytes, which are others now.
+            if let Some(tag) = out.headers.get("ETag").map(str::to_string)
+                && !tag.starts_with("W/") {
+                out.headers.set("ETag", &"W/{tag}");
+            }
+        }
         out
     }
 
@@ -953,15 +984,70 @@ fn written(place: &Place, request: &Request, stays: bool) -> Vec<u8> fails { Htt
     bytes
 }
 
+/// Whether something of this type becomes smaller.
+fn is_text(kind: &str) -> bool {
+    let kind = kind.split(";").next().unwrap_or("").trim().to_ascii_lowercase();
+    kind.starts_with("text/")
+        || kind.ends_with("json")
+        || kind.ends_with("xml")
+        || kind.ends_with("javascript")
+        || kind == "application/wasm"
+}
+
+/// Whether a client can read gzip: it says so with `gzip` or `*`, and not with `q=0` after it.
+fn knows_gzip(headers: &Headers) -> bool {
+    let mut any = false;
+    for part in headers.get("Accept-Encoding").unwrap_or("").split(",") {
+        let mut words = part.split(";").map(|w| w.trim().to_ascii_lowercase());
+        let name = words.next().unwrap_or(String::new());
+        let refused = words.any(|w| {
+            w.strip_prefix("q=").is_some_and(|q| q.trim().parse::<f64>() == Some(0.0))
+        });
+        if name == "gzip" {
+            return !refused;
+        }
+        if name == "*" {
+            any = !refused;
+        }
+    }
+    any
+}
+
+/// The request with a question for gzip, unless it says itself what it wants.
+fn asking(request: &Request) -> Option<Request> {
+    if request.headers.get("Accept-Encoding").is_some() || request.headers.get("Range").is_some() {
+        return None;
+    }
+    Some(request.clone().with_header("Accept-Encoding", "gzip"))
+}
+
+/// An answer to what `asking` made, with its body as it was before.
+fn unpacked(answer: Response) -> Response fails { HttpError } {
+    let mut out = answer;
+    if out.body.is_empty() || !out.headers.lists("Content-Encoding", "gzip") {
+        return out;
+    }
+    match try { decompress(&out.body, 1 << 30)? } {
+        Ok(body) => out.body = body,
+        Err(GzipError::TooLarge) => fail HttpError::TooLarge,
+        Err(e) => fail HttpError::Malformed("{e}"),
+    }
+    out.headers.remove("Content-Encoding");
+    out.headers.remove("Content-Length");
+    out
+}
+
 /// Sends a request to a server such as `https://example.com`. If the address has a path, as in
 /// `http://example.com/a?b=c`, that one counts instead of the request's own. For more than a few
 /// requests, use a `Client`.
 pub fn send(address: &str, request: &Request) -> Response needs { Net } fails { HttpError } {
     let place = Place::parse(address, "http://", "https://")?;
-    let bytes = written(&place, request, false)?;
+    let other = asking(request);
+    let bytes = written(&place, other.as_ref().unwrap_or(request), false)?;
     let mut r = Reader { stream: place.connect(30000)?, bytes: Vec::new(), at: 0 };
     r.send(&bytes)?;
-    r.answer(&request.method, None)?.whole()?
+    let answer = r.answer(&request.method, None)?.whole()?;
+    if other.is_some() { unpacked(answer)? } else { answer }
 }
 
 pub fn get(address: &str) -> Response needs { Net } fails { HttpError } {
@@ -1014,7 +1100,10 @@ impl Client {
         address: &str,
         request: &Request,
     ) -> Response needs { Net } fails { HttpError } {
-        self.open(address, request)?.whole()?
+        match asking(request) {
+            Some(other) => unpacked(self.open(address, &other)?.whole()?)?,
+            None => self.open(address, request)?.whole()?,
+        }
     }
 
     /// Sends a request and waits until the answer begins. Its body can be read while it comes.

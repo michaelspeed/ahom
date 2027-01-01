@@ -117,6 +117,8 @@ pub struct Flow<'c, 'a> {
     pub links: Vec<(Region, Region, Span)>,
     pub loans: Vec<Loan>,
     pub vars: HashMap<LocalId, Regs>,
+    /// Where closures borrow.
+    pub captured_at: Vec<Span>,
     /// Those that hold references, and whose end runs code of the program.
     pub droppers: HashSet<LocalId>,
     /// Names of patterns whose guards are being looked at.
@@ -195,6 +197,7 @@ impl<'c, 'a> Flow<'c, 'a> {
             links: Vec::new(),
             loans: Vec::new(),
             vars: HashMap::new(),
+            captured_at: Vec::new(),
             droppers: HashSet::new(),
             guarded: Vec::new(),
             linear: BTreeMap::new(),
@@ -863,7 +866,10 @@ impl<'c, 'a> Flow<'c, 'a> {
         for c in captures {
             let p = self.local(c.local, &c.ty);
             let regs = match c.how {
-                Bind::Ref(m) => self.borrow(&p, m, c.span),
+                Bind::Ref(m) => {
+                    self.captured_at.push(c.span);
+                    self.borrow(&p, m, c.span)
+                }
                 _ => self.read(&p, &c.ty, c.how == Bind::Move, c.span),
             };
             held.push(self.hold(&regs, c.span));

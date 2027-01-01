@@ -1,0 +1,43 @@
+//# another_parameter: run
+struct Matrix<const R: usize, const C: usize = R> {
+    cells: [[i32; C]; R],
+}
+
+fn trace<const N: usize>(m: &Matrix<N>) -> i32 {
+    (0..N).map(|i| m.cells[i][i]).sum()
+}
+
+fn main() {
+    let m: Matrix<2> = Matrix { cells: [[1, 2], [3, 4]] };
+    let wide: Matrix<1, 3> = Matrix { cells: [[1, 2, 3]] };
+    println("{trace(&m)} {wide.cells:?}");
+}
+
+//= 5 [[1, 2, 3]]
+
+//# a_number: run
+struct Ring<T, const N: usize = 4> {
+    items: [T; N],
+}
+
+trait Sized2<const N: usize = 2> {
+    fn size(&self) -> usize {
+        N
+    }
+}
+
+impl Sized2 for i32 {}
+
+fn main() {
+    let r: Ring<u8> = Ring { items: [0; 4] };
+    println("{r.items.len()} {5.size()}");
+}
+
+//= 4 2
+
+//# before_one_without: error E0002 cannot come after
+struct Ring<const N: usize = 4, const M: usize> {
+    items: [[u8; N]; M],
+}
+
+fn main() {}

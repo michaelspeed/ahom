@@ -642,12 +642,14 @@ impl Formatter {
             .iter()
             .map(|p| {
                 let mut d = Vec::new();
-                if let Some(t) = &p.const_ty {
-                    return cat(
-                        Vec::from([text("const "), self.name(&p.name), text(": "), self.ty(t)]),
-                    );
+                if p.const_ty.is_some() {
+                    d.push(text("const "));
                 }
                 d.push(self.name(&p.name));
+                if let Some(t) = &p.const_ty {
+                    d.push(text(": "));
+                    d.push(self.ty(t));
+                }
                 if !p.bounds.is_empty() {
                     d.push(text(": "));
                     d.push(self.bounds(&p.bounds));
@@ -657,7 +659,7 @@ impl Formatter {
                 }
                 if let Some(t) = &p.default {
                     d.push(text(" = "));
-                    d.push(self.ty(t));
+                    d.push(self.generic_arg(t));
                 }
                 cat(d)
             })
@@ -780,22 +782,23 @@ impl Formatter {
         cat(d)
     }
 
+    fn generic_arg(&mut self, a: &GenericArg) -> Doc {
+        match a {
+            GenericArg::Type(t) => self.ty(t),
+            GenericArg::Value(e) => match &e.kind {
+                ExprKind::Lit(_) => self.expr(e),
+                ExprKind::Unary(_, inner) if (match inner.kind {
+                    ExprKind::Lit(_) => true,
+                    _ => false,
+                }) => { self.expr(e) }
+                _ => cat(Vec::from([text("{{"), self.expr(e), text("}}")])),
+            },
+            GenericArg::Assoc(n, t) => cat(Vec::from([self.name(n), text(" = "), self.ty(t)])),
+        }
+    }
+
     fn generic_args(&mut self, args: &[GenericArg], open: &str) -> Doc {
-        let args = args
-            .iter()
-            .map(|a| match a {
-                GenericArg::Type(t) => self.ty(t),
-                GenericArg::Value(e) => match &e.kind {
-                    ExprKind::Lit(_) => self.expr(e),
-                    ExprKind::Unary(_, inner) if (match inner.kind {
-                        ExprKind::Lit(_) => true,
-                        _ => false,
-                    }) => { self.expr(e) }
-                    _ => cat(Vec::from([text("{{"), self.expr(e), text("}}")])),
-                },
-                GenericArg::Assoc(n, t) => cat(Vec::from([self.name(n), text(" = "), self.ty(t)])),
-            })
-            .collect();
+        let args = args.iter().map(|a| self.generic_arg(a)).collect();
         commas(open, args, ">", false)
     }
 

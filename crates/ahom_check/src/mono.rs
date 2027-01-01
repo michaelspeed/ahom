@@ -6,7 +6,7 @@ use crate::tir::*;
 use crate::traits::{Answer, Source};
 use crate::ty::{AdtId, Cap, DROP, ITERATOR, IntTy, TraitRef, Ty, trait_op};
 use ahom_syntax::{Diagnostic, Span};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// How deep types may nest. A function that calls itself with ever larger types passes any limit.
 const DEEPEST: usize = 100;
@@ -31,6 +31,8 @@ pub fn build(ck: &Checker, main: FnId) -> Result<(Program, Vec<FnId>), Diagnosti
         error: None,
         implements: HashMap::new(),
         native: false,
+        beside: false,
+        only_beside: HashSet::new(),
     };
     for (i, imp) in ck.trait_impls.iter().enumerate() {
         m.implements.extend(imp.fns.values().map(|f| (*f, i)));
@@ -52,6 +54,7 @@ pub fn build(ck: &Checker, main: FnId) -> Result<(Program, Vec<FnId>), Diagnosti
     while let Some(t) = m.todo.pop() {
         match t {
             Todo::Fn(at, id, args) => {
+                m.beside = m.only_beside.contains(&at);
                 let Some(mut f) = ck.fns[id].out.clone() else {
                     if !missing.contains(&id) {
                         missing.push(id);
@@ -63,7 +66,8 @@ pub fn build(ck: &Checker, main: FnId) -> Result<(Program, Vec<FnId>), Diagnosti
                 m.body(&mut f.body, &args);
                 f.olds.iter_mut().for_each(|o| m.expr(&mut o.1, &args));
                 m.contracts(&mut f, id, &args);
-                m.native |= f.foreign.is_some();
+                m.native |= f.foreign.is_some() && !m.beside;
+                m.beside = false;
                 f.std = ck.is_std(ck.fns[id].module);
                 f.prelude = ck.fns[id].module == crate::defs::PRELUDE;
                 f.marks = ck.marks(id);
@@ -143,6 +147,20 @@ struct Mono<'c, 'a> {
     /// The `impl` of a trait that a function belongs to.
     implements: HashMap<FnId, usize>,
     native: bool,
+    /// Inside of `if host_native() { .. }`, which the interpreter never runs.
+    beside: bool,
+    /// The functions that so far are only called from there.
+    only_beside: HashSet<usize>,
+}
+
+/// Whether this is `if host_native() { .. }`, or has more conditions behind that one.
+fn for_native(e: &ExprKind) -> bool {
+    let ExprKind::If(c, ..) = e else { return false };
+    let first = match &c.kind {
+        ExprKind::Binary(BinOp::And, a, _) => a,
+        _ => c,
+    };
+    matches!(first.kind, ExprKind::Builtin(Builtin::HostNative, _))
 }
 
 /// Where a call of a trait's function ends up.
@@ -158,7 +176,12 @@ impl Mono<'_, '_> {
     fn function(&mut self, id: FnId, args: Vec<Ty>) -> usize {
         let key = (id, args);
         if let Some(at) = self.fn_ids.get(&key) {
-            return *at;
+            let at = *at;
+            if !self.beside && self.only_beside.remove(&at) {
+                // It is called from other places too, so what it needs counts after all.
+                self.todo.push(Todo::Fn(at, id, key.1));
+            }
+            return at;
         }
         if key.1.iter().any(|t| depth(t) > DEEPEST) {
             let message = "this function calls itself with ever larger types";
@@ -167,6 +190,9 @@ impl Mono<'_, '_> {
         }
         let at = self.fns.len();
         self.fns.push(None);
+        if self.beside {
+            self.only_beside.insert(at);
+        }
         self.todo.push(Todo::Fn(at, id, key.1.clone()));
         self.fn_ids.insert(key, at);
         at
@@ -568,11 +594,12 @@ impl Mono<'_, '_> {
             *at = self.table(&tr, &from);
         }
         e.ty = self.ty(&e.ty, args);
-        self.native |= match &e.kind {
+        let native = match &e.kind {
             ExprKind::Cast(_) => matches!(e.ty, Ty::Ptr(..)),
             ExprKind::Builtin(b, _) => b.only_native(),
             _ => false,
         };
+        self.native |= native && !self.beside;
         let mut call = None;
         match &mut e.kind {
             ExprKind::Call(id, targs, _) => {
@@ -614,9 +641,13 @@ impl Mono<'_, '_> {
         for p in e.pats() {
             self.pat(p, args);
         }
-        for c in e.children() {
+        let beside = self.beside;
+        let native = for_native(&e.kind);
+        for (i, c) in e.children().into_iter().enumerate() {
+            self.beside = beside || native && i == 1;
             self.expr(c, args);
         }
+        self.beside = beside;
         if let ExprKind::Builtin(Builtin::HostNumber, es) = &e.kind {
             let mut ty = &es[0].ty;
             while let Ty::Ref(_, t) = ty {

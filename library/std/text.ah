@@ -858,6 +858,23 @@ impl Parse for f32 {
     }
 }
 
+/// The number that up to 18 digits stand for, which needs no look at what fits. `None` is for texts
+/// that are longer, or hold something else.
+fn few(digits: &str) -> Option<i64> {
+    if digits.len() > 18 {
+        return None;
+    }
+    let mut out: i64 = 0;
+    for b in digits.bytes() {
+        let digit = b.wrapping_sub(48);
+        if digit > 9 {
+            return None;
+        }
+        out = out * 10 + digit as i64;
+    }
+    Some(out)
+}
+
 impl Parse for i8 {
     fn parse_from(text: &str) -> Option<i8> {
         let (small, digits) = match text.strip_prefix("-") {
@@ -866,6 +883,9 @@ impl Parse for i8 {
         };
         if digits.is_empty() {
             return None;
+        }
+        if let Some(n) = few(digits) {
+            return (if small { -n } else { n }).try_to();
         }
         let mut out: i8 = 0;
         for c in digits.bytes() {
@@ -889,6 +909,9 @@ impl Parse for i16 {
         if digits.is_empty() {
             return None;
         }
+        if let Some(n) = few(digits) {
+            return (if small { -n } else { n }).try_to();
+        }
         let mut out: i16 = 0;
         for c in digits.bytes() {
             if c < 48 || c > 57 {
@@ -911,6 +934,9 @@ impl Parse for i32 {
         if digits.is_empty() {
             return None;
         }
+        if let Some(n) = few(digits) {
+            return (if small { -n } else { n }).try_to();
+        }
         let mut out: i32 = 0;
         for c in digits.bytes() {
             if c < 48 || c > 57 {
@@ -932,6 +958,9 @@ impl Parse for i64 {
         };
         if digits.is_empty() {
             return None;
+        }
+        if let Some(n) = few(digits) {
+            return (if small { -n } else { n }).try_to();
         }
         let mut out: i64 = 0;
         for c in digits.bytes() {
@@ -977,6 +1006,9 @@ impl Parse for isize {
         if digits.is_empty() {
             return None;
         }
+        if let Some(n) = few(digits) {
+            return (if small { -n } else { n }).try_to();
+        }
         let mut out: isize = 0;
         for c in digits.bytes() {
             if c < 48 || c > 57 {
@@ -996,6 +1028,9 @@ impl Parse for u8 {
         if digits.is_empty() {
             return None;
         }
+        if let Some(n) = few(digits) {
+            return n.try_to();
+        }
         let mut out: u8 = 0;
         for c in digits.bytes() {
             if c < 48 || c > 57 {
@@ -1013,6 +1048,9 @@ impl Parse for u16 {
         let digits = text.strip_prefix("+").unwrap_or(text);
         if digits.is_empty() {
             return None;
+        }
+        if let Some(n) = few(digits) {
+            return n.try_to();
         }
         let mut out: u16 = 0;
         for c in digits.bytes() {
@@ -1032,6 +1070,9 @@ impl Parse for u32 {
         if digits.is_empty() {
             return None;
         }
+        if let Some(n) = few(digits) {
+            return n.try_to();
+        }
         let mut out: u32 = 0;
         for c in digits.bytes() {
             if c < 48 || c > 57 {
@@ -1049,6 +1090,9 @@ impl Parse for u64 {
         let digits = text.strip_prefix("+").unwrap_or(text);
         if digits.is_empty() {
             return None;
+        }
+        if let Some(n) = few(digits) {
+            return n.try_to();
         }
         let mut out: u64 = 0;
         for c in digits.bytes() {
@@ -1085,6 +1129,9 @@ impl Parse for usize {
         let digits = text.strip_prefix("+").unwrap_or(text);
         if digits.is_empty() {
             return None;
+        }
+        if let Some(n) = few(digits) {
+            return n.try_to();
         }
         let mut out: usize = 0;
         for c in digits.bytes() {
@@ -1358,4 +1405,191 @@ impl char {
     pub fn is_whitespace(self) -> bool {
         self.is_whitespace()
     }
+}
+
+impl str {
+    /// Whether all characters are ASCII.
+    pub fn is_ascii(&self) -> bool {
+        self.bytes().all(|b| b < 128)
+    }
+
+    /// The largest place that is not behind `at` and where a character starts.
+    pub fn floor_char_boundary(&self, at: usize) -> usize {
+        let mut at = at.min(self.len());
+        while !self.is_char_boundary(at) {
+            at -= 1;
+        }
+        at
+    }
+
+    /// The text without white space of ASCII around it.
+    pub fn trim_ascii(&self) -> &str {
+        self.trim_matches(|c: char| (c as u32) < 128 && (c as u8).is_ascii_whitespace())
+    }
+
+    /// The words between white space of ASCII.
+    pub fn split_ascii_whitespace(&self) -> Items<&str> {
+        let mut out = Vec::new();
+        let bytes: Vec<u8> = self.bytes().collect();
+        let mut i = 0;
+        while i < bytes.len() {
+            let start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i > start {
+                out.push(&self[start..i]);
+            }
+            i += 1;
+        }
+        out.into_iter()
+    }
+
+    /// The text in UTF-16, where some characters need two numbers.
+    pub fn encode_utf16(&self) -> Items<u16> {
+        let mut out = Vec::new();
+        for c in self.chars() {
+            let n = c as u32;
+            if n < 0x10000 {
+                out.push(n as u16);
+            } else {
+                let n = n - 0x10000;
+                out.push((0xd800 + (n >> 10)) as u16);
+                out.push((0xdc00 + (n & 0x3ff)) as u16);
+            }
+        }
+        out.into_iter()
+    }
+
+    /// The text as it stands in code, without the quotes around it.
+    pub fn escape_debug(&self) -> String {
+        let text = "{self:?}";
+        text[1..text.len() - 1].to_string()
+    }
+
+    /// The same, with only ASCII in it.
+    pub fn escape_default(&self) -> String {
+        let mut out = String::new();
+        for c in self.chars() {
+            out.push_str(&c.escape_default());
+        }
+        out
+    }
+}
+
+impl String {
+    /// The text that UTF-16 stands for, or `None` if it is something else.
+    pub fn from_utf16(units: &[u16]) -> Option<String> {
+        let mut out = String::new();
+        let mut i = 0;
+        while i < units.len() {
+            let a = units[i] as u32;
+            i += 1;
+            if a < 0xd800 || a > 0xdfff {
+                out.push(char::from_u32(a)?);
+                continue;
+            }
+            let b = *units.get(i)? as u32;
+            i += 1;
+            if a > 0xdbff || b < 0xdc00 || b > 0xdfff {
+                return None;
+            }
+            out.push(char::from_u32(0x10000 + ((a - 0xd800) << 10) + (b - 0xdc00))?);
+        }
+        Some(out)
+    }
+
+    /// Cuts the text at a byte, and returns what comes after it.
+    pub fn split_off(&mut self, at: usize) -> String {
+        let rest = self[at..].to_string();
+        self.truncate(at);
+        rest
+    }
+
+    /// Takes a part away, and returns it.
+    pub fn drain(&mut self, range: Range<usize>) -> String {
+        let (from, to) = range.within(self.len());
+        let part = self[from..to].to_string();
+        self.replace_range(from..to, "");
+        part
+    }
+
+    /// Puts another text in the place of a part.
+    pub fn replace_range(&mut self, range: Range<usize>, with: &str) {
+        let (from, to) = range.within(self.len());
+        let rest = self[to..].to_string();
+        self.truncate(from);
+        self.push_str(with);
+        self.push_str(&rest);
+    }
+}
+
+impl char {
+    /// Whether both are the same, if large and small letters of ASCII are.
+    pub fn eq_ignore_ascii_case(&self, other: &char) -> bool {
+        self.to_ascii_lowercase() == other.to_ascii_lowercase()
+    }
+
+    pub fn is_ascii_control(self) -> bool {
+        (self as u32) < 32 || self as u32 == 127
+    }
+
+    /// Whether it is a character of ASCII that can be seen.
+    pub fn is_ascii_graphic(self) -> bool {
+        self as u32 > 32 && (self as u32) < 127
+    }
+
+    /// How many numbers the character needs in UTF-16.
+    pub fn len_utf16(self) -> usize {
+        if (self as u32) < 0x10000 { 1 } else { 2 }
+    }
+
+    /// The character as it stands in code, without the quotes around it.
+    pub fn escape_debug(self) -> String {
+        let text = "{self:?}";
+        text[1..text.len() - 1].to_string()
+    }
+
+    /// The same, with only ASCII in it.
+    pub fn escape_default(self) -> String {
+        match self {
+            '\t' => "\\t".to_string(),
+            '\r' => "\\r".to_string(),
+            '\n' => "\\n".to_string(),
+            '\'' => "\\'".to_string(),
+            '"' => "\\\"".to_string(),
+            '\\' => "\\\\".to_string(),
+            c if c >= ' ' && c <= '~' => c.to_string(),
+            c => c.escape_unicode(),
+        }
+    }
+
+    /// The number of the character, as it can stand in code: `\u{{e4}}`.
+    pub fn escape_unicode(self) -> String {
+        let mut n = self as u32;
+        let mut digits = Vec::new();
+        while n > 0 || digits.is_empty() {
+            digits.push(char::from_digit(n % 16, 16).unwrap_or('0'));
+            n /= 16;
+        }
+        let digits = String::from_chars(digits.into_iter().rev());
+        "\\u{{{digits}}}"
+    }
+}
+
+impl u8 {
+    /// Whether both are the same, if large and small letters of ASCII are.
+    pub fn eq_ignore_ascii_case(&self, other: &u8) -> bool {
+        self.to_ascii_lowercase() == other.to_ascii_lowercase()
+    }
+
+    /// Whether it is a character of ASCII that can be seen.
+    pub fn is_ascii_graphic(self) -> bool {
+        self > 32 && self < 127
+    }
+}
+
+impl String {
+    /// Does nothing, since room is made when it is needed.
+    pub fn reserve(&mut self, _: usize) {}
 }

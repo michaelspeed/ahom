@@ -444,6 +444,8 @@ pub enum Builtin {
     HostEnd,
     /// How large the value is that a raw pointer leads to.
     HostSize,
+    /// Whether this runs as machine code, where the library can work on the memory itself.
+    HostNative,
     /// Whether a type is a number. The answer takes its place before a program is run.
     HostNumber,
     /// What a range has: start, end, whether there is a start and an end, and whether the end is
@@ -549,6 +551,7 @@ impl Builtin {
                 | HostBits
                 | HostEnd
                 | HostSize
+                | HostNative
                 | HostNumber
                 | HostEnds
         )

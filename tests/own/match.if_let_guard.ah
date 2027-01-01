@@ -1,0 +1,19 @@
+//# names: run
+fn half(n: i32) -> Option<i32> {
+    if n % 2 == 0 { Some(n / 2) } else { None }
+}
+
+fn tell(x: Option<i32>) -> String {
+    match x {
+        Some(n) if half(n) is Some(h) && h > 2 => "big {h}",
+        Some(n) if n > 10 && half(n) is None => "odd {n}",
+        Some(n) => "some {n}",
+        None => "none".into(),
+    }
+}
+
+fn main() {
+    println("{tell(Some(8))}, {tell(Some(4))}, {tell(Some(11))}, {tell(Some(3))}, {tell(None)}");
+}
+
+//= big 4, some 4, odd 11, some 3, none

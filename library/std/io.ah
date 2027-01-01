@@ -95,7 +95,7 @@ pub layer Stdin::text(mut rest: &str) {
     }
 
     fn read_bytes() -> Vec<u8> {
-        let all = rest.bytes().collect();
+        let all = rest.as_bytes().to_vec();
         rest = "";
         all
     }

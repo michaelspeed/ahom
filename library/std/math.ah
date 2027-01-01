@@ -246,10 +246,10 @@ fn quarter(x: f64) -> (f64, f64, u32) {
     let from = (bits >> 52) as i32 - 1075 - 2;
     let word = |at: i32| {
         if at < 0 {
-            return TWO_BY_PI[0].wrapping_shr((-at) as u32);
+            return TWO_BY_PI[0].unbounded_shr((-at) as u32);
         }
         let (i, by) = ((at / 64) as usize, (at % 64) as u32);
-        let high = TWO_BY_PI[i].wrapping_shl(by);
+        let high = TWO_BY_PI[i].unbounded_shl(by);
         if by == 0 { high } else { high | TWO_BY_PI[i + 1] >> (64 - by) }
     };
     // The product, with two bits before the point.
@@ -261,7 +261,7 @@ fn quarter(x: f64) -> (f64, f64, u32) {
         carry = p >> 64;
     }
     let mut turns = (out[0] >> 62) as u32;
-    let mut rest = ((out[0] as u128) << 64 | out[1] as u128).wrapping_shl(2)
+    let mut rest = ((out[0] as u128) << 64 | out[1] as u128).unbounded_shl(2)
         | (out[2] >> 62) as u128;
     // The nearest number of quarter turns leaves a rest of either sign.
     let below = rest >> 127 == 1;
@@ -270,7 +270,7 @@ fn quarter(x: f64) -> (f64, f64, u32) {
         rest = u128::MAX - rest + 1;
     }
     let zeros = rest.leading_zeros();
-    rest = rest.wrapping_shl(zeros);
+    rest = rest.unbounded_shl(zeros);
     // Two floats for the rest, each exact, times pi / 2.
     let a = scale((rest >> 75) as u64 as f64, -53 - zeros as i32);
     let b = scale((rest >> 22 & 0x1f_ffff_ffff_ffff) as u64 as f64, -106 - zeros as i32);

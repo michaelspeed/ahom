@@ -958,6 +958,7 @@ impl<'a> Exec<'a> {
             B::Assert => unreachable!("it has an expression of its own"),
             B::HostEnd
             | B::HostSize
+            | B::HostNative
             | B::SizeOf
             | B::AsPtr
             | B::IsNull

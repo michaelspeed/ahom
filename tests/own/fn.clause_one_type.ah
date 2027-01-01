@@ -1,0 +1,25 @@
+//# without_braces: run
+#[derive(Debug)]
+struct Empty;
+
+fn first(v: &[i32]) -> i32 fails { Empty } {
+    match v.first() {
+        Some(x) => *x,
+        None => fail Empty,
+    }
+}
+
+fn show(v: &[i32]) needs { Stdio } {
+    match try { first(v)? } {
+        Ok(x) => println("{x}"),
+        Err(e) => println("{e:?}"),
+    }
+}
+
+fn main() {
+    show(&[4, 5]);
+    show(&[]);
+}
+
+//= 4
+//= Empty

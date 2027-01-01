@@ -374,7 +374,14 @@ impl Flow<'_, '_> {
                 Diagnostic::error("E0408", loan.span, message)
             };
             return match later {
-                Some(at) => d.see(act.span, "it ends here").see(at, "the borrow is needed here"),
+                Some(at) => {
+                    let d = d.see(act.span, "it ends here").see(at, "the borrow is needed here");
+                    if self.captured_at.contains(&loan.span) {
+                        d.help("`move || ..` takes the value along, which can help")
+                    } else {
+                        d
+                    }
+                }
                 None => d.help("the borrow would leave the function: return the value itself"),
             };
         }

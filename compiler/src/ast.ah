@@ -33,6 +33,15 @@ pub enum GenericArg {
     Assoc(Ident, Type),
 }
 
+impl GenericArg {
+    pub fn span(&self) -> Span {
+        match self {
+            GenericArg::Type(t) | GenericArg::Assoc(_, t) => t.span,
+            GenericArg::Value(e) => e.span,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct File {
     pub items: Vec<Item>,
@@ -121,7 +130,7 @@ pub struct Generics {
 pub struct GenericParam {
     pub name: Ident,
     pub bounds: Vec<Type>,
-    pub default: Option<Type>,
+    pub default: Option<GenericArg>,
     pub const_ty: Option<Type>,
     /// `?Sized`: it can also be a type such as `str`, which is only used behind references.
     pub unsized: bool,

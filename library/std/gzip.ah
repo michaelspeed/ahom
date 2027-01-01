@@ -1,0 +1,817 @@
+//! Makes data smaller and large again, in the format of gzip, which every browser and server knows.
+//!
+//! `compress(text.as_bytes())` is what an answer with `Content-Encoding: gzip` holds. What comes
+//! from others goes through `decompress`, which needs a limit: a few bytes can stand for gigabytes.
+
+#[derive(Clone, Eq, Debug)]
+pub enum GzipError {
+    /// This is not gzip, or only a part of it, or something changed on the way.
+    Broken,
+    /// It would become larger than the limit.
+    TooLarge,
+}
+
+impl Display for GzipError {
+    fn to_string(&self) -> String {
+        match self {
+            GzipError::Broken => "the compressed data is broken".to_string(),
+            GzipError::TooLarge => "the data is larger than the limit".to_string(),
+        }
+    }
+}
+
+impl super::error::Error for GzipError {}
+
+/// How far back the same bytes can be.
+const WINDOW: usize = 32768;
+/// The most bytes that one reference can stand for.
+const LONGEST: usize = 258;
+/// How many places are tried to find the same bytes.
+const TRIES: usize = 24;
+/// A match of this length ends the search.
+const ENOUGH: usize = 128;
+/// A match of this length is taken without a look at the next place.
+const GOOD: usize = 16;
+/// How many bytes and references one block has at most.
+const BLOCK: usize = 32768;
+/// The code that ends a block.
+const END: usize = 256;
+/// The order in which the lengths of the codes for lengths are written.
+const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+const fn table() -> [[u32; 256]; 8] {
+    let mut out = [[0; 256]; 8];
+    for i in 0..256 {
+        let mut x = i as u32;
+        for _ in 0..8 {
+            x = if x % 2 == 1 { x >> 1 ^ 0xedb88320 } else { x >> 1 };
+        }
+        out[0][i] = x;
+    }
+    for i in 0..256 {
+        for k in 1..8 {
+            let x = out[k - 1][i];
+            out[k][i] = x >> 8 ^ out[0][(x & 255) as usize];
+        }
+    }
+    out
+}
+
+static SUMS: [[u32; 256]; 8] = table();
+
+/// The CRC-32 of the data, which finds changes by accident, but not those on purpose.
+pub fn crc32(data: &[u8]) -> u32 {
+    let sums = &SUMS;
+    let mut x: u32 = 0xffffffff;
+    let n = data.len();
+    let mut i = 0;
+    while i + 8 <= n {
+        let b = &data[i..i + 8];
+        x = x ^ (b[0] as u32 | (b[1] as u32) << 8 | (b[2] as u32) << 16 | (b[3] as u32) << 24);
+        x = sums[7][(x & 255) as usize]
+            ^ sums[6][(x >> 8 & 255) as usize]
+            ^ sums[5][(x >> 16 & 255) as usize]
+            ^ sums[4][(x >> 24) as usize]
+            ^ sums[3][b[4] as usize]
+            ^ sums[2][b[5] as usize]
+            ^ sums[1][b[6] as usize]
+            ^ sums[0][b[7] as usize];
+        i += 8;
+    }
+    while i < n {
+        x = x >> 8 ^ sums[0][((x ^ data[i] as u32) & 255) as usize];
+        i += 1;
+    }
+    !x
+}
+
+// Writing
+
+struct Bits {
+    out: Vec<u8>,
+    held: u64,
+    n: u32,
+}
+
+impl Bits {
+    fn put(&mut self, bits: u32, n: u32) {
+        self.held = self.held | (bits as u64) << self.n;
+        self.n += n;
+        while self.n >= 8 {
+            self.out.push((self.held & 255) as u8);
+            self.held = self.held >> 8;
+            self.n -= 8;
+        }
+    }
+
+    /// Fills the last byte.
+    fn align(&mut self) {
+        if self.n > 0 {
+            self.put(0, 8 - self.n);
+        }
+    }
+}
+
+/// The code for a length from 3 to 258, and how many bits follow it with which value.
+fn length_code(len: usize) -> (usize, u32, u32) {
+    if len == LONGEST {
+        return (285, 0, 0);
+    }
+    let x = (len - 3) as u32;
+    if x < 8 {
+        return (257 + x as usize, 0, 0);
+    }
+    let k = 31 - x.leading_zeros();
+    let more = k - 2;
+    ((257 + (k - 1) * 4 + (x >> more & 3)) as usize, more, x % (1 << more))
+}
+
+/// The same for a distance from 1 to 32768.
+fn distance_code(distance: usize) -> (usize, u32, u32) {
+    let x = (distance - 1) as u32;
+    if x < 4 {
+        return (x as usize, 0, 0);
+    }
+    let k = 31 - x.leading_zeros();
+    let more = k - 1;
+    ((k * 2 + (x >> more & 1)) as usize, more, x % (1 << more))
+}
+
+/// How long the code of each symbol should be, when it occurs so often. None is longer than `most`.
+fn lengths(counts: &[u32], most: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::filled(counts.len(), 0);
+    let mut used: Vec<(u32, usize)> = Vec::new();
+    for (i, n) in counts.iter().enumerate() {
+        if *n > 0 {
+            used.push((*n, i));
+        }
+    }
+    let n = used.len();
+    if n < 2 {
+        for u in &used {
+            out[u.1] = 1;
+        }
+        return out;
+    }
+    used.sort();
+    // The two lightest nodes get one above them, until one is left. Those come in order as well.
+    let mut weights: Vec<u64> = used.iter().map(|u| u.0 as u64).collect();
+    let mut above: Vec<usize> = Vec::filled(2 * n - 1, 0);
+    let (mut leaf, mut node) = (0, n);
+    for at in n..2 * n - 1 {
+        let mut sum = 0;
+        for _ in 0..2 {
+            let from_leaves = leaf < n && (node >= at || weights[leaf] <= weights[node]);
+            let i = if from_leaves { leaf } else { node };
+            if from_leaves {
+                leaf += 1;
+            } else {
+                node += 1;
+            }
+            sum += weights[i];
+            above[i] = at;
+        }
+        weights.push(sum);
+    }
+    let mut depth: Vec<usize> = Vec::filled(2 * n - 1, 0);
+    let mut of: Vec<usize> = Vec::filled(most + 1, 0);
+    for i in (0..2 * n - 2).rev() {
+        depth[i] = depth[above[i]] + 1;
+        if i < n {
+            of[depth[i].min(most)] += 1;
+        }
+    }
+    // Codes that were cut take the room of others, which have to become longer for that.
+    let mut total = 0;
+    for i in 1..most + 1 {
+        total += of[i] << (most - i);
+    }
+    while total > 1 << most {
+        of[most] -= 1;
+        let mut i = most - 1;
+        while of[i] == 0 {
+            i -= 1;
+        }
+        of[i] -= 1;
+        of[i + 1] += 2;
+        total -= 1;
+    }
+    let mut next = 0;
+    for len in (1..most + 1).rev() {
+        for _ in 0..of[len] {
+            out[used[next].1] = len as u8;
+            next += 1;
+        }
+    }
+    out
+}
+
+/// The codes that belong to these lengths, with the first bit at the lowest place.
+fn codes(lengths: &[u8]) -> Vec<u32> {
+    let mut of: [u32; 16] = [0; 16];
+    for n in lengths {
+        of[*n as usize] += 1;
+    }
+    of[0] = 0;
+    let mut next: [u32; 16] = [0; 16];
+    let mut code = 0;
+    for i in 1..16 {
+        code = (code + of[i - 1]) << 1;
+        next[i] = code;
+    }
+    let mut out = Vec::with_capacity(lengths.len());
+    for n in lengths {
+        let n = *n as usize;
+        let mut left = next[n];
+        let mut turned = 0;
+        for _ in 0..n {
+            turned = turned << 1 | left & 1;
+            left = left >> 1;
+        }
+        if n > 0 {
+            next[n] += 1;
+        }
+        out.push(turned);
+    }
+    out
+}
+
+fn fixed_lengths() -> Vec<u8> {
+    let mut out = Vec::filled(144, 8);
+    out.resize(256, 9);
+    out.resize(280, 7);
+    out.resize(288, 8);
+    out
+}
+
+/// How many bits everything takes with codes of these lengths.
+fn weight(counts: &[u32], lengths: &[u8]) -> u64 {
+    let mut out = 0;
+    for (n, len) in counts.iter().zip(lengths) {
+        out += *n as u64 * *len as u64;
+    }
+    out
+}
+
+/// The lengths of both sets of codes in a shorter form: symbols, and the bits that follow them.
+fn packed(all: &[u8]) -> Vec<(usize, u32, u32)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < all.len() {
+        let x = all[i];
+        let mut n = 1;
+        while i + n < all.len() && all[i + n] == x {
+            n += 1;
+        }
+        i += n;
+        if x > 0 {
+            out.push((x as usize, 0, 0));
+            n -= 1;
+        }
+        while n >= 3 {
+            let (now, symbol, more) = if x > 0 {
+                (n.min(6), 16, 2)
+            } else if n < 11 {
+                (n, 17, 3)
+            } else {
+                (n.min(138), 18, 7)
+            };
+            let least = if symbol == 18 { 11 } else { 3 };
+            out.push((symbol, more, (now - least) as u32));
+            n -= now;
+        }
+        for _ in 0..n {
+            out.push((x as usize, 0, 0));
+        }
+    }
+    out
+}
+
+/// Bytes, and references to those before: with the highest bit, the length and the distance.
+struct Block {
+    items: Vec<u32>,
+    symbols: Vec<u32>,
+    distances: Vec<u32>,
+    /// What the references add, which is the same for all codes.
+    more: u64,
+}
+
+const REFERENCE: u32 = 0x80000000;
+
+impl Block {
+    fn new() -> Block {
+        Block {
+            items: Vec::with_capacity(BLOCK),
+            symbols: Vec::filled(286, 0),
+            distances: Vec::filled(30, 0),
+            more: 0,
+        }
+    }
+
+    fn byte(&mut self, b: u8) {
+        self.items.push(b as u32);
+        self.symbols[b as usize] += 1;
+    }
+
+    fn reference(&mut self, len: usize, distance: usize) {
+        self.items.push(REFERENCE | (len as u32) << 16 | (distance - 1) as u32);
+        let (a, b) = (length_code(len), distance_code(distance));
+        self.symbols[a.0] += 1;
+        self.distances[b.0] += 1;
+        self.more += (a.1 + b.1) as u64;
+    }
+
+    /// Writes the block in the shortest of the three forms. `raw` is what it stands for.
+    fn write(&mut self, out: &mut Bits, raw: &[u8], last: bool) {
+        self.symbols[END] += 1;
+        let (a, b) = (lengths(&self.symbols, 15), lengths(&self.distances, 15));
+        let count = |all: &[u8], least: usize| {
+            let mut n = all.len();
+            while n > least && all[n - 1] == 0 {
+                n -= 1;
+            }
+            n
+        };
+        let (many, far) = (count(&a, 257), count(&b, 1));
+        let mut both = a[..many].to_vec();
+        both.extend_from_slice(&b[..far]);
+        let heads = packed(&both);
+        let mut uses: Vec<u32> = Vec::filled(19, 0);
+        let mut size = 17;
+        for h in &heads {
+            uses[h.0] += 1;
+            size += h.1 as u64;
+        }
+        let c = lengths(&uses, 7);
+        let mut given = 19;
+        while given > 4 && c[ORDER[given - 1]] == 0 {
+            given -= 1;
+        }
+        size += 3 * given as u64 + weight(&uses, &c) + self.more;
+        size += weight(&self.symbols, &a) + weight(&self.distances, &b);
+        let (e, f) = (fixed_lengths(), Vec::filled(30, 5));
+        let fixed = 3 + weight(&self.symbols, &e) + weight(&self.distances, &f) + self.more;
+        let end = if last { 1 } else { 0 };
+        if raw.len() <= 65535 && 8 * raw.len() as u64 + 42 <= size.min(fixed) {
+            out.put(end, 3);
+            out.align();
+            out.put(raw.len() as u32, 16);
+            out.put(65535 - raw.len() as u32, 16);
+            out.out.extend_from_slice(raw);
+        } else if fixed <= size {
+            out.put(end | 2, 3);
+            self.items(out, &e, &f);
+        } else {
+            out.put(end | 4, 3);
+            out.put((many - 257) as u32, 5);
+            out.put((far - 1) as u32, 5);
+            out.put((given - 4) as u32, 4);
+            for i in 0..given {
+                out.put(c[ORDER[i]] as u32, 3);
+            }
+            let names = codes(&c);
+            for h in &heads {
+                out.put(names[h.0], c[h.0] as u32);
+                out.put(h.2, h.1);
+            }
+            self.items(out, &a, &b);
+        }
+        self.items.clear();
+        self.symbols.fill(0);
+        self.distances.fill(0);
+        self.more = 0;
+    }
+
+    fn items(&self, out: &mut Bits, a: &[u8], b: &[u8]) {
+        let (names, places) = (codes(a), codes(b));
+        for x in &self.items {
+            let x = *x;
+            if x < REFERENCE {
+                out.put(names[x as usize], a[x as usize] as u32);
+                continue;
+            }
+            let (s, n, bits) = length_code((x >> 16 & 511) as usize);
+            out.put(names[s], a[s] as u32);
+            out.put(bits, n);
+            let (s, n, bits) = distance_code((x & 65535) as usize + 1);
+            out.put(places[s], b[s] as u32);
+            out.put(bits, n);
+        }
+        out.put(names[END], a[END] as u32);
+    }
+}
+
+/// Where three bytes were before.
+struct Places {
+    data: &[u8],
+    /// For each hash the last place, plus 1.
+    last: Vec<u32>,
+    /// For each place in the window the one before it with the same hash, plus 1.
+    before: Vec<u32>,
+}
+
+impl Places {
+    fn hash(&self, i: usize) -> usize {
+        let d = &self.data[i..i + 3];
+        let x = d[0] as u32 | (d[1] as u32) << 8 | (d[2] as u32) << 16;
+        (x.wrapping_mul(0x9e3779b1) >> 17) as usize
+    }
+
+    fn add(&mut self, i: usize) {
+        if i + 3 <= self.data.len() {
+            let h = self.hash(i);
+            self.before[i % WINDOW] = self.last[h];
+            self.last[h] = i as u32 + 1;
+        }
+    }
+
+    /// The longest match for what stands at `i`, longer than `least`: its length and distance.
+    fn find(&self, i: usize, least: usize) -> (usize, usize) {
+        let data = self.data;
+        let most = (data.len() - i).min(LONGEST);
+        let (mut best, mut distance) = (least, 0);
+        if most < 3 || best >= most {
+            return (0, 0);
+        }
+        let here = &data[i..i + most];
+        let before = &self.before[..WINDOW];
+        let mut at = self.last[self.hash(i)] as usize;
+        // Who has a good one already does not look as long for a better one.
+        let mut tries = if least < 8 { TRIES } else { TRIES / 4 };
+        let mut end = here[best];
+        while tries > 0 && at > 0 && i - at < WINDOW {
+            tries -= 1;
+            let from = at - 1;
+            if data[from + best] == end {
+                let there = &data[from..from + most];
+                let mut n = 0;
+                while n < most && there[n] == here[n] {
+                    n += 1;
+                }
+                if n > best {
+                    best = n;
+                    distance = i - from;
+                    if n == most || n >= ENOUGH {
+                        break;
+                    }
+                    end = here[n];
+                }
+            }
+            let next = before[from % WINDOW] as usize;
+            if next >= at {
+                break;
+            }
+            at = next;
+        }
+        if distance == 0 { (0, 0) } else { (best, distance) }
+    }
+}
+
+fn deflate_into(out: &mut Bits, data: &[u8]) {
+    let mut places = Places { data, last: Vec::filled(WINDOW, 0), before: Vec::filled(WINDOW, 0) };
+    let mut block = Block::new();
+    let (mut i, mut start) = (0, 0);
+    let mut found: Option<(usize, usize)> = None;
+    while i < data.len() {
+        let (len, distance) = found.take().unwrap_or_else(|| places.find(i, 2));
+        places.add(i);
+        if len < 3 {
+            block.byte(data[i]);
+            i += 1;
+        } else {
+            if len < GOOD && i + 1 < data.len() {
+                // The next place can have a better one.
+                let next = places.find(i + 1, len);
+                if next.0 > len {
+                    found = Some(next);
+                }
+            }
+            if found.is_some() {
+                block.byte(data[i]);
+                i += 1;
+            } else {
+                block.reference(len, distance);
+                for k in i + 1..i + len {
+                    places.add(k);
+                }
+                i += len;
+            }
+        }
+        if block.items.len() == BLOCK {
+            block.write(out, &data[start..i], false);
+            start = i;
+        }
+    }
+    block.write(out, &data[start..], true);
+    out.align();
+}
+
+/// The data in the format of DEFLATE, which is what gzip and zip files have inside.
+pub fn deflate(data: &[u8]) -> Vec<u8> {
+    let mut out = Bits { out: Vec::new(), held: 0, n: 0 };
+    deflate_into(&mut out, data);
+    out.out
+}
+
+/// The data in the format of gzip.
+pub fn compress(data: &[u8]) -> Vec<u8> {
+    let head = Vec::from([31, 139, 8, 0, 0, 0, 0, 0, 0, 255]);
+    let mut out = Bits { out: head, held: 0, n: 0 };
+    deflate_into(&mut out, data);
+    let crc = crc32(data);
+    out.put(crc & 65535, 16);
+    out.put(crc >> 16, 16);
+    let len = data.len() as u64;
+    out.put((len & 65535) as u32, 16);
+    out.put((len >> 16 & 65535) as u32, 16);
+    out.out
+}
+
+// Reading
+
+/// How many bits are looked up at once.
+const QUICK: u32 = 10;
+
+/// The symbols of a set of codes.
+struct Codes {
+    /// For the next bits the symbol and the length of its code, or 0 if that is longer.
+    quick: Vec<u16>,
+    /// How many codes have a length.
+    of: [u32; 16],
+    /// The symbols, in the order of their codes.
+    symbols: Vec<u16>,
+}
+
+impl Codes {
+    fn new(lengths: &[u8]) -> Codes fails { GzipError } {
+        let mut of: [u32; 16] = [0; 16];
+        for n in lengths {
+            of[*n as usize] += 1;
+        }
+        of[0] = 0;
+        let mut left: u32 = 1;
+        for i in 1..16 {
+            left *= 2;
+            if of[i] > left {
+                fail GzipError::Broken;
+            }
+            left -= of[i];
+        }
+        let mut symbols = Vec::new();
+        for len in 1..16 {
+            for (s, n) in lengths.iter().enumerate() {
+                if *n == len {
+                    symbols.push(s as u16);
+                }
+            }
+        }
+        let mut quick: Vec<u16> = Vec::filled(1 << QUICK, 0);
+        for (s, code) in codes(lengths).iter().enumerate() {
+            let n = lengths[s] as u32;
+            if n > 0 && n <= QUICK {
+                let mut at = *code as usize;
+                while at < 1 << QUICK {
+                    quick[at] = (s as u16) << 4 | n as u16;
+                    at += 1 << n;
+                }
+            }
+        }
+        Codes { quick, of, symbols }
+    }
+}
+
+struct Source {
+    data: &[u8],
+    at: usize,
+    held: u64,
+    n: u32,
+}
+
+impl Source {
+    /// Takes in as many bytes as there are and fit.
+    fn fill(&mut self) {
+        while self.n <= 48 && self.at < self.data.len() {
+            self.held = self.held | (self.data[self.at] as u64) << self.n;
+            self.at += 1;
+            self.n += 8;
+        }
+    }
+
+    fn drop_bits(&mut self, n: u32) fails { GzipError } {
+        if n > self.n {
+            fail GzipError::Broken;
+        }
+        self.held = self.held >> n;
+        self.n -= n;
+    }
+
+    fn take(&mut self, n: u32) -> usize fails { GzipError } {
+        if self.n < n {
+            self.fill();
+        }
+        let out = self.held % (1 << n);
+        self.drop_bits(n)?;
+        out as usize
+    }
+
+    fn symbol(&mut self, codes: &Codes) -> usize fails { GzipError } {
+        if self.n < 15 {
+            self.fill();
+        }
+        let e = codes.quick[(self.held % (1 << QUICK)) as usize];
+        if e > 0 {
+            self.drop_bits((e & 15) as u32)?;
+            return (e >> 4) as usize;
+        }
+        let (mut code, mut first, mut index): (u32, u32, u32) = (0, 0, 0);
+        for len in 1..16 {
+            code = code | (self.held >> (len - 1) & 1) as u32;
+            let n = codes.of[len as usize];
+            if code < first + n {
+                self.drop_bits(len)?;
+                return codes.symbols[(index + code - first) as usize] as usize;
+            }
+            index += n;
+            first = (first + n) << 1;
+            code = code << 1;
+        }
+        fail GzipError::Broken
+    }
+
+    /// Gives the bytes back that were taken in, but not used.
+    fn align(&mut self) {
+        self.at -= (self.n / 8) as usize;
+        self.held = 0;
+        self.n = 0;
+    }
+
+    fn bytes(&mut self, n: usize) -> &[u8] fails { GzipError } {
+        if self.data.len() - self.at < n {
+            fail GzipError::Broken;
+        }
+        self.at += n;
+        &self.data[self.at - n..self.at]
+    }
+}
+
+/// The codes that a block gives for itself.
+fn given(from: &mut Source) -> (Codes, Codes) fails { GzipError } {
+    let many = from.take(5)? + 257;
+    let far = from.take(5)? + 1;
+    let n = from.take(4)? + 4;
+    if many > 286 || far > 30 {
+        fail GzipError::Broken;
+    }
+    let mut first: Vec<u8> = Vec::filled(19, 0);
+    for i in 0..n {
+        first[ORDER[i]] = from.take(3)? as u8;
+    }
+    let first = Codes::new(&first)?;
+    let mut all: Vec<u8> = Vec::new();
+    while all.len() < many + far {
+        let s = from.symbol(&first)?;
+        if s < 16 {
+            all.push(s as u8);
+            continue;
+        }
+        let (x, n) = if s == 16 {
+            let Some(last) = all.last().copied() else { fail GzipError::Broken };
+            (last, from.take(2)? + 3)
+        } else if s == 17 {
+            (0, from.take(3)? + 3)
+        } else {
+            (0, from.take(7)? + 11)
+        };
+        if all.len() + n > many + far {
+            fail GzipError::Broken;
+        }
+        all.resize(all.len() + n, x);
+    }
+    if all[END] == 0 {
+        fail GzipError::Broken;
+    }
+    (Codes::new(&all[..many])?, Codes::new(&all[many..])?)
+}
+
+fn inflate_from(from: &mut Source, out: &mut Vec<u8>, limit: usize) fails { GzipError } {
+    let start = out.len();
+    loop {
+        let last = from.take(1)? == 1;
+        let kind = from.take(2)?;
+        if kind == 0 {
+            from.align();
+            let head = from.bytes(4)?;
+            let n = head[0] as usize | (head[1] as usize) << 8;
+            if n ^ 65535 != head[2] as usize | (head[3] as usize) << 8 {
+                fail GzipError::Broken;
+            }
+            if n > limit - out.len() {
+                fail GzipError::TooLarge;
+            }
+            out.extend_from_slice(from.bytes(n)?);
+        } else {
+            let (symbols, distances) = if kind == 1 {
+                (Codes::new(&fixed_lengths())?, Codes::new(&Vec::filled(30, 5))?)
+            } else if kind == 2 {
+                given(from)?
+            } else {
+                fail GzipError::Broken
+            };
+            loop {
+                let s = from.symbol(&symbols)?;
+                if s < END {
+                    if out.len() >= limit {
+                        fail GzipError::TooLarge;
+                    }
+                    out.push(s as u8);
+                    continue;
+                }
+                if s == END {
+                    break;
+                }
+                let s = (s - 257) as u32;
+                let len = if s < 8 {
+                    s as usize + 3
+                } else if s < 28 {
+                    let more = s / 4 - 1;
+                    (((4 + s % 4) << more) as usize) + from.take(more)? + 3
+                } else if s == 28 {
+                    LONGEST
+                } else {
+                    fail GzipError::Broken
+                };
+                let d = from.symbol(&distances)? as u32;
+                let distance = if d < 4 {
+                    d as usize + 1
+                } else if d < 30 {
+                    let more = d / 2 - 1;
+                    (((2 + d % 2) << more) as usize) + from.take(more)? + 1
+                } else {
+                    fail GzipError::Broken
+                };
+                let n = out.len();
+                if distance > n - start {
+                    fail GzipError::Broken;
+                }
+                if len > limit - n {
+                    fail GzipError::TooLarge;
+                }
+                for i in n - distance..n - distance + len {
+                    out.push(out[i]);
+                }
+            }
+        }
+        if last {
+            from.align();
+            return;
+        }
+    }
+}
+
+/// What `deflate` made smaller, if that has at most `limit` bytes.
+pub fn inflate(data: &[u8], limit: usize) -> Vec<u8> fails { GzipError } {
+    let mut from = Source { data, at: 0, held: 0, n: 0 };
+    let mut out = Vec::new();
+    inflate_from(&mut from, &mut out, limit)?;
+    out
+}
+
+fn number(bytes: &[u8]) -> u32 {
+    bytes[0] as u32 | (bytes[1] as u32) << 8 | (bytes[2] as u32) << 16 | (bytes[3] as u32) << 24
+}
+
+/// What was compressed to this, if that has at most `limit` bytes.
+pub fn decompress(data: &[u8], limit: usize) -> Vec<u8> fails { GzipError } {
+    let mut from = Source { data, at: 0, held: 0, n: 0 };
+    let mut out = Vec::new();
+    loop {
+        let head = from.bytes(10)?;
+        if head[0] != 31 || head[1] != 139 || head[2] != 8 || head[3] > 31 {
+            fail GzipError::Broken;
+        }
+        let marks = head[3];
+        if marks & 4 > 0 {
+            let n = from.bytes(2)?;
+            from.bytes(n[0] as usize | (n[1] as usize) << 8)?;
+        }
+        // A name, and a comment.
+        for mark in [8, 16] {
+            while marks & mark > 0 && from.bytes(1)?[0] != 0 {}
+        }
+        if marks & 2 > 0 {
+            from.bytes(2)?;
+        }
+        let start = out.len();
+        inflate_from(&mut from, &mut out, limit)?;
+        let sum = number(from.bytes(4)?);
+        let len = number(from.bytes(4)?);
+        let part = &out[start..];
+        if sum != crc32(part) || len as u64 != part.len() as u64 & 0xffffffff {
+            fail GzipError::Broken;
+        }
+        // Several files of gzip in a row are one.
+        if from.at == data.len() {
+            return out;
+        }
+    }
+}

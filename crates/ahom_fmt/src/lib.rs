@@ -576,7 +576,7 @@ impl<'a> Formatter<'a> {
                 if p.r#unsized {
                     d.push(text(if p.bounds.is_empty() { ": ?Sized" } else { " + ?Sized" }));
                 }
-                if let Some(t) = &p.default {
+                if let Some(GenericArg::Type(t)) = &p.default {
                     d.push(text(" = "));
                     d.push(self.ty(t));
                 }

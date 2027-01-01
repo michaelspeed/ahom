@@ -814,16 +814,19 @@ impl Parser {
         Ok(Param { kind, span: self.from(lo), attrs })
     }
 
+    /// The types of `fails {{ A, B }}`, or of `fails A`.
+    fn clause_types(&mut self) -> Res<Vec<Type>> {
+        if self.eat("{{") { self.list("}}", Self::ty) } else { Ok(Vec::from([self.ty()?])) }
+    }
+
     fn clauses(&mut self) -> Res<Vec<Clause>> {
         let mut out = Vec::new();
         loop {
             let lo = self.span();
             let kind = if self.eat_word("needs") {
-                self.expect("{{")?;
-                ClauseKind::Needs(self.list("}}", Self::ty)?)
+                ClauseKind::Needs(self.clause_types()?)
             } else if self.eat_word("fails") {
-                self.expect("{{")?;
-                ClauseKind::Fails(self.list("}}", Self::ty)?)
+                ClauseKind::Fails(self.clause_types()?)
             } else if self.eat_word("requires") {
                 ClauseKind::Requires(self.head_expr()?)
             } else if self.eat_word("ensures") {
@@ -871,10 +874,11 @@ impl Parser {
                     let name = p.ident()?;
                     p.expect(":")?;
                     let const_ty = Some(p.ty()?);
+                    let default = if p.eat("=") { Some(p.generic_arg()?) } else { None };
                     return Ok(GenericParam {
                         name,
                         bounds: Vec::new(),
-                        default: None,
+                        default,
                         const_ty,
                         unsized: false,
                     });
@@ -897,7 +901,7 @@ impl Parser {
                         }
                     }
                 }
-                let default = if p.eat("=") { Some(p.ty()?) } else { None };
+                let default = if p.eat("=") { Some(GenericArg::Type(p.ty()?)) } else { None };
                 Ok(GenericParam { name, bounds, default, const_ty: None, unsized })
             })?;
         }
@@ -1152,33 +1156,38 @@ impl Parser {
                 p.bump();
                 return Ok(GenericArg::Assoc(name, p.ty()?));
             }
-            if p.eat("{{") {
-                let e = p.with_struct(true, Self::expr)?;
-                p.expect("}}")?;
-                return Ok(GenericArg::Value(e));
-            }
-            if p.at("-")
-                    || (match p.tok() {
-                        Tok::Int { .. } => true,
-                        _ => false,
-                    }) {
-                let lo = p.span();
-                let negative = p.eat("-");
-                let lit = p.lit()?;
-                let e = Expr { span: lit.span, kind: ExprKind::Lit(lit) };
-                return Ok(
-                    GenericArg::Value(
-                        if negative {
-                            let kind = ExprKind::Unary(UnOp::Neg, Box::new(e));
-                            Expr { kind, span: p.from(lo) }
-                        } else {
-                            e
-                        },
-                    ),
-                );
-            }
-            Ok(GenericArg::Type(p.ty()?))
+            p.generic_arg()
         })
+    }
+
+    /// A type, or a number that stands for itself.
+    fn generic_arg(&mut self) -> Res<GenericArg> {
+        if self.eat("{{") {
+            let e = self.with_struct(true, Self::expr)?;
+            self.expect("}}")?;
+            return Ok(GenericArg::Value(e));
+        }
+        if self.at("-")
+                || (match self.tok() {
+                    Tok::Int { .. } => true,
+                    _ => false,
+                }) {
+            let lo = self.span();
+            let negative = self.eat("-");
+            let lit = self.lit()?;
+            let e = Expr { span: lit.span, kind: ExprKind::Lit(lit) };
+            return Ok(
+                GenericArg::Value(
+                    if negative {
+                        let kind = ExprKind::Unary(UnOp::Neg, Box::new(e));
+                        Expr { kind, span: self.from(lo) }
+                    } else {
+                        e
+                    },
+                ),
+            );
+        }
+        Ok(GenericArg::Type(self.ty()?))
     }
 
     fn ty(&mut self) -> Res<Type> {
@@ -1808,18 +1817,7 @@ impl Parser {
                 let lo = p.span();
                 let pat = p.pat()?;
                 let ty = if typed && p.eat(":") { Some(p.ty()?) } else { None };
-                let guard = if p.eat_word("if") {
-                    if p.at_word("let") {
-                        let message = "expected an expression, found `let`";
-                        let help = "write `if x is Some(y) && ..`, which gives the names as well";
-                        let d = Diagnostic::error("E0002", p.span(), message).help(help);
-                        p.diags.push(d);
-                        return Err(Failed);
-                    }
-                    Some(p.expr()?)
-                } else {
-                    None
-                };
+                let guard = if p.eat_word("if") { Some(p.guard()?) } else { None };
                 p.expect("=>")?;
                 let body = p.stmt_expr()?;
                 let block = body.kind.is_block_like();
@@ -1832,6 +1830,32 @@ impl Parser {
         })?;
         self.expect("}}")?;
         Ok(arms)
+    }
+
+    /// What stands behind the `if` of an arm. `let Some(y) = x` is the same as `x is Some(y)` here.
+    fn guard(&mut self) -> Res<Expr> {
+        let lo = self.span();
+        let mut out: Option<Expr> = None;
+        loop {
+            let next = if self.eat_word("let") {
+                let pat = self.pat()?;
+                self.expect("=")?;
+                let of = self.binary(AND)?;
+                Expr { kind: ExprKind::Is(Box::new(of), Box::new(pat)), span: self.from(lo) }
+            } else {
+                self.expr()?
+            };
+            out = Some(match out {
+                Some(left) => {
+                    let kind = ExprKind::Binary(BinOp::And, Box::new(left), Box::new(next));
+                    Expr { kind, span: self.from(lo) }
+                }
+                None => next,
+            });
+            if !self.eat("&&") {
+                return out.ok_or(Failed);
+            }
+        }
     }
 
     fn cond(&mut self) -> Res<Vec<Cond>> {
@@ -2116,7 +2140,7 @@ impl Parser {
     fn no_macro(&mut self, name: &str) -> Res<ExprKind> {
         let span = self.span();
         let help = match name {
-            "vec" => "write `Vec::from([a, b])`, or `Vec::new()`",
+            "vec" => "write `Vec::from([a, b])`, `Vec::filled(n, x)` or `Vec::new()`",
             "format" => "a text can hold values by itself: `\"{{a}} and {{b}}\"`",
             "matches" => "write `x is Some(1..=5)`",
             "print"

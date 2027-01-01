@@ -1,0 +1,63 @@
+//# many_at_once: run
+static ENDS: std::sync::Atomic<u32> = std::sync::Atomic::new(0);
+
+#[derive(Clone, Debug)]
+struct Noisy(i32);
+
+impl Drop for Noisy {
+    fn drop(&mut self) {
+        ENDS.fetch_add(1);
+    }
+}
+
+fn main() {
+    let mut v: Vec<u8> = (0..100).collect();
+    v.resize(400, 7);
+    println("{v[99]} {v[100]} {v[399]} {v.iter().filter(|x| **x == 7).count()} {v.len()}");
+    v.resize(3, 0);
+    v.extend_from_slice(&[9; 40]);
+    println("{v[2]} {v[3]} {v.len()}");
+    let mut texts: Vec<String> = Vec::filled(200, "ab".to_string());
+    texts[150].push('!');
+    println("{texts[149]} {texts[150]} {texts.iter().map(|t| t.len()).sum::<usize>()}");
+    let mut a: Vec<Noisy> = (60..80).map(|i| Noisy(i)).collect();
+    let mut b = Vec::new();
+    b.append(&mut a);
+    println("{a.len()} {b.len()}");
+    b.extend_from_slice(&b.clone());
+    let back = b.split_off(0);
+    println("{b.len()} {back.len()} {ENDS.load()}");
+    drop(back);
+    println("{ENDS.load()}");
+}
+
+//= 99 7 7 301 400
+//= 2 9 43
+//= ab ab! 401
+//= 0 20
+//= 0 40 0
+//= 40
+
+//# bytes_and_characters: run
+fn main() {
+    let t = "aé😀z";
+    println(
+        "{t.bytes().map(|b| b as u32).sum::<u32>()} {t.bytes().rev().next():?} {t.bytes().len()}",
+    );
+    let mut it = t.chars();
+    println(
+        "{it.next():?} {it.next_back():?} {it.next():?} {it.next():?} {it.next():?} {it.next_back():?}",
+    );
+    let mut b = t.bytes();
+    b.next();
+    println("{b.len()} {b.rev().take(2).collect::<Vec<u8>>():?}");
+    for c in "".chars() {
+        println("{c}");
+    }
+    println("{t.chars().rev().collect::<String>()}");
+}
+
+//= 1262 Some(122) 8
+//= Some('a') Some('z') Some('é') Some('😀') None None
+//= 7 [122, 128]
+//= z😀éa

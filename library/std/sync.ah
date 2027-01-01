@@ -106,6 +106,12 @@ impl<T: ?Sized> Shared<T> {
         unsafe { ahom_sync_add(&mut (*counts).count, 1) };
         if alone { Some(unsafe { &mut *(self.at as *mut T) }) } else { None }
     }
+
+    /// How many `Weak` ways to the value there are now.
+    pub fn weak_count(&self) -> usize {
+        // The owners have one together.
+        unsafe { ahom_sync_load(&(*counts(self.at)).weak) - 1 }
+    }
 }
 
 impl<T: Clone> Shared<T> {
@@ -828,4 +834,21 @@ pub(super) fn while_running<R, F: FnOnce() -> R, G: FnOnce()>(here: F, beside: G
     let out = here();
     unsafe { ahom_sync_group_stop(tasks.group) };
     out
+}
+
+impl<T> Shared<T> {
+    /// The value, if this is the only owner.
+    pub fn into_inner(self) -> Option<T> {
+        self.try_unwrap().ok()
+    }
+}
+
+impl<T: Clone> Shared<T> {
+    /// The value, or a copy of it if there are other owners.
+    pub fn unwrap_or_clone(self) -> T {
+        match self.try_unwrap() {
+            Ok(x) => x,
+            Err(other) => other.get().clone(),
+        }
+    }
 }

@@ -603,7 +603,7 @@ impl Cx {
         let id = self.fresh();
         // Data without bytes has no address.
         let mut b = Blob::new();
-        b.bytes = s.bytes().collect();
+        b.bytes = s.as_bytes().to_vec();
         if s.is_empty() {
             b.bytes.push(0);
         }

@@ -343,6 +343,7 @@ impl Gen<'_, '_, '_> {
                 self.drop_value(At::Mem(p, 0), of);
                 return Ok(self.unit(want));
             }
+            B::HostNative => self.b.ins().iconst(types::I8, 1),
             B::HostSize => {
                 let Ty::Ptr(_, of) = &es[0].ty else { unreachable!() };
                 self.scalar(&es[0], types::I64)?;

@@ -84,6 +84,7 @@ impl Gen {
                 self.expr(&es[0], Want::Mem(out))?;
                 return Ok(self.unit(want));
             }
+            B::HostNative => self.b.iconst(Type::I8, 1),
             B::HostEnd | B::HostSize => {
                 let (at, ty) = self.operand(&es[0])?;
                 let Ty::Ptr(_, of) = &ty else { panic("unreachable") };
@@ -160,6 +161,20 @@ impl Gen {
                 let b = self.operand(&es[1])?;
                 self.glue_site(&a.1, span);
                 let (a, b) = (self.peel(a), self.peel(b));
+                let simple = (match &a.1 {
+                    Ty::Int(_) | Ty::Char | Ty::Bool => reg(&a.1).is_some() && a.1 == b.1,
+                    _ => false,
+                });
+                if simple {
+                    let more = self.compare_at(BinOp::Gt, a.clone(), b.clone());
+                    let less = self.compare_at(BinOp::Lt, a, b);
+                    let more = self.b.uextend(Type::I32, more);
+                    let less = self.b.uextend(Type::I32, less);
+                    let o = self.b.isub(more, less);
+                    let tag = self.b.iadd_imm(o, 1);
+                    self.store(out, tag);
+                    return Ok(self.unit(want));
+                }
                 let o = self.order(&a, &b, false);
                 // Floats without an order count as equal, as they do when sorting.
                 let none = self.b.icmp_imm(IntCC::Equal, o, 2);
@@ -438,12 +453,21 @@ impl Gen {
                 self.rt("push_str", &[args[0], p, n]);
                 return Ok(self.unit(want));
             }
-            B::Chars | B::Bytes | B::Lines | B::Words => {
+            B::Bytes => {
+                // The same as the items of a list that owns nothing.
+                let v = self.operand(&es[0])?;
+                let (p, n) = self.words(v);
+                let none = self.int(0);
+                for (at, x) in [p, none, none, n, none, none].into_iter().enumerate() {
+                    self.store(out.add(8 * at as u64), x);
+                }
+                return Ok(self.unit(want));
+            }
+            B::Chars | B::Lines | B::Words => {
                 let v = self.operand(&es[0])?;
                 let (p, n) = self.words(v);
                 let what = match b {
                     B::Chars => 0,
-                    B::Bytes => 1,
                     B::Lines => 2,
                     _ => 3,
                 };
@@ -770,9 +794,9 @@ impl Gen {
         let ok = self.b.declare_var(Type::I8);
         let done = self.b.create_block();
         let mode = self.load(it.add(40), Type::I64);
-        // Characters, bytes and parts of a text are found on the way.
+        // Characters and parts of a text are found on the way.
         let pieces = match t {
-            Ty::Char | Ty::Int(_) => true,
+            Ty::Char => true,
             Ty::Ref(_, to) => **to == Ty::Str,
             _ => false,
         };
@@ -782,6 +806,35 @@ impl Gen {
             let bit = self.b.band(mode, four);
             self.b.brif(bit, piece, item);
             self.b.switch_to_block(piece);
+            if *t == Ty::Char {
+                // Those of ASCII are a byte, and most are.
+                let (on, look) = (self.b.create_block(), self.b.create_block());
+                let (quick, slow) = (self.b.create_block(), self.b.create_block());
+                let two = self.int(2);
+                let back = self.b.band(mode, two);
+                self.b.brif(back, slow, on);
+                self.b.switch_to_block(on);
+                let (
+                    start,
+                    end,
+                ) = (self.load(it.add(16), Type::I64), self.load(it.add(24), Type::I64));
+                let more = self.b.icmp(IntCC::UnsignedLessThan, start, end);
+                self.b.def_var(ok, more);
+                self.b.brif(more, look, done);
+                self.b.switch_to_block(look);
+                let first = self.load(it, Type::I64);
+                let p = self.b.iadd(first, start);
+                let c = self.b.load(Type::I8, p, 0);
+                let c = self.b.uextend(Type::I32, c);
+                let small = self.b.icmp_imm(IntCC::UnsignedLessThan, c, 128);
+                self.b.brif(small, quick, slow);
+                self.b.switch_to_block(quick);
+                self.store(out, c);
+                let after = self.b.iadd_imm(start, 1);
+                self.store(it.add(16), after);
+                self.b.jump(done, None);
+                self.b.switch_to_block(slow);
+            }
             let spare = self.slot_of(t);
             let args = [self.desc(t), self.addr(it), self.addr(spare)];
             let more = self.rt("next", &args);

@@ -81,14 +81,6 @@ fn main() {
 //= got 1
 //= got 2
 
-//# a_guard_with_let: error E0002 expected an expression, found `let`
-fn main() {
-    match Some(1) {
-        Some(x) if let 1 = x => {}
-        _ => {}
-    }
-}
-
 //# names_end_with_the_condition: error E0101 `x` is not found
 fn main() {
     let v = Some(4);

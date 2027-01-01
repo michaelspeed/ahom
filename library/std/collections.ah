@@ -2473,3 +2473,262 @@ impl<T: Ord> From<Vec<T>> for BinaryHeap<T> {
         BinaryHeap::from(items)
     }
 }
+
+impl<T: Hash + Eq> HashSet<T> {
+    /// The value in the set that is equal to this one.
+    pub fn get(&self, x: &T) -> Option<&T> from self {
+        Some(self.map.get_key_value(x)?.0)
+    }
+
+    /// Removes a value, and returns it.
+    pub fn take(&mut self, x: &T) -> Option<T> {
+        Some(self.map.remove_entry(x)?.0)
+    }
+
+    /// Puts a value in, and returns the equal one that was there.
+    pub fn replace(&mut self, x: T) -> Option<T> {
+        let old = self.take(&x);
+        self.insert(x);
+        old
+    }
+
+    /// Takes all values out.
+    pub fn drain(&mut self) -> Items<T> {
+        let all = replace(self, HashSet::new());
+        all.into_iter().collect().into_iter()
+    }
+}
+
+impl<K: Ord, V> BTreeMap<K, V> {
+    /// Takes all entries out of `other`. Its values win where both have a key.
+    pub fn append(&mut self, other: &mut BTreeMap<K, V>) {
+        for (k, v) in replace(other, BTreeMap::new()) {
+            self.insert(k, v);
+        }
+    }
+
+    /// The place of the smallest key.
+    pub fn first_entry(&mut self) -> Option<btree_map::OccupiedEntry<K, V>> {
+        if self.len == 0 {
+            return None;
+        }
+        Some(btree_map::OccupiedEntry { map: self, part: 0, at: 0 })
+    }
+
+    /// The place of the largest key.
+    pub fn last_entry(&mut self) -> Option<btree_map::OccupiedEntry<K, V>> {
+        if self.len == 0 {
+            return None;
+        }
+        let part = self.parts.len() - 1;
+        let at = self.parts[part].len() - 1;
+        Some(btree_map::OccupiedEntry { map: self, part, at })
+    }
+
+    /// The key that the map has, and its value.
+    pub fn get_key_value(&self, key: &K) -> Option<(&K, &V)> from self {
+        let (part, at, found) = self.find(key);
+        if !found {
+            return None;
+        }
+        let e = &self.parts[part][at];
+        Some((&e.0, &e.1))
+    }
+
+    /// Removes a key, and returns it with its value.
+    pub fn remove_entry(&mut self, key: &K) -> Option<(K, V)> {
+        let (part, at, found) = self.find(key);
+        if found { Some(self.take_at(part, at)) } else { None }
+    }
+
+    /// The keys, the smallest first.
+    pub fn into_keys(self) -> Items<K> {
+        let all: Vec<K> = self.into_iter().map(|e| e.0).collect();
+        all.into_iter()
+    }
+
+    /// The values, in the order of their keys.
+    pub fn into_values(self) -> Items<V> {
+        let all: Vec<V> = self.into_iter().map(|e| e.1).collect();
+        all.into_iter()
+    }
+
+    /// Keeps the keys before `key`, and returns the others.
+    pub fn split_off(&mut self, key: &K) -> BTreeMap<K, V> {
+        let (mut low, mut high) = (BTreeMap::new(), BTreeMap::new());
+        for (k, v) in replace(self, BTreeMap::new()) {
+            if k < *key {
+                low.insert(k, v);
+            } else {
+                high.insert(k, v);
+            }
+        }
+        *self = low;
+        high
+    }
+}
+
+impl<T: Ord> BTreeSet<T> {
+    /// Takes all values out of `other`.
+    pub fn append(&mut self, other: &mut BTreeSet<T>) {
+        self.map.append(&mut other.map);
+    }
+
+    /// The value in the set that is equal to this one.
+    pub fn get(&self, x: &T) -> Option<&T> from self {
+        Some(self.map.get_key_value(x)?.0)
+    }
+
+    /// Removes a value, and returns it.
+    pub fn take(&mut self, x: &T) -> Option<T> {
+        Some(self.map.remove_entry(x)?.0)
+    }
+
+    /// Puts a value in, and returns the equal one that was there.
+    pub fn replace(&mut self, x: T) -> Option<T> {
+        let old = self.take(&x);
+        self.insert(x);
+        old
+    }
+
+    /// Keeps the values before `x`, and returns the others.
+    pub fn split_off(&mut self, x: &T) -> BTreeSet<T> {
+        BTreeSet { map: self.map.split_off(x) }
+    }
+}
+
+impl<T> VecDeque<T> {
+    /// Puts the items so that they stand in one piece in the memory.
+    fn in_order(&mut self) {
+        let mut items = Vec::with_capacity(self.len);
+        while let Some(x) = self.pop_front() {
+            items.push(Some(x));
+        }
+        self.first = 0;
+        self.len = items.len();
+        self.slots = items;
+    }
+
+    /// Takes the items of a range out.
+    pub fn drain(&mut self, range: Range<usize>) -> Items<T> {
+        let (from, to) = range.within(self.len);
+        assert(from <= to && to <= self.len);
+        let mut out = Vec::with_capacity(to - from);
+        let n = self.len;
+        for i in 0..n {
+            if let Some(x) = self.pop_front() {
+                if i >= from && i < to {
+                    out.push(x);
+                } else {
+                    self.push_back(x);
+                }
+            }
+        }
+        out.into_iter()
+    }
+
+    /// The items of a range.
+    pub fn range(&self, range: Range<usize>) -> Queued<T> from self {
+        let (from, to) = range.within(self.len);
+        assert(from <= to && to <= self.len);
+        Queued { list: self, at: from, to }
+    }
+
+    /// Where the first item is for which `before` does not hold. All items for which it holds have
+    /// to come first.
+    pub fn partition_point<F: FnMut(&T) -> bool>(&self, before: F) -> usize {
+        let mut before = before;
+        let (mut low, mut high) = (0, self.len);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if self.get(middle).is_some_and(|x| before(x)) {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        low
+    }
+
+    /// Makes room for more items.
+    pub fn reserve(&mut self, more: usize) {
+        if self.len + more <= self.slots.len() {
+            return;
+        }
+        self.in_order();
+        self.slots.reserve(more);
+        for _ in 0..more {
+            self.slots.push(None);
+        }
+    }
+
+    /// Removes an item, and puts the last one in its place.
+    pub fn swap_remove_back(&mut self, at: usize) -> Option<T> {
+        if at >= self.len {
+            return None;
+        }
+        self.swap(at, self.len - 1);
+        self.pop_back()
+    }
+
+    /// Removes an item, and puts the first one in its place.
+    pub fn swap_remove_front(&mut self, at: usize) -> Option<T> {
+        if at >= self.len {
+            return None;
+        }
+        self.swap(at, 0);
+        self.pop_front()
+    }
+}
+
+impl<T: Ord> VecDeque<T> {
+    /// Where `x` is in a sorted list: `Ok` with its place, or `Err` with the one it would have.
+    pub fn binary_search(&self, x: &T) -> Result<usize, usize> {
+        let i = self.partition_point(|y| y < x);
+        if self.get(i) == Some(x) { Ok(i) } else { Err(i) }
+    }
+}
+
+impl<T: Clone> VecDeque<T> {
+    /// Makes the list `n` items long: leaves out the last ones, or adds copies of `x`.
+    pub fn resize(&mut self, n: usize, x: T) {
+        self.truncate(n);
+        while self.len < n {
+            self.push_back(x.clone());
+        }
+    }
+}
+
+impl<T: Ord> BinaryHeap<T> {
+    /// Takes all items out of `other`.
+    pub fn append(&mut self, other: &mut BinaryHeap<T>) {
+        for x in other.drain() {
+            self.push(x);
+        }
+    }
+
+    /// Takes all items out, in no special order.
+    pub fn drain(&mut self) -> Items<T> {
+        replace(&mut self.items, Vec::new()).into_iter()
+    }
+
+    /// Keeps the items for which `f` holds.
+    pub fn retain<F: FnMut(&T) -> bool>(&mut self, f: F) {
+        let mut f = f;
+        for x in replace(&mut self.items, Vec::new()) {
+            if f(&x) {
+                self.push(x);
+            }
+        }
+    }
+}
+
+impl<K, V> HashMap<K, V> {
+    /// Does nothing, since room is made when it is needed.
+    pub fn reserve(&mut self, _: usize) {}
+}
+
+impl<T> HashSet<T> {
+    /// Does nothing, since room is made when it is needed.
+    pub fn reserve(&mut self, _: usize) {}
+}

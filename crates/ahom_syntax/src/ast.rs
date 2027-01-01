@@ -116,7 +116,7 @@ pub struct Generics {
 pub struct GenericParam {
     pub name: Ident,
     pub bounds: Vec<Type>,
-    pub default: Option<Type>,
+    pub default: Option<GenericArg>,
     pub const_ty: Option<Type>,
     /// `?Sized`: it can also be a type such as `str`, which is only used behind references.
     pub r#unsized: bool,

@@ -605,11 +605,12 @@ impl Checker {
         while args.len() < params.len() {
             let Some(d) = &params[args.len()].default else { break };
             let generics = self.traits[id].generics.clone();
+            let of = generics[args.len() + 1].of;
             let this = Ty::Param(0, "Self".to_string());
             let mut inner = TyScope::new(module, &generics);
             inner.self_ty = Some(&this);
             let all: Vec<Ty> = once(on.clone()).chain(args.iter().cloned()).collect();
-            args.push(self.ty(d, &mut inner).subst(&all));
+            args.push(self.generic_arg(d, of, &mut inner).subst(&all));
         }
         if args.len() != params.len() {
             let s = if params.len() == 1 { "" } else { "s" };
@@ -1040,9 +1041,10 @@ impl Checker {
             self.diags.push(d);
             return;
         }
-        let shorter = f.ast.params.iter().zip(&w.ast.params).find(
-            |(a, b)| self.param_lasts(a, f.module) && !self.param_lasts(b, w.module),
-        );
+        let shorter = f.ast.params
+            .iter()
+            .zip(&w.ast.params)
+            .find(|(a, b)| self.param_lasts(a, f.module) && !self.param_lasts(b, w.module));
         if let Some((p, _)) = shorter {
             let message = "the trait does not promise a `&static` reference here";
             let d = Diagnostic::error("E0208", p.span, message).see(w.span, "declared here");
@@ -1138,7 +1140,9 @@ fn is_word(t: &Type, word: &str) -> bool {
 
 /// Whether a trait's function says `where Self: Sized`, and so is not for `dyn` values.
 pub fn needs_size(f: &FnItem) -> bool {
-    f.generics.wheres.iter().any(|w| is_word(&w.0, "Self") && w.1.iter().any(|b| is_word(b, "Sized")))
+    f.generics.wheres.iter().any(
+        |w| is_word(&w.0, "Self") && w.1.iter().any(|b| is_word(b, "Sized")),
+    )
 }
 
 /// Why a function cannot be called through a table, if that is so.

@@ -352,7 +352,7 @@ fn parameters(header: &str) -> Option<(String, Vec<String>)> {
     let line: Vec<&str> = line.collect();
     let line = line.join(" ");
     let name = line.find("fn ").map_or(0, |i| i + 3);
-    let bytes: Vec<u8> = line.bytes().collect();
+    let bytes: Vec<u8> = line.as_bytes().to_vec();
     // The list of parameters comes after the type parameters, which can hold brackets as well.
     let mut angle = 0;
     let open = (name..line.len()).find(|&i| {

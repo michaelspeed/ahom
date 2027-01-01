@@ -177,8 +177,81 @@ fn sort(d: *const Desc, p: P, n: usize) {
             return;
         }
         let spare = obtain(n * size, 16);
-        sort_part(d, p, spare, n, size);
+        let signed = (*d).kind == SIGNED;
+        if signed || (*d).kind == UNSIGNED {
+            // Plain numbers need no look at what they are each time.
+            match (size, signed) {
+                (1, false) => sort_numbers(p, spare, n),
+                (2, false) => sort_numbers(p as *mut u16, spare as *mut u16, n),
+                (4, false) => sort_numbers(p as *mut u32, spare as *mut u32, n),
+                (8, false) => sort_numbers(p as *mut u64, spare as *mut u64, n),
+                (1, true) => sort_numbers(p as *mut i8, spare as *mut i8, n),
+                (2, true) => sort_numbers(p as *mut i16, spare as *mut i16, n),
+                (4, true) => sort_numbers(p as *mut i32, spare as *mut i32, n),
+                (8, true) => sort_numbers(p as *mut i64, spare as *mut i64, n),
+                _ => sort_part(d, p, spare, n, size),
+            }
+        } else {
+            sort_part(d, p, spare, n, size);
+        }
         give_back(spare, n * size);
+    }
+}
+
+/// Sorts short runs, and then puts two and two of them together, back and forth.
+fn sort_numbers<T: Ord + Copy>(p: *mut T, spare: *mut T, n: usize) {
+    unsafe {
+        let run = 8;
+        for i in 1..n {
+            let x = *p.add(i);
+            let mut j = i;
+            while j % run > 0 && x < *p.add(j - 1) {
+                *p.add(j) = *p.add(j - 1);
+                j -= 1;
+            }
+            *p.add(j) = x;
+        }
+        let (mut from, mut to) = (p, spare);
+        let mut width = run;
+        while width < n {
+            let mut lo = 0;
+            while lo < n {
+                let middle = if lo + width < n { lo + width } else { n };
+                let hi = if middle + width < n { middle + width } else { n };
+                let (mut a, mut b, mut at) = (lo, middle, lo);
+                if middle < hi && *from.add(middle) < *from.add(middle - 1) {
+                    while a < middle && b < hi {
+                        let (x, y) = (*from.add(a), *from.add(b));
+                        if y < x {
+                            *to.add(at) = y;
+                            b += 1;
+                        } else {
+                            *to.add(at) = x;
+                            a += 1;
+                        }
+                        at += 1;
+                    }
+                }
+                while a < middle {
+                    *to.add(at) = *from.add(a);
+                    a += 1;
+                    at += 1;
+                }
+                while b < hi {
+                    *to.add(at) = *from.add(b);
+                    b += 1;
+                    at += 1;
+                }
+                lo = hi;
+            }
+            let other = from;
+            from = to;
+            to = other;
+            width *= 2;
+        }
+        if from as usize != p as usize {
+            copy(from as *const u8, p as P, n * size_of::<T>());
+        }
     }
 }
 

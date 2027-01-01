@@ -416,6 +416,11 @@ impl Flow {
             return match later {
                 Some(at) => {
                     let d = d.see(act.span, "it ends here").see(at, "the borrow is needed here");
+                    let d = if self.captured_at.contains(&loan.span) {
+                        d.help("`move || ..` takes the value along, which can help")
+                    } else {
+                        d
+                    };
                     self.ck.may_hide(d, &field)
                 }
                 None if self.lasting.is_some_and(

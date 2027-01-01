@@ -58,7 +58,7 @@ struct Elf {
 impl Elf {
     fn string(&mut self, s: &str) -> usize {
         let at = self.strings.len();
-        self.strings.extend_from_slice(&s.bytes().collect());
+        self.strings.extend_from_slice(s.as_bytes());
         self.strings.push(0);
         at
     }

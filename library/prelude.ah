@@ -532,6 +532,66 @@ pub trait Iterator {
         }
     }
 
+    /// Which of both comes first, by the first items that are not equal. What goes on behind the end
+    /// of the other comes later.
+    fn cmp<J: IntoIterator<Item = Self::Item>>(self, other: J) -> Ordering
+    where
+        Self::Item: Ord,
+    {
+        let mut a = self;
+        let mut b = other.into_iter();
+        loop {
+            match (a.next(), b.next()) {
+                (Some(x), Some(y)) => {
+                    let order = x.cmp(&y);
+                    if order != Ordering::Equal {
+                        return order;
+                    }
+                }
+                (None, None) => return Ordering::Equal,
+                (None, _) => return Ordering::Less,
+                _ => return Ordering::Greater,
+            }
+        }
+    }
+
+    /// Whether every item is at least as large as the one before.
+    fn is_sorted(self) -> bool
+    where
+        Self::Item: Ord,
+    {
+        let mut items = self;
+        let Some(mut last) = items.next() else { return true };
+        while let Some(x) = items.next() {
+            if x < last {
+                return false;
+            }
+            last = x;
+        }
+        true
+    }
+
+    /// Whether what `f` gives for every item is at least as large as for the one before.
+    fn is_sorted_by_key<K: Ord, F: FnMut(Self::Item) -> K>(self, f: F) -> bool {
+        let mut f = f;
+        let mut items = self;
+        let Some(first) = items.next() else { return true };
+        let mut last = f(first);
+        while let Some(x) = items.next() {
+            let key = f(x);
+            if key < last {
+                return false;
+            }
+            last = key;
+        }
+        true
+    }
+
+    /// Gives nothing more after its first `None`.
+    fn fuse(self) -> std::iter::Fuse<Self> {
+        std::iter::fuse(self)
+    }
+
     /// The product of the items, and 1 without any.
     fn product(self) -> Self::Item
     where
@@ -788,6 +848,11 @@ impl<T: Default> Option<T> {
             Some(value) => value,
             None => Default::default(),
         }
+    }
+
+    /// The value, or the default one that is put in if there is none.
+    pub fn get_or_insert_default(&mut self) -> &mut T {
+        self.get_or_insert_with(|| Default::default())
     }
 }
 
@@ -2346,6 +2411,8 @@ pub mod std {
     pub mod form;
     pub mod format;
     pub mod fs;
+    /// Data that takes less room.
+    pub mod gzip;
 
     pub mod http;
 
@@ -3255,5 +3322,99 @@ impl<T> Extend<T> for Vec<T> {
         for x in items {
             self.push(x);
         }
+    }
+}
+
+impl<T> Option<T> {
+    /// What `f` makes of the value, or the default one without a value.
+    pub fn map_or_default<U: Default, F: FnOnce(T) -> U>(self, f: F) -> U {
+        match self {
+            Some(x) => f(x),
+            None => Default::default(),
+        }
+    }
+}
+
+impl<A, B> Option<(A, B)> {
+    pub fn unzip(self) -> (Option<A>, Option<B>) {
+        match self {
+            Some((a, b)) => (Some(a), Some(b)),
+            None => (None, None),
+        }
+    }
+}
+
+impl<T, E> Result<T, E> {
+    /// `other` if this is an `Ok`.
+    pub fn and<U>(self, other: Result<U, E>) -> Result<U, E> {
+        match self {
+            Ok(_) => other,
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `other` if this is an `Err`.
+    pub fn or<F>(self, other: Result<T, F>) -> Result<T, F> {
+        match self {
+            Ok(x) => Ok(x),
+            Err(_) => other,
+        }
+    }
+
+    /// What `f` makes of the value, or what `bad` makes of the error.
+    pub fn map_or_else<U, B: FnOnce(E) -> U, F: FnOnce(T) -> U>(self, bad: B, f: F) -> U {
+        match self {
+            Ok(x) => f(x),
+            Err(e) => bad(e),
+        }
+    }
+
+    /// The value as the only item, or none.
+    pub fn iter(&self) -> Items<&T> {
+        let mut out = Vec::new();
+        if let Ok(x) = self {
+            out.push(x);
+        }
+        out.into_iter()
+    }
+}
+
+impl<T: Debug, E> Result<T, E> {
+    /// The error. An `Ok` is a panic with this text.
+    pub fn expect_err(self, text: &str) -> E {
+        match self {
+            Ok(x) => panic("{text}: {x:?}"),
+            Err(e) => e,
+        }
+    }
+}
+
+impl<T: Clone, E> Result<&T, E> {
+    pub fn cloned(self) -> Result<T, E> {
+        self.map(|x| x.clone())
+    }
+
+    pub fn copied(self) -> Result<T, E> {
+        self.map(|x| x.clone())
+    }
+}
+
+impl<T, E> Result<Result<T, E>, E> {
+    /// One `Result` out of two.
+    pub fn flatten(self) -> Result<T, E> {
+        self.and_then(|x| x)
+    }
+}
+
+impl<T, E> IntoIterator for Result<T, E> {
+    type Item = T;
+    type Iter = Items<T>;
+
+    fn into_iter(self) -> Items<T> {
+        let mut out = Vec::new();
+        if let Ok(x) = self {
+            out.push(x);
+        }
+        out.into_iter()
     }
 }

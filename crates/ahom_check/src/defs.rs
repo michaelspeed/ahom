@@ -903,7 +903,7 @@ impl<'a> Checker<'a> {
     }
 
     fn no_defaults(&mut self, g: &Generics) {
-        if let Some(d) = g.params.iter().find_map(|p| p.default.as_ref()) {
+        if let Some(GenericArg::Type(d)) = g.params.iter().find_map(|p| p.default.as_ref()) {
             self.error("E0002", d.span, "only the parameters of a trait can have defaults");
         }
     }
@@ -1298,6 +1298,7 @@ impl<'a> Checker<'a> {
                 "host_bits" => Builtin::HostBits,
                 "host_end" => Builtin::HostEnd,
                 "host_size" => Builtin::HostSize,
+                "host_native" => Builtin::HostNative,
                 "host_number" => Builtin::HostNumber,
                 "host_ends" => Builtin::HostEnds,
                 "host_print" => Builtin::Print,

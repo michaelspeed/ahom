@@ -522,7 +522,7 @@ impl<'a> Checker<'a> {
         let params = &ast.generics.params;
         let given = args.len();
         while args.len() < params.len() {
-            let Some(d) = &params[args.len()].default else { break };
+            let Some(GenericArg::Type(d)) = &params[args.len()].default else { break };
             let generics = self.traits[id].generics.clone();
             let this = Ty::Param(0, "Self".into());
             let mut inner = TyScope::new(module, &generics);

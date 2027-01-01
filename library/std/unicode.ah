@@ -550,6 +550,11 @@ impl str {
         let mut out = String::new();
         let mut word = false;
         for (i, c) in self.char_indices() {
+            if c < '\u{80}' {
+                out.push(c.to_ascii_lowercase());
+                word = c.is_ascii_alphabetic();
+                continue;
+            }
             if c == 'Σ' {
                 // At the end of a word it looks different.
                 let next = self[i + c.len_utf8()..].chars().next();

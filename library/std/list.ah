@@ -6,9 +6,99 @@ pub fn part<T>(list: &[T], range: Range<usize>) -> Option<&[T]> {
     if from <= to && to <= list.len() { Some(&list[from..to]) } else { None }
 }
 
+/// Sorts short runs, and then puts two and two of them together, back and forth. Items move as
+/// they are in memory.
+fn merge_sort<T, F: FnMut(&T, &T) -> bool>(list: &mut [T], less: F) {
+    let mut less = less;
+    let n = list.len();
+    let p = list.as_mut_ptr();
+    let run = 8;
+    for i in 1..n {
+        let at = unsafe { p.add(i) };
+        let mut j = i;
+        while j % run > 0 && less(unsafe { &*at }, unsafe { &*p.add(j - 1) }) {
+            j -= 1;
+        }
+        if j < i {
+            let x = unsafe { at.read() };
+            for k in (j + 1..i + 1).rev() {
+                unsafe { p.add(k).write(p.add(k - 1).read()) };
+            }
+            unsafe { p.add(j).write(x) };
+        }
+    }
+    if n <= run {
+        return;
+    }
+    // It owns no items, only room for them.
+    let mut spare: Vec<T> = Vec::with_capacity(n);
+    let other = spare.as_mut_ptr();
+    let mut from = p;
+    let mut width = run;
+    while width < n {
+        let to = if from as usize == p as usize { other } else { p };
+        let mut start = 0;
+        while start < n {
+            let middle = (start + width).min(n);
+            let end = (middle + width).min(n);
+            unsafe { merge(from, to, start, middle, end, &mut less) };
+            start = end;
+        }
+        from = to;
+        width *= 2;
+    }
+    if from as usize != p as usize {
+        for i in 0..n {
+            unsafe { p.add(i).write(from.add(i).read()) };
+        }
+    }
+}
+
+/// Puts two sorted parts of `from` together in `to`.
+unsafe fn merge<
+    T,
+    F: FnMut(&T, &T) -> bool,
+>(from: *mut T, to: *mut T, start: usize, middle: usize, end: usize, less: &mut F) {
+    unsafe {
+        let (mut a, mut b, mut at) = (start, middle, start);
+        if middle < end && less(&*from.add(middle), &*from.add(middle - 1)) {
+            while a < middle && b < end {
+                if less(&*from.add(b), &*from.add(a)) {
+                    to.add(at).write(from.add(b).read());
+                    b += 1;
+                } else {
+                    to.add(at).write(from.add(a).read());
+                    a += 1;
+                }
+                at += 1;
+            }
+        }
+        while a < middle {
+            to.add(at).write(from.add(a).read());
+            a += 1;
+            at += 1;
+        }
+        while b < end {
+            to.add(at).write(from.add(b).read());
+            b += 1;
+            at += 1;
+        }
+    }
+}
+
 impl<T> [T] {
     /// Puts the items in the order that `f` gives. Equal items keep theirs.
     pub fn sort_by<F: FnMut(&T, &T) -> Ordering>(&mut self, mut f: F) {
+        if host_native() {
+            merge_sort(
+                self,
+                |a, b| (match f(a, b) {
+                    Ordering::Less => true,
+                    _ => false,
+                }),
+            );
+            return;
+        }
         // The order is found first, so a panic in `f` leaves the items alone.
         let n = self.len();
         let mut from: Vec<usize> = (0..n).collect();
@@ -418,6 +508,11 @@ impl<T> Vec<T> {
 
     /// Moves all items of `other` to the end of this list.
     pub fn append(&mut self, other: &mut Vec<T>) {
+        if self.is_empty() {
+            *self = replace(other, Vec::new());
+            return;
+        }
+        self.reserve(other.len());
         for x in replace(other, Vec::new()) {
             self.push(x);
         }
@@ -441,7 +536,23 @@ impl<T> Vec<T> {
 
     /// Takes the items from `at` on out.
     pub fn split_off(&mut self, at: usize) -> Vec<T> {
+        if at == 0 {
+            return replace(self, Vec::new());
+        }
         let mut out = Vec::new();
+        let n = self.len();
+        if host_native() && at < n {
+            out.reserve(n - at);
+            let (p, q) = (self.as_mut_ptr(), out.as_mut_ptr());
+            for i in at..n {
+                unsafe { q.add(i - at).write(p.add(i).read()) };
+            }
+            unsafe {
+                (*(self as *mut Vec<T> as *mut Bare)).len = at;
+                (*(&mut out as *mut Vec<T> as *mut Bare)).len = n - at;
+            }
+            return out;
+        }
         while self.len() > at {
             out.push(self.pop().unwrap());
         }
@@ -557,15 +668,27 @@ impl<T: Clone> Vec<T> {
             self.pop();
         }
         self.reserve(n - self.len());
+        let old = self.len();
         while self.len() < n {
-            self.push(x.clone());
+            let more = (n - self.len()).min(self.len() - old);
+            if more < 64 {
+                self.push(x.clone());
+            } else {
+                // Twice as many each time, and all at once.
+                self.append(&mut self[self.len() - more..].to_vec());
+            }
         }
     }
 
     pub fn extend_from_slice(&mut self, items: &[T]) {
-        self.reserve(items.len());
-        for x in items {
-            self.push(x.clone());
+        if items.len() < 16 {
+            self.reserve(items.len());
+            for x in items {
+                self.push(x.clone());
+            }
+        } else {
+            // A copy of all at once is much faster.
+            self.append(&mut items.to_vec());
         }
     }
 }
@@ -574,8 +697,9 @@ impl<T: Eq> Vec<T> {
     /// Removes items that are equal to the one before.
     pub fn dedup(&mut self) {
         for x in replace(self, Vec::new()) {
-            if self.last() != Some(&x) {
-                self.push(x);
+            match self.last() {
+                Some(last) if *last == x => {}
+                _ => self.push(x),
             }
         }
     }
@@ -765,5 +889,225 @@ impl<T> [T] {
 impl<T: Clone> [T] {
     pub fn to_vec(&self) -> Vec<T> {
         self.to_vec()
+    }
+}
+
+/// What `chunk_by` gives.
+pub struct ChunkBy<T, F> {
+    rest: &[T],
+    f: F,
+}
+
+impl<T, F: FnMut(&T, &T) -> bool> Iterator for ChunkBy<T, F> {
+    type Item = &[T];
+
+    fn next(&mut self) -> Option<&[T]> {
+        let rest = self.rest;
+        if rest.is_empty() {
+            return None;
+        }
+        let mut n = 1;
+        while n < rest.len() && (self.f)(&rest[n - 1], &rest[n]) {
+            n += 1;
+        }
+        self.rest = &rest[n..];
+        Some(&rest[..n])
+    }
+}
+
+/// What `rchunks` gives.
+pub struct ChunksBack<T> {
+    rest: &[T],
+    size: usize,
+}
+
+impl<T> Iterator for ChunksBack<T> {
+    type Item = &[T];
+
+    fn next(&mut self) -> Option<&[T]> {
+        let rest = self.rest;
+        if rest.is_empty() {
+            return None;
+        }
+        let at = rest.len().saturating_sub(self.size);
+        self.rest = &rest[..at];
+        Some(&rest[at..])
+    }
+}
+
+/// What `split_inclusive` gives for a list.
+pub struct SplitListAfter<T, F> {
+    rest: &[T],
+    f: F,
+}
+
+impl<T, F: FnMut(&T) -> bool> Iterator for SplitListAfter<T, F> {
+    type Item = &[T];
+
+    fn next(&mut self) -> Option<&[T]> {
+        let rest = self.rest;
+        if rest.is_empty() {
+            return None;
+        }
+        let mut n = 0;
+        loop {
+            n += 1;
+            if n == rest.len() || (self.f)(&rest[n - 1]) {
+                break;
+            }
+        }
+        self.rest = &rest[n..];
+        Some(&rest[..n])
+    }
+}
+
+impl<T> [T] {
+    /// Parts of items that belong together: `f` says of two neighbours whether they do.
+    pub fn chunk_by<F: FnMut(&T, &T) -> bool>(&self, f: F) -> ChunkBy<T, F> from self {
+        ChunkBy { rest: self, f }
+    }
+
+    /// Pieces with `size` items, from the end on. The last one has what is left.
+    pub fn rchunks(&self, size: usize) -> ChunksBack<T> {
+        assert(size > 0);
+        ChunksBack { rest: self, size }
+    }
+
+    /// The parts that end with an item for which `f` holds.
+    pub fn split_inclusive<F: FnMut(&T) -> bool>(&self, f: F) -> SplitListAfter<T, F> from self {
+        SplitListAfter { rest: self, f }
+    }
+
+    /// Puts the items in the order of what `f` gives for them, and calls it once for each.
+    pub fn sort_by_cached_key<K: Ord, F: FnMut(&T) -> K>(&mut self, f: F) {
+        let mut f = f;
+        let keys: Vec<K> = self.iter().map(|x| f(x)).collect();
+        let mut from: Vec<usize> = (0..keys.len()).collect();
+        from.sort_by(|a, b| keys[*a].cmp(&keys[*b]));
+        // Items that moved already are found where they went.
+        for i in 0..from.len() {
+            let mut at = from[i];
+            while at < i {
+                at = from[at];
+            }
+            self.swap(i, at);
+        }
+    }
+
+    /// Whether what `f` gives for every item is at least as large as for the one before.
+    pub fn is_sorted_by_key<K: Ord, F: FnMut(&T) -> K>(&self, f: F) -> bool {
+        let mut f = f;
+        let mut i = 1;
+        while i < self.len() {
+            if f(&self[i - 1]) > f(&self[i]) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// The first item and the others, to change both.
+    pub fn split_first_mut(&mut self) -> Option<(&mut T, &mut [T])> {
+        if self.is_empty() {
+            return None;
+        }
+        let (a, b) = self.split_at_mut(1);
+        Some((&mut a[0], b))
+    }
+
+    /// The last item and the others, to change both.
+    pub fn split_last_mut(&mut self) -> Option<(&mut T, &mut [T])> {
+        let n = self.len();
+        if n == 0 {
+            return None;
+        }
+        let (a, b) = self.split_at_mut(n - 1);
+        Some((&mut b[0], a))
+    }
+
+    /// Sets every item to what `f` gives.
+    pub fn fill_with<F: FnMut() -> T>(&mut self, f: F) {
+        let mut f = f;
+        for x in self.iter_mut() {
+            *x = f();
+        }
+    }
+
+    /// Exchanges all items with those of a list that has as many.
+    pub fn swap_with_slice(&mut self, other: &mut [T]) {
+        assert(self.len() == other.len());
+        for i in 0..self.len() {
+            swap(&mut self[i], &mut other[i]);
+        }
+    }
+}
+
+impl<T: Eq> [T] {
+    /// The items after `start`, or `None` if the list starts with others.
+    pub fn strip_prefix(&self, start: &[T]) -> Option<&[T]> from self {
+        if self.starts_with(start) { Some(&self[start.len()..]) } else { None }
+    }
+
+    /// The items before `end`, or `None` if the list ends with others.
+    pub fn strip_suffix(&self, end: &[T]) -> Option<&[T]> from self {
+        if self.ends_with(end) { Some(&self[..self.len() - end.len()]) } else { None }
+    }
+}
+
+impl<T: Copy> [T] {
+    /// Copies the items of a range to another place in the list.
+    pub fn copy_within(&mut self, from: Range<usize>, to: usize) {
+        let (a, b) = from.within(self.len());
+        let items = self[a..b].to_vec();
+        self[to..to + items.len()].copy_from_slice(&items);
+    }
+}
+
+impl<T> Vec<T> {
+    /// Takes the last item away if `f` holds for it.
+    pub fn pop_if<F: FnOnce(&mut T) -> bool>(&mut self, f: F) -> Option<T> {
+        if f(self.last_mut()?) { self.pop() } else { None }
+    }
+
+    /// Makes the list `n` items long: leaves out the last ones, or adds what `f` gives.
+    pub fn resize_with<F: FnMut() -> T>(&mut self, n: usize, f: F) {
+        let mut f = f;
+        self.truncate(n);
+        while self.len() < n {
+            self.push(f());
+        }
+    }
+
+    /// Puts other items in the place of a range, and returns those that were there.
+    pub fn splice<I: IntoIterator<Item = T>>(&mut self, range: Range<usize>, items: I) -> Vec<T> {
+        let (from, to) = range.within(self.len());
+        assert(from <= to && to <= self.len());
+        let mut rest = self.split_off(to);
+        let old = self.split_off(from);
+        for x in items {
+            self.push(x);
+        }
+        self.append(&mut rest);
+        old
+    }
+}
+
+impl<T: Clone> Vec<T> {
+    /// Adds copies of the items in a range at the end.
+    pub fn extend_from_within(&mut self, range: Range<usize>) {
+        let (from, to) = range.within(self.len());
+        let items = self[from..to].to_vec();
+        self.extend(items);
+    }
+}
+
+impl<T, const N: usize> [T; N] {
+    pub fn as_slice(&self) -> &[T] {
+        self
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        self
     }
 }

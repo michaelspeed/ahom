@@ -1031,7 +1031,11 @@ impl isize {
 impl u8 {
     /// Adds a number with a sign, or gives `None` if the result does not fit.
     pub fn checked_add_signed(self, by: i8) -> Option<u8> {
-        if by < 0 { self.checked_sub(by.unsigned_abs()) } else { self.checked_add(by.unsigned_abs()) }
+        if by < 0 {
+            self.checked_sub(by.unsigned_abs())
+        } else {
+            self.checked_add(by.unsigned_abs())
+        }
     }
 
     /// The same with the closest number if the result does not fit.
@@ -1131,7 +1135,7 @@ impl u8 {
     /// The bits moved up by `n` places. Those that fall out come in again below.
     pub fn rotate_left(self, n: u32) -> u8 {
         let n = n % 8;
-        if n == 0 { self } else { self.wrapping_shl(n) | self >> (8 - n) }
+        if n == 0 { self } else { self.unbounded_shl(n) | self >> (8 - n) }
     }
 
     /// The bits moved down by `n` places. Those that fall out come in again above.
@@ -1141,12 +1145,12 @@ impl u8 {
 
     /// The bits moved up by `n` places, which may be more than the number has. Those that fall out
     /// are gone.
-    pub fn wrapping_shl(self, n: u32) -> u8 {
+    pub fn unbounded_shl(self, n: u32) -> u8 {
         if n < 8 { (self & u8::MAX >> n) << n } else { 0 }
     }
 
     /// The bits moved down by `n` places, which may be more than the number has.
-    pub fn wrapping_shr(self, n: u32) -> u8 {
+    pub fn unbounded_shr(self, n: u32) -> u8 {
         if n < 8 { self >> n } else { 0 }
     }
 
@@ -1251,7 +1255,11 @@ impl u8 {
 impl u16 {
     /// Adds a number with a sign, or gives `None` if the result does not fit.
     pub fn checked_add_signed(self, by: i16) -> Option<u16> {
-        if by < 0 { self.checked_sub(by.unsigned_abs()) } else { self.checked_add(by.unsigned_abs()) }
+        if by < 0 {
+            self.checked_sub(by.unsigned_abs())
+        } else {
+            self.checked_add(by.unsigned_abs())
+        }
     }
 
     /// The same with the closest number if the result does not fit.
@@ -1351,7 +1359,7 @@ impl u16 {
     /// The bits moved up by `n` places. Those that fall out come in again below.
     pub fn rotate_left(self, n: u32) -> u16 {
         let n = n % 16;
-        if n == 0 { self } else { self.wrapping_shl(n) | self >> (16 - n) }
+        if n == 0 { self } else { self.unbounded_shl(n) | self >> (16 - n) }
     }
 
     /// The bits moved down by `n` places. Those that fall out come in again above.
@@ -1361,12 +1369,12 @@ impl u16 {
 
     /// The bits moved up by `n` places, which may be more than the number has. Those that fall out
     /// are gone.
-    pub fn wrapping_shl(self, n: u32) -> u16 {
+    pub fn unbounded_shl(self, n: u32) -> u16 {
         if n < 16 { (self & u16::MAX >> n) << n } else { 0 }
     }
 
     /// The bits moved down by `n` places, which may be more than the number has.
-    pub fn wrapping_shr(self, n: u32) -> u16 {
+    pub fn unbounded_shr(self, n: u32) -> u16 {
         if n < 16 { self >> n } else { 0 }
     }
 
@@ -1471,7 +1479,11 @@ impl u16 {
 impl u32 {
     /// Adds a number with a sign, or gives `None` if the result does not fit.
     pub fn checked_add_signed(self, by: i32) -> Option<u32> {
-        if by < 0 { self.checked_sub(by.unsigned_abs()) } else { self.checked_add(by.unsigned_abs()) }
+        if by < 0 {
+            self.checked_sub(by.unsigned_abs())
+        } else {
+            self.checked_add(by.unsigned_abs())
+        }
     }
 
     /// The same with the closest number if the result does not fit.
@@ -1571,7 +1583,7 @@ impl u32 {
     /// The bits moved up by `n` places. Those that fall out come in again below.
     pub fn rotate_left(self, n: u32) -> u32 {
         let n = n % 32;
-        if n == 0 { self } else { self.wrapping_shl(n) | self >> (32 - n) }
+        if n == 0 { self } else { self.unbounded_shl(n) | self >> (32 - n) }
     }
 
     /// The bits moved down by `n` places. Those that fall out come in again above.
@@ -1581,12 +1593,12 @@ impl u32 {
 
     /// The bits moved up by `n` places, which may be more than the number has. Those that fall out
     /// are gone.
-    pub fn wrapping_shl(self, n: u32) -> u32 {
+    pub fn unbounded_shl(self, n: u32) -> u32 {
         if n < 32 { (self & u32::MAX >> n) << n } else { 0 }
     }
 
     /// The bits moved down by `n` places, which may be more than the number has.
-    pub fn wrapping_shr(self, n: u32) -> u32 {
+    pub fn unbounded_shr(self, n: u32) -> u32 {
         if n < 32 { self >> n } else { 0 }
     }
 
@@ -1691,7 +1703,11 @@ impl u32 {
 impl u64 {
     /// Adds a number with a sign, or gives `None` if the result does not fit.
     pub fn checked_add_signed(self, by: i64) -> Option<u64> {
-        if by < 0 { self.checked_sub(by.unsigned_abs()) } else { self.checked_add(by.unsigned_abs()) }
+        if by < 0 {
+            self.checked_sub(by.unsigned_abs())
+        } else {
+            self.checked_add(by.unsigned_abs())
+        }
     }
 
     /// The same with the closest number if the result does not fit.
@@ -1791,7 +1807,7 @@ impl u64 {
     /// The bits moved up by `n` places. Those that fall out come in again below.
     pub fn rotate_left(self, n: u32) -> u64 {
         let n = n % 64;
-        if n == 0 { self } else { self.wrapping_shl(n) | self >> (64 - n) }
+        if n == 0 { self } else { self.unbounded_shl(n) | self >> (64 - n) }
     }
 
     /// The bits moved down by `n` places. Those that fall out come in again above.
@@ -1801,12 +1817,12 @@ impl u64 {
 
     /// The bits moved up by `n` places, which may be more than the number has. Those that fall out
     /// are gone.
-    pub fn wrapping_shl(self, n: u32) -> u64 {
+    pub fn unbounded_shl(self, n: u32) -> u64 {
         if n < 64 { (self & u64::MAX >> n) << n } else { 0 }
     }
 
     /// The bits moved down by `n` places, which may be more than the number has.
-    pub fn wrapping_shr(self, n: u32) -> u64 {
+    pub fn unbounded_shr(self, n: u32) -> u64 {
         if n < 64 { self >> n } else { 0 }
     }
 
@@ -1911,7 +1927,11 @@ impl u64 {
 impl u128 {
     /// Adds a number with a sign, or gives `None` if the result does not fit.
     pub fn checked_add_signed(self, by: i128) -> Option<u128> {
-        if by < 0 { self.checked_sub(by.unsigned_abs()) } else { self.checked_add(by.unsigned_abs()) }
+        if by < 0 {
+            self.checked_sub(by.unsigned_abs())
+        } else {
+            self.checked_add(by.unsigned_abs())
+        }
     }
 
     /// The same with the closest number if the result does not fit.
@@ -2011,7 +2031,7 @@ impl u128 {
     /// The bits moved up by `n` places. Those that fall out come in again below.
     pub fn rotate_left(self, n: u32) -> u128 {
         let n = n % 128;
-        if n == 0 { self } else { self.wrapping_shl(n) | self >> (128 - n) }
+        if n == 0 { self } else { self.unbounded_shl(n) | self >> (128 - n) }
     }
 
     /// The bits moved down by `n` places. Those that fall out come in again above.
@@ -2021,12 +2041,12 @@ impl u128 {
 
     /// The bits moved up by `n` places, which may be more than the number has. Those that fall out
     /// are gone.
-    pub fn wrapping_shl(self, n: u32) -> u128 {
+    pub fn unbounded_shl(self, n: u32) -> u128 {
         if n < 128 { (self & u128::MAX >> n) << n } else { 0 }
     }
 
     /// The bits moved down by `n` places, which may be more than the number has.
-    pub fn wrapping_shr(self, n: u32) -> u128 {
+    pub fn unbounded_shr(self, n: u32) -> u128 {
         if n < 128 { self >> n } else { 0 }
     }
 
@@ -2131,7 +2151,11 @@ impl u128 {
 impl usize {
     /// Adds a number with a sign, or gives `None` if the result does not fit.
     pub fn checked_add_signed(self, by: isize) -> Option<usize> {
-        if by < 0 { self.checked_sub(by.unsigned_abs()) } else { self.checked_add(by.unsigned_abs()) }
+        if by < 0 {
+            self.checked_sub(by.unsigned_abs())
+        } else {
+            self.checked_add(by.unsigned_abs())
+        }
     }
 
     /// The same with the closest number if the result does not fit.
@@ -2231,7 +2255,7 @@ impl usize {
     /// The bits moved up by `n` places. Those that fall out come in again below.
     pub fn rotate_left(self, n: u32) -> usize {
         let n = n % 64;
-        if n == 0 { self } else { self.wrapping_shl(n) | self >> (64 - n) }
+        if n == 0 { self } else { self.unbounded_shl(n) | self >> (64 - n) }
     }
 
     /// The bits moved down by `n` places. Those that fall out come in again above.
@@ -2241,12 +2265,12 @@ impl usize {
 
     /// The bits moved up by `n` places, which may be more than the number has. Those that fall out
     /// are gone.
-    pub fn wrapping_shl(self, n: u32) -> usize {
+    pub fn unbounded_shl(self, n: u32) -> usize {
         if n < 64 { (self & usize::MAX >> n) << n } else { 0 }
     }
 
     /// The bits moved down by `n` places, which may be more than the number has.
-    pub fn wrapping_shr(self, n: u32) -> usize {
+    pub fn unbounded_shr(self, n: u32) -> usize {
         if n < 64 { self >> n } else { 0 }
     }
 
@@ -2427,6 +2451,16 @@ impl f64 {
 }
 
 impl f32 {
+    pub const MAX: f32 = 3.4028234663852886e38;
+    pub const MIN: f32 = -3.4028234663852886e38;
+    /// The smallest number above zero with all of its digits.
+    pub const MIN_POSITIVE: f32 = 1.1754943508222875e-38;
+    /// The difference between 1 and the next larger number.
+    pub const EPSILON: f32 = 1.1920928955078125e-7;
+    pub const INFINITY: f32 = 1.0 / 0.0;
+    pub const NEG_INFINITY: f32 = -1.0 / 0.0;
+    pub const NAN: f32 = 0.0 / 0.0;
+
     /// The bits that the number is made of.
     pub fn to_bits(self) -> u32 {
         host_bits(self)
@@ -2494,8 +2528,22 @@ impl f32 {
     }
 }
 
-/// The types of whole numbers.
-pub trait Whole: Copy + Ord + Default {
+/// The types of whole numbers, with what all of them can do.
+pub trait Whole: Copy + Ord + Default + Hash + Debug + Display + Parse + Add<
+    Output = Self,
+> + Sub<
+    Output = Self,
+> + Mul<
+    Output = Self,
+> + Div<
+    Output = Self,
+> + Rem<
+    Output = Self,
+> + BitAnd<
+    Output = Self,
+> + BitOr<
+    Output = Self,
+> + BitXor<Output = Self> + Not<Output = Self> + Shl<u32, Output = Self> + Shr<u32, Output = Self> {
     /// The number in another type, or `None` if it does not fit: `300.try_to::<u8>()`.
     fn try_to<T: Whole>(self) -> Option<T> {
         let out: T = host_bits(self);
@@ -2506,6 +2554,237 @@ pub trait Whole: Copy + Ord + Default {
     /// The bits in another type. If it has less room, only the low ones are left.
     fn wrapping_to<T: Whole>(self) -> T {
         host_bits(self)
+    }
+
+    /// How many bits the type has.
+    fn width() -> u32 {
+        8 * std::mem::size_of::<Self>() as u32
+    }
+
+    /// The bits without a sign, with zeros in front.
+    fn bare(self) -> u128 {
+        let all: u128 = host_bits(self);
+        let gap = 128 - Self::width();
+        all.unbounded_shl(gap) >> gap
+    }
+
+    /// Whether the type has numbers below 0.
+    fn has_sign() -> bool {
+        let none: Self = Default::default();
+        !none < none
+    }
+
+    /// The smallest number of the type.
+    fn lowest() -> Self {
+        let none: Self = Default::default();
+        if Self::has_sign() { !Self::highest() } else { none }
+    }
+
+    /// The largest number of the type.
+    fn highest() -> Self {
+        let gap = 128 - Self::width() + if Self::has_sign() { 1 } else { 0 };
+        host_bits(u128::MAX >> gap)
+    }
+
+    /// How many bits are 0.
+    fn count_zeros(self) -> u32 {
+        (!self).bare().count_ones()
+    }
+
+    /// How many bits are 1 before the first 0.
+    fn leading_ones(self) -> u32 {
+        (!self).bare().leading_zeros() - (128 - Self::width())
+    }
+
+    /// How many bits are 1 after the last 0.
+    fn trailing_ones(self) -> u32 {
+        (!self).bare().trailing_zeros().min(Self::width())
+    }
+
+    /// The bits in the other order.
+    fn reverse_bits(self) -> Self {
+        let mut bits = self.bare();
+        let mut out: u128 = 0;
+        for _ in 0..Self::width() {
+            out = out << 1 | bits & 1;
+            bits = bits >> 1;
+        }
+        host_bits(out)
+    }
+
+    /// The bytes in the other order.
+    fn swap_bytes(self) -> Self {
+        let mut bits = self.bare();
+        let mut out: u128 = 0;
+        for _ in 0..Self::width() / 8 {
+            out = out << 8 | bits & 255;
+            bits = bits >> 8;
+        }
+        host_bits(out)
+    }
+
+    /// The bits moved up by `n` places. Those that fall out come in again below.
+    fn rotate_left(self, n: u32) -> Self {
+        let n = n % Self::width();
+        let bits = self.bare();
+        if n == 0 { self } else { host_bits(bits.unbounded_shl(n) | bits >> (Self::width() - n)) }
+    }
+
+    /// The bits moved down by `n` places. Those that fall out come in again above.
+    fn rotate_right(self, n: u32) -> Self {
+        self.rotate_left(Self::width() - n % Self::width())
+    }
+
+    /// The bits moved up by `n` places, or `None` if the number does not have as many.
+    fn checked_shl(self, n: u32) -> Option<Self> {
+        if n < Self::width() { Some(host_bits(self.bare().unbounded_shl(n))) } else { None }
+    }
+
+    /// The bits moved down by `n` places, or `None` if the number does not have as many.
+    fn checked_shr(self, n: u32) -> Option<Self> {
+        if n < Self::width() { Some(self >> n) } else { None }
+    }
+
+    /// The bits moved up by `n` places, which may be more than the number has. Those that fall out
+    /// are gone.
+    fn unbounded_shl(self, n: u32) -> Self {
+        self.checked_shl(n).unwrap_or_default()
+    }
+
+    /// The bits moved down by `n` places, which may be more than the number has.
+    fn unbounded_shr(self, n: u32) -> Self {
+        self >> n.min(Self::width() - 1)
+    }
+
+    /// The bits moved up by `n` places, where only the part of `n` counts that the type has bits
+    /// for.
+    fn wrapping_shl(self, n: u32) -> Self {
+        host_bits(self.bare().unbounded_shl(n % Self::width()))
+    }
+
+    fn wrapping_shr(self, n: u32) -> Self {
+        self >> n % Self::width()
+    }
+
+    /// How often 2 has to be multiplied to get at most this number, or `None` if it is not above 0.
+    fn checked_ilog2(self) -> Option<u32> {
+        if self <= Default::default() { None } else { Some(127 - self.bare().leading_zeros()) }
+    }
+
+    fn ilog2(self) -> u32 {
+        self.checked_ilog2().expect("a logarithm needs a number above 0")
+    }
+
+    /// How often `base` has to be multiplied to get at most this number, or `None` if this is not
+    /// above 0 or `base` not above 1.
+    fn checked_ilog(self, base: Self) -> Option<u32> {
+        let none: Self = Default::default();
+        if self <= none || base.bare() < 2 || base < none {
+            return None;
+        }
+        let mut n = 0;
+        let mut rest = self;
+        while rest >= base {
+            rest = rest / base;
+            n += 1;
+        }
+        Some(n)
+    }
+
+    fn ilog(self, base: Self) -> u32 {
+        self.checked_ilog(base).expect("a logarithm needs a number above 0, and a base above 1")
+    }
+
+    /// How many digits stand behind the first one, or `None` if the number is not above 0.
+    fn checked_ilog10(self) -> Option<u32> {
+        let ten: u8 = 10;
+        self.checked_ilog(host_bits(ten))
+    }
+
+    fn ilog10(self) -> u32 {
+        self.checked_ilog10().expect("a logarithm needs a number above 0")
+    }
+
+    /// The largest number whose square is not above this one, which may not be below 0.
+    fn isqrt(self) -> Self {
+        assert(self >= Default::default());
+        host_bits(self.bare().isqrt())
+    }
+
+    /// The number in the middle of both, without an overflow. Half a number is left out towards 0
+    /// for signed types, and downwards for others.
+    fn midpoint(self, other: Self) -> Self {
+        let both = (self & other) + ((self ^ other) >> 1);
+        let odd = (self ^ other).bare() & 1 == 1;
+        let one: u8 = 1;
+        if odd && both < Default::default() { both + host_bits(one) } else { both }
+    }
+
+    /// The smallest multiple of `of` that is not below the number, for numbers that are not below 0.
+    fn checked_next_multiple_of(self, of: Self) -> Option<Self> {
+        let none: Self = Default::default();
+        if of <= none || self < none {
+            return None;
+        }
+        let over = self % of;
+        if over == none {
+            return Some(self);
+        }
+        let more = of - over;
+        if self > Self::highest() - more { None } else { Some(self + more) }
+    }
+
+    fn next_multiple_of(self, of: Self) -> Self {
+        self.checked_next_multiple_of(of).expect("there is no next multiple")
+    }
+
+    /// Whether the number is a multiple of `of`. Only 0 is one of 0.
+    fn is_multiple_of(self, of: Self) -> bool {
+        let none: Self = Default::default();
+        if of == none { self == none } else { of.bare() == 1 || !of == none || self % of == none }
+    }
+
+    /// The smallest power of two that is not below the number, or `None` if the type has none.
+    fn checked_next_power_of_two(self) -> Option<Self> {
+        let none: Self = Default::default();
+        if self <= none {
+            let one: u8 = 1;
+            return Some(host_bits(one));
+        }
+        let of = self.bare().next_power_of_two();
+        if of > Self::highest().bare() { None } else { Some(host_bits(of)) }
+    }
+
+    /// The number `n` times multiplied with itself, of which only the low bits are left.
+    fn wrapping_pow(self, n: u32) -> Self {
+        let (mut out, mut by, mut n): (u128, u128, u32) = (1, self.bare(), n);
+        while n > 0 {
+            if n % 2 == 1 {
+                out = out.wrapping_mul(by);
+            }
+            by = by.wrapping_mul(by);
+            n /= 2;
+        }
+        host_bits(out)
+    }
+
+    /// A division, which gives the lowest number again where it is divided by -1.
+    fn wrapping_div(self, by: Self) -> Self {
+        if Self::has_sign() && !by == Default::default() {
+            let none: u128 = 0;
+            return host_bits(none.wrapping_sub(self.bare()));
+        }
+        self / by
+    }
+
+    fn wrapping_rem(self, by: Self) -> Self {
+        if Self::has_sign() && !by == Default::default() { Default::default() } else { self % by }
+    }
+
+    /// The number without its sign, and the lowest number for that.
+    fn wrapping_abs(self) -> Self {
+        let none: u128 = 0;
+        if self < Default::default() { host_bits(none.wrapping_sub(self.bare())) } else { self }
     }
 }
 
@@ -2562,5 +2841,529 @@ impl f64 {
 
     pub fn max(self, other: f64) -> f64 {
         self.max(other)
+    }
+}
+
+impl i8 {
+    /// The same bits as a number without a sign.
+    pub fn cast_unsigned(self) -> u8 {
+        host_bits(self)
+    }
+
+    /// The number `n` times multiplied with itself, or the nearest one that the type has.
+    pub fn saturating_pow(self, n: u32) -> i8 {
+        match self.checked_pow(n) {
+            Some(x) => x,
+            None => if self < 0 && n % 2 == 1 { i8::MIN } else { i8::MAX },
+        }
+    }
+
+    /// What is left of the power, and whether more would have been needed.
+    pub fn overflowing_pow(self, n: u32) -> (i8, bool) {
+        (self.wrapping_pow(n), self.checked_pow(n).is_none())
+    }
+
+    pub fn checked_div_euclid(self, by: i8) -> Option<i8> {
+        if by == 0 || by == -1 && self == i8::MIN { None } else { Some(self.div_euclid(by)) }
+    }
+
+    pub fn checked_rem_euclid(self, by: i8) -> Option<i8> {
+        if by == 0 || by == -1 && self == i8::MIN { None } else { Some(self.rem_euclid(by)) }
+    }
+
+    /// The number with the other sign, or the highest one for the lowest.
+    pub fn saturating_neg(self) -> i8 {
+        if self == i8::MIN { i8::MAX } else { -self }
+    }
+
+    pub fn overflowing_neg(self) -> (i8, bool) {
+        if self == i8::MIN { (self, true) } else { (-self, false) }
+    }
+}
+
+impl u8 {
+    /// The same bits as a number with a sign.
+    pub fn cast_signed(self) -> i8 {
+        host_bits(self)
+    }
+
+    /// The number `n` times multiplied with itself, or the nearest one that the type has.
+    pub fn saturating_pow(self, n: u32) -> u8 {
+        match self.checked_pow(n) {
+            Some(x) => x,
+            None => u8::MAX,
+        }
+    }
+
+    /// What is left of the power, and whether more would have been needed.
+    pub fn overflowing_pow(self, n: u32) -> (u8, bool) {
+        (self.wrapping_pow(n), self.checked_pow(n).is_none())
+    }
+}
+
+impl i16 {
+    /// The same bits as a number without a sign.
+    pub fn cast_unsigned(self) -> u16 {
+        host_bits(self)
+    }
+
+    /// The number `n` times multiplied with itself, or the nearest one that the type has.
+    pub fn saturating_pow(self, n: u32) -> i16 {
+        match self.checked_pow(n) {
+            Some(x) => x,
+            None => if self < 0 && n % 2 == 1 { i16::MIN } else { i16::MAX },
+        }
+    }
+
+    /// What is left of the power, and whether more would have been needed.
+    pub fn overflowing_pow(self, n: u32) -> (i16, bool) {
+        (self.wrapping_pow(n), self.checked_pow(n).is_none())
+    }
+
+    pub fn checked_div_euclid(self, by: i16) -> Option<i16> {
+        if by == 0 || by == -1 && self == i16::MIN { None } else { Some(self.div_euclid(by)) }
+    }
+
+    pub fn checked_rem_euclid(self, by: i16) -> Option<i16> {
+        if by == 0 || by == -1 && self == i16::MIN { None } else { Some(self.rem_euclid(by)) }
+    }
+
+    /// The number with the other sign, or the highest one for the lowest.
+    pub fn saturating_neg(self) -> i16 {
+        if self == i16::MIN { i16::MAX } else { -self }
+    }
+
+    pub fn overflowing_neg(self) -> (i16, bool) {
+        if self == i16::MIN { (self, true) } else { (-self, false) }
+    }
+}
+
+impl u16 {
+    /// The same bits as a number with a sign.
+    pub fn cast_signed(self) -> i16 {
+        host_bits(self)
+    }
+
+    /// The number `n` times multiplied with itself, or the nearest one that the type has.
+    pub fn saturating_pow(self, n: u32) -> u16 {
+        match self.checked_pow(n) {
+            Some(x) => x,
+            None => u16::MAX,
+        }
+    }
+
+    /// What is left of the power, and whether more would have been needed.
+    pub fn overflowing_pow(self, n: u32) -> (u16, bool) {
+        (self.wrapping_pow(n), self.checked_pow(n).is_none())
+    }
+}
+
+impl i32 {
+    /// The same bits as a number without a sign.
+    pub fn cast_unsigned(self) -> u32 {
+        host_bits(self)
+    }
+
+    /// The number `n` times multiplied with itself, or the nearest one that the type has.
+    pub fn saturating_pow(self, n: u32) -> i32 {
+        match self.checked_pow(n) {
+            Some(x) => x,
+            None => if self < 0 && n % 2 == 1 { i32::MIN } else { i32::MAX },
+        }
+    }
+
+    /// What is left of the power, and whether more would have been needed.
+    pub fn overflowing_pow(self, n: u32) -> (i32, bool) {
+        (self.wrapping_pow(n), self.checked_pow(n).is_none())
+    }
+
+    pub fn checked_div_euclid(self, by: i32) -> Option<i32> {
+        if by == 0 || by == -1 && self == i32::MIN { None } else { Some(self.div_euclid(by)) }
+    }
+
+    pub fn checked_rem_euclid(self, by: i32) -> Option<i32> {
+        if by == 0 || by == -1 && self == i32::MIN { None } else { Some(self.rem_euclid(by)) }
+    }
+
+    /// The number with the other sign, or the highest one for the lowest.
+    pub fn saturating_neg(self) -> i32 {
+        if self == i32::MIN { i32::MAX } else { -self }
+    }
+
+    pub fn overflowing_neg(self) -> (i32, bool) {
+        if self == i32::MIN { (self, true) } else { (-self, false) }
+    }
+}
+
+impl u32 {
+    /// The same bits as a number with a sign.
+    pub fn cast_signed(self) -> i32 {
+        host_bits(self)
+    }
+
+    /// The number `n` times multiplied with itself, or the nearest one that the type has.
+    pub fn saturating_pow(self, n: u32) -> u32 {
+        match self.checked_pow(n) {
+            Some(x) => x,
+            None => u32::MAX,
+        }
+    }
+
+    /// What is left of the power, and whether more would have been needed.
+    pub fn overflowing_pow(self, n: u32) -> (u32, bool) {
+        (self.wrapping_pow(n), self.checked_pow(n).is_none())
+    }
+}
+
+impl i64 {
+    /// The same bits as a number without a sign.
+    pub fn cast_unsigned(self) -> u64 {
+        host_bits(self)
+    }
+
+    /// The number `n` times multiplied with itself, or the nearest one that the type has.
+    pub fn saturating_pow(self, n: u32) -> i64 {
+        match self.checked_pow(n) {
+            Some(x) => x,
+            None => if self < 0 && n % 2 == 1 { i64::MIN } else { i64::MAX },
+        }
+    }
+
+    /// What is left of the power, and whether more would have been needed.
+    pub fn overflowing_pow(self, n: u32) -> (i64, bool) {
+        (self.wrapping_pow(n), self.checked_pow(n).is_none())
+    }
+
+    pub fn checked_div_euclid(self, by: i64) -> Option<i64> {
+        if by == 0 || by == -1 && self == i64::MIN { None } else { Some(self.div_euclid(by)) }
+    }
+
+    pub fn checked_rem_euclid(self, by: i64) -> Option<i64> {
+        if by == 0 || by == -1 && self == i64::MIN { None } else { Some(self.rem_euclid(by)) }
+    }
+
+    /// The number with the other sign, or the highest one for the lowest.
+    pub fn saturating_neg(self) -> i64 {
+        if self == i64::MIN { i64::MAX } else { -self }
+    }
+
+    pub fn overflowing_neg(self) -> (i64, bool) {
+        if self == i64::MIN { (self, true) } else { (-self, false) }
+    }
+}
+
+impl u64 {
+    /// The same bits as a number with a sign.
+    pub fn cast_signed(self) -> i64 {
+        host_bits(self)
+    }
+
+    /// The number `n` times multiplied with itself, or the nearest one that the type has.
+    pub fn saturating_pow(self, n: u32) -> u64 {
+        match self.checked_pow(n) {
+            Some(x) => x,
+            None => u64::MAX,
+        }
+    }
+
+    /// What is left of the power, and whether more would have been needed.
+    pub fn overflowing_pow(self, n: u32) -> (u64, bool) {
+        (self.wrapping_pow(n), self.checked_pow(n).is_none())
+    }
+}
+
+impl i128 {
+    /// The same bits as a number without a sign.
+    pub fn cast_unsigned(self) -> u128 {
+        host_bits(self)
+    }
+
+    /// The number `n` times multiplied with itself, or the nearest one that the type has.
+    pub fn saturating_pow(self, n: u32) -> i128 {
+        match self.checked_pow(n) {
+            Some(x) => x,
+            None => if self < 0 && n % 2 == 1 { i128::MIN } else { i128::MAX },
+        }
+    }
+
+    /// What is left of the power, and whether more would have been needed.
+    pub fn overflowing_pow(self, n: u32) -> (i128, bool) {
+        (self.wrapping_pow(n), self.checked_pow(n).is_none())
+    }
+
+    pub fn checked_div_euclid(self, by: i128) -> Option<i128> {
+        if by == 0 || by == -1 && self == i128::MIN { None } else { Some(self.div_euclid(by)) }
+    }
+
+    pub fn checked_rem_euclid(self, by: i128) -> Option<i128> {
+        if by == 0 || by == -1 && self == i128::MIN { None } else { Some(self.rem_euclid(by)) }
+    }
+
+    /// The number with the other sign, or the highest one for the lowest.
+    pub fn saturating_neg(self) -> i128 {
+        if self == i128::MIN { i128::MAX } else { -self }
+    }
+
+    pub fn overflowing_neg(self) -> (i128, bool) {
+        if self == i128::MIN { (self, true) } else { (-self, false) }
+    }
+}
+
+impl u128 {
+    /// The same bits as a number with a sign.
+    pub fn cast_signed(self) -> i128 {
+        host_bits(self)
+    }
+
+    /// The number `n` times multiplied with itself, or the nearest one that the type has.
+    pub fn saturating_pow(self, n: u32) -> u128 {
+        match self.checked_pow(n) {
+            Some(x) => x,
+            None => u128::MAX,
+        }
+    }
+
+    /// What is left of the power, and whether more would have been needed.
+    pub fn overflowing_pow(self, n: u32) -> (u128, bool) {
+        (self.wrapping_pow(n), self.checked_pow(n).is_none())
+    }
+}
+
+impl isize {
+    /// The same bits as a number without a sign.
+    pub fn cast_unsigned(self) -> usize {
+        host_bits(self)
+    }
+
+    /// The number `n` times multiplied with itself, or the nearest one that the type has.
+    pub fn saturating_pow(self, n: u32) -> isize {
+        match self.checked_pow(n) {
+            Some(x) => x,
+            None => if self < 0 && n % 2 == 1 { isize::MIN } else { isize::MAX },
+        }
+    }
+
+    /// What is left of the power, and whether more would have been needed.
+    pub fn overflowing_pow(self, n: u32) -> (isize, bool) {
+        (self.wrapping_pow(n), self.checked_pow(n).is_none())
+    }
+
+    pub fn checked_div_euclid(self, by: isize) -> Option<isize> {
+        if by == 0 || by == -1 && self == isize::MIN { None } else { Some(self.div_euclid(by)) }
+    }
+
+    pub fn checked_rem_euclid(self, by: isize) -> Option<isize> {
+        if by == 0 || by == -1 && self == isize::MIN { None } else { Some(self.rem_euclid(by)) }
+    }
+
+    /// The number with the other sign, or the highest one for the lowest.
+    pub fn saturating_neg(self) -> isize {
+        if self == isize::MIN { isize::MAX } else { -self }
+    }
+
+    pub fn overflowing_neg(self) -> (isize, bool) {
+        if self == isize::MIN { (self, true) } else { (-self, false) }
+    }
+}
+
+impl usize {
+    /// The same bits as a number with a sign.
+    pub fn cast_signed(self) -> isize {
+        host_bits(self)
+    }
+
+    /// The number `n` times multiplied with itself, or the nearest one that the type has.
+    pub fn saturating_pow(self, n: u32) -> usize {
+        match self.checked_pow(n) {
+            Some(x) => x,
+            None => usize::MAX,
+        }
+    }
+
+    /// What is left of the power, and whether more would have been needed.
+    pub fn overflowing_pow(self, n: u32) -> (usize, bool) {
+        (self.wrapping_pow(n), self.checked_pow(n).is_none())
+    }
+}
+
+impl f64 {
+    /// 1 divided by the number.
+    pub fn recip(self) -> f64 {
+        1.0 / self
+    }
+
+    /// Whether the sign is not there.
+    pub fn is_sign_positive(self) -> bool {
+        !self.is_sign_negative()
+    }
+
+    /// Whether the number has all of its digits: it is not 0, not too near to it, and finite.
+    pub fn is_normal(self) -> bool {
+        let of = self.to_bits() >> 52 & 2047;
+        of != 0 && of != 2047
+    }
+
+    /// Whether the number is so near to 0 that it has fewer digits.
+    pub fn is_subnormal(self) -> bool {
+        self != 0.0 && self.to_bits() >> 52 & 2047 == 0
+    }
+
+    /// What is left of a division that is rounded so that this is never below 0.
+    pub fn rem_euclid(self, by: f64) -> f64 {
+        let rest = self % by;
+        if rest < 0.0 { rest + by.abs() } else { rest }
+    }
+
+    pub fn div_euclid(self, by: f64) -> f64 {
+        let whole = (self / by).trunc();
+        if self % by < 0.0 { if by > 0.0 { whole - 1.0 } else { whole + 1.0 } } else { whole }
+    }
+
+    /// The nearest whole number. Halves go to the even one.
+    pub fn round_ties_even(self) -> f64 {
+        let near = self.round();
+        if (self - self.trunc()).abs() == 0.5 && near % 2.0 != 0.0 {
+            (near - self.signum()).copysign(self)
+        } else {
+            near
+        }
+    }
+
+    /// The number in the middle of both.
+    pub fn midpoint(self, other: f64) -> f64 {
+        self / 2.0 + other / 2.0
+    }
+
+    pub fn to_be_bytes(self) -> [u8; 8] {
+        self.to_bits().to_be_bytes()
+    }
+
+    pub fn to_le_bytes(self) -> [u8; 8] {
+        self.to_bits().to_le_bytes()
+    }
+
+    pub fn from_be_bytes(bytes: [u8; 8]) -> f64 {
+        f64::from_bits(u64::from_be_bytes(bytes))
+    }
+
+    pub fn from_le_bytes(bytes: [u8; 8]) -> f64 {
+        f64::from_bits(u64::from_le_bytes(bytes))
+    }
+}
+
+impl f32 {
+    /// 1 divided by the number.
+    pub fn recip(self) -> f32 {
+        1.0 / self
+    }
+
+    /// Whether the sign is not there.
+    pub fn is_sign_positive(self) -> bool {
+        !self.is_sign_negative()
+    }
+
+    /// Whether the number has all of its digits: it is not 0, not too near to it, and finite.
+    pub fn is_normal(self) -> bool {
+        let of = self.to_bits() >> 23 & 255;
+        of != 0 && of != 255
+    }
+
+    /// Whether the number is so near to 0 that it has fewer digits.
+    pub fn is_subnormal(self) -> bool {
+        self != 0.0 && self.to_bits() >> 23 & 255 == 0
+    }
+
+    /// What is left of a division that is rounded so that this is never below 0.
+    pub fn rem_euclid(self, by: f32) -> f32 {
+        let rest = self % by;
+        if rest < 0.0 { rest + by.abs() } else { rest }
+    }
+
+    pub fn div_euclid(self, by: f32) -> f32 {
+        let whole = (self / by).trunc();
+        if self % by < 0.0 { if by > 0.0 { whole - 1.0 } else { whole + 1.0 } } else { whole }
+    }
+
+    /// The nearest whole number. Halves go to the even one.
+    pub fn round_ties_even(self) -> f32 {
+        let near = self.round();
+        if (self - self.trunc()).abs() == 0.5 && near % 2.0 != 0.0 {
+            (near - self.signum()).copysign(self)
+        } else {
+            near
+        }
+    }
+
+    /// The number in the middle of both.
+    pub fn midpoint(self, other: f32) -> f32 {
+        self / 2.0 + other / 2.0
+    }
+
+    pub fn to_be_bytes(self) -> [u8; 4] {
+        self.to_bits().to_be_bytes()
+    }
+
+    pub fn to_le_bytes(self) -> [u8; 4] {
+        self.to_bits().to_le_bytes()
+    }
+
+    pub fn from_be_bytes(bytes: [u8; 4]) -> f32 {
+        f32::from_bits(u32::from_be_bytes(bytes))
+    }
+
+    pub fn from_le_bytes(bytes: [u8; 4]) -> f32 {
+        f32::from_bits(u32::from_le_bytes(bytes))
+    }
+}
+
+impl f64 {
+    /// 2 to the power of the number.
+    pub fn exp2(self) -> f64 {
+        (2.0 as f64).powf(self)
+    }
+
+    /// The number whose `sinh` this is.
+    pub fn asinh(self) -> f64 {
+        let x = self.abs() as f64;
+        let out = (x + x * x / ((x * x + 1.0).sqrt() + 1.0)).ln_1p();
+        (out as f64).copysign(self)
+    }
+
+    /// The number not below 0 whose `cosh` this is, and `NaN` below 1.
+    pub fn acosh(self) -> f64 {
+        let x = self as f64;
+        if x < 1.0 { f64::NAN } else { (x + ((x - 1.0) * (x + 1.0)).sqrt()).ln() as f64 }
+    }
+
+    /// The number whose `tanh` this is.
+    pub fn atanh(self) -> f64 {
+        let x = self as f64;
+        (0.5 * (2.0 * x / (1.0 - x)).ln_1p()) as f64
+    }
+}
+
+impl f32 {
+    /// 2 to the power of the number.
+    pub fn exp2(self) -> f32 {
+        (2.0 as f32).powf(self)
+    }
+
+    /// The number whose `sinh` this is.
+    pub fn asinh(self) -> f32 {
+        let x = self.abs() as f64;
+        let out = (x + x * x / ((x * x + 1.0).sqrt() + 1.0)).ln_1p();
+        (out as f32).copysign(self)
+    }
+
+    /// The number not below 0 whose `cosh` this is, and `NaN` below 1.
+    pub fn acosh(self) -> f32 {
+        let x = self as f64;
+        if x < 1.0 { f32::NAN } else { (x + ((x - 1.0) * (x + 1.0)).sqrt()).ln() as f32 }
+    }
+
+    /// The number whose `tanh` this is.
+    pub fn atanh(self) -> f32 {
+        let x = self as f64;
+        (0.5 * (2.0 * x / (1.0 - x)).ln_1p()) as f32
     }
 }

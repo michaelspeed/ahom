@@ -122,6 +122,7 @@ pub fn call(b: B, mut args: Vec<Value>, ty: &Ty) -> Res {
         | B::AssertNe
         | B::Todo
         | B::Unreachable => { panic("nothing calls these") }
+        B::HostNative => Value::Bool(false),
         B::HostEnd | B::HostSize | B::SizeOf | B::AsPtr | B::IsNull | B::PtrAdd | B::PtrRead | B::PtrWrite => {
             return Err(super::NATIVE.to_string());
         }

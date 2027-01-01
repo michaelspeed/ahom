@@ -728,7 +728,7 @@ fn same(a: &str, b: &str) -> bool {
 }
 
 pub fn to_path(uri: &str) -> Option<String> {
-    let left: Vec<u8> = uri.strip_prefix("file://")?.bytes().collect();
+    let left: Vec<u8> = uri.strip_prefix("file://")?.as_bytes().to_vec();
     let mut bytes = Vec::new();
     let mut i = 0;
     while i < left.len() {
