@@ -863,13 +863,15 @@ impl Body {
     fn takes_number(&self, s: &Source, tr: &TraitRef) -> bool {
         let Source::Impl(i, _) = s else { return true };
         let of = self.ck.trait_impls[*i].of_trait.as_ref().unwrap();
-        of.args
-            .iter()
-            .zip(&tr.args)
-            .all(|(own, given)| match (own, self.at(given)) {
-                (Ty::Ref(..), Ty::Infer(v)) => self.vars[v].kind == VarKind::Any,
-                _ => true,
-            })
+        of.args.iter().zip(&tr.args).all(|(own, given)| self.may_be(own, given))
+    }
+
+    fn may_be(&self, own: &Ty, given: &Ty) -> bool {
+        match (own, self.at(given)) {
+            (Ty::Ref(..), Ty::Infer(v)) => self.vars[v].kind == VarKind::Any,
+            (Ty::Tuple(a), Ty::Tuple(b)) => a.iter().zip(&b).all(|(a, b)| self.may_be(a, b)),
+            _ => true,
+        }
     }
 
     /// Makes the open arguments of a trait those of the chosen candidate.
@@ -2610,6 +2612,7 @@ impl Body {
     fn unary(&mut self, op: UnOp, inner: &ast::Expr, wanted: Option<&Ty>, span: Span) -> Expr {
         if op == UnOp::Deref {
             let e = self.expr(inner, None);
+            self.settle_now(&e.ty);
             return match self.at(&e.ty) {
                 Ty::Ref(_, t) | Ty::Box(t) => mk(ExprKind::Deref(Box::new(e)), *t, span),
                 Ty::Ptr(_, t) => {
@@ -3644,7 +3647,7 @@ impl Body {
     /// `v.extend(xs.iter())` can put the references or what they lead to into `v`. If nothing else
     /// tells, it is the references. With `ty`, only what helps to find that type is decided.
     pub fn extends_itself(&mut self, ty: Option<&Ty>) -> bool {
-        let wanted = ty.map(|t| self.at(t));
+        let wanted = ty.map(|t| self.full(t));
         for i in 0..self.goals.len() {
             let Goal::Holds(p, span) = &self.goals[i] else { continue };
             if self.ck.traits[p.tr.id].name != "Extend" || p.tr.id != self.ck.known("Extend") {
