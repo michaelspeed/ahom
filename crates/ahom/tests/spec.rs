@@ -1953,8 +1953,8 @@ fn first_difference(theirs: &str, ours: &str) -> String {
 }
 
 /// The compiler in Ahom has to find the same mistakes, and to make the same programs.
-/// The library without the modules that only the compiler in Ahom knows, which are empty in the
-/// other one.
+/// The library with as little of the modules that only the compiler in Ahom knows as the other one
+/// has.
 fn library_of_both() -> &'static Path {
     static MADE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     MADE.get_or_init(|| {
@@ -1969,7 +1969,7 @@ fn library_of_both() -> &'static Path {
                 }
             }
         }
-        std::fs::write(to.join("std/any.ah"), "").unwrap();
+        std::fs::write(to.join("std/any.ah"), ahom_check::ANY).unwrap();
         to
     })
 }

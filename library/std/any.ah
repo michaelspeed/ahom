@@ -1,5 +1,7 @@
 //! Values whose type is only known while the program runs.
 
+use super::error::Error;
+
 /// What every type without borrowed parts has, so that `dyn Any` can hold any value.
 ///
 /// ```
@@ -8,7 +10,7 @@
 ///     if let Some(n) = x.downcast_ref::<i32>() { println("the number {n}"); }
 /// }
 /// ```
-pub trait Any {
+pub trait Any: Owned {
     /// Which type the value has.
     fn type_id(&self) -> TypeId;
 }
@@ -73,5 +75,40 @@ impl dyn Any {
                 (at as *const Box<T>).read()
             },
         )
+    }
+}
+
+// This is not in `std::error` because the older compiler, which has an empty module here, cannot
+// read `self: Box<Self>`.
+impl dyn Error {
+    /// Whether the error is a `T`.
+    ///
+    /// ```
+    /// let e: Box<dyn Error> = u8::try_from(300).unwrap_err().into();
+    /// println("{e.is::<TryFromError>()}");
+    /// ```
+    pub fn is<T: Error>(&self) -> bool {
+        self.type_id() == TypeId::of::<T>()
+    }
+
+    /// The error itself, if it is a `T`.
+    pub fn downcast_ref<T: Error>(&self) -> Option<&T> {
+        let any: &dyn Any = self;
+        any.downcast_ref::<T>()
+    }
+
+    /// The error itself to change it, if it is a `T`.
+    pub fn downcast_mut<T: Error>(&mut self) -> Option<&mut T> {
+        let any: &mut dyn Any = self;
+        any.downcast_mut::<T>()
+    }
+
+    /// Takes the error out of its box if it is a `T`, and gives the box back if not.
+    pub fn downcast<T: Error>(self: Box<Self>) -> Result<Box<T>, Box<dyn Error>> {
+        if !self.is::<T>() {
+            return Err(self);
+        }
+        let any: Box<dyn Any> = self;
+        any.downcast::<T>().map_err(|_| unreachable())
     }
 }
