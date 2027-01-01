@@ -7,7 +7,8 @@ use std::collections::HashMap;
 use crate::native::code::{Block, Code, FuncId, Op, Signature, Type};
 use crate::native::improve::improve;
 use crate::native::object::{Module, Symbol};
-use crate::parallel::each;
+use crate::parallel::in_order;
+use std::sync::{Lock, Shared};
 
 pub struct Body {
     pub id: FuncId,
@@ -50,43 +51,58 @@ pub fn inline(bodies: Vec<Body>, module: &mut Module) -> Vec<Body> {
     for i in taken(&bodies, module, &places) {
         callers[i] += 2;
     }
-    let mut shapes: Vec<Shape> = repeat(&Shape { steps: 0, fits: false }, bodies.len());
-    // For those that are not taken in as a whole.
-    let mut fronts: Vec<Option<Code>> = bodies.iter().map(|_| None).collect();
-    for level in levels(&calls) {
-        let work = level.iter().map(|i| (*i, take(&mut bodies[*i].code))).collect();
-        let sees = Seen {
-            bodies: &bodies,
-            calls: &calls,
-            places: &places,
-            callers: &callers,
-            shapes: &shapes,
-            fronts: &fronts,
-        };
-        // They do not call each other.
-        let made = each(work, 4, |w: (usize, Code)| sees.taking_in(w.0, w.1));
-        for (i, m) in level.into_iter().zip(made) {
-            shapes[i] = m.shape;
-            fronts[i] = m.front;
-            bodies[i].code = m.code;
-        }
+    let level = levels(&calls);
+    let after: Vec<Vec<usize>> = calls
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let mut before: Vec<
+                usize,
+            > = c.iter().copied().filter(|c| level[*c] < level[i]).collect();
+            before.sort();
+            before.dedup();
+            before
+        })
+        .collect();
+    let cost: Vec<usize> = bodies.iter().map(|b| b.code.len() + 1).collect();
+    let codes: Vec<Lock<Code>> = bodies.iter_mut().map(|b| Lock::new(take(&mut b.code))).collect();
+    let made: Vec<Lock<Option<Shared<Made>>>> = bodies.iter().map(|_| Lock::new(None)).collect();
+    let sees = Seen {
+        bodies: &bodies,
+        calls: &calls,
+        places: &places,
+        callers: &callers,
+        level: &level,
+        codes: &codes,
+        made: &made,
+    };
+    in_order(&after, &cost, |i| {
+        let m = sees.taking_in(i, sees.codes[i].with(|c| take(c)));
+        sees.made[i].set(Some(Shared::new(m)));
+    });
+    for (b, m) in bodies.iter_mut().zip(made) {
+        let m = m.into_inner().and_then(|m| m.into_inner()).expect("all are made");
+        b.code = m.code;
     }
     needed(bodies, module, &places)
 }
 
-/// What is known while functions take in others. Those without a shape are not ready.
+/// What is known while functions take in others.
 struct Seen {
     bodies: &Vec<Body>,
     calls: &Vec<Vec<usize>>,
     places: &HashMap<FuncId, usize>,
     callers: &Vec<u32>,
-    shapes: &Vec<Shape>,
-    fronts: &Vec<Option<Code>>,
+    /// A function only looks at those below it, whatever else is done already.
+    level: &Vec<usize>,
+    codes: &Vec<Lock<Code>>,
+    made: &Vec<Lock<Option<Shared<Made>>>>,
 }
 
 struct Made {
     code: Code,
     shape: Shape,
+    /// For those that are not taken in as a whole.
     front: Option<Code>,
 }
 
@@ -111,17 +127,22 @@ impl Seen {
             for at in 0..code.blocks[b].len() {
                 let Op::Call(id, args) = &code.blocks[b][at].op else { continue };
                 let Some(from) = self.places.get(id).copied() else { continue };
-                let shape = self.shapes[from];
+                let below = self.level[from] < self.level[i];
+                let made = if below { self.made[from].get() } else { None };
+                let made: Option<&Made> = made.as_ref().map(|m| m.get());
                 let most = if self.callers[from] == 1 { ONLY } else { SMALL + 2 * args.len() };
-                let whole = shape.fits && shape.steps <= most && total + shape.steps <= LARGE;
-                let front = if from == i { &first } else { &self.fronts[from] };
-                let other = if whole {
-                    &self.bodies[from].code
+                let whole = made.filter(|m| {
+                    m.shape.fits && m.shape.steps <= most && total + m.shape.steps <= LARGE
+                });
+                let front = if from == i {
+                    first.as_ref()
                 } else {
-                    match front {
-                        Some(front) if total + front.len() <= LARGE => front,
-                        _ => continue,
-                    }
+                    made.and_then(|m| m.front.as_ref())
+                };
+                let other = match (whole, front) {
+                    (Some(m), _) => &m.code,
+                    (None, Some(front)) if total + front.len() <= LARGE => front,
+                    _ => continue,
                 };
                 total += other.len();
                 let rest = code.take_in(b, at, other);
@@ -172,25 +193,14 @@ impl Seen {
     }
 }
 
-/// All functions, in groups. Each comes after those that it calls, as far as there is such an
-/// order.
-fn levels(calls: &[Vec<usize>]) -> Vec<Vec<usize>> {
+/// A level for each function, which is above those that it calls, as far as there is such an order.
+fn levels(calls: &[Vec<usize>]) -> Vec<usize> {
     let mut level: Vec<Option<usize>> = repeat(&None, calls.len());
-    let mut out: Vec<Vec<usize>> = Vec::new();
     for i in callees_first(calls) {
-        let mut at = 0usize;
-        for c in &calls[i] {
-            if let Some(l) = level[*c] {
-                at = at.max(l + 1);
-            }
-        }
-        level[i] = Some(at);
-        while out.len() <= at {
-            out.push(Vec::new());
-        }
-        out[at].push(i);
+        let below = calls[i].iter().filter_map(|c| level[*c]);
+        level[i] = Some(below.max().map_or(0, |l| l + 1));
     }
-    out
+    level.into_iter().map(|l| l.expect("each one has its turn")).collect()
 }
 
 /// Lets functions give small results in registers. Those that something else than a call needs keep

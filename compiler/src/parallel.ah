@@ -1,5 +1,6 @@
 //! Work on many things at the same time.
 
+use std::collections::BinaryHeap;
 use std::env::processors;
 use std::sync::Lock;
 
@@ -68,4 +69,90 @@ pub fn each_with<
     }
     all.sort_by_key(|x| x.0);
     all.into_iter().flat_map(|x| x.1).collect()
+}
+
+/// Calls `f` with each number below the length of `after`, and with those in `after[i]` before `i`. Of
+/// what can be next, that comes first which the most work waits for, by the `cost` of each.
+pub fn in_order<F: Fn(usize)>(after: &[Vec<usize>], cost: &[usize], f: F) {
+    struct State {
+        ready: BinaryHeap<(usize, usize)>,
+        /// How many others each one still waits for.
+        waits: Vec<usize>,
+        left: usize,
+    }
+    let n = after.len();
+    let mut then: Vec<Vec<usize>> = (0..n).map(|_| Vec::new()).collect();
+    for (i, all) in after.iter().enumerate() {
+        all.iter().for_each(|b| then[*b].push(i));
+    }
+    let mut waits: Vec<usize> = after.iter().map(|a| a.len()).collect();
+    let mut order: Vec<usize> = (0..n).filter(|i| waits[*i] == 0).collect();
+    let mut at = 0;
+    while at < order.len() {
+        for t in &then[order[at]] {
+            waits[*t] -= 1;
+            if waits[*t] == 0 {
+                order.push(*t);
+            }
+        }
+        at += 1;
+    }
+    assert(order.len() == n);
+    let mut total = cost.to_vec();
+    for i in order.iter().rev() {
+        total[*i] += then[*i].iter().map(|t| total[*t]).max().unwrap_or(0);
+    }
+    let waits: Vec<usize> = after.iter().map(|a| a.len()).collect();
+    let ready = BinaryHeap::from_iter((0..n).filter(|i| waits[*i] == 0).map(|i| (total[i], i)));
+    let state = Lock::new(State { ready, waits, left: n });
+    let tasks = tasks().min(n);
+    let work = || {
+        let mut some: Vec<usize> = Vec::new();
+        loop {
+            // What is done, and what is next. If there is much, a task takes more at a time.
+            let idle = some.is_empty();
+            let more = state.when(|s| !s.ready.is_empty() || s.left == 0 || !idle, |s| {
+                s.left -= some.len();
+                for i in some.drain(..) {
+                    for t in &then[i] {
+                        s.waits[*t] -= 1;
+                        if s.waits[*t] == 0 {
+                            s.ready.push((total[*t], *t));
+                        }
+                    }
+                }
+                let share = (s.ready.len() / (4 * tasks)).clamp(1, 16);
+                while some.len() < share {
+                    let Some((_, i)) = s.ready.pop() else { break };
+                    some.push(i);
+                }
+                s.left > 0
+            });
+            if more != Some(true) {
+                return;
+            }
+            some.iter().for_each(|i| f(*i));
+        }
+    };
+    scope {
+        for _ in 1..tasks {
+            spawn(&work);
+        }
+        work();
+    }
+}
+
+test "what comes before is done before" {
+    let after: Vec<
+        Vec<usize>,
+    > = (0..500).map(|i| (0..i).filter(|b| (i * 7 + b * 13) % 31 == 0).collect()).collect();
+    let done: Vec<Lock<bool>> = (0..500).map(|_| Lock::new(false)).collect();
+    let cost: Vec<usize> = (0..500).collect();
+    in_order(&after, &cost, |i| {
+        assert(after[i].iter().all(|b| done[*b].get()));
+        assert(!done[i].get());
+        done[i].set(true);
+    });
+    assert(done.iter().all(|d| d.get()));
+    in_order(&[], &[], |_| panic("there is nothing"));
 }
