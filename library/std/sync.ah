@@ -213,7 +213,8 @@ impl<T, const N: usize> From<[T; N]> for Shared<[T]> {
 
 impl<T> FromIterator<T> for Shared<[T]> {
     fn from_iter<I: Iterator<Item = T>>(items: I) -> Shared<[T]> {
-        Shared::from(items.collect::<Vec<T>>())
+        let all: Vec<T> = items.collect();
+        Shared::from(all)
     }
 }
 

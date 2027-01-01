@@ -1274,14 +1274,14 @@ impl<T, F: FnMut(&T) -> bool> Iterator for SplitListMut<T, F> {
 
     fn next(&mut self) -> Option<&mut [T]> {
         let rest = self.rest.take()?;
-        for i in 0..rest.len() {
-            if (self.f)(&rest[i]) {
-                let (out, more) = rest.split_at_mut(i);
-                self.rest = Some(&mut more[1..]);
-                return Some(out);
-            }
+        let Some(at) = rest.iter().position(|x| (self.f)(x)) else { return Some(rest) };
+        let mut rest = rest;
+        let all = &mut rest as *mut &mut [T];
+        // The two parts have no item in common.
+        unsafe {
+            self.rest = Some(&mut (*all)[at + 1..]);
+            Some(&mut (*all)[..at])
         }
-        Some(rest)
     }
 }
 

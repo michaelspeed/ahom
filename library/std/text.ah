@@ -1670,7 +1670,8 @@ impl String {
 impl str {
     /// All parts that match, the last one first.
     pub fn rmatches<P: Pattern>(&self, what: P) -> Items<&str> from self {
-        self.rmatch_indices(what).into_iter().map(|m| m.1).collect::<Vec<&str>>().into_iter()
+        let all: Vec<&str> = self.rmatch_indices(what).into_iter().map(|m| m.1).collect();
+        all.into_iter()
     }
 
     /// The same with the places where they start.

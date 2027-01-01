@@ -440,7 +440,12 @@ where
         let (least, most) = self.items.size_hint();
         let waits = self.after.is_some() as usize;
         let first = !self.started as usize;
-        let count = |n: usize| n.checked_mul(2)?.checked_sub(first.min(n))?.checked_add(waits);
+        let count = |n: usize| {
+            n
+                .checked_mul(2)
+                .and_then(|n| n.checked_sub(first.min(n)))
+                .and_then(|n| n.checked_add(waits))
+        };
         (count(least).unwrap_or(usize::MAX), most.and_then(count))
     }
 }
@@ -479,12 +484,7 @@ pub struct MapWindows<I: Iterator, F, B, const N: usize> {
     seen: Option<[I::Item; N]>,
 }
 
-pub fn map_windows<
-    I: Iterator,
-    F: FnMut(&[I::Item; N]) -> B,
-    B,
-    const N: usize,
->(items: I, f: F) -> MapWindows<I, F, B, N> {
+pub fn map_windows<I: Iterator, F, B, const N: usize>(items: I, f: F) -> MapWindows<I, F, B, N> {
     assert(N > 0);
     MapWindows { items, f, seen: None }
 }
