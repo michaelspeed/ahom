@@ -302,6 +302,9 @@ impl Gen {
             returns: reg(ret),
             ..Signature::new()
         };
+        if symbol == "ahom_raw_zeros" {
+            return Ok(Some(self.b.zeros(args[0])));
+        }
         if let Some(id) = self.cx.own_symbols.get(&symbol.to_string()).copied() {
             return Ok(self.call(id, args, ret, self.ret));
         }

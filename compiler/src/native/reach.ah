@@ -62,7 +62,7 @@ impl Reach {
 }
 
 /// The opposite question.
-fn opposite(cc: IntCC) -> IntCC {
+pub fn opposite(cc: IntCC) -> IntCC {
     match cc {
         IntCC::Equal => IntCC::NotEqual,
         IntCC::NotEqual => IntCC::Equal,

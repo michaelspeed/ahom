@@ -202,6 +202,8 @@ pub enum One {
     /// The same bits, as an integer instead of a float or the other way around.
     Bits,
     Not,
+    /// How many of 64 bits are 0 before the first 1.
+    Zeros,
     /// From a smaller integer.
     UExtend,
     SExtend,
@@ -371,7 +373,7 @@ impl Step {
 }
 
 /// The code of one function while it is made.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Code {
     /// The type of each value.
     pub types: Vec<Type>,
@@ -916,6 +918,10 @@ impl Code {
 
     fn change(&mut self, op: One, t: Type, v: Value) -> Value {
         self.step(t, Op::One(op, v))
+    }
+
+    pub fn zeros(&mut self, v: Value) -> Value {
+        self.one(One::Zeros, v)
     }
 
     pub fn iadd(&mut self, a: Value, b: Value) -> Value {

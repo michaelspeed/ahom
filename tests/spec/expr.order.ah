@@ -54,3 +54,60 @@ fn main() {
 fn main() {
     let a = 1 < 2 < 3;
 }
+
+//# arguments_change_places: run
+fn turn(n: u64, a: u64, b: u64, c: u64, x: f64, y: f64) -> (u64, f64) {
+    if n == 0 {
+        return (a * 100 + b * 10 + c, x - y);
+    }
+    turn(n - 1, b, c, a, y, x)
+}
+
+fn many(
+    a: u8,
+    b: f64,
+    c: i32,
+    d: bool,
+    e: u64,
+    f: i64,
+    g: f64,
+    h: u16,
+    i: u64,
+    j: i8,
+    k: bool,
+    l: u64,
+) -> String {
+    if e > 0 {
+        return many(a + 1, g, -c, k, e - 1, i as i64, b, h - 1, f as u64, -j, d, l * 3);
+    }
+    "{a} {b} {c} {d} {e} {f} {g} {h} {i} {j} {k} {l}"
+}
+
+fn main() {
+    println("{turn(0, 1, 2, 3, 1.5, 0.25):?} {turn(1, 1, 2, 3, 1.5, 0.25):?} {turn(5, 1, 2, 3, 1.5, 0.25):?}");
+    println(&many(250, 1.5, -7, true, 5, -3 + 10, 2.5, 65535, 9, 127, false, 1));
+    println(&many(1, 1.5, -7, true, 2, 7, 2.5, 10, 9, -128 + 1, false, 1));
+}
+
+//= (123, 1.25) (231, -1.25) (312, -1.25)
+//= 255 2.5 7 false 0 9 1.5 65530 7 -127 true 243
+//= 3 1.5 -7 true 0 7 2.5 8 9 -127 false 9
+
+//# recursion_with_effects: run
+fn walk(n: u32, out: &mut Vec<u32>) -> u32 {
+    out.push(n);
+    if n < 2 {
+        return 1;
+    }
+    let a = walk(n - 1, out);
+    out.push(a * 100);
+    let b = walk(n - 2, out);
+    a + b
+}
+
+fn main() {
+    let mut out = Vec::new();
+    println("{walk(4, &mut out)} {out:?}");
+}
+
+//= 5 [4, 3, 2, 1, 100, 0, 200, 1, 300, 2, 1, 100, 0]

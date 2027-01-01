@@ -182,7 +182,7 @@ struct Asm {
 pub fn write(m: &Module, system: System, sig: &Signature, code: &Code) -> Written {
     let rules = rules(system);
     let regs = registers(system);
-    let homes = homes(code, &regs, &wishes(m, &rules, &regs, sig, code));
+    let mut homes = homes(code, &regs, &wishes(m, &rules, &regs, sig, code));
     // The arguments of calls are at the bottom, then values, then the pieces of the stack.
     let mut at = 0;
     let mut reads = repeat(&(0 as u32), code.types.len());
@@ -199,6 +199,8 @@ pub fn write(m: &Module, system: System, sig: &Signature, code: &Code) -> Writte
             }
         }
     }
+    // Only now, because the blocks that do nothing read values as well.
+    homes.skip(code);
     let spills = at;
     at += homes.spills as u64 * 8;
     let mut slots: Vec<u64> = Vec::new();
@@ -857,18 +859,20 @@ impl Asm {
     }
 
     fn jump(&mut self, to: Block, next: Option<Block>) {
+        let to = self.homes.lead(to);
         if Some(to) != next {
             self.jump_if(ALWAYS, to);
         }
     }
 
     fn jump_if(&mut self, cond: u32, to: Block) {
+        let to = self.homes.lead(to);
         self.jumps.push(Jump { at: self.bytes.len(), to, cond });
     }
 
     /// Goes to `yes` if the condition holds, and else to `no`.
     fn branch(&mut self, cond: u32, yes: Block, no: Block, next: Option<Block>) {
-        if Some(yes) == next {
+        if Some(self.homes.lead(yes)) == next {
             self.jump_if(cond ^ 1, no);
         } else {
             self.jump_if(cond, yes);
@@ -1256,6 +1260,15 @@ impl Asm {
             One::Sqrt => {
                 let r = self.float(v, f0);
                 self.ins(kind(to), false, false, 0x0f51, d, Rm::Reg(r));
+            }
+            One::Zeros => {
+                let r = self.int(v, T0);
+                // The place of the first 1, or what gives 64 in the end.
+                self.number(T1, 127);
+                self.ins(0, true, false, 0x0fbd, T0, Rm::Reg(r));
+                self.ins(0, true, false, 0x0f44, T0, Rm::Reg(T1));
+                self.alu_number(XOR, Type::I64, Rm::Reg(T0), 63);
+                self.mov(d, T0);
             }
             One::Floor | One::Ceil => {
                 let r = self.float(v, f0);

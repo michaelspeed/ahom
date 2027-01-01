@@ -34,6 +34,47 @@ pub struct Homes {
     pub spills: usize,
     /// The registers in use that have to be as before at the end.
     pub kept: Vec<Home>,
+    /// For blocks that do nothing: where they lead.
+    leads: Vec<(Block, Block)>,
+}
+
+impl Homes {
+    /// Leaves out the blocks that do nothing, now that copies between values in the same register
+    /// have no code.
+    pub fn skip(&mut self, code: &Code) {
+        // Debuggers want to stop there.
+        if !code.places.is_empty() {
+            return;
+        }
+        for b in self.order.iter().skip(1) {
+            let Some((last, first)) = code.blocks[b.0 as usize].split_last() else { continue };
+            let Op::Jump(to) = &last.op else { continue };
+            let nothing = first.iter().all(|s| match (&s.op, s.out) {
+                (Op::One(One::Copy, a), Some(v)) => {
+                    let (from, to) = (self.at[a.0 as usize], self.at[v.0 as usize]);
+                    from == to && from != Home::Nowhere
+                }
+                _ => false,
+            });
+            // Not if it leads to itself, like an endless loop.
+            if nothing && self.lead(*to) != *b {
+                let to = self.lead(*to);
+                for l in &mut self.leads {
+                    if l.1 == *b {
+                        l.1 = to;
+                    }
+                }
+                self.leads.push((*b, to));
+            }
+        }
+        let leads = &self.leads;
+        self.order.retain(|b| leads.iter().all(|l| l.0 != *b));
+    }
+
+    /// The block whose code comes next on the way to this one.
+    pub fn lead(&self, b: Block) -> Block {
+        self.leads.iter().find(|l| l.0 == b).map_or(b, |l| l.1)
+    }
 }
 
 fn next_blocks(steps: &[Step]) -> (Option<Block>, Option<Block>) {
@@ -470,7 +511,7 @@ pub fn homes(code: &Code, regs: &Registers, wishes: &[Option<u8>]) -> Homes {
             kept.push(Home::Float(*r));
         }
     }
-    Homes { order: code_order, at: homes, spills: ends.len(), kept }
+    Homes { order: code_order, at: homes, spills: ends.len(), kept, leads: Vec::new() }
 }
 
 /// For each value that is a copy, the value that it comes from. A copy costs nothing if both have

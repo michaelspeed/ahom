@@ -7,7 +7,8 @@
 use crate::check::repeat;
 use std::collections::HashMap;
 use crate::native::low;
-use crate::native::reach::{self, Reach};
+use crate::native::arm64::{pattern, quick};
+use crate::native::reach::{self, Reach, opposite};
 use crate::native::code::{Block, Code, DEEP, IntCC, One, Op, Step, Two, Type, Value, compare};
 
 pub fn improve(code: &mut Code) {
@@ -33,6 +34,7 @@ pub fn improve(code: &mut Code) {
     certain(code);
     settle(code);
     simplify(code);
+    three(code);
     fields(code);
     share(code);
     simplify(code);
@@ -123,8 +125,105 @@ fn choose(code: &mut Code) {
             steps.insert(n - 2, Step { op, out: Some(new), site: 0 });
         }
         steps.push(Step { op: Op::Select(on, x, y), out: Some(out), site: 0 });
-        steps.push(Step { op: Op::Jump(rest), out: None, site: 0 });
+        answer(code, b);
+        code.blocks[b].push(Step { op: Op::Jump(rest), out: None, site: 0 });
         code.blocks[side.0 as usize].clear();
+    }
+}
+
+/// A choice between 1 and 0 at the end of a block is the answer itself.
+fn answer(code: &mut Code, b: usize) {
+    let steps = &code.blocks[b];
+    let n = steps.len();
+    let (Op::Select(on, x, y), Some(out)) = (&steps[n - 1].op, steps[n - 1].out) else { return };
+    let on = *on;
+    // One side is what the variable holds already.
+    let Some(from) = (0..n - 1).rev().find(|i| steps[*i].out == Some(out)) else { return };
+    let Op::One(One::Copy, before) = steps[from].op else { return };
+    let of = |v: Value| code.known(if v == out { before } else { v });
+    if of(*x) != Some(1) || of(*y) != Some(0) {
+        return;
+    }
+    let op = if code.type_of(out) == Type::I8 { One::Copy } else { One::UExtend };
+    code.blocks[b][n - 1].op = Op::One(op, on);
+}
+
+/// `a.cmp(&b)` is `(a > b) - (a < b)`. Asking which of the three it is takes one comparison.
+fn three(code: &mut Code) {
+    let writes = writes(code);
+    let count = writes.len();
+    let once = |v: Value| v.0 as usize >= count
+        || writes[v.0 as usize] <= 1 && !code.changes[v.0 as usize];
+    let mut from: HashMap<u32, Op> = HashMap::new();
+    for b in &code.blocks {
+        for s in b {
+            let (Op::Two(Two::Add | Two::Sub, ..)
+            | Op::Int(..)
+            | Op::One(One::Copy | One::Reduce | One::UExtend, _)) = &s.op else { continue };
+            if let Some(out) = s.out {
+                if once(out) {
+                    from.insert(out.0, s.op.clone());
+                }
+            }
+        }
+    }
+    // The lowest bits of a number come from the lowest bits of its parts.
+    let low = |v: Value| match from.get(&v.0) {
+        Some(Op::One(One::Copy | One::Reduce, v)) => *v,
+        _ => v,
+    };
+    let flag = |v: Value| match from.get(&v.0) {
+        Some(Op::One(_, v)) => from.get(&v.0),
+        other => other,
+    };
+    let ask = |v: Value, n: u64| -> Option<(IntCC, Value, Value)> {
+        let most = if code.type_of(v) == Type::I64 {
+            u64::MAX
+        } else {
+            (1u64 << (code.type_of(v).bytes() * 8)) - 1
+        };
+        let v = low(v);
+        let (v, n) = match from.get(&v.0) {
+            Some(Op::Two(Two::Add, a, b)) => (low(*a), n.wrapping_sub(code.known(*b)?) & most),
+            _ => (v, n & most),
+        };
+        let Some(Op::Two(Two::Sub, more, less)) = from.get(&v.0) else { return None };
+        let Some(Op::Int(up, a, b)) = flag(*more) else { return None };
+        let Some(Op::Int(down, x, y)) = flag(*less) else { return None };
+        let fits = match up {
+            IntCC::SignedGreaterThan | IntCC::UnsignedGreaterThan => *down == up.turned(),
+            // With a number on the left, both are asked the other way around.
+            IntCC::SignedLessThan | IntCC::UnsignedLessThan => *down == up.turned(),
+            _ => false,
+        };
+        if !fits || a != x || b != y || !once(*a) || !once(*b) {
+            return None;
+        }
+        if n == 0 {
+            Some((IntCC::Equal, *a, *b))
+        } else if n == 1 {
+            Some((*up, *a, *b))
+        } else if n == most {
+            Some((*down, *a, *b))
+        } else {
+            None
+        }
+    };
+    let mut new = Vec::new();
+    for b in 0..code.blocks.len() {
+        for i in 0..code.blocks[b].len() {
+            let Op::Int(cc, v, n) = &code.blocks[b][i].op else { continue };
+            if *cc != IntCC::Equal && *cc != IntCC::NotEqual {
+                continue;
+            }
+            let Some(n) = code.known(*n) else { continue };
+            let Some((to, x, y)) = ask(*v, n) else { continue };
+            let to = if *cc == IntCC::Equal { to } else { opposite(to) };
+            new.push((b, i, Op::Int(to, x, y)));
+        }
+    }
+    for (b, i, op) in new {
+        code.blocks[b][i].op = op;
     }
 }
 
@@ -226,7 +325,10 @@ fn straight(code: &mut Code) -> bool {
                 let Some(last) = code.blocks[b].last() else { break };
                 let (to, answer) = match (&last.op, end) {
                     (Op::Jump(to), Exit::Always) => (to.0 as usize, None),
-                    (Op::Branch(v, to, _), Exit::Yes) => {
+                    (
+                        Op::Branch(v, to, _),
+                        Exit::Yes,
+                    ) => {
                         (to.0 as usize, if is_flag(code, b, *v) { Some((*v, 1)) } else { None })
                     }
                     (Op::Branch(v, _, to), Exit::No) => (to.0 as usize, Some((*v, 0))),
@@ -435,9 +537,9 @@ fn shallow(code: &mut Code) {
         let steps = &code.blocks[b];
         // The look is the end of its block, unless other steps came in between.
         let Some(Op::Branch(full, _, ok)) = steps.last().map(|s| &s.op) else { continue };
-        let Some(Step { op: Op::Int(IntCC::UnsignedLessThan, sp, _), out, .. }) =
-            steps.iter().rev().nth(1)
-        else {
+        let Some(
+            Step { op: Op::Int(IntCC::UnsignedLessThan, sp, _), out, .. },
+        ) = steps.iter().rev().nth(1) else {
             continue;
         };
         let called = steps[at..].iter().any(|s| s.is_call());
@@ -1271,14 +1373,18 @@ fn result(code: &Code, held: &[Held], s: &Step) -> Held {
     let of = |v: Value| held[v.0 as usize];
     match &s.op {
         Op::Const(n) => Held::Number(*n),
-        Op::One(op @ (One::Copy | One::UExtend), v) => {
+        Op::One(
+            op @ (One::Copy | One::UExtend),
+            v,
+        ) => {
             if *op == One::Copy && code.type_of(*v).is_float() { Held::Anything } else { of(*v) }
         }
         Op::Int(cc, a, b) => match (of(*a), of(*b)) {
             (Held::Nothing, _) | (_, Held::Nothing) => Held::Nothing,
-            (Held::Number(x), Held::Number(y)) => {
-                Held::Number(compare(*cc, x, y, code.type_of(*a).bytes() * 8) as u64)
-            }
+            (
+                Held::Number(x),
+                Held::Number(y),
+            ) => { Held::Number(compare(*cc, x, y, code.type_of(*a).bytes() * 8) as u64) }
             _ => Held::Anything,
         },
         Op::Two(op @ (Two::And | Two::Or | Two::Xor), a, b) => match (of(*a), of(*b)) {
@@ -1653,6 +1759,8 @@ fn is_costly(op: &Op, n: u64) -> bool {
         Op::Two(op, ..) => match op {
             Two::Add | Two::Sub => n >= 4096 && n.wrapping_neg() >= 4096,
             Two::Shl | Two::UShr | Two::SShr => false,
+            Two::And | Two::Or | Two::Xor => n >= 1 << 31 || pattern(n).is_none(),
+            Two::Mul => quick(n).is_none(),
             _ => true,
         },
         Op::Over(op, ..) => *op == Two::Mul,
