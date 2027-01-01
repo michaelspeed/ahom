@@ -11,12 +11,10 @@ use std::collections::{HashMap, HashSet};
 /// How deep types may nest. A function that calls itself with ever larger types passes any limit.
 const DEEPEST: usize = 100;
 
-/// Also gives the functions whose bodies were not checked yet. The program is not whole without
-/// them.
-pub fn build(ck: &Checker, main: FnId) -> Result<(Program, Vec<FnId>), Diagnostic> {
+/// Starts with `main` and whatever else a program needs. `go_on` does the work.
+pub fn start(ck: &Checker, main: FnId) -> Work {
     debug_assert!(ck.env.is_empty());
-    let mut m = Mono {
-        ck,
+    let w = Work {
         fn_ids: HashMap::new(),
         const_ids: HashMap::new(),
         adt_ids: HashMap::new(),
@@ -33,94 +31,101 @@ pub fn build(ck: &Checker, main: FnId) -> Result<(Program, Vec<FnId>), Diagnosti
         native: false,
         beside: false,
         only_beside: HashSet::new(),
+        waiting: Vec::new(),
+        missing: Vec::new(),
+        examples: Vec::new(),
+        subjects: Vec::new(),
+        proofs: Vec::new(),
+        main: 0,
     };
+    let mut m = Mono { ck, w };
     for (i, imp) in ck.trait_impls.iter().enumerate() {
-        m.implements.extend(imp.fns.values().map(|f| (*f, i)));
+        m.w.implements.extend(imp.fns.values().map(|f| (*f, i)));
     }
-    let main = m.function(main, Vec::new());
+    m.w.main = m.function(main, Vec::new());
     for id in ck.exported() {
         m.function(id, Vec::new());
-        m.native = true;
+        m.w.native = true;
     }
     let mut examples = ck.examples.clone();
-    m.native |= examples.iter().any(|x| x.orders);
+    m.w.native |= examples.iter().any(|x| x.orders);
     for x in &mut examples {
         x.clause.iter_mut().flat_map(|c| c.exprs()).chain(&mut x.body).for_each(|e| m.expr(e, &[]));
         x.params.iter_mut().for_each(|p| m.pat(p, &[]));
     }
-    let subjects = m.subjects();
-    let mut proofs = m.proofs();
-    let mut missing = Vec::new();
-    while let Some(t) = m.todo.pop() {
+    m.w.examples = examples;
+    m.w.subjects = m.subjects();
+    m.w.proofs = m.proofs();
+    m.w
+}
+
+/// Goes on until everything is there, or only functions are left whose bodies were not checked
+/// yet. Those are in `missing` then, and once they are checked, this can go on.
+pub fn go_on(ck: &Checker, w: Work) -> Result<Work, Diagnostic> {
+    debug_assert!(ck.env.is_empty());
+    let mut m = Mono { ck, w };
+    m.w.missing.clear();
+    let mut waiting = std::mem::take(&mut m.w.waiting);
+    m.w.todo.append(&mut waiting);
+    while let Some(t) = m.w.todo.pop() {
         match t {
             Todo::Fn(at, id, args) => {
-                m.beside = m.only_beside.contains(&at);
+                m.w.beside = m.w.only_beside.contains(&at);
                 let Some(mut f) = ck.fns[id].out.clone() else {
-                    if !missing.contains(&id) {
-                        missing.push(id);
+                    if !m.w.missing.contains(&id) {
+                        m.w.missing.push(id);
                     }
-                    m.fns[at] = Some(no_fn());
+                    m.w.waiting.push(Todo::Fn(at, id, args));
                     continue;
                 };
                 f.params.iter_mut().for_each(|p| m.pat(p, &args));
                 m.body(&mut f.body, &args);
                 f.olds.iter_mut().for_each(|o| m.expr(&mut o.1, &args));
                 m.contracts(&mut f, id, &args);
-                m.native |= f.foreign.is_some() && !m.beside;
-                m.beside = false;
+                m.w.native |= f.foreign.is_some() && !m.w.beside;
+                m.w.beside = false;
                 f.std = ck.is_std(ck.fns[id].module);
                 f.prelude = ck.fns[id].module == crate::defs::PRELUDE;
                 f.marks = ck.marks(id);
                 f.export = ck.export(id).cloned();
-                m.fns[at] = Some(f);
+                m.w.fns[at] = Some(f);
             }
             Todo::Const(at, id, args) => {
                 let mut c = ck.consts[id].out.clone().expect("checked");
                 m.body(&mut c, &args);
-                m.consts[at] = Some(c);
+                m.w.consts[at] = Some(c);
             }
             Todo::Invariant(at, id, args) => {
                 let c = m.contract(ck.adts[id].invariant.as_ref().expect("checked"), &args);
-                m.adts[at].as_mut().unwrap().invariant = Some(c);
+                m.w.adts[at].as_mut().unwrap().invariant = Some(c);
             }
         }
-        if let Some(e) = m.error {
+        if let Some(e) = m.w.error {
             return Err(e);
         }
     }
-    m.used_proofs(&mut proofs);
-    let program = Program {
-        fns: m.fns.into_iter().map(Option::unwrap).collect(),
-        consts: m.consts.into_iter().map(Option::unwrap).collect(),
-        adts: m.adts.into_iter().map(Option::unwrap).collect(),
-        // A type can mention a closure whose code nothing reaches.
-        closures: m.closures.into_iter().map(|c| c.unwrap_or_else(no_code)).collect(),
-        tables: m.tables,
-        examples,
-        subjects,
-        proofs,
-        libraries: ck.libraries.clone(),
-        native: m.native,
-        main,
-    };
-    Ok((program, missing))
+    Ok(m.w)
 }
 
-fn no_fn() -> Fn {
-    let expr = Expr { kind: ExprKind::Error, ty: Ty::Error, span: Span::default(), moves: false };
-    Fn {
-        name: String::new(),
-        params: Vec::new(),
-        body: Body { locals: 0, ty: Ty::Error, expr },
-        olds: Vec::new(),
-        contracts: Vec::new(),
-        own: None,
-        keeps: Vec::new(),
-        foreign: None,
-        export: None,
-        std: false,
-        prelude: false,
-        marks: Marks::default(),
+/// The program, when nothing is missing any more.
+pub fn finish(ck: &Checker, w: Work) -> Program {
+    let mut m = Mono { ck, w };
+    let mut proofs = std::mem::take(&mut m.w.proofs);
+    m.used_proofs(&mut proofs);
+    let w = m.w;
+    Program {
+        fns: w.fns.into_iter().map(Option::unwrap).collect(),
+        consts: w.consts.into_iter().map(Option::unwrap).collect(),
+        adts: w.adts.into_iter().map(Option::unwrap).collect(),
+        // A type can mention a closure whose code nothing reaches.
+        closures: w.closures.into_iter().map(|c| c.unwrap_or_else(no_code)).collect(),
+        tables: w.tables,
+        examples: w.examples,
+        subjects: w.subjects,
+        proofs,
+        libraries: ck.libraries.clone(),
+        native: w.native,
+        main: w.main,
     }
 }
 
@@ -132,6 +137,11 @@ enum Todo {
 
 struct Mono<'c, 'a> {
     ck: &'c Checker<'a>,
+    w: Work,
+}
+
+/// What there is of a program so far.
+pub struct Work {
     fn_ids: HashMap<(FnId, Vec<Ty>), usize>,
     const_ids: HashMap<(ConstId, Vec<Ty>), usize>,
     adt_ids: HashMap<(AdtId, Vec<Ty>), usize>,
@@ -151,6 +161,14 @@ struct Mono<'c, 'a> {
     beside: bool,
     /// The functions that so far are only called from there.
     only_beside: HashSet<usize>,
+    /// What needs a function that was not checked yet.
+    waiting: Vec<Todo>,
+    /// Those functions.
+    pub missing: Vec<FnId>,
+    examples: Vec<Example>,
+    subjects: Vec<Subject>,
+    proofs: Vec<Proof>,
+    main: usize,
 }
 
 /// Whether this is `if host_native() { .. }`, or has more conditions behind that one.
@@ -175,54 +193,54 @@ enum Callee {
 impl Mono<'_, '_> {
     fn function(&mut self, id: FnId, args: Vec<Ty>) -> usize {
         let key = (id, args);
-        if let Some(at) = self.fn_ids.get(&key) {
+        if let Some(at) = self.w.fn_ids.get(&key) {
             let at = *at;
-            if !self.beside && self.only_beside.remove(&at) {
+            if !self.w.beside && self.w.only_beside.remove(&at) {
                 // It is called from other places too, so what it needs counts after all.
-                self.todo.push(Todo::Fn(at, id, key.1));
+                self.w.todo.push(Todo::Fn(at, id, key.1));
             }
             return at;
         }
         if key.1.iter().any(|t| depth(t) > DEEPEST) {
             let message = "this function calls itself with ever larger types";
-            self.error = Some(Diagnostic::error("E0206", self.ck.fns[id].span, message));
+            self.w.error = Some(Diagnostic::error("E0206", self.ck.fns[id].span, message));
             return 0;
         }
-        let at = self.fns.len();
-        self.fns.push(None);
-        if self.beside {
-            self.only_beside.insert(at);
+        let at = self.w.fns.len();
+        self.w.fns.push(None);
+        if self.w.beside {
+            self.w.only_beside.insert(at);
         }
-        self.todo.push(Todo::Fn(at, id, key.1.clone()));
-        self.fn_ids.insert(key, at);
+        self.w.todo.push(Todo::Fn(at, id, key.1.clone()));
+        self.w.fn_ids.insert(key, at);
         at
     }
 
     fn constant(&mut self, id: ConstId, args: Vec<Ty>) -> usize {
         let key = (id, args);
-        if let Some(at) = self.const_ids.get(&key) {
+        if let Some(at) = self.w.const_ids.get(&key) {
             return *at;
         }
-        let at = self.consts.len();
-        self.consts.push(None);
-        self.todo.push(Todo::Const(at, id, key.1.clone()));
-        self.const_ids.insert(key, at);
+        let at = self.w.consts.len();
+        self.w.consts.push(None);
+        self.w.todo.push(Todo::Const(at, id, key.1.clone()));
+        self.w.const_ids.insert(key, at);
         at
     }
 
     fn adt(&mut self, id: AdtId, args: Vec<Ty>) -> usize {
         let key = (id, args);
-        if let Some(at) = self.adt_ids.get(&key) {
+        if let Some(at) = self.w.adt_ids.get(&key) {
             return *at;
         }
         if key.1.iter().any(|t| depth(t) > DEEPEST) {
             let message = "this type contains ever larger types";
-            self.error = Some(Diagnostic::error("E0206", Span::default(), message));
+            self.w.error = Some(Diagnostic::error("E0206", Span::default(), message));
             return 0;
         }
-        let at = self.adts.len();
-        self.adts.push(None);
-        self.adt_ids.insert(key.clone(), at);
+        let at = self.w.adts.len();
+        self.w.adts.push(None);
+        self.w.adt_ids.insert(key.clone(), at);
         let (_, args) = key;
         let def = &self.ck.adts[id];
         let ty = Ty::Adt(id, args.clone());
@@ -251,13 +269,13 @@ impl Mono<'_, '_> {
             && let Some(&f) = self.ck.trait_impls[i].fns.values().next()
         {
             destructor = Some(self.function(f, impl_args));
-            self.native = true;
+            self.w.native = true;
         }
         let caps = Cap::ALL.iter().map(|c| c.1).filter(|c| self.ck.has(&ty, *c, false)).collect();
         if def.has_invariant() {
-            self.todo.push(Todo::Invariant(at, id, args.clone()));
+            self.w.todo.push(Todo::Invariant(at, id, args.clone()));
         }
-        self.adts[at] = Some(Adt {
+        self.w.adts[at] = Some(Adt {
             name: def.name.clone(),
             is_enum: def.is_enum,
             generics: 0,
@@ -277,7 +295,7 @@ impl Mono<'_, '_> {
         let f = &ck.fns[id];
         ck.is_own(f.module)
             && (f.contract.is_some()
-                || self.implements.get(&id).is_some_and(|&i| {
+                || self.w.implements.get(&id).is_some_and(|&i| {
                     let tr = ck.trait_impls[i].of_trait.as_ref().unwrap();
                     let wanted = ck.traits[tr.id].fns.get(&f.name);
                     wanted.is_some_and(|w| ck.fns[*w].contract.is_some())
@@ -341,7 +359,7 @@ impl Mono<'_, '_> {
     /// Adds what the program uses with other types.
     fn used_proofs(&mut self, out: &mut Vec<Proof>) {
         let mut used: Vec<(FnId, Vec<Ty>, usize)> =
-            self.fn_ids.iter().map(|((f, args), at)| (*f, args.clone(), *at)).collect();
+            self.w.fn_ids.iter().map(|((f, args), at)| (*f, args.clone(), *at)).collect();
         used.sort_by_key(|u| u.2);
         for (id, args, at) in used {
             if args.is_empty() || !self.to_prove(id) || out.iter().any(|p| p.id == Some(at)) {
@@ -411,7 +429,7 @@ impl Mono<'_, '_> {
     /// Finds everything that a call of the function has to check.
     fn contracts(&mut self, f: &mut Fn, id: FnId, args: &[Ty]) {
         let ck = self.ck;
-        if let Some(&i) = self.implements.get(&id) {
+        if let Some(&i) = self.w.implements.get(&id) {
             let imp = &ck.trait_impls[i];
             let tr = imp.of_trait.as_ref().unwrap();
             if let Some(&wanted) = ck.traits[tr.id].fns.get(&f.name)
@@ -465,10 +483,10 @@ impl Mono<'_, '_> {
         ty.map(&mut |t| match t {
             Ty::Adt(id, args) => Some(Ty::Adt(self.adt(*id, args.clone()), Vec::new())),
             Ty::Closure(id, args) => {
-                let next = self.closures.len();
-                let at = *self.closure_ids.entry((*id, args.clone())).or_insert(next);
+                let next = self.w.closures.len();
+                let at = *self.w.closure_ids.entry((*id, args.clone())).or_insert(next);
                 if at == next {
-                    self.closures.push(None);
+                    self.w.closures.push(None);
                 }
                 Some(Ty::Closure(at, Vec::new()))
             }
@@ -533,7 +551,7 @@ impl Mono<'_, '_> {
         let expr = Expr { kind: body(self, values), ty: ty.clone(), span, moves: false };
         let locals = params.len();
         let body = Body { locals, ty, expr };
-        self.fns.push(Some(Fn {
+        self.w.fns.push(Some(Fn {
             name: def.name.clone(),
             params,
             body,
@@ -547,24 +565,24 @@ impl Mono<'_, '_> {
             prelude: false,
             marks: Marks::default(),
         }));
-        self.fns.len() - 1
+        self.w.fns.len() - 1
     }
 
     fn table(&mut self, tr: &TraitRef, ty: &Ty) -> usize {
         let key = (tr.clone(), ty.clone());
-        if let Some(at) = self.table_ids.get(&key) {
+        if let Some(at) = self.w.table_ids.get(&key) {
             return *at;
         }
-        let at = self.tables.len();
-        self.tables.push(Vec::new());
-        self.table_ids.insert(key, at);
+        let at = self.w.tables.len();
+        self.w.tables.push(Vec::new());
+        self.w.table_ids.insert(key, at);
         let mut fns = Vec::new();
         for (t, f) in self.ck.table(tr) {
             let args = t.args.iter().map(|t| self.concrete(t, &[]));
             let args = std::iter::once(ty.clone()).chain(args).collect();
             fns.push(self.address(f, args));
         }
-        self.tables[at] = fns;
+        self.w.tables[at] = fns;
         at
     }
 
@@ -599,7 +617,7 @@ impl Mono<'_, '_> {
             ExprKind::Builtin(b, _) => b.only_native(),
             _ => false,
         };
-        self.native |= native && !self.beside;
+        self.w.native |= native && !self.w.beside;
         let mut call = None;
         match &mut e.kind {
             ExprKind::Call(id, targs, _) => {
@@ -641,13 +659,13 @@ impl Mono<'_, '_> {
         for p in e.pats() {
             self.pat(p, args);
         }
-        let beside = self.beside;
+        let beside = self.w.beside;
         let native = for_native(&e.kind);
         for (i, c) in e.children().into_iter().enumerate() {
-            self.beside = beside || native && i == 1;
+            self.w.beside = beside || native && i == 1;
             self.expr(c, args);
         }
-        self.beside = beside;
+        self.w.beside = beside;
         if let ExprKind::Builtin(Builtin::HostNumber, es) = &e.kind {
             let mut ty = &es[0].ty;
             while let Ty::Ref(_, t) = ty {
@@ -678,7 +696,7 @@ impl Mono<'_, '_> {
             None => {}
         }
         if let ExprKind::Closure { id, code, .. } = &mut e.kind {
-            self.closures[*id] = code.take().map(|c| *c);
+            self.w.closures[*id] = code.take().map(|c| *c);
         }
     }
 

@@ -489,26 +489,8 @@ impl<'a> Checker<'a> {
         let failed = self.diags.iter().any(Diagnostic::is_error);
         self.env.clear();
         let mut program = None;
-        while let Some(main) = main.filter(|_| !failed) {
-            match crate::mono::build(&self, main) {
-                Ok((p, missing)) if missing.is_empty() => program = Some(p),
-                Ok((_, missing)) => {
-                    let shared = crate::region::Shared::new(&self);
-                    let mut found = Vec::new();
-                    for id in missing {
-                        self.check_fn(id);
-                        self.flow(&shared, id, &mut found);
-                    }
-                    self.enter(&[]);
-                    self.env.clear();
-                    self.diags.extend(found);
-                    if !self.diags.iter().any(Diagnostic::is_error) {
-                        continue;
-                    }
-                }
-                Err(d) => self.diags.push(d),
-            }
-            break;
+        if let Some(main) = main.filter(|_| !failed) {
+            program = self.whole_program(main);
         }
         self.note_items();
         // What other packages do well enough is not up to this program.
@@ -523,6 +505,35 @@ impl<'a> Checker<'a> {
         let notes = self.notes.take().map(|n| n.into_inner()).unwrap_or_default();
         let public = self.offer.map_or(Vec::new(), |std| self.public(std));
         Checked { program, diags: self.diags, notes, public }
+    }
+
+    /// Puts the program together, and checks the functions of `std` on the way that it needs.
+    fn whole_program(&mut self, main: FnId) -> Option<crate::tir::Program> {
+        let mut work = crate::mono::start(self, main);
+        loop {
+            work = match crate::mono::go_on(self, work) {
+                Ok(w) => w,
+                Err(d) => {
+                    self.diags.push(d);
+                    return None;
+                }
+            };
+            if work.missing.is_empty() {
+                return Some(crate::mono::finish(self, work));
+            }
+            let shared = crate::region::Shared::new(self);
+            let mut found = Vec::new();
+            for &id in &work.missing {
+                self.check_fn(id);
+                self.flow(&shared, id, &mut found);
+            }
+            self.enter(&[]);
+            self.env.clear();
+            self.diags.extend(found);
+            if self.diags.iter().any(Diagnostic::is_error) {
+                return None;
+            }
+        }
     }
 
     /// Whether the body of a function can wait until something needs it. `std` has many functions,

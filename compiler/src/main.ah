@@ -12,6 +12,7 @@ mod loader;
 mod lsp;
 mod native;
 mod package;
+mod parallel;
 mod parser;
 mod source;
 mod tools;

@@ -92,6 +92,22 @@ impl Pattern for &&str {
 impl Pattern for char {
     fn first_in(&mut self, text: &str) -> Option<(usize, usize)> {
         let c = *self;
+        if c < '\u{80}' {
+            // One byte, which no other character contains.
+            let b = c as u8;
+            let n = text.len();
+            if host_native() {
+                let p = text.as_ptr();
+                for i in 0..n {
+                    if unsafe { *p.add(i) } == b {
+                        return Some((i, i + 1));
+                    }
+                }
+                return None;
+            }
+            let i = text.bytes().position(|x| x == b)?;
+            return Some((i, i + 1));
+        }
         (|x: char| x == c).first_in(text)
     }
 
@@ -102,7 +118,7 @@ impl Pattern for char {
 
     fn start_of(&mut self, text: &str) -> Option<usize> {
         let c = *self;
-        (|x: char| x == c).start_of(text)
+        if text.chars().next() == Some(c) { Some(c.len_utf8()) } else { None }
     }
 }
 
@@ -468,7 +484,7 @@ impl str {
 
     /// The text with the letters `a` to `z` made large.
     pub fn to_ascii_uppercase(&self) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(self.len());
         for c in self.chars() {
             out.push(c.to_ascii_uppercase());
         }
@@ -477,7 +493,7 @@ impl str {
 
     /// The text with the letters `A` to `Z` made small.
     pub fn to_ascii_lowercase(&self) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(self.len());
         for c in self.chars() {
             out.push(c.to_ascii_lowercase());
         }
@@ -858,6 +874,22 @@ impl Parse for f32 {
     }
 }
 
+/// Whether a number has a `-` in front, and what comes after its sign.
+fn signed(text: &str) -> (bool, &str) {
+    match text.bytes().next() {
+        Some(45) => (true, &text[1..]),
+        _ => (false, unsigned(text)),
+    }
+}
+
+/// What comes after a `+`, if there is one.
+fn unsigned(text: &str) -> &str {
+    match text.bytes().next() {
+        Some(43) => &text[1..],
+        _ => text,
+    }
+}
+
 /// The number that up to 18 digits stand for, which needs no look at what fits. `None` is for texts
 /// that are longer, or hold something else.
 fn few(digits: &str) -> Option<i64> {
@@ -877,10 +909,7 @@ fn few(digits: &str) -> Option<i64> {
 
 impl Parse for i8 {
     fn parse_from(text: &str) -> Option<i8> {
-        let (small, digits) = match text.strip_prefix("-") {
-            Some(rest) => (true, rest),
-            None => (false, text.strip_prefix("+").unwrap_or(text)),
-        };
+        let (small, digits) = signed(text);
         if digits.is_empty() {
             return None;
         }
@@ -902,10 +931,7 @@ impl Parse for i8 {
 
 impl Parse for i16 {
     fn parse_from(text: &str) -> Option<i16> {
-        let (small, digits) = match text.strip_prefix("-") {
-            Some(rest) => (true, rest),
-            None => (false, text.strip_prefix("+").unwrap_or(text)),
-        };
+        let (small, digits) = signed(text);
         if digits.is_empty() {
             return None;
         }
@@ -927,10 +953,7 @@ impl Parse for i16 {
 
 impl Parse for i32 {
     fn parse_from(text: &str) -> Option<i32> {
-        let (small, digits) = match text.strip_prefix("-") {
-            Some(rest) => (true, rest),
-            None => (false, text.strip_prefix("+").unwrap_or(text)),
-        };
+        let (small, digits) = signed(text);
         if digits.is_empty() {
             return None;
         }
@@ -952,10 +975,7 @@ impl Parse for i32 {
 
 impl Parse for i64 {
     fn parse_from(text: &str) -> Option<i64> {
-        let (small, digits) = match text.strip_prefix("-") {
-            Some(rest) => (true, rest),
-            None => (false, text.strip_prefix("+").unwrap_or(text)),
-        };
+        let (small, digits) = signed(text);
         if digits.is_empty() {
             return None;
         }
@@ -977,10 +997,7 @@ impl Parse for i64 {
 
 impl Parse for i128 {
     fn parse_from(text: &str) -> Option<i128> {
-        let (small, digits) = match text.strip_prefix("-") {
-            Some(rest) => (true, rest),
-            None => (false, text.strip_prefix("+").unwrap_or(text)),
-        };
+        let (small, digits) = signed(text);
         if digits.is_empty() {
             return None;
         }
@@ -999,10 +1016,7 @@ impl Parse for i128 {
 
 impl Parse for isize {
     fn parse_from(text: &str) -> Option<isize> {
-        let (small, digits) = match text.strip_prefix("-") {
-            Some(rest) => (true, rest),
-            None => (false, text.strip_prefix("+").unwrap_or(text)),
-        };
+        let (small, digits) = signed(text);
         if digits.is_empty() {
             return None;
         }
@@ -1024,7 +1038,7 @@ impl Parse for isize {
 
 impl Parse for u8 {
     fn parse_from(text: &str) -> Option<u8> {
-        let digits = text.strip_prefix("+").unwrap_or(text);
+        let digits = unsigned(text);
         if digits.is_empty() {
             return None;
         }
@@ -1045,7 +1059,7 @@ impl Parse for u8 {
 
 impl Parse for u16 {
     fn parse_from(text: &str) -> Option<u16> {
-        let digits = text.strip_prefix("+").unwrap_or(text);
+        let digits = unsigned(text);
         if digits.is_empty() {
             return None;
         }
@@ -1066,7 +1080,7 @@ impl Parse for u16 {
 
 impl Parse for u32 {
     fn parse_from(text: &str) -> Option<u32> {
-        let digits = text.strip_prefix("+").unwrap_or(text);
+        let digits = unsigned(text);
         if digits.is_empty() {
             return None;
         }
@@ -1087,7 +1101,7 @@ impl Parse for u32 {
 
 impl Parse for u64 {
     fn parse_from(text: &str) -> Option<u64> {
-        let digits = text.strip_prefix("+").unwrap_or(text);
+        let digits = unsigned(text);
         if digits.is_empty() {
             return None;
         }
@@ -1108,7 +1122,7 @@ impl Parse for u64 {
 
 impl Parse for u128 {
     fn parse_from(text: &str) -> Option<u128> {
-        let digits = text.strip_prefix("+").unwrap_or(text);
+        let digits = unsigned(text);
         if digits.is_empty() {
             return None;
         }
@@ -1126,7 +1140,7 @@ impl Parse for u128 {
 
 impl Parse for usize {
     fn parse_from(text: &str) -> Option<usize> {
-        let digits = text.strip_prefix("+").unwrap_or(text);
+        let digits = unsigned(text);
         if digits.is_empty() {
             return None;
         }
@@ -1590,6 +1604,17 @@ impl u8 {
 }
 
 impl String {
-    /// Does nothing, since room is made when it is needed.
-    pub fn reserve(&mut self, _: usize) {}
+    /// An empty text with room for `n` bytes, which it can take without moving.
+    pub fn with_capacity(n: usize) -> String {
+        let mut out = String::new();
+        out.reserve(n);
+        out
+    }
+
+    /// Makes room for `more` bytes at once.
+    pub fn reserve(&mut self, more: usize) {
+        if host_native() {
+            unsafe { (*(self as *mut String as *mut Vec<u8>)).reserve(more) };
+        }
+    }
 }

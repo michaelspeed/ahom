@@ -1720,12 +1720,14 @@ impl<T> VecDeque<T> {
         if self.len < self.slots.len() {
             return;
         }
-        let mut old = replace(&mut self.slots, Vec::new());
-        let mut start = old.split_off(self.first);
-        self.slots.append(&mut start);
-        self.slots.append(&mut old);
-        self.first = 0;
-        for _ in 0..self.len.max(4) {
+        // Those before the first one come after the last one now.
+        let n = self.len;
+        self.slots.reserve(n.max(4));
+        for i in 0..self.first {
+            let x = self.slots[i].take();
+            self.slots.push(x);
+        }
+        for _ in self.first..n.max(4) {
             self.slots.push(None);
         }
     }

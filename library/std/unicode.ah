@@ -547,7 +547,10 @@ impl char {
 impl str {
     /// The text with small letters.
     pub fn to_lowercase(&self) -> String {
-        let mut out = String::new();
+        if self.is_ascii() {
+            return self.to_ascii_lowercase();
+        }
+        let mut out = String::with_capacity(self.len());
         let mut word = false;
         for (i, c) in self.char_indices() {
             if c < '\u{80}' {
@@ -571,7 +574,10 @@ impl str {
 
     /// The text with large letters. Some get more than one: `ß` becomes `SS`.
     pub fn to_uppercase(&self) -> String {
-        let mut out = String::new();
+        if self.is_ascii() {
+            return self.to_ascii_uppercase();
+        }
+        let mut out = String::with_capacity(self.len());
         for c in self.chars() {
             if c < '\u{80}' {
                 out.push(c.to_ascii_uppercase());

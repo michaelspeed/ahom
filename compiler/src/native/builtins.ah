@@ -443,7 +443,7 @@ impl Gen {
             }
             B::Push => {
                 let args = self.consumed(es)?;
-                self.rt("push", &args);
+                self.push_char(args[0], args[1]);
                 return Ok(self.unit(want));
             }
             B::PushStr => {
@@ -740,6 +740,31 @@ impl Gen {
         self.iter(out, [p, cap, zero, len, stride, zero]);
     }
 
+    /// Adds a character to a text. If it is one of ASCII and there is room, that is one byte.
+    fn push_char(&mut self, text: Value, c: Value) {
+        let (look, quick) = (self.b.create_block(), self.b.create_block());
+        let (slow, done) = (self.b.create_block(), self.b.create_block());
+        let small = self.b.icmp_imm(IntCC::UnsignedLessThan, c, 128);
+        self.b.brif(small, look, slow);
+        self.b.switch_to_block(look);
+        let len = self.b.load(Type::I64, text, 16);
+        let cap = self.b.load(Type::I64, text, 8);
+        let more = self.b.icmp(IntCC::UnsignedLessThan, len, cap);
+        self.b.brif(more, quick, slow);
+        self.b.switch_to_block(quick);
+        let first = self.b.load(Type::I64, text, 0);
+        let to = self.b.iadd(first, len);
+        let byte = self.b.ireduce(Type::I8, c);
+        self.b.store(byte, to, 0);
+        let len = self.b.iadd_imm(len, 1);
+        self.b.store(len, text, 16);
+        self.b.jump(done, None);
+        self.b.switch_to_block(slow);
+        self.rt("push", &[text, c]);
+        self.b.jump(done, None);
+        self.b.switch_to_block(done);
+    }
+
     /// Adds an item to the end of a list. Only if there is no room left, the runtime does it.
     fn push_item(&mut self, list: Value, x: (At, Ty)) {
         let (at, t) = x;
@@ -812,7 +837,29 @@ impl Gen {
                 let (quick, slow) = (self.b.create_block(), self.b.create_block());
                 let two = self.int(2);
                 let back = self.b.band(mode, two);
-                self.b.brif(back, slow, on);
+                let last = self.b.create_block();
+                self.b.brif(back, last, on);
+                self.b.switch_to_block(last);
+                let (
+                    start,
+                    end,
+                ) = (self.load(it.add(16), Type::I64), self.load(it.add(24), Type::I64));
+                let more = self.b.icmp(IntCC::UnsignedLessThan, start, end);
+                self.b.def_var(ok, more);
+                let (see, take) = (self.b.create_block(), self.b.create_block());
+                self.b.brif(more, see, done);
+                self.b.switch_to_block(see);
+                let first = self.load(it, Type::I64);
+                let before = self.b.iadd_imm(end, -1);
+                let p = self.b.iadd(first, before);
+                let c = self.b.load(Type::I8, p, 0);
+                let c = self.b.uextend(Type::I32, c);
+                let small = self.b.icmp_imm(IntCC::UnsignedLessThan, c, 128);
+                self.b.brif(small, take, slow);
+                self.b.switch_to_block(take);
+                self.store(out, c);
+                self.store(it.add(24), before);
+                self.b.jump(done, None);
                 self.b.switch_to_block(on);
                 let (
                     start,

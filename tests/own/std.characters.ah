@@ -1,0 +1,40 @@
+//# characters_from_both_ends: run
+fn main() {
+    let t = "aß€😀z";
+    println("{t.chars().rev().collect::<String>()}");
+    let mut it = t.chars();
+    let mut out = String::new();
+    while let Some(a) = it.next() {
+        out.push(a);
+        out.push('|');
+        if let Some(b) = it.next_back() {
+            out.push(b);
+            out.push('-');
+        }
+    }
+    println("{out} {"".chars().rev().count()} {"x".chars().rev().next():?}");
+    println("{"Straße ABC".to_uppercase()} {"ABC dÉ".to_lowercase()} {"abc".to_uppercase()}");
+    let mut s = String::from("lit");
+    for i in 0..40 {
+        s.push((97 + i % 26) as u8 as char);
+        if i % 9 == 0 {
+            s.push('é');
+        }
+    }
+    println("{s} {s.len()}");
+}
+//= z😀€ßa
+//= a|z-ß|😀-€| 0 Some('x')
+//= STRASSE ABC abc dé ABC
+//= litaébcdefghijéklmnopqrsétuvwxyzabécdefghijkélmn 53
+
+//# room_for_a_text: run
+fn main() {
+    let mut s = String::with_capacity(100);
+    s.reserve(10);
+    s.push_str("ab");
+    s.push('c');
+    s.reserve(1000);
+    println("{s} {s.len()} {String::with_capacity(0).is_empty()}");
+}
+//= abc 3 true

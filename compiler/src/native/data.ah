@@ -17,6 +17,7 @@ use crate::native::glue::Glue;
 use crate::native::inline::{Body, inline};
 use crate::native::object::{Blob, Module, push_u32};
 use crate::native::raw;
+use crate::parallel::each;
 use std::collections::{HashMap, HashSet};
 use crate::check::ty::{Cap, FN, FN_MUT, FN_ONCE, IntTy, Ty};
 use crate::source::{SourceMap, Span};
@@ -443,7 +444,10 @@ impl Cx {
         let bodies = if debug { bodies } else { inline(bodies, &mut self.module) };
         let system = self.target.system;
         let mut called = Vec::new();
-        for mut b in bodies {
+        // No function has to know another one any more, so this can happen at the same time.
+        let (module, processor) = (&self.module, self.target.processor);
+        let made = each(bodies, 24, |b: Body| {
+            let mut b = b;
             // A debugger wants to find the steps of the others as they were written.
             if b.code.places.is_empty() {
                 if debug {
@@ -451,16 +455,19 @@ impl Cx {
                 }
                 improve::finish(&mut b.code);
             }
-            let code = match self.target.processor {
-                Processor::Arm64 => arm64::write(&self.module, system, &b.sig, &b.code),
-                Processor::X86_64 => x86_64::write(&self.module, system, &b.sig, &b.code),
+            let code = match processor {
+                Processor::Arm64 => arm64::write(module, system, &b.sig, &b.code),
+                Processor::X86_64 => x86_64::write(module, system, &b.sig, &b.code),
             };
-            self.module.define(b.id, &code.bytes, &code.relocs);
+            (b.id, code)
+        });
+        for (b, code) in made {
+            self.module.define(b, &code.bytes, &code.relocs);
             if !code.sites.is_empty() {
-                called.push((b.id, code.bytes.len(), code.sites.clone()));
+                called.push((b, code.bytes.len(), code.sites.clone()));
             }
             if debug {
-                self.debug.made(b.id, code);
+                self.debug.made(b, code);
             }
         }
         if let Some(id) = self.sites_at {

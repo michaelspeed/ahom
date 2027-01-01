@@ -552,26 +552,8 @@ impl Checker {
         if !failed {
             self.check_opaque();
         }
-        while let Some(main) = main.filter(|_| !failed) {
-            match crate::check::mono::build(&self, main) {
-                Ok((p, missing)) if missing.is_empty() => program = Some(p),
-                Ok((_, missing)) => {
-                    let shared = crate::check::region::Shared::new(&self);
-                    let mut found = Vec::new();
-                    for id in missing {
-                        self.check_fn(id);
-                        self.flow(&shared, id, &mut found);
-                    }
-                    self.enter(&[]);
-                    self.env.clear();
-                    self.diags.extend(found);
-                    if !self.diags.iter().any(Diagnostic::is_error) {
-                        continue;
-                    }
-                }
-                Err(d) => self.diags.push(d),
-            }
-            break;
+        if let Some(main) = main.filter(|_| !failed) {
+            program = self.whole_program(main);
         }
         self.note_items();
         // What other packages do well enough is not up to this program.
@@ -581,6 +563,35 @@ impl Checker {
         let notes = self.notes.take().map_or(Notes::default(), |n| n.into_inner());
         let public = self.offer.map_or(Vec::new(), |std| self.public(std));
         Checked { program, diags: self.diags, notes, public }
+    }
+
+    /// Puts the program together, and checks the functions of `std` on the way that it needs.
+    fn whole_program(&mut self, main: FnId) -> Option<crate::check::tir::Program> {
+        let mut work = crate::check::mono::start(self, main);
+        loop {
+            work = match crate::check::mono::go_on(self, work) {
+                Ok(w) => w,
+                Err(d) => {
+                    self.diags.push(d);
+                    return None;
+                }
+            };
+            if work.missing.is_empty() {
+                return Some(crate::check::mono::finish(self, work));
+            }
+            let shared = crate::check::region::Shared::new(self);
+            let mut found = Vec::new();
+            for id in &work.missing {
+                self.check_fn(*id);
+            }
+            self.flows_of(&shared, work.missing.clone(), &mut found);
+            self.enter(&[]);
+            self.env.clear();
+            self.diags.extend(found);
+            if self.diags.iter().any(Diagnostic::is_error) {
+                return None;
+            }
+        }
     }
 
     /// Whether the body of a function can wait until something needs it. `std` has many functions,
@@ -620,16 +631,65 @@ impl Checker {
             _,
         > = self.fns[id].outer_preds.iter().chain(&self.fns[id].preds).cloned().collect();
         self.enter(&preds);
-        let before = found.len();
-        crate::check::flow::check_fn(self, shared, id, &mut f, found);
-        if found[before..].iter().any(|d| d.code == "E0408") {
-            let mut late = found.split_off(before);
-            body::keep_fixed(self, &mut f.body.expr, &mut late);
-            found.append(&mut late);
-        }
-        Self::explain(&mut found[before..], self.fns[id].derived);
-        self.suspect(&mut found[before..], id);
+        let mut own = Vec::new();
+        crate::check::flow::check_fn(self, shared, id, &mut f, &mut own);
         self.fns[id].out = Some(f);
+        self.flow_found(id, own, found);
+    }
+
+    /// The same as `flow` for many functions. Those that demand nothing of types can be looked at at
+    /// the same time.
+    fn flows_of(
+        &mut self,
+        shared: &crate::check::region::Shared,
+        ids: Vec<FnId>,
+        found: &mut Vec<Diagnostic>,
+    ) {
+        self.enter(&[]);
+        let mut plain = Vec::new();
+        for id in &ids {
+            let f = &mut self.fns[*id];
+            if f.outer_preds.is_empty() && f.preds.is_empty() {
+                if let Some(out) = f.out.take() {
+                    plain.push((*id, out));
+                }
+            }
+        }
+        let ck = &*self;
+        let done = crate::parallel::each(plain, 8, |w: (FnId, tir::Fn)| {
+            let (id, mut f) = w;
+            let mut own = Vec::new();
+            crate::check::flow::check_fn(ck, shared, id, &mut f, &mut own);
+            (id, f, own)
+        });
+        let mut ready: HashMap<FnId, Vec<Diagnostic>> = HashMap::new();
+        for (id, f, own) in done {
+            self.fns[id].out = Some(f);
+            ready.insert(id, own);
+        }
+        for id in ids {
+            match ready.remove(&id) {
+                Some(own) if own.is_empty() => {}
+                Some(own) => {
+                    self.enter(&[]);
+                    self.flow_found(id, own, found);
+                }
+                None => self.flow(shared, id, found),
+            }
+        }
+    }
+
+    /// What there is to say about a function.
+    fn flow_found(&mut self, id: FnId, mut own: Vec<Diagnostic>, found: &mut Vec<Diagnostic>) {
+        if own.iter().any(|d| d.code == "E0408") {
+            if let Some(mut f) = self.fns[id].out.take() {
+                body::keep_fixed(self, &mut f.body.expr, &mut own);
+                self.fns[id].out = Some(f);
+            }
+        }
+        Self::explain(&mut own[..], self.fns[id].derived);
+        self.suspect(&mut own[..], id);
+        found.append(&mut own);
     }
 
     /// Points at a `dyn` in a type of the function if that may be why it seems to keep a borrow.
@@ -662,9 +722,8 @@ impl Checker {
         }
         let mut found = Vec::new();
         let shared = crate::check::region::Shared::new(self);
-        for id in 0..self.fns.len() {
-            self.flow(&shared, id, &mut found);
-        }
+        let all = (0..self.fns.len()).collect();
+        self.flows_of(&shared, all, &mut found);
         self.enter(&[]);
         for id in 0..self.consts.len() {
             let Some(mut body) = self.consts[id].out.take() else { continue };

@@ -176,6 +176,9 @@ fn words(
                 lo = at;
             }
         } else {
+            while lo < end && *p.add(lo) == 32 {
+                lo += 1;
+            }
             while lo < end {
                 let (c, n) = decode(p, lo);
                 if !is_space(c) {
@@ -185,6 +188,12 @@ fn words(
             }
             hi = lo;
             while hi < end {
+                // Most are letters of ASCII.
+                let b = *p.add(hi);
+                if b > 32 && b < 128 {
+                    hi += 1;
+                    continue;
+                }
                 let (c, n) = decode(p, hi);
                 if is_space(c) {
                     break;

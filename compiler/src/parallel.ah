@@ -1,0 +1,53 @@
+//! Work on many things at the same time.
+
+use std::env::processors;
+use std::sync::Lock;
+
+/// More tasks than this do not make anything here faster.
+const TASKS: usize = 8;
+
+/// What `f` makes of each item, in the order of the items. Several tasks take `share` of them at a
+/// time, so nothing may depend on which comes first.
+pub fn each<T, R, F: Fn(T) -> R>(items: Vec<T>, share: usize, f: F) -> Vec<R> {
+    let n = items.len();
+    let tasks = TASKS.min((n + share - 1) / share).min(processors());
+    if tasks < 2 {
+        return items.into_iter().map(f).collect();
+    }
+    let left = Lock::new((0usize, items.into_iter()));
+    let work = || {
+        let mut out: Vec<(usize, Vec<R>)> = Vec::new();
+        loop {
+            let (at, some) = left.with(|l| {
+                let mut some = Vec::new();
+                while some.len() < share {
+                    let Some(x) = l.1.next() else { break };
+                    some.push(x);
+                }
+                l.0 += 1;
+                (l.0, some)
+            });
+            if some.is_empty() {
+                return out;
+            }
+            let mut made = Vec::new();
+            for x in some {
+                made.push(f(x));
+            }
+            out.push((at, made));
+        }
+    };
+    let mut all: Vec<(usize, Vec<R>)> = Vec::new();
+    scope {
+        let mut running = Vec::new();
+        for _ in 1..tasks {
+            running.push(spawn(&work));
+        }
+        all.extend(work());
+        for t in running {
+            all.extend(t.join());
+        }
+    }
+    all.sort_by_key(|x| x.0);
+    all.into_iter().flat_map(|x| x.1).collect()
+}
