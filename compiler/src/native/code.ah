@@ -216,6 +216,8 @@ pub enum One {
     FConvert,
     FromUInt,
     FromSInt,
+    /// To an integer with 64 bits and a sign, without what is behind the point. It has to fit.
+    ToSInt,
 }
 
 /// What a step does. Integers in registers have zeros above their own bits.
@@ -1054,6 +1056,10 @@ impl Code {
 
     pub fn fcvt_from_sint(&mut self, t: Type, v: Value) -> Value {
         self.change(One::FromSInt, t, v)
+    }
+
+    pub fn fcvt_to_sint(&mut self, v: Value) -> Value {
+        self.change(One::ToSInt, Type::I64, v)
     }
 
     pub fn select(&mut self, on: Value, a: Value, b: Value) -> Value {

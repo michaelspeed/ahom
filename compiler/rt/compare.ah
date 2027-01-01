@@ -141,6 +141,11 @@ fn peel(d: *const Desc, p: P) -> Target {
 
 /// -1, 0 or 1, or 2 if there is no order. The two may differ in how many references and which
 /// kind of list or text they are.
+#[export_name = "ahom_order_words"]
+fn order_words(a: *const u8, n: usize, b: *const u8, m: usize) -> i32 {
+    of_words(Name { ptr: a, len: n }, Name { ptr: b, len: m })
+}
+
 #[export_name = "ahom_order"]
 fn order_of(d: *const Desc, a: P, e: *const Desc, b: P, eq: u8) -> i32 {
     let (x, y) = (peel(d, a), peel(e, b));
@@ -181,16 +186,18 @@ fn sort(d: *const Desc, p: P, n: usize) {
         if signed || (*d).kind == UNSIGNED {
             // Plain numbers need no look at what they are each time.
             match (size, signed) {
-                (1, false) => sort_numbers(p, spare, n),
-                (2, false) => sort_numbers(p as *mut u16, spare as *mut u16, n),
-                (4, false) => sort_numbers(p as *mut u32, spare as *mut u32, n),
-                (8, false) => sort_numbers(p as *mut u64, spare as *mut u64, n),
-                (1, true) => sort_numbers(p as *mut i8, spare as *mut i8, n),
-                (2, true) => sort_numbers(p as *mut i16, spare as *mut i16, n),
-                (4, true) => sort_numbers(p as *mut i32, spare as *mut i32, n),
-                (8, true) => sort_numbers(p as *mut i64, spare as *mut i64, n),
+                (1, false) => sort_plain(p, spare, n, |a, b| a < b),
+                (2, false) => sort_plain(p as *mut u16, spare as *mut u16, n, |a, b| a < b),
+                (4, false) => sort_plain(p as *mut u32, spare as *mut u32, n, |a, b| a < b),
+                (8, false) => sort_plain(p as *mut u64, spare as *mut u64, n, |a, b| a < b),
+                (1, true) => sort_plain(p as *mut i8, spare as *mut i8, n, |a, b| a < b),
+                (2, true) => sort_plain(p as *mut i16, spare as *mut i16, n, |a, b| a < b),
+                (4, true) => sort_plain(p as *mut i32, spare as *mut i32, n, |a, b| a < b),
+                (8, true) => sort_plain(p as *mut i64, spare as *mut i64, n, |a, b| a < b),
                 _ => sort_part(d, p, spare, n, size),
             }
+        } else if (*d).kind == STRING {
+            sort_plain(p as *mut Words, spare as *mut Words, n, before);
         } else {
             sort_part(d, p, spare, n, size);
         }
@@ -198,14 +205,26 @@ fn sort(d: *const Desc, p: P, n: usize) {
     }
 }
 
+/// A `String` in a list that is sorted. It moves as it is in memory.
+#[derive(Copy, Clone)]
+struct Words {
+    ptr: *const u8,
+    cap: usize,
+    len: usize,
+}
+
+fn before(a: Words, b: Words) -> bool {
+    of_words(Name { ptr: a.ptr, len: a.len }, Name { ptr: b.ptr, len: b.len }) < 0
+}
+
 /// Sorts short runs, and then puts two and two of them together, back and forth.
-fn sort_numbers<T: Ord + Copy>(p: *mut T, spare: *mut T, n: usize) {
+fn sort_plain<T: Copy, F: Fn(T, T) -> bool>(p: *mut T, spare: *mut T, n: usize, less: F) {
     unsafe {
         let run = 8;
         for i in 1..n {
             let x = *p.add(i);
             let mut j = i;
-            while j % run > 0 && x < *p.add(j - 1) {
+            while j % run > 0 && less(x, *p.add(j - 1)) {
                 *p.add(j) = *p.add(j - 1);
                 j -= 1;
             }
@@ -219,10 +238,10 @@ fn sort_numbers<T: Ord + Copy>(p: *mut T, spare: *mut T, n: usize) {
                 let middle = if lo + width < n { lo + width } else { n };
                 let hi = if middle + width < n { middle + width } else { n };
                 let (mut a, mut b, mut at) = (lo, middle, lo);
-                if middle < hi && *from.add(middle) < *from.add(middle - 1) {
+                if middle < hi && less(*from.add(middle), *from.add(middle - 1)) {
                     while a < middle && b < hi {
                         let (x, y) = (*from.add(a), *from.add(b));
-                        if y < x {
+                        if less(y, x) {
                             *to.add(at) = y;
                             b += 1;
                         } else {

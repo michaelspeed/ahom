@@ -1,0 +1,37 @@
+//# the_text_itself: run
+fn main() {
+    let mut o = String::from("ab");
+    for i in 0..6 {
+        o.push_str("{o}{i}-{o}");
+    }
+    println("{o.len()} {&o[..40]} {&o[o.len() - 20..]}");
+}
+//= 2186 abab0-ababab0-ab1-abab0-ababab0-ababab0- ababab0-ab1-abab0-ab
+
+//# texts_and_numbers: run
+fn main() {
+    let mut p = String::new();
+    let (a, b, c) = (String::from("x"), "yy", -7i8);
+    let r = &&b;
+    p.push_str("<{a}|{b}|{r}|{c}|{c:?}|{b:?}|{1u64 + 2}|{a.len()}|{a.clone()}>");
+    p.push_str("{a}");
+    p.push_str("{{");
+    p.push_str("{u64::MAX}{i64::MIN}{true}{'x'}");
+    p += "{a}{c}";
+    println(&p);
+    println("{a} {["a", "b"].join("{c}")} {[1, 2, 3].join(", ")}");
+}
+//= <x|yy|yy|-7|-7|"yy"|3|1|x>x{18446744073709551615-9223372036854775808truexx-7
+//= x a-7b 1, 2, 3
+
+//# leaves_early: run
+fn add(o: &mut String, x: Option<i32>) -> Option<i32> {
+    o.push_str("a{x?}b");
+    Some(1)
+}
+
+fn main() {
+    let mut o = String::new();
+    println("{add(&mut o, Some(5)):?} {add(&mut o, None):?} {o}");
+}
+//= Some(1) None a5b

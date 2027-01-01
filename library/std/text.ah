@@ -484,6 +484,17 @@ impl str {
 
     /// The text with the letters `a` to `z` made large.
     pub fn to_ascii_uppercase(&self) -> String {
+        if host_native() {
+            let mut out = self.to_string();
+            let p = out.as_ptr() as *mut u8;
+            for i in 0..out.len() {
+                let b = unsafe { *p.add(i) };
+                if b >= 97 && b <= 122 {
+                    unsafe { *p.add(i) = b - 32 };
+                }
+            }
+            return out;
+        }
         let mut out = String::with_capacity(self.len());
         for c in self.chars() {
             out.push(c.to_ascii_uppercase());
@@ -493,6 +504,17 @@ impl str {
 
     /// The text with the letters `A` to `Z` made small.
     pub fn to_ascii_lowercase(&self) -> String {
+        if host_native() {
+            let mut out = self.to_string();
+            let p = out.as_ptr() as *mut u8;
+            for i in 0..out.len() {
+                let b = unsafe { *p.add(i) };
+                if b >= 65 && b <= 90 {
+                    unsafe { *p.add(i) = b + 32 };
+                }
+            }
+            return out;
+        }
         let mut out = String::with_capacity(self.len());
         for c in self.chars() {
             out.push(c.to_ascii_lowercase());
@@ -1424,6 +1446,15 @@ impl char {
 impl str {
     /// Whether all characters are ASCII.
     pub fn is_ascii(&self) -> bool {
+        if host_native() {
+            let p = self.as_ptr();
+            for i in 0..self.len() {
+                if unsafe { *p.add(i) } > 127 {
+                    return false;
+                }
+            }
+            return true;
+        }
         self.bytes().all(|b| b < 128)
     }
 

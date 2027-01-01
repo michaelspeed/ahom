@@ -444,6 +444,99 @@ impl Gen {
 
     // Places
 
+    /// What a range names of a list or text. The runtime is only asked when something is wrong.
+    fn part(
+        &mut self,
+        p: Place,
+        ty: &Ty,
+        range: &Ty,
+        lo: Option<Value>,
+        hi: Option<Value>,
+        inclusive: bool,
+        span: Span,
+    ) -> Place {
+        let is_text = (match ty {
+            Ty::Str | Ty::String => true,
+            _ => false,
+        });
+        let (first, len, size) = match ty {
+            Ty::Str => (self.addr(p.at), p.meta.expect("text has a length"), 1),
+            Ty::String => (self.load(p.at, Type::I64), self.load(p.at.add(16), Type::I64), 1),
+            ty => {
+                let (first, len, t) = self.items(p, ty);
+                (first, len, self.size(t))
+            }
+        };
+        let wrong = self.b.create_block();
+        let mut check = |g: &mut Self, bad: Value| {
+            let ok = g.b.create_block();
+            g.b.brif(bad, wrong, ok);
+            g.b.switch_to_block(ok);
+        };
+        let end = match hi {
+            Some(v) if inclusive => {
+                let bad = self.b.icmp(IntCC::UnsignedGreaterThanOrEqual, v, len);
+                check(self, bad);
+                self.b.iadd_imm(v, 1)
+            }
+            Some(v) => {
+                let bad = self.b.icmp(IntCC::UnsignedGreaterThan, v, len);
+                check(self, bad);
+                v
+            }
+            None => len,
+        };
+        if let Some(v) = lo {
+            let bad = self.b.icmp(IntCC::UnsignedGreaterThan, v, end);
+            check(self, bad);
+        }
+        if is_text {
+            for at in [lo, hi.map(|_| end)] {
+                let Some(at) = at else { continue };
+                let (look, next) = (self.b.create_block(), self.b.create_block());
+                let inner = self.b.icmp(IntCC::UnsignedLessThan, at, len);
+                self.b.brif(inner, look, next);
+                self.b.switch_to_block(look);
+                let byte = self.b.iadd(first, at);
+                let byte = self.load(At::Mem(byte, 0), Type::I8);
+                let mask = self.b.iconst(Type::I8, 0xc0);
+                let kind = self.b.band(byte, mask);
+                let bad = self.b.icmp_imm(IntCC::Equal, kind, 0x80);
+                self.b.brif(bad, wrong, next);
+                self.b.switch_to_block(next);
+            }
+        }
+        let (at, n) = match lo {
+            Some(lo) => {
+                let o = self.b.imul_imm(lo, size as i64);
+                (self.b.iadd(first, o), self.b.isub(end, lo))
+            }
+            None => (first, end),
+        };
+        let go_on = self.b.create_block();
+        self.b.jump(go_on, None);
+
+        self.b.switch_to_block(wrong);
+        if lo.is_some() || hi.is_some() {
+            let r = self.slot_of(range);
+            for (i, v) in [lo, hi].into_iter().enumerate() {
+                let n = v.unwrap_or(len);
+                self.store(r.add(8 * i as u64), n);
+            }
+            for (i, v) in [lo.is_some(), hi.is_some(), inclusive].into_iter().enumerate() {
+                let v = self.b.iconst(Type::I8, v as i64);
+                self.store(r.add(16 + i as u64), v);
+            }
+            let out = self.raw_slot(16, 8);
+            let (d, r, o, loc) = (self.desc(range), self.addr(r), self.addr(out), self.loc(span));
+            let text = self.b.iconst(Type::I8, is_text as i64);
+            self.rt("part", &[d, r, first, text, len, o, loc]);
+        }
+        self.unreachable();
+        self.b.switch_to_block(go_on);
+        Place { at: At::Mem(at, 0), meta: Some(n) }
+    }
+
     /// The place that an expression names, or a new one that holds its value.
     pub fn place(&mut self, e: &Expr) -> Res<Place> {
         let span = e.span;
@@ -474,6 +567,21 @@ impl Gen {
             }
             ExprKind::Slice(base, range) => {
                 let p = self.place(base)?;
+                if let ExprKind::Range { lo, hi, inclusive } = &range.kind {
+                    if let Ty::Range(t) = &range.ty {
+                        if **t == Ty::Int(IntTy::Usize) {
+                            let lo = match lo {
+                                Some(e) => Some(self.scalar(e, Type::I64)?),
+                                None => None,
+                            };
+                            let hi = match hi {
+                                Some(e) => Some(self.scalar(e, Type::I64)?),
+                                None => None,
+                            };
+                            return Ok(self.part(p, &base.ty, &range.ty, lo, hi, *inclusive, span));
+                        }
+                    }
+                }
                 let (r, r_ty) = self.operand(range)?;
                 let is_text = (match base.ty {
                     Ty::Str | Ty::String => true,
@@ -1243,6 +1351,10 @@ impl Gen {
             (Ty::Float(_), Ty::Int(_)) => {
                 let v = self.load(at, reg(&source).unwrap());
                 let v = self.wide_float(v);
+                if let (Ty::Int(t), Some(r)) = (to, reg(to)) {
+                    let v = self.whole_part(v, *t, r, &|g: &mut Self, bad: Value| misfit(g, bad));
+                    return Ok(self.give(v, want));
+                }
                 let out = match want {
                     Want::Mem(at) if reg(to).is_none() => at,
                     _ => self.slot_of(to),
@@ -1259,6 +1371,55 @@ impl Gen {
             _ => return Err(refuse("a cast from {from:?} to {to:?}")),
         };
         Ok(self.give(v, want))
+    }
+
+    /// A float as an integer with at most 64 bits.
+    fn whole_part(
+        &mut self,
+        v: Value,
+        t: IntTy,
+        r: Type,
+        misfit: &dyn Fn(&mut Self, Value),
+    ) -> Value {
+        const END: f64 = 9223372036854775808.0;
+        let result = self.b.declare_var(r);
+        let (near, far) = (self.b.create_block(), self.b.create_block());
+        let done = self.b.create_block();
+        let (low, high) = (self.b.f64const(-END), self.b.f64const(END));
+        let low = self.b.fcmp(FloatCC::GreaterThanOrEqual, v, low);
+        let high = self.b.fcmp(FloatCC::LessThan, v, high);
+        let both = self.b.band(low, high);
+        self.b.brif(both, near, far);
+
+        self.b.switch_to_block(near);
+        let n = self.b.fcvt_to_sint(v);
+        let small = if r == Type::I64 { n } else { self.b.ireduce(r, n) };
+        let bad = if r != Type::I64 {
+            let back = self.wide(small, t);
+            self.b.icmp(IntCC::NotEqual, back, n)
+        } else if t.signed() {
+            self.b.iconst(Type::I8, 0)
+        } else {
+            self.b.icmp_imm(IntCC::SignedLessThan, n, 0)
+        };
+        misfit(self, bad);
+        self.b.def_var(result, small);
+        self.b.jump(done, None);
+
+        // Too large, no number at all, or in the upper half of `u64`.
+        self.b.switch_to_block(far);
+        let ty = Ty::Int(t);
+        let out = self.slot_of(&ty);
+        let args = [v, self.desc(&ty), self.addr(out)];
+        let ok = self.rt("from_float", &args);
+        let bad = self.b.icmp_imm(IntCC::Equal, ok, 0);
+        misfit(self, bad);
+        let n = self.load(out, r);
+        self.b.def_var(result, n);
+        self.b.jump(done, None);
+
+        self.b.switch_to_block(done);
+        self.b.use_var(result)
     }
 
     /// The bits of a number as another kind of number.
@@ -1366,6 +1527,12 @@ impl Gen {
     }
 
     pub fn order(&mut self, a: &(At, Ty), b: &(At, Ty), eq: bool) -> Value {
+        let (x, y) = (self.peel(a.clone()), self.peel(b.clone()));
+        let is_text = |t: &Ty| *t == Ty::String || *t == Ty::str_ref();
+        if is_text(&x.1) && is_text(&y.1) {
+            let ((p, n), (q, m)) = (self.words(x), self.words(y));
+            return self.rt("order_words", &[p, n, q, m]);
+        }
         let eq = self.b.iconst(Type::I8, eq as i64);
         let args = [self.desc(&a.1), self.addr(a.0), self.desc(&b.1), self.addr(b.0), eq];
         self.rt("order", &args)
@@ -1399,6 +1566,27 @@ impl Gen {
             let out = self.addr(out);
             self.rt("push_str", &[out, p, n]);
             return;
+        }
+        if let Ty::Int(t) = &v.1 {
+            if let Some(r) = reg(&v.1) {
+                let signed = t.signed();
+                let n = self.load(v.0, r);
+                let n = if r == Type::I64 {
+                    n
+                } else if signed {
+                    self.b.sextend(Type::I64, n)
+                } else {
+                    self.b.uextend(Type::I64, n)
+                };
+                let low = if signed {
+                    self.b.icmp_imm(IntCC::SignedLessThan, n, 0)
+                } else {
+                    self.b.iconst(Type::I8, 0)
+                };
+                let out = self.addr(out);
+                self.rt("text_whole", &[n, low, out]);
+                return;
+            }
         }
         self.glue_site(&v.1, span);
         let debug = self.b.iconst(Type::I8, debug as i64);

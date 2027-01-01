@@ -1213,6 +1213,10 @@ impl Asm {
                 self.signed_to(T0, v, Type::I64);
                 self.convert(to, d, T0);
             }
+            One::ToSInt => {
+                let r = self.float(v, f0);
+                self.ins(kind(from), true, false, 0x0f2c, d, Rm::Reg(r));
+            }
             One::FromUInt => {
                 let r = self.int(v, T0);
                 if from != Type::I64 {

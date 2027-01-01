@@ -55,6 +55,18 @@ pub fn write_u64(v: u64, out: &mut String) {
     }
 }
 
+/// A whole number of at most 64 bits. `low` says that it is below zero.
+#[export_name = "ahom_text_whole"]
+fn text_whole(v: u64, low: u8, out: *mut List) {
+    let out = unsafe { &mut *(out as *mut String) };
+    if low == 0 {
+        write_u64(v, out);
+    } else {
+        push_bytes(raw(out), "-".as_ptr(), 1);
+        write_u64((0 as u64).wrapping_sub(v), out);
+    }
+}
+
 const MANY: u64 = 10_000_000_000_000_000_000;
 
 pub fn write_long(v: Long, out: &mut String) {

@@ -1,0 +1,48 @@
+//# fits: run
+fn main() {
+    let fs = [0.0, -0.0, -0.9, 1.9, 255.9];
+    for f in fs {
+        println("{f as u8} {f as u64} {f as i32}");
+    }
+    let (a, b, c) = (-9223372036854775808.0, 9223372036854775808.0, 18446744073709549568.0);
+    println("{a as i64} {b as u64} {c as u64} {4294967295.5 as u32} {-128.9 as i8} {1e30 as u128}");
+    let d = -1.5f32;
+    println("{d as i8} {d as i64}");
+}
+//= 0 0 0
+//= 0 0 0
+//= 0 0 0
+//= 1 1 1
+//= 255 255 255
+//= -9223372036854775808 9223372036854775808 18446744073709549568 4294967295 -128 1000000000000000019884624838656
+//= -1 -1
+
+//# no_number: panic `NaN` does not fit in `i64`
+fn main() {
+    let f = f64::NAN;
+    println("{f as i64}");
+}
+
+//# below_zero: panic `-1.0` does not fit in `u64`
+fn main() {
+    let f = -1.0;
+    println("{f as u64}");
+}
+
+//# too_large_for_u8: panic `256.0` does not fit in `u8`
+fn main() {
+    let f = 256.0;
+    println("{f as u8}");
+}
+
+//# just_too_large_for_i64: panic `9.223372036854776e18` does not fit in `i64`
+fn main() {
+    let f = 9223372036854775808.0;
+    println("{f as i64}");
+}
+
+//# without_end: panic `inf` does not fit in `u64`
+fn main() {
+    let f = f64::INFINITY;
+    println("{f as u64}");
+}

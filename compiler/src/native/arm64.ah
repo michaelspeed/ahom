@@ -885,6 +885,10 @@ impl Asm {
                 let r = self.signed(v, T0);
                 self.op(0x9e22_0000 | double(to), d, r, 0);
             }
+            One::ToSInt => {
+                let r = self.float(v, F0);
+                self.op(0x9e38_0000 | double(from), d, r, 0);
+            }
             _ => {
                 let w: u32 = match op {
                     One::FNeg => 0x1e21_4000,

@@ -8,8 +8,8 @@ use crate::native::code::{IntCC, FloatCC, Type, Value, Two};
 use crate::native::expr::Res;
 use crate::native::frame::{At, Gen, Want};
 use crate::native::layout::{is_unsized, reg};
-use crate::check::tir::{BinOp, Builtin as B, Expr};
-use crate::check::ty::Ty;
+use crate::check::tir::{BinOp, Builtin as B, Expr, ExprKind, TextPart};
+use crate::check::ty::{IntTy, Ty};
 
 /// Whether the right side may have another type than the left one.
 fn shifts(op: BinOp) -> bool {
@@ -447,6 +447,9 @@ impl Gen {
                 return Ok(self.unit(want));
             }
             B::PushStr => {
+                if self.append_parts(&es[0], &es[1])? {
+                    return Ok(self.unit(want));
+                }
                 let args = self.consumed(es)?;
                 let t = self.held(es, &args, 1);
                 let (p, n) = self.words(t);
@@ -695,6 +698,94 @@ impl Gen {
             None => At::Mem(args[i], 0),
         };
         (at, es[i].ty.clone())
+    }
+
+    /// Adds `"{a}, {b}"` to a `String` without making a text of its own first. Only for texts and
+    /// whole numbers, which need no code of the program.
+    fn append_parts(&mut self, to: &Expr, text: &Expr) -> Res<bool> {
+        let mut e = text;
+        loop {
+            e = match &e.kind {
+                ExprKind::Ref(_, x) | ExprKind::Deref(x) | ExprKind::Unsize(x) => x,
+                _ => break,
+            };
+        }
+        let ExprKind::Text(parts) = &e.kind else { return Ok(false) };
+        for p in parts {
+            if let TextPart::Value { expr, debug } = p {
+                let mut from = expr;
+                while let ExprKind::Ref(_, x) = &from.kind {
+                    from = &**x;
+                }
+                let mut ty = &expr.ty;
+                while let Ty::Ref(_, x) = ty {
+                    ty = &**x;
+                }
+                let simple = (match ty {
+                    Ty::Str | Ty::String => from.kind.is_place() && !from.moves && !*debug,
+                    Ty::Int(t) => t.bits() < 128,
+                    _ => false,
+                });
+                if !simple {
+                    return Ok(false);
+                }
+            }
+        }
+        let to = self.scalar(to, Type::I64)?;
+        let out = At::Mem(to, 0);
+        // All of them are read before the text changes, because they may be parts of it.
+        let mut values = Vec::new();
+        let mut room = self.int(0);
+        for p in parts {
+            let (x, n) = match p {
+                TextPart::Text(s) => (None, self.int(s.len() as i64)),
+                TextPart::Value { expr, .. } => {
+                    let v = self.operand(expr)?;
+                    let (at, ty) = self.peel(v);
+                    if let Some(r) = reg(&ty) {
+                        let n = self.load(at, r);
+                        // No number with 64 bits has more digits, with its sign.
+                        (Some((n, None, ty)), self.int(20))
+                    } else {
+                        let (p, n) = self.words((at, ty));
+                        (Some((p, Some(n), Ty::Str)), n)
+                    }
+                }
+            };
+            room = self.b.iadd(room, n);
+            values.push(x);
+        }
+        let (old, len) = (self.load(out, Type::I64), self.load(out.add(16), Type::I64));
+        let cap = self.load(out.add(8), Type::I64);
+        let free = self.b.isub(cap, len);
+        let small = self.b.icmp(IntCC::UnsignedLessThan, free, room);
+        let (grow, next) = (self.b.create_block(), self.b.create_block());
+        self.b.brif(small, grow, next);
+        self.b.switch_to_block(grow);
+        let d = self.desc(&Ty::Int(IntTy::U8));
+        self.rt("vec_reserve", &[d, to, room]);
+        self.b.jump(next, None);
+        self.b.switch_to_block(next);
+        let now = self.load(out, Type::I64);
+        for (p, x) in parts.iter().zip(values) {
+            match (p, x) {
+                (TextPart::Text(s), _) => self.add_text(out, s),
+                (_, Some((p, Some(n), _))) => {
+                    // What was a part of the text itself has moved with it.
+                    let o = self.b.isub(p, old);
+                    let inside = self.b.icmp(IntCC::UnsignedLessThan, o, len);
+                    let moved = self.b.iadd(now, o);
+                    let p = self.b.select(inside, moved, p);
+                    self.rt("push_str", &[to, p, n]);
+                }
+                (TextPart::Value { expr, debug }, Some((n, None, ty))) => {
+                    let at = self.var(reg(&ty).unwrap(), n);
+                    self.add_value(out, (at, ty), *debug, expr.span);
+                }
+                _ => {}
+            }
+        }
+        Ok(true)
     }
 
     /// The items of a list behind references: the first one, how many, and their type.
