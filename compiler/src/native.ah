@@ -6,6 +6,7 @@ pub mod alloc;
 pub mod ask;
 pub mod arm64;
 pub mod builtins;
+pub mod choice;
 pub mod code;
 pub mod coff;
 pub mod contract;

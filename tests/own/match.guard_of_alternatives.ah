@@ -54,3 +54,125 @@ fn main() {
 //= 9 7 8 0 4 7
 //= b a a/b none
 //= 2 after 2
+
+//# of_many_variants: run
+#[derive(Debug, Clone)]
+enum Kind {
+    Nothing,
+    One(i32),
+    Two(i32, String),
+    Three { n: i32 },
+    Four(Vec<i32>),
+    Five(String),
+    Six,
+    Seven(Option<i32>, bool),
+    Eight(Box<Kind>),
+}
+
+use Kind::*;
+
+fn name(k: Kind) -> String {
+    match k {
+        One(n) => "one {n}",
+        Two(n, s) => "two {n} and {s}",
+        Three { n } if n > 20 => "guard {n}",
+        Four(all) => "rest {all:?}",
+        Seven(Some(n), true) | Seven(Some(n), false) if n > 5 => "pair {n}",
+        Seven(..) => "pair of others".to_string(),
+        any if any.is_long() => "any {any:?}",
+        it @ (Six | Five(_)) => "named {it:?}",
+        Eight(_) | Three { .. } => "other".to_string(),
+        Nothing => "last".to_string(),
+    }
+}
+
+impl Kind {
+    fn is_long(&self) -> bool {
+        match self {
+            Five(s) => s.len() > 4,
+            _ => false,
+        }
+    }
+}
+
+fn number(k: &Kind) -> i32 {
+    match k {
+        One(n) => *n,
+        Three { n: 3 } => 33,
+        Three { n } => *n,
+        Two(n, _) => *n,
+        Four(all) => all.len() as i32,
+        Seven(Some(n), _) => *n,
+        Seven(None, true) => 8,
+        Five(s) => s.len() as i32,
+        Six => 6,
+        Nothing | Seven(None, false) | Eight(_) => 0,
+    }
+}
+
+struct Loud(&str);
+
+impl Drop for Loud {
+    fn drop(&mut self) {
+        LOG.with(|l| l.push("end {self.0}"));
+    }
+}
+
+static LOG: std::sync::Lock<Vec<String>> = std::sync::Lock::new(Vec::new());
+
+enum Held {
+    A(Loud, i32),
+    B(Loud),
+    C,
+    D,
+    E(Loud),
+}
+
+fn asked(seen: &mut Vec<i32>, n: i32, yes: i32) -> bool {
+    seen.push(n);
+    n == yes
+}
+
+fn choose(h: Held, yes: i32, seen: &mut Vec<i32>) -> i32 {
+    match h {
+        Held::A(_, n) if asked(seen, n, yes) => 1,
+        Held::A(loud, n) if asked(seen, n + 1, yes) => {
+            drop(loud);
+            2
+        }
+        Held::A(..) => 3,
+        Held::B(_) | Held::E(_) => 4,
+        Held::C => 5,
+        Held::D => 6,
+    }
+}
+
+fn main() {
+    let text = |s: &str| s.to_string();
+    let all = [
+        One(1),
+        Two(2, text("b")),
+        Three { n: 30 },
+        Four(Vec::from([5])),
+        Eight(Box::new(Four(Vec::new()))),
+        Seven(Some(7), false),
+        Seven(Some(1), true),
+        Five(text("five!")),
+        Six,
+        Three { n: 3 },
+        Nothing,
+    ];
+    let numbers: Vec<String> = all.iter().map(|k| number(k).to_string()).collect();
+    println("{numbers.join(", ")}");
+    println("{all.map(|k| name(k)).to_vec().join(", ")}");
+    let mut seen = Vec::new();
+    println("{choose(Held::A(Loud("x"), 3), 4, &mut seen)} {choose(Held::A(Loud("y"), 9), 0, &mut seen)}");
+    println("{choose(Held::B(Loud("z")), 4, &mut seen)} {choose(Held::C, 1, &mut seen)} {seen:?}");
+    println("{LOG.get():?}");
+}
+
+//= 1, 2, 30, 1, 0, 7, 1, 5, 6, 33, 0
+//= one 1, two 2 and b, guard 30, rest [5], other, pair 7, pair of others, any Five("five!"), named Six, other, last
+//= 2 3
+//= 4 5 [3, 4, 9, 10]
+//= ["end x", "end y", "end z"]

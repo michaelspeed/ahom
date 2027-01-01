@@ -75,26 +75,15 @@ impl Gen {
             ExprKind::Match(subject, arms) => {
                 let p = self.place(subject)?;
                 let done = self.merge(want);
-                for a in arms {
+                let chosen = self.choose(arms, p, want, done)?;
+                for a in arms.iter().filter(|_| !chosen) {
                     let next = self.b.create_block();
                     if let Some(g) = &a.guard {
                         let agreed = self.b.create_block();
                         for pat in a.pat.ways() {
                             let other = self.b.create_block();
                             self.test(&pat, p, other);
-                            // Nothing is moved until the guard agrees.
-                            self.bind(&pat, p, false);
-                            let (yes, no) = (self.b.create_block(), self.b.create_block());
-                            self.cond(g, yes, no)?;
-                            self.b.switch_to_block(no);
-                            let mut owners = Vec::new();
-                            self.owners(&pat, &mut owners);
-                            for (at, ty) in owners {
-                                self.zero(at, self.size(&ty));
-                            }
-                            self.b.jump(other, None);
-                            self.b.switch_to_block(yes);
-                            self.bind(&pat, p, true);
+                            self.guarded(&pat, p, g, other)?;
                             self.b.jump(agreed, None);
                             self.b.switch_to_block(other);
                         }

@@ -1,0 +1,171 @@
+//! A `match` with patterns for many variants of an enum. It finds the variant by halves, and goes to
+//! the first arm that is for it, instead of asking each arm.
+
+use crate::check::tir::{Arm, Pat, PatKind};
+use crate::native::code::{Block, IntCC, Type, Value};
+use crate::native::expr::Res;
+use crate::native::frame::{Gen, Place, Want};
+
+/// For fewer variants, asking one after the other is as good.
+const MANY: usize = 4;
+
+/// One of the patterns of an arm that fits a single variant, or all of them.
+struct Way {
+    pat: Pat,
+    of: Option<usize>,
+    start: Block,
+}
+
+impl Gen {
+    /// Writes the code for the arms if this can do it, and ends where none of them fits.
+    pub fn choose(&mut self, arms: &[Arm], p: Place, want: Want, done: Block) -> Res<bool> {
+        let mut found: Vec<(Pat, Option<usize>)> = Vec::new();
+        let mut ends = Vec::new();
+        for a in arms {
+            // A guard is asked once for each of these, and no more often.
+            let pats = if a.guard.is_some() { a.pat.ways() } else { tops(&a.pat) };
+            for pat in pats {
+                let Some(of) = self.variant_of(&pat) else { return Ok(false) };
+                found.push((pat, of.map(|o| o.1)));
+            }
+            ends.push(found.len());
+        }
+        let mut of: Vec<usize> = found.iter().filter_map(|w| w.1).collect();
+        of.sort();
+        of.dedup();
+        if of.len() < MANY {
+            return Ok(false);
+        }
+        let mut ways: Vec<Way> = Vec::new();
+        for (pat, of) in found {
+            ways.push(Way { pat, of, start: self.b.create_block() });
+        }
+        let first = ways.iter().find(|w| w.of.is_some()).expect("there are many");
+        let (adt, _) = self.variant_of(&first.pat).flatten().expect("it is for a variant");
+        let count = self.cx.p.adts[adt].variants.len();
+        let tag = self.tag_at(&first.pat, p);
+        let none = self.b.create_block();
+        self.find(&ways, 0, count, tag, none);
+        let mut k = 0;
+        for (a, end) in arms.iter().zip(ends) {
+            let body = self.b.create_block();
+            while k < end {
+                let w = &ways[k];
+                k += 1;
+                self.b.switch_to_block(w.start);
+                // Where the value goes if the rest of the pattern or the guard says no.
+                let (other, open) = match w.of {
+                    Some(v) => (target(&ways, k, v).unwrap_or(none), false),
+                    None if a.guard.is_some() => (self.b.create_block(), true),
+                    None => (none, false),
+                };
+                self.test_inside(&w.pat, p, other);
+                if let Some(g) = &a.guard {
+                    self.guarded(&w.pat, p, g, other)?;
+                } else {
+                    self.bind(&w.pat, p, true);
+                }
+                self.b.jump(body, None);
+                if open {
+                    self.b.switch_to_block(other);
+                    self.find(&ways, k, count, tag, none);
+                }
+            }
+            self.b.switch_to_block(body);
+            let v = self.expr(&a.body, want)?;
+            self.jump(done, v);
+        }
+        self.b.switch_to_block(none);
+        Ok(true)
+    }
+
+    /// Which variant of which enum a pattern is for, or that it is for all. Gives nothing if it is
+    /// about something else.
+    fn variant_of(&self, pat: &Pat) -> Option<Option<(usize, usize)>> {
+        match &pat.kind {
+            PatKind::Wild | PatKind::Bind(_, _, None) => Some(None),
+            PatKind::Bind(_, _, Some(sub)) | PatKind::Deref(sub) => self.variant_of(sub),
+            PatKind::Variant(adt, v, _) if self.cx.p.adts[*adt].is_enum => Some(Some((*adt, *v))),
+            _ => None,
+        }
+    }
+
+    /// The number of the variant that a value has, where the pattern looks for it.
+    fn tag_at(&mut self, pat: &Pat, p: Place) -> Value {
+        match &pat.kind {
+            PatKind::Bind(_, _, Some(sub)) => self.tag_at(sub, p),
+            PatKind::Deref(sub) => {
+                let t = self.target(p.at, &sub.ty);
+                self.tag_at(sub, t)
+            }
+            _ => self.load(p.at, Type::I32),
+        }
+    }
+
+    /// Goes to the first of the ways from `from` on that fits the variant.
+    fn find(&mut self, ways: &[Way], from: usize, count: usize, tag: Value, none: Block) {
+        // Variants that follow each other and lead to the same place.
+        let mut all: Vec<(usize, Block)> = Vec::new();
+        for v in 0..count {
+            let to = target(ways, from, v).unwrap_or(none);
+            if all.last().is_none_or(|l| l.1 != to) {
+                all.push((v, to));
+            }
+        }
+        self.halve(&all, tag);
+    }
+
+    fn halve(&mut self, all: &[(usize, Block)], tag: Value) {
+        if all.len() == 1 {
+            self.b.jump(all[0].1, None);
+            return;
+        }
+        let half = all.len() / 2;
+        let (low, high) = (self.b.create_block(), self.b.create_block());
+        let below = self.b.icmp_imm(IntCC::UnsignedLessThan, tag, all[half].0 as i64);
+        self.b.brif(below, low, high);
+        self.b.switch_to_block(low);
+        self.halve(&all[..half], tag);
+        self.b.switch_to_block(high);
+        self.halve(&all[half..], tag);
+    }
+
+    /// Like `test`, for a value that has the variant already.
+    fn test_inside(&mut self, pat: &Pat, p: Place, no: Block) {
+        match &pat.kind {
+            PatKind::Bind(_, _, Some(sub)) => self.test_inside(sub, p, no),
+            PatKind::Deref(sub) => {
+                let t = self.target(p.at, &sub.ty);
+                self.test_inside(sub, t, no);
+            }
+            PatKind::Variant(_, v, ps) => {
+                for (i, sub) in ps.iter().enumerate() {
+                    let f = self.field(p, &pat.ty, *v, i);
+                    self.test(sub, f, no);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Where a value of this variant goes, from the way at `from` on.
+fn target(ways: &[Way], from: usize, variant: usize) -> Option<Block> {
+    ways[from..].iter().find(|w| w.of.is_none_or(|v| v == variant)).map(|w| w.start)
+}
+
+/// The alternatives of a pattern for a whole value.
+fn tops(pat: &Pat) -> Vec<Pat> {
+    let again = |kind: PatKind| Pat { kind, ty: pat.ty.clone(), span: pat.span };
+    match &pat.kind {
+        PatKind::Or(ps) => ps.iter().flat_map(|p| tops(p)).collect(),
+        PatKind::Bind(id, how, Some(sub)) => {
+            let all = tops(sub).into_iter();
+            all.map(|p| again(PatKind::Bind(*id, *how, Some(Box::new(p))))).collect()
+        }
+        PatKind::Deref(
+            sub,
+        ) => { tops(sub).into_iter().map(|p| again(PatKind::Deref(Box::new(p)))).collect() }
+        _ => Vec::from([pat.clone()]),
+    }
+}

@@ -143,6 +143,24 @@ impl Gen {
         }
     }
 
+    /// Gives values to the names of a pattern that matches if the guard agrees, or goes to `no`.
+    pub fn guarded(&mut self, pat: &Pat, p: Place, guard: &Expr, no: Block) -> Res<()> {
+        // Nothing is moved until the guard agrees.
+        self.bind(pat, p, false);
+        let (yes, refused) = (self.b.create_block(), self.b.create_block());
+        self.cond(guard, yes, refused)?;
+        self.b.switch_to_block(refused);
+        let mut owners = Vec::new();
+        self.owners(pat, &mut owners);
+        for (at, ty) in owners {
+            self.zero(at, self.size(&ty));
+        }
+        self.b.jump(no, None);
+        self.b.switch_to_block(yes);
+        self.bind(pat, p, true);
+        Ok(())
+    }
+
     /// Goes on only if a condition holds.
     pub fn need(&mut self, c: Value, no: Block) {
         let yes = self.b.create_block();
