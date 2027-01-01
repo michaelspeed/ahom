@@ -1296,6 +1296,8 @@ impl<'a> Checker<'a> {
                 "host_hash" => Builtin::HostHash,
                 "host_seed" => Builtin::HostSeed,
                 "host_bits" => Builtin::HostBits,
+                "host_end" => Builtin::HostEnd,
+                "host_size" => Builtin::HostSize,
                 "host_number" => Builtin::HostNumber,
                 "host_ends" => Builtin::HostEnds,
                 "host_print" => Builtin::Print,

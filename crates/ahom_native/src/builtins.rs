@@ -337,6 +337,18 @@ impl Gen<'_, '_, '_> {
                 let by = self.b.ins().imul_imm(args[1], size as i64);
                 self.b.ins().iadd(args[0], by)
             }
+            B::HostEnd => {
+                let p = self.scalar(&es[0], types::I64)?;
+                let Ty::Ptr(_, of) = &es[0].ty else { unreachable!() };
+                self.drop_value(At::Mem(p, 0), of);
+                return Ok(self.unit(want));
+            }
+            B::HostSize => {
+                let Ty::Ptr(_, of) = &es[0].ty else { unreachable!() };
+                self.scalar(&es[0], types::I64)?;
+                let size = self.size(of);
+                self.int(size as i64)
+            }
             B::PtrRead => {
                 let p = self.scalar(&es[0], types::I64)?;
                 let from = At::Mem(p, 0);

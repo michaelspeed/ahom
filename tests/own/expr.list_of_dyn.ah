@@ -37,3 +37,11 @@ fn main() {
 //= 7.0
 //= 13.0
 //= 12
+
+//# of_numbers: run
+fn main() {
+    let all: Vec<Box<dyn Debug>> = Vec::from([Box::new(1), Box::new(2.5), Box::new("a")]);
+    println("{all:?}");
+}
+
+//= [1, 2.5, "a"]

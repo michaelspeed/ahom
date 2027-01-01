@@ -1,0 +1,50 @@
+//# generic: run
+use std::ops::{Add, AddAssign, Neg};
+
+#[derive(Debug, Clone, Copy)]
+struct Point<T> {
+    x: T,
+    y: T,
+}
+
+impl<T: Add<Output = T>> Add for Point<T> {
+    type Output = Self;
+
+    fn add(self, o: Self) -> Self {
+        Point { x: self.x + o.x, y: self.y + o.y }
+    }
+}
+
+impl<T: Neg<Output = T>> Neg for Point<T> {
+    type Output = Point<T>;
+
+    fn neg(self) -> Point<T> {
+        Point { x: -self.x, y: -self.y }
+    }
+}
+
+impl<T: AddAssign> AddAssign for Point<T> {
+    fn add_assign(&mut self, o: Self) {
+        self.x += o.x;
+        self.y += o.y;
+    }
+}
+
+fn total<T: AddAssign + Default>(all: Vec<T>) -> T {
+    let mut sum = T::default();
+    for x in all {
+        sum += x;
+    }
+    sum
+}
+
+fn main() {
+    // The type of the sum is only known once its `impl` is.
+    let mut p = Point { x: 1, y: 2 } + Point { x: 3, y: 4 };
+    p += -Point { x: 1, y: 1 };
+    let mut n = 0;
+    n += 1u64;
+    println("{p:?} {n} {total(Vec::from([1u8, 2]))} {total(Vec::from([1.5, 2.25]))}");
+}
+
+//= Point { x: 3, y: 5 } 1 3 3.75

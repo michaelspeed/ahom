@@ -564,6 +564,10 @@ pub enum Builtin {
     HostNumber,
     /// A number that stands for the type that is referred to. `mono` answers it.
     HostType,
+    /// Ends the value that a raw pointer leads to, whose type can be a `dyn`.
+    HostEnd,
+    /// How large the value is that a raw pointer leads to.
+    HostSize,
     /// A `String` that borrows a text. Nothing frees it, and only `&` reaches it.
     View,
     /// These become calls of `panic` as soon as they are checked.
@@ -670,7 +674,9 @@ impl Builtin {
             | HostBits
             | HostEnds
             | HostNumber
-            | HostType => true,
+            | HostType
+            | HostEnd
+            | HostSize => true,
             _ => false,
         })
     }
@@ -678,7 +684,7 @@ impl Builtin {
     pub fn only_native(self) -> bool {
         use Builtin::*;
         (match self {
-            SizeOf | AsPtr | IsNull | PtrAdd | PtrRead | PtrWrite => true,
+            SizeOf | AsPtr | IsNull | PtrAdd | PtrRead | PtrWrite | HostEnd | HostSize => true,
             _ => false,
         })
     }

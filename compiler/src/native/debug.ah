@@ -369,7 +369,7 @@ impl Types {
                 part.entry(to);
                 part
             }
-            Ty::Ref(_, to) | Ty::Box(to) => match &**to {
+            Ty::Ref(_, to) | Ty::Ptr(_, to) | Ty::Box(to) => match &**to {
                 Ty::Str => self.list(&name, None, 16),
                 Ty::Slice(of) => self.list(&name, Some(of), 16),
                 _ => self.whole(&name, 16),

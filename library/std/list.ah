@@ -1,5 +1,11 @@
 //! More methods for lists.
 
+/// `list.get(a..b)`: the items in a range, or `None` if the list ends before that.
+pub fn part<T>(list: &[T], range: Range<usize>) -> Option<&[T]> {
+    let (from, to) = range.within(list.len());
+    if from <= to && to <= list.len() { Some(&list[from..to]) } else { None }
+}
+
 impl<T> [T] {
     /// Puts the items in the order that `f` gives. Equal items keep theirs.
     pub fn sort_by<F: FnMut(&T, &T) -> Ordering>(&mut self, mut f: F) {

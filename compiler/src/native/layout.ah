@@ -34,8 +34,8 @@ pub fn reg(ty: &Ty) -> Option<Type> {
         Ty::Float(_) => Type::F64,
         Ty::Bool => Type::I8,
         Ty::Char => Type::I32,
-        Ty::Ref(_, to) if !is_unsized(to) => Type::I64,
-        Ty::Fn(..) | Ty::Ptr(..) => Type::I64,
+        Ty::Ref(_, to) | Ty::Ptr(_, to) if !is_unsized(to) => Type::I64,
+        Ty::Fn(..) => Type::I64,
         _ => return None,
     })
 }
@@ -87,7 +87,7 @@ impl Layouts {
         match ty {
             Ty::Int(_) => simple(16, 16),
             Ty::String | Ty::Vec(_) => owner(24),
-            Ty::Ref(..) => simple(16, 8),
+            Ty::Ref(..) | Ty::Ptr(..) => simple(16, 8),
             Ty::Box(to) => owner(if is_unsized(to) { 16 } else { 8 }),
             Ty::Iter(_) => owner(48),
             Ty::Range(of) => {
@@ -158,7 +158,7 @@ impl Layouts {
             return add(at, r);
         }
         match ty {
-            Ty::Ref(..) => {
+            Ty::Ref(..) | Ty::Ptr(..) => {
                 add(at, Type::I64)?;
                 add(at + 8, Type::I64)
             }

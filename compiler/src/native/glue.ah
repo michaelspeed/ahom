@@ -260,7 +260,7 @@ impl Gen {
     }
 
     /// Ends items that follow each other.
-    fn end_all(&mut self, of: &Ty, first: Value, count: Value) {
+    pub fn end_all(&mut self, of: &Ty, first: Value, count: Value) {
         if !self.drops(of) {
             return;
         }

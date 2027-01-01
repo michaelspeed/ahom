@@ -1,0 +1,92 @@
+//# kept: run
+use std::sync::{Lock, Shared};
+
+// A value that a script works with. Nothing in it is borrowed, so functions that give one back do
+// not borrow from what they get.
+#[derive(Clone)]
+enum Value {
+    Number(i64),
+    Native(Shared<dyn Fn(&[Value]) -> Value + Owned>),
+}
+
+struct Names {
+    all: Lock<Vec<(String, Value)>>,
+}
+
+impl Names {
+    fn set(&self, name: &str, value: Value) {
+        self.all.with(|all| all.push((name.to_string(), value)));
+    }
+
+    fn get(&self, name: &str) -> Option<Value> {
+        self.all.with(|all| all.iter().find(|n| n.0 == name).map(|n| n.1.clone()))
+    }
+}
+
+struct Hooks {
+    all: Vec<Box<dyn Fn() -> usize + Owned>>,
+}
+
+impl Hooks {
+    fn on(&mut self, hook: impl Fn() -> usize + Owned) {
+        self.all.push(Box::new(hook));
+    }
+}
+
+fn main() {
+    let names = Names { all: Lock::new(Vec::new()) };
+    names.set("one", Value::Number(1));
+    names.set("count", Value::Native(Shared::new(|args| Value::Number(args.len() as i64))));
+    let Some(Value::Native(count)) = names.get("count") else { panic("not there") };
+    let Value::Number(n) = count(&[Value::Number(5), Value::Number(6)]) else { panic("a number") };
+    let text = "abc".to_string();
+    let mut hooks = Hooks { all: Vec::new() };
+    hooks.on(move || text.len());
+    println("{n} {hooks.all[0]()}");
+}
+
+//= 2 3
+
+//# borrowing: error E0408 may not borrow anything
+fn keep(hook: Box<dyn Fn() -> usize + Owned>) -> usize {
+    hook()
+}
+
+fn main() {
+    let text = "abc".to_string();
+    println("{keep(Box::new(|| text.len()))}");
+}
+
+//# unmarked: error E0409 needs `+ Owned` after its type
+struct Hook {
+    run: Box<dyn Fn() -> usize + Owned>,
+}
+
+fn hook(run: impl Fn() -> usize) -> Hook {
+    Hook { run: Box::new(run) }
+}
+
+fn main() {}
+
+//# hint: error E0407 a `dyn` value in `Token` can hold references
+struct Token {
+    check: Option<Box<dyn Fn() -> bool>>,
+}
+
+struct Reader {
+    at: usize,
+}
+
+impl Reader {
+    fn next(&mut self) -> Token {
+        self.at += 1;
+        Token { check: None }
+    }
+}
+
+fn main() {
+    let mut r = Reader { at: 0 };
+    let a = r.next();
+    let b = r.next();
+    println("{a.check.is_some()} {b.check.is_some()}");
+}

@@ -783,14 +783,13 @@ impl Gen {
                 }
             }
             ExprKind::ToDyn(inner, table) => {
-                let (
-                    Ty::Ref(_, from) | Ty::Box(from),
-                    Ty::Ref(_, to) | Ty::Box(to),
-                ) = (&inner.ty, &e.ty) else {
-                    return Err(refuse("an odd `dyn`"));
+                let (from, to) = match (self.leads_to(&inner.ty), self.leads_to(&e.ty)) {
+                    (Some(from), Some(to)) => (from, to),
+                    _ => return Err(refuse("an odd `dyn`")),
                 };
+                let (from, to) = (&from, &to);
                 self.expr(inner, Want::Mem(at))?;
-                let table = if let Ty::Dyn(..) = &**from {
+                let table = if let Ty::Dyn(..) = from {
                     let low = self.load(at.add(8), Type::I64);
                     self.load(At::Mem(low, 16 + 8 * *table as i32), Type::I64)
                 } else {
@@ -798,6 +797,11 @@ impl Gen {
                     self.data(table)
                 };
                 self.store(at.add(8), table);
+                if let Some(alive) = self.cx.layouts.of(&e.ty).get().alive {
+                    // The mark was where the table is now.
+                    let one = self.b.iconst(Type::I8, 1);
+                    self.store(at.add(alive), one);
+                }
             }
             ExprKind::Ref(_, inner) => {
                 let p = self.place(inner)?;
@@ -1113,6 +1117,21 @@ impl Gen {
         self.rt("int", &args)
     }
 
+    /// What a reference, a box or a `Shared` leads to.
+    fn leads_to(&self, ty: &Ty) -> Option<Ty> {
+        match ty {
+            Ty::Ref(_, to) | Ty::Ptr(_, to) | Ty::Box(to) => Some((**to).clone()),
+            Ty::Adt(id, _) => {
+                let first = self.cx.p.adts[*id].variants.first()?.fields.first()?;
+                match &first.1 {
+                    Ty::Ptr(_, to) => Some((**to).clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn cast(&mut self, inner: &Expr, to: &Ty, span: Span, want: Want) -> Res<Option<Value>> {
         let (at, from) = self.operand(inner)?;
         // Addresses stay what they are.
@@ -1124,6 +1143,10 @@ impl Gen {
                     Ty::Ptr(..) => true,
                     _ => false,
                 }) {
+            if let (Ty::Ptr(_, t), Want::Mem(out)) = (to, want) && is_unsized(t) {
+                self.copy(at, out, 16);
+                return Ok(None);
+            }
             let v = self.load(at, Type::I64);
             return Ok(self.give(v, want));
         }

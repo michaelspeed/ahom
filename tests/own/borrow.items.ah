@@ -1,0 +1,56 @@
+//# keys_taken_out: run
+use std::collections::HashMap;
+
+struct Cache<K, V> {
+    room: usize,
+    map: HashMap<K, (V, u64)>,
+    tick: u64,
+}
+
+impl<K: Hash + Eq + Clone, V> Cache<K, V> {
+    /// What had to go for it.
+    fn put(&mut self, key: K, value: V) -> Option<(K, V)> {
+        self.tick += 1;
+        let mut out = None;
+        if self.map.len() >= self.room && !self.map.contains_key(&key) {
+            // The copy of the key does not borrow from the map.
+            let oldest = self.map.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| k.clone());
+            if let Some(old) = oldest {
+                out = self.map.remove(&old).map(|(v, _)| (old, v));
+            }
+        }
+        self.map.insert(key, (value, self.tick));
+        out
+    }
+}
+
+fn main() {
+    let mut c = Cache { room: 2, map: HashMap::new(), tick: 0 };
+    c.put("a", 1);
+    c.put("b", 2);
+    println("{c.put("c", 3):?} {c.map.len()}");
+}
+
+//= Some(("a", 1)) 2
+
+//# keys_themselves: error E0407 cannot be borrowed as `&mut`
+use std::collections::HashMap;
+
+fn main() {
+    let mut m = HashMap::from([("a", 2)]);
+    let k = m.keys().min_by_key(|k| k.len());
+    m.clear();
+    println("{k:?}");
+}
+
+//# what_keys_lead_to: error E0408 does not live long enough
+use std::collections::HashMap;
+
+fn main() {
+    let keep = {
+        let s = "a".to_string();
+        let m = HashMap::from([(&s[..], 2)]);
+        m.keys().min_by_key(|k| k.len()).copied()
+    };
+    println("{keep:?}");
+}

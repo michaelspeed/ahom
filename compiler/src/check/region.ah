@@ -139,9 +139,130 @@ fn can_hold(ck: &Checker, ty: &Ty, seen: &mut Vec<AdtId>) -> bool {
     }
 }
 
+/// Whether the only references that a type can hold are in values with a `dyn` type.
+fn only_hides(ck: &Checker, ty: &Ty, seen: &mut Vec<AdtId>) -> bool {
+    match ty {
+        Ty::Dyn(..) => true,
+        Ty::Ref(..)
+        | Ty::Iter(_)
+        | Ty::Fn(..)
+        | Ty::Closure(..)
+        | Ty::Opaque(..)
+        | Ty::Assoc(..) => false,
+        Ty::Tuple(ts) => ts.iter().all(|t| only_hides(ck, t, seen)),
+        Ty::Array(t, _)
+        | Ty::Slice(t)
+        | Ty::Vec(t)
+        | Ty::Box(t)
+        | Ty::Range(t)
+        | Ty::Ptr(_, t) => only_hides(ck, t, seen),
+        Ty::Adt(id, args) => {
+            if !args.iter().all(|t| only_hides(ck, t, seen)) {
+                return false;
+            }
+            if seen.contains(id) {
+                return true;
+            }
+            seen.push(*id);
+            let mut fields = ck.adts[*id].variants.iter().flat_map(|v| &v.fields);
+            fields.all(|f| f.lasting || only_hides(ck, &f.ty, seen))
+        }
+        _ => true,
+    }
+}
+
+/// The field of a struct or enum of the program through which a value of this type can hide
+/// references in a `dyn`.
+pub fn hiding_field(ck: &Checker, ty: &Ty, seen: &mut Vec<AdtId>) -> Option<(AdtId, Span)> {
+    match ty {
+        Ty::Tuple(ts) => ts.iter().find_map(|t| hiding_field(ck, t, seen)),
+        Ty::Array(t, _)
+        | Ty::Slice(t)
+        | Ty::Vec(t)
+        | Ty::Box(t)
+        | Ty::Range(t)
+        | Ty::Iter(t)
+        | Ty::Ref(_, t) => hiding_field(ck, t, seen),
+        Ty::Adt(id, args) => {
+            let given = args.iter().find_map(|t| hiding_field(ck, t, seen));
+            if given.is_some() || seen.contains(id) {
+                return given;
+            }
+            seen.push(*id);
+            let own = !ck.is_std(ck.adts[*id].module);
+            let fields = ck.adts[*id].variants.iter().flat_map(|v| &v.fields);
+            for f in fields.filter(|f| !f.lasting) {
+                let inner = hiding_field(ck, &f.ty, seen);
+                if inner.is_some() {
+                    return inner;
+                }
+                if own && in_dyn(ck, &f.ty) {
+                    return Some((*id, f.span));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Whether a type names a `dyn` type that can hide references.
+fn in_dyn(ck: &Checker, ty: &Ty) -> bool {
+    match ty {
+        Ty::Dyn(tr, _) => !ck.owned_trait(tr.id),
+        Ty::Tuple(ts) | Ty::Adt(_, ts) => ts.iter().any(|t| in_dyn(ck, t)),
+        Ty::Array(t, _) | Ty::Slice(t) | Ty::Vec(t) | Ty::Box(t) => in_dyn(ck, t),
+        _ => false,
+    }
+}
+
+/// Whether something can be put into what a reference leads to. A `Lock` can be changed through any.
+fn changes(ck: &Checker, m: bool, held: &Ty) -> bool {
+    m
+        || (match held {
+            Ty::Adt(id, _) => puts_in(ck, *id).1,
+            _ => false,
+        })
+}
+
+/// Whether a type can hold a value with a `dyn` type that hides references.
+fn hides(ck: &Checker, ty: &Ty, seen: &mut Vec<AdtId>) -> bool {
+    match ty {
+        Ty::Dyn(tr, _) => !ck.owned_trait(tr.id),
+        Ty::Tuple(ts) => ts.iter().any(|t| hides(ck, t, seen)),
+        Ty::Array(t, _)
+        | Ty::Slice(t)
+        | Ty::Vec(t)
+        | Ty::Box(t)
+        | Ty::Range(t)
+        | Ty::Ref(_, t)
+        | Ty::Ptr(_, t) => hides(ck, t, seen),
+        Ty::Adt(id, args) => {
+            if args.iter().any(|t| hides(ck, t, seen)) {
+                return true;
+            }
+            if seen.contains(id) {
+                return false;
+            }
+            seen.push(*id);
+            let mut fields = ck.adts[*id].variants.iter().flat_map(|v| &v.fields);
+            fields.any(|f| !f.lasting && hides(ck, &f.ty, seen))
+        }
+        _ => false,
+    }
+}
+
 /// Whether something can be put into a type through what it holds, and whether that is so even
 /// without a `&mut` in it.
 fn puts_in(ck: &Checker, id: AdtId) -> (bool, bool) {
+    // A method takes references only for its call, unless they belong to what the trait is for.
+    let takes = |t: &Ty| (match t {
+        Ty::Dyn(
+            tr,
+            assoc,
+        ) => { !ck.owned_trait(tr.id) && !(tr.args.is_empty() && assoc.is_empty()) }
+        _ => false,
+    });
     let mut firm = false;
     let mut out = false;
     let mut seen = Vec::from([id]);
@@ -170,13 +291,9 @@ fn puts_in(ck: &Checker, id: AdtId) -> (bool, bool) {
                         || (match t {
                             // What a boxed function gets in a call, it cannot keep.
                             Ty::Dyn(tr, _) if (FN..=FN_ONCE).contains(&tr.id) => false,
-                            Ty::Dyn(tr, _) if !ck.owned_trait(tr.id) => true,
-                            _ => false,
+                            _ => takes(t),
                         });
-                    out |= (match t {
-                        Ty::Dyn(tr, _) => !ck.owned_trait(tr.id),
-                        _ => false,
-                    });
+                    out |= takes(t);
                     if let Ty::Adt(inner, _) = t && !seen.contains(inner) {
                         seen.push(*inner);
                     }
@@ -410,6 +527,10 @@ impl Shared {
             }
             1 => Source::Params(own),
             _ if own[0] == 0 && f.self_kind.is_some() && !hidden => Source::Params(Vec::from([0])),
+            // What a `dyn` hides is not written down, so the result may come from all of them.
+            _ if own.iter().all(
+                |i| only_hides(ck, &f.params[*i], &mut Vec::new()),
+            ) => { Source::Params(own) }
             _ => Source::Unclear,
         }
     }
@@ -554,8 +675,9 @@ impl Flow {
             }
             Ty::Opaque(f, args) => {
                 out.push(own(self, Own::Hidden));
-                let known: Vec<Ty> =
-                    args.iter().map(|t| self.ck.normalize(&t.subst(&inst.tys))).collect();
+                let known: Vec<
+                    Ty,
+                > = args.iter().map(|t| self.ck.normalize(&t.subst(&inst.tys))).collect();
                 if self.shared.only_gives(self.ck, *f, &known) {
                     args.iter().for_each(|t| self.walk_in(t, inst, exact, own, out));
                 }
@@ -602,6 +724,14 @@ impl Flow {
         if let (Ty::Iter(_), ITERATOR) = (&known, tr.id) {
             return regs.split_off(1);
         }
+        if let Ty::Dyn(t, assoc) = &known
+            && !(FN..=FN_ONCE).contains(&t.id)
+            && let Some(i) = assoc.iter().position(|a| a.0 == name) {
+            // The type says it itself, and the places for that are at its end.
+            let last: usize = assoc[i..].iter().map(|a| self.slots(&a.1).len()).sum();
+            let at = regs.len() - last;
+            return regs[at..at + n].to_vec();
+        }
         if let Ty::Opaque(f, args) = &known
             && regs.len() > 1
             && let Some(decl) = self.ck.fns[*f].told(name) {
@@ -642,12 +772,21 @@ impl Flow {
                 self.matching(d, t, &regs[at..at + n], &mut found);
                 at += n;
             }
-            // For what the `impl` does not spell out, everything counts.
+            // What the type holds itself, and not through its type parameters.
+            let mut around = regs.clone();
+            for r in found.iter().flatten().flatten() {
+                if let Some(i) = around.iter().position(|a| a == r) {
+                    around.remove(i);
+                }
+            }
+            // For what the `impl` does not spell out, everything counts. A reference in the `impl`
+            // can come from a type parameter, but never gets into one.
             let mut own = None;
             let mut rest = |s: &mut Self| {
                 *own.get_or_insert_with(|| {
                     let m = s.region();
-                    regs.iter().for_each(|r| s.same(m, *r));
+                    regs.iter().for_each(|r| s.link(*r, m));
+                    around.iter().for_each(|r| s.link(m, *r));
                     m
                 })
             };
@@ -806,6 +945,9 @@ impl Flow {
             self.pass(arg, &regs, ty);
             params.push(regs);
         }
+        for (from, to) in self.hidden_ways(id, &params) {
+            self.link(from, to);
+        }
         if ck.joins_scope(id) {
             let held = params[0][1];
             // The tasks need what they borrow until the end of the within, but nothing they borrow
@@ -869,6 +1011,37 @@ impl Flow {
         let out = self.fitted(out, ret, &mut inst);
         for p in f.outer_preds.iter().chain(&f.preds) {
             self.bound(p, &mut inst);
+        }
+        out
+    }
+
+    /// Where a function can put what the `dyn` values hide that it gets: into the ones that it can
+    /// change, as in `fn on(&mut self, f: Box<dyn Fn()>)`. Nothing in the header tells more.
+    fn hidden_ways(&mut self, id: FnId, regs: &[Regs]) -> Vec<(Region, Region)> {
+        let ck = self.ck;
+        let mut out = Vec::new();
+        if ck.of_service(id) {
+            return out;
+        }
+        let tys = &ck.fns[id].params;
+        for (i, from) in tys.iter().enumerate() {
+            if !hides(ck, from, &mut Vec::new()) || !only_hides(ck, from, &mut Vec::new()) {
+                continue;
+            }
+            for (j, to) in tys.iter().enumerate() {
+                let Ty::Ref(m, held) = to else { continue };
+                if i == j || !changes(ck, *m, held) || !hides(ck, held, &mut Vec::new()) {
+                    continue;
+                }
+                let (a, b) = (self.from_params(from), self.from_params(to));
+                let (Some(xs), Some(ys)) = (regs.get(i), regs.get(j)) else { continue };
+                if a.len() != xs.len() || b.len() != ys.len() {
+                    continue;
+                }
+                for x in (0..xs.len()).filter(|x| !a[*x]) {
+                    out.extend((1..ys.len()).filter(|y| !b[*y]).map(|y| (xs[x], ys[y])));
+                }
+            }
         }
         out
     }
@@ -1084,6 +1257,8 @@ impl Flow {
         }
         let wanted = self.shared.wanted.get(&id).copied();
         let decl = wanted.unwrap_or(id);
+        let ways = self.hidden_ways(decl, &out);
+        self.allowed.extend(ways);
         // Where a trait only says `Self::Item`, callers know of nothing but the type itself.
         let fixed = wanted.is_some_and(|w| !self.shared.has_own(ck, &ck.fns[w].ret));
         let mut all: Regs = Vec::new();

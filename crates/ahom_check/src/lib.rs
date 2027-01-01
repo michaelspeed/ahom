@@ -122,6 +122,10 @@ const ALWAYS: [&str; 10] =
 /// its name somewhere.
 fn reached(map: &SourceMap) -> Vec<&'static str> {
     let names = |text: &str, m: &str| {
+        // This word is part of many names.
+        if m == "any" {
+            return text.contains("any::");
+        }
         let part = |c: char| c.is_alphanumeric() || c == '_';
         text.match_indices(m)
             .any(|(i, _)| !text[..i].ends_with(part) && !text[i + m.len()..].starts_with(part))

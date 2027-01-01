@@ -130,7 +130,7 @@ impl Flow {
             if let Some(last) = self.lasting
                 && reached.contains(&last) && !allowed.get(&u).unwrap().contains(&last) {
                 let message = "this has to last until the program ends, and may end earlier";
-                let help = "take it as a `&static` reference, or keep a value, such as a `String`";
+                let help = "take it as a `&static` reference, or keep a value, such as a `String`; a closure or a `dyn` needs `+ Owned` after its type";
                 self.push(Diagnostic::error("E0409", self.blame(u, last), message).help(help));
                 continue;
             }
@@ -145,11 +145,13 @@ impl Flow {
                     "E0409",
                     span,
                     "this result borrows from something that the header does not name",
-                ).help(if self.general == Some(u) {
-                    "what a type parameter stands for can hold references; `T: Owned` rules that out, and `from {{a, b}}` after the result names every parameter that it can come from"
-                } else {
-                    "name every parameter that it can come from: `-> &str from {{a, b}}`"
-                })
+                ).help(
+                    if self.general == Some(u) {
+                        "what a type parameter stands for can hold references; `T: Owned` rules that out, and `from {{a, b}}` after the result names every parameter that it can come from"
+                    } else {
+                        "name every parameter that it can come from: `-> &str from {{a, b}}`"
+                    },
+                )
             } else if self.general.is_none() {
                 // Only closures have regions without a header.
                 Diagnostic::error(
@@ -393,7 +395,12 @@ impl Flow {
         let text = |span| "`{self.ck.source(span)}`";
         let lasts = self.reached(loan.region);
         let leaves = lasts.iter().any(|r| self.universals.contains(r));
-        let later = if leaves { None } else { self.later(&lasts, block, i) };
+        let needed = if leaves { None } else { self.later(&lasts, block, i) };
+        let later = needed.map(|n| n.0);
+        let field = needed
+            .filter(|_| !self.captured_at.contains(&loan.span))
+            .and_then(|n| self.held.get(&n.1))
+            .and_then(|ty| crate::check::region::hiding_field(self.ck, ty, &mut Vec::new()));
         if act.kind == Kind::End {
             let d = if loan.root >= UNNAMED {
                 let message = "this value ends with the block, but is still borrowed after it";
@@ -407,7 +414,17 @@ impl Flow {
                 Diagnostic::error("E0408", loan.span, message)
             };
             return match later {
-                Some(at) => d.see(act.span, "it ends here").see(at, "the borrow is needed here"),
+                Some(at) => {
+                    let d = d.see(act.span, "it ends here").see(at, "the borrow is needed here");
+                    self.ck.may_hide(d, &field)
+                }
+                None if self.lasting.is_some_and(
+                    |r| lasts.contains(&r),
+                ) => {
+                    d.help(
+                        "what is made here may not borrow anything; `move` or `.clone()` can help",
+                    )
+                }
                 None => d.help("the borrow would leave the function: return the value itself"),
             };
         }
@@ -426,6 +443,7 @@ impl Flow {
         } else {
             d.see(loan.span, "it is borrowed here")
         };
+        let d = self.ck.may_hide(d, &field);
         match later {
             Some(at) if at != act.span => d.see(at, "the borrow is needed here again"),
             _ => d,
@@ -433,14 +451,14 @@ impl Flow {
     }
 
     /// The next use of a variable that holds one of `regs`.
-    fn later(&self, regs: &[Region], block: usize, i: usize) -> Option<Span> {
+    fn later(&self, regs: &[Region], block: usize, i: usize) -> Option<(Span, usize)> {
         let mut seen = HashSet::new();
         let mut todo = VecDeque::from([(block, i + 1)]);
         while let Some((b, from)) = todo.pop_front() {
             for a in &self.blocks[b].acts[from.min(self.blocks[b].acts.len())..] {
                 let holds = |v: &Vec<Region>| v.iter().any(|r| regs.contains(r));
                 if a.uses() && self.vars.get(&a.root).is_some_and(holds) {
-                    return Some(a.span);
+                    return Some((a.span, a.root));
                 }
             }
             for n in &self.blocks[b].next {

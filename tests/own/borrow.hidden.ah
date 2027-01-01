@@ -1,0 +1,162 @@
+//# from_all_of_them: run
+trait Step {
+    fn next(&self, n: i32) -> i32;
+}
+
+struct Add(i32);
+
+impl Step for Add {
+    fn next(&self, n: i32) -> i32 {
+        n + self.0
+    }
+}
+
+struct Both {
+    first: Box<dyn Step>,
+    second: Box<dyn Step>,
+}
+
+impl Both {
+    fn new(first: Box<dyn Step>, second: Box<dyn Step>) -> Self {
+        Self { first, second }
+    }
+}
+
+fn main() {
+    let b = Both::new(Box::new(Add(1)), Box::new(Add(2)));
+    println("{b.second.next(b.first.next(1))}");
+}
+
+//= 4
+
+//# second_ends_too_early: error E0408 does not live long enough
+trait Text {
+    fn text(&self) -> &str;
+}
+
+struct Held {
+    text: &str,
+}
+
+impl Text for Held {
+    fn text(&self) -> &str {
+        self.text
+    }
+}
+
+struct Pair {
+    a: Box<dyn Text>,
+    b: Box<dyn Text>,
+}
+
+fn pair(a: Box<dyn Text>, b: Box<dyn Text>) -> Pair {
+    Pair { a, b }
+}
+
+fn make() -> Pair {
+    let s = "a".to_string();
+    pair(Box::new(Held { text: "b" }), Box::new(Held { text: &s }))
+}
+
+fn main() {}
+
+//# kept_for_later: run
+use std::sync::{Lock, Shared};
+
+type Hook = Box<dyn Fn(&str) -> usize>;
+
+#[derive(Default)]
+struct Hooks {
+    all: Vec<Hook>,
+    shared: Lock<Vec<Shared<dyn Fn(&str) -> usize>>>,
+}
+
+impl Hooks {
+    fn on(&mut self, hook: Hook) -> &mut Self {
+        self.all.push(hook);
+        self
+    }
+
+    fn share(&self, hook: Shared<dyn Fn(&str) -> usize>) {
+        self.shared.with(|all| all.push(hook));
+    }
+
+    fn run(&self, text: &str) -> usize {
+        let first: usize = self.all.iter().map(|h| h(text)).sum();
+        first + self.shared.with(|all| all.iter().map(|h| h(text)).sum::<usize>())
+    }
+}
+
+fn main() {
+    let mut hooks = Hooks::default();
+    hooks.on(Box::new(|s| s.len())).on(Box::new(|s| s.len() * 2));
+    hooks.share(Shared::new(|s| s.len() * 10));
+    println("{hooks.run("abc")}");
+}
+
+//= 39
+
+//# kept_too_long: error E0408 does not live long enough
+struct Hooks {
+    all: Vec<Box<dyn Fn() -> i32>>,
+}
+
+impl Hooks {
+    fn on(&mut self, hook: Box<dyn Fn() -> i32>) {
+        self.all.push(hook);
+    }
+}
+
+fn main() {
+    let mut hooks = Hooks { all: Vec::new() };
+    {
+        let n = 5;
+        hooks.on(Box::new(|| n));
+    }
+    println("{hooks.all[0]()}");
+}
+
+//# iterators_in_a_tree: run
+use std::iter;
+
+enum Tree<K, V> {
+    Leaf,
+    Node(Box<Tree<K, V>>, K, V, Box<Tree<K, V>>),
+}
+
+impl<K: Ord, V> Tree<K, V> {
+    fn add(self, key: K, value: V) -> Self {
+        match self {
+            Tree::Leaf => Tree::Node(Box::new(Tree::Leaf), key, value, Box::new(Tree::Leaf)),
+            Tree::Node(
+                l,
+                k,
+                v,
+                r,
+            ) => if key < k {
+                Tree::Node(Box::new(l.add(key, value)), k, v, r)
+            } else {
+                Tree::Node(l, k, v, Box::new(r.add(key, value)))
+            },
+        }
+    }
+
+    fn iter(&self) -> Box<dyn Iterator<Item = (&K, &V)>> {
+        match self {
+            Tree::Leaf => Box::new(iter::empty()),
+            Tree::Node(
+                l,
+                k,
+                v,
+                r,
+            ) => { Box::new(l.iter().chain(iter::once((k, v))).chain(r.iter())) }
+        }
+    }
+}
+
+fn main() {
+    let tree = [5, 2, 8, 1].into_iter().fold(Tree::Leaf, |t, k| t.add(k, k * k));
+    println("{tree.iter().map(|(k, v)| "{k}:{v}").collect::<Vec<_>>().join(" ")}");
+}
+
+//= 1:1 2:4 5:25 8:64

@@ -1,0 +1,15 @@
+//# both_kinds: run
+use std::collections::{BTreeSet, HashSet};
+
+fn main() {
+    let (a, b) = (BTreeSet::from([1, 2, 3]), BTreeSet::from([2, 3, 4]));
+    println("{&a & &b:?} {&a | &b:?} {&a - &b:?} {&a ^ &b:?}");
+    let a: HashSet<_> = ["x", "y"].into();
+    let b = HashSet::from(["y", "z"]);
+    let mut all: Vec<_> = (&a | &b).into_iter().collect();
+    all.sort_by(|a, b| b.cmp(a));
+    println("{all:?} {(&a & &b).len()} {(&a - &b).contains(&"x")} {(&a ^ &b).len()}");
+}
+
+//= {2, 3} {1, 2, 3, 4} {1} {1, 4}
+//= ["z", "y", "x"] 1 true 2

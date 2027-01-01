@@ -131,6 +131,10 @@ pub struct Flow {
     pub links: Vec<(Region, Region, Span)>,
     pub loans: Vec<Loan>,
     pub vars: HashMap<LocalId, Regs>,
+    /// The types of those with a name that are a struct or an enum and can hold references.
+    pub held: HashMap<LocalId, Ty>,
+    /// Where closures borrow.
+    pub captured_at: Vec<Span>,
     /// Those that hold references, and whose end runs code of the program.
     pub droppers: HashSet<LocalId>,
     /// Names of patterns whose guards are being looked at.
@@ -216,6 +220,8 @@ impl Flow {
             links: Vec::new(),
             loans: Vec::new(),
             vars: HashMap::new(),
+            held: HashMap::new(),
+            captured_at: Vec::new(),
             droppers: HashSet::new(),
             guarded: Vec::new(),
             linear: BTreeMap::new(),
@@ -383,6 +389,9 @@ impl Flow {
     fn local(&mut self, id: LocalId, ty: &Ty) -> Place {
         if !self.vars.contains_key(&id) {
             let regs = self.fresh(ty);
+            if let (Ty::Adt(..), false) = (ty, regs.is_empty()) {
+                self.held.insert(id, ty.clone());
+            }
             self.vars.insert(id, regs);
         }
         let through = self.outer.get(&id).cloned().unwrap_or_default();
@@ -922,7 +931,10 @@ impl Flow {
                 (1, &**a, &**b)
             }
             (Ty::Box(a), Ty::Box(b)) => (0, &**a, &**b),
-            _ => return out,
+            _ => match (self.ck.shared_of(from), self.ck.shared_of(to)) {
+                (Some(a), Some(b)) => (0, a, b),
+                _ => return out,
+            },
         };
         let (held, slots) = (&regs[skip..], &out[skip..]);
         if self.parts_fit(inner, held, goal, slots) {
@@ -983,7 +995,10 @@ impl Flow {
         for c in captures {
             let p = self.local(c.local, &c.ty);
             let regs = match c.how {
-                Bind::Ref(m) => self.borrow(&p, m, c.span),
+                Bind::Ref(m) => {
+                    self.captured_at.push(c.span);
+                    self.borrow(&p, m, c.span)
+                }
                 _ => self.read(&p, &c.ty, c.how == Bind::Move, c.span),
             };
             held.push(self.hold(&regs, c.span));

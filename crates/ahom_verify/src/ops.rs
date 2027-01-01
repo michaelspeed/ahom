@@ -956,7 +956,14 @@ impl<'a> Exec<'a> {
                 }
             }
             B::Assert => unreachable!("it has an expression of its own"),
-            B::SizeOf | B::AsPtr | B::IsNull | B::PtrAdd | B::PtrRead | B::PtrWrite => {
+            B::HostEnd
+            | B::HostSize
+            | B::SizeOf
+            | B::AsPtr
+            | B::IsNull
+            | B::PtrAdd
+            | B::PtrRead
+            | B::PtrWrite => {
                 return stop(span, "raw pointers");
             }
         })

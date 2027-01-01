@@ -711,12 +711,20 @@ impl Mono {
         self.expr(&mut b.expr, args);
     }
 
+    /// What a reference, a box or a `Shared` leads to.
+    fn leads_to(&mut self, ty: &Ty, args: &[Ty]) -> Option<Ty> {
+        match self.concrete(ty, args) {
+            Ty::Ref(_, t) | Ty::Box(t) => Some(*t),
+            t => self.ck.shared_of(&t).cloned(),
+        }
+    }
+
     fn expr(&mut self, e: &mut Expr, args: &[Ty]) {
         if let ExprKind::ToDyn(inner, at) = &mut e.kind
-            && let Ty::Ref(_, to) | Ty::Box(to) = self.concrete(&e.ty, args)
-            && let Ty::Ref(_, from) | Ty::Box(from) = self.concrete(&inner.ty, args)
-            && let Ty::Dyn(tr, _) = *to {
-            *at = match &*from {
+            && let Some(to) = self.leads_to(&e.ty, args)
+            && let Some(from) = self.leads_to(&inner.ty, args)
+            && let Ty::Dyn(tr, _) = to {
+            *at = match &from {
                 Ty::Dyn(low, _) => {
                     if !self.lifted.contains(low) {
                         self.lifted.push(low.clone());

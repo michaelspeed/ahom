@@ -30,28 +30,48 @@ pub fn stopped() -> bool {
 
 // Shared values
 
-struct Counted<T> {
+/// What lies before the value of a `Shared`. It has a fixed size, whatever the value is.
+struct Counts {
     /// The owners. The value ends with the last of them.
     count: usize,
     /// What is `Weak`, and one more for all owners. The memory ends with the last of them.
     weak: usize,
-    value: T,
 }
 
 /// A value with several owners, which can be in different tasks. It ends with the last of them.
-pub struct Shared<T> {
-    at: *mut Counted<T>,
+/// `T` can be a `dyn Trait`: a `Shared<Circle>` becomes a `Shared<dyn Shape>` where that is needed.
+pub struct Shared<T: ?Sized> {
+    at: *const T,
 }
 
 impl<T> Shared<T> {
     pub fn new(value: T) -> Shared<T> {
-        let at = unsafe { ahom_sync_new(size_of::<Counted<T>>()) } as *mut Counted<T>;
-        unsafe { at.write(Counted { count: 1, weak: 1, value }) };
-        Shared { at }
+        let room = unsafe { ahom_sync_new(size_of::<Counts>() + size_of::<T>()) } as *mut Counts;
+        unsafe { room.write(Counts { count: 1, weak: 1 }) };
+        let at = unsafe { room.add(1) } as *mut T;
+        unsafe { at.write(value) };
+        Shared { at: at as *const T }
     }
 
+    /// The value itself, if this is the only owner. Otherwise it gives the owner back.
+    pub fn try_unwrap(self) -> Result<T, Shared<T>> {
+        let at = self.at;
+        if !unsafe { ahom_sync_change(&mut (*counts(at)).count, 1, 0) } {
+            return Err(self);
+        }
+        let value = unsafe { at.read() };
+        // There is no owner any more, so nothing may happen at the end of this one.
+        let room = unsafe { ahom_sync_new(size_of::<Shared<T>>()) };
+        unsafe { (room as *mut Shared<T>).write(self) };
+        unsafe { ahom_sync_delete(room, size_of::<Shared<T>>()) };
+        release(at);
+        Ok(value)
+    }
+}
+
+impl<T: ?Sized> Shared<T> {
     pub fn get(&self) -> &T {
-        unsafe { &(*self.at).value }
+        unsafe { &*self.at }
     }
 
     /// Whether there is no other owner now.
@@ -61,7 +81,7 @@ impl<T> Shared<T> {
 
     /// How many owners there are now.
     pub fn strong_count(&self) -> usize {
-        unsafe { ahom_sync_load(&(*self.at).count) }
+        unsafe { ahom_sync_load(&(*counts(self.at)).count) }
     }
 
     /// Whether both own the same value, and not just equal ones.
@@ -71,34 +91,20 @@ impl<T> Shared<T> {
 
     /// A way to the value that does not keep it, as for a child that knows its parent.
     pub fn downgrade(&self) -> Weak<T> {
-        unsafe { ahom_sync_add(&mut (*self.at).weak, 1) };
+        unsafe { ahom_sync_add(&mut (*counts(self.at)).weak, 1) };
         Weak { at: self.at }
-    }
-
-    /// The value itself, if this is the only owner. Otherwise it gives the owner back.
-    pub fn try_unwrap(self) -> Result<T, Shared<T>> {
-        let at = self.at;
-        if !unsafe { ahom_sync_change(&mut (*at).count, 1, 0) } {
-            return Err(self);
-        }
-        let value = unsafe { (&(*at).value as *const T).read() };
-        // There is no owner any more, so nothing may happen at the end of this one.
-        let room = unsafe { ahom_sync_new(size_of::<Shared<T>>()) };
-        unsafe { (room as *mut Shared<T>).write(self) };
-        unsafe { ahom_sync_delete(room, size_of::<Shared<T>>()) };
-        release(at);
-        Ok(value)
     }
 
     /// The value to change it, if nobody else has a way to it.
     pub fn get_mut(&mut self) -> Option<&mut T> {
+        let counts = counts(self.at);
         // Without an owner, no other way to the value can begin.
-        if !unsafe { ahom_sync_change(&mut (*self.at).count, 1, 0) } {
+        if !unsafe { ahom_sync_change(&mut (*counts).count, 1, 0) } {
             return None;
         }
-        let alone = unsafe { ahom_sync_load(&(*self.at).weak) } == 1;
-        unsafe { ahom_sync_add(&mut (*self.at).count, 1) };
-        if alone { Some(unsafe { &mut (*self.at).value }) } else { None }
+        let alone = unsafe { ahom_sync_load(&(*counts).weak) } == 1;
+        unsafe { ahom_sync_add(&mut (*counts).count, 1) };
+        if alone { Some(unsafe { &mut *(self.at as *mut T) }) } else { None }
     }
 }
 
@@ -108,19 +114,24 @@ impl<T: Clone> Shared<T> {
         if self.get_mut().is_none() {
             *self = Shared::new(self.get().clone());
         }
-        unsafe { &mut (*self.at).value }
+        unsafe { &mut *(self.at as *mut T) }
     }
+}
+
+fn counts<T: ?Sized>(at: *const T) -> *mut Counts {
+    unsafe { (at as *mut Counts).offset(-1) }
 }
 
 /// Gives the memory back after the last way to it.
-fn release<T>(at: *mut Counted<T>) {
+fn release<T: ?Sized>(at: *const T) {
+    let counts = counts(at);
     // Adding the largest number takes one away.
-    if unsafe { ahom_sync_add(&mut (*at).weak, usize::MAX) } == 0 {
-        unsafe { ahom_sync_delete(at as *mut u8, size_of::<Counted<T>>()) };
+    if unsafe { ahom_sync_add(&mut (*counts).weak, usize::MAX) } == 0 {
+        unsafe { ahom_sync_delete(counts as *mut u8, size_of::<Counts>() + host_size(at)) };
     }
 }
 
-impl<T> Deref for Shared<T> {
+impl<T: ?Sized> Deref for Shared<T> {
     type Target = T;
 
     fn deref(&self) -> &T {
@@ -128,15 +139,15 @@ impl<T> Deref for Shared<T> {
     }
 }
 
-impl<T> AsRef<T> for Shared<T> {
+impl<T: ?Sized> AsRef<T> for Shared<T> {
     fn as_ref(&self) -> &T {
         self.get()
     }
 }
 
-impl<T> Clone for Shared<T> {
+impl<T: ?Sized> Clone for Shared<T> {
     fn clone(&self) -> Shared<T> {
-        unsafe { ahom_sync_add(&mut (*self.at).count, 1) };
+        unsafe { ahom_sync_add(&mut (*counts(self.at)).count, 1) };
         Shared { at: self.at }
     }
 }
@@ -159,60 +170,62 @@ impl<T: Eq> Eq for Shared<T> {
     }
 }
 
-impl<T: Debug> Debug for Shared<T> {
+impl<T: Debug + ?Sized> Debug for Shared<T> {
     fn debug(&self) -> String {
         self.get().debug()
     }
 }
 
-impl<T: Display> Display for Shared<T> {
+impl<T: Display + ?Sized> Display for Shared<T> {
     fn to_string(&self) -> String {
         self.get().to_string()
     }
 }
 
-impl<T> Drop for Shared<T> {
+impl<T: ?Sized> Drop for Shared<T> {
     fn drop(&mut self) {
-        if unsafe { ahom_sync_add(&mut (*self.at).count, usize::MAX) } == 0 {
-            drop(unsafe { (&(*self.at).value as *const T).read() });
+        if unsafe { ahom_sync_add(&mut (*counts(self.at)).count, usize::MAX) } == 0 {
+            unsafe { host_end(self.at) };
             release(self.at);
         }
     }
 }
 
 /// A way to the value of a `Shared` that does not keep it.
-pub struct Weak<T> {
+pub struct Weak<T: ?Sized> {
     /// Null if there never was a value.
-    at: *mut Counted<T>,
+    at: *const T,
 }
 
 impl<T> Weak<T> {
     /// One that leads nowhere.
     pub fn new() -> Weak<T> {
-        Weak { at: 0 as *mut Counted<T> }
+        Weak { at: 0 as *const T }
     }
+}
 
+impl<T: ?Sized> Weak<T> {
     /// One more owner of the value, if it is still there.
     pub fn upgrade(&self) -> Option<Shared<T>> {
         if self.at as usize == 0 {
             return None;
         }
         loop {
-            let n = unsafe { ahom_sync_load(&(*self.at).count) };
+            let n = unsafe { ahom_sync_load(&(*counts(self.at)).count) };
             if n == 0 {
                 return None;
             }
-            if unsafe { ahom_sync_change(&mut (*self.at).count, n, n + 1) } {
+            if unsafe { ahom_sync_change(&mut (*counts(self.at)).count, n, n + 1) } {
                 return Some(Shared { at: self.at });
             }
         }
     }
 }
 
-impl<T> Clone for Weak<T> {
+impl<T: ?Sized> Clone for Weak<T> {
     fn clone(&self) -> Weak<T> {
         if self.at as usize != 0 {
-            unsafe { ahom_sync_add(&mut (*self.at).weak, 1) };
+            unsafe { ahom_sync_add(&mut (*counts(self.at)).weak, 1) };
         }
         Weak { at: self.at }
     }
@@ -224,13 +237,13 @@ impl<T> Default for Weak<T> {
     }
 }
 
-impl<T> Debug for Weak<T> {
+impl<T: ?Sized> Debug for Weak<T> {
     fn debug(&self) -> String {
         "(Weak)".to_string()
     }
 }
 
-impl<T> Drop for Weak<T> {
+impl<T: ?Sized> Drop for Weak<T> {
     fn drop(&mut self) {
         if self.at as usize != 0 {
             release(self.at);

@@ -1157,6 +1157,12 @@ fn not_in_table(ck: &Checker, name: &str, f: FnId) -> Option<String> {
 
 impl Checker {
     pub fn dyn_ty(&mut self, bounds: &[Type], span: Span, within: &mut TyScope) -> Ty {
+        // `+ Owned` says that it holds nothing borrowed, which `Type::lasting` finds.
+        let mut marked: Vec<Type> = Vec::new();
+        if bounds.len() > 1 {
+            marked = bounds.iter().filter(|b| !b.is_owned()).cloned().collect();
+        }
+        let bounds = if marked.is_empty() { bounds } else { &marked[..] };
         let [one] = bounds else {
             let message = "`dyn` takes one trait; combine several in a new trait";
             let mut d = Diagnostic::error("E0002", span, message);

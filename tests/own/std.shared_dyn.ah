@@ -1,0 +1,144 @@
+//# services: run
+use std::sync::{Shared, Weak};
+
+trait Repo {
+    fn get(&self, id: usize) -> Option<String>;
+
+    fn add(&mut self, name: &str);
+}
+
+trait Mail {
+    fn send(&self, to: &str) -> bool;
+}
+
+struct Memory(Vec<String>);
+
+impl Repo for Memory {
+    fn get(&self, id: usize) -> Option<String> {
+        self.0.get(id).cloned()
+    }
+
+    fn add(&mut self, name: &str) {
+        self.0.push(name.to_string());
+    }
+}
+
+struct Out {
+    least: usize,
+}
+
+impl Mail for Out {
+    fn send(&self, to: &str) -> bool {
+        to.len() >= self.least
+    }
+}
+
+struct Users {
+    repo: Shared<dyn Repo>,
+    mail: Shared<dyn Mail>,
+}
+
+impl Users {
+    fn new(repo: Shared<dyn Repo>, mail: Shared<dyn Mail>) -> Self {
+        Self { repo, mail }
+    }
+
+    fn greet(&self, id: usize) -> bool {
+        self.repo.get(id).is_some_and(|name| self.mail.send(&name))
+    }
+}
+
+struct App {
+    users: Users,
+    others: Vec<Shared<dyn Repo>>,
+}
+
+impl App {
+    fn new(users: Users, first: Shared<dyn Repo>) -> App {
+        App { users, others: Vec::from([first]) }
+    }
+}
+
+fn main() {
+    let memory = Shared::new(Memory(Vec::from(["ann".to_string(), "bo".to_string()])));
+    let app = App::new(Users::new(memory.clone(), Shared::new(Out { least: 3 })), memory.clone());
+    println("{app.users.greet(0)} {app.users.greet(1)} {app.users.greet(2)}");
+    println("{app.others[0].get(1):?} {memory.strong_count()}");
+    let mut alone: Shared<dyn Repo> = Shared::new(Memory(Vec::new()));
+    if let Some(repo) = alone.get_mut() {
+        repo.add("cy");
+    }
+    let way: Weak<dyn Repo> = alone.downgrade();
+    println("{alone.get(0):?} {alone.get_mut().is_none()}");
+    drop(alone);
+    println("{way.upgrade().is_none()}");
+}
+
+//= true false false
+//= Some("bo") 3
+//= Some("cy") true
+//= true
+
+//# conversions: run
+use std::sync::{Shared, Weak};
+
+trait Shape {
+    fn area(&self) -> i32;
+}
+
+trait Named: Shape {
+    fn name(&self) -> String {
+        "{self.area()} units"
+    }
+}
+
+struct Square(i32);
+
+impl Shape for Square {
+    fn area(&self) -> i32 {
+        self.0 * self.0
+    }
+}
+
+impl Named for Square {}
+
+fn total(all: &[Shared<dyn Shape>]) -> i32 {
+    all.iter().map(|s| s.area()).sum()
+}
+
+fn main() {
+    let named: Shared<dyn Named> = Shared::new(Square(3));
+    let shape: Shared<dyn Shape> = named.clone();
+    println("{named.name()} {shape.area()} {shape.strong_count()}");
+    println("{total(&[shape, Shared::new(Square(2)), named as Shared<dyn Shape>])}");
+    let add: Shared<dyn Fn(i32) -> i32> = Shared::new(|x| x + 1);
+    println("{add(2)} {size_of::<Shared<dyn Shape>>()} {size_of::<Shared<Square>>()}");
+}
+
+//= 9 units 9 2
+//= 22
+//= 3 24 16
+
+//# borrowed: error E0408 does not live long enough
+use std::sync::Shared;
+
+trait Text {
+    fn text(&self) -> &str;
+}
+
+struct Held {
+    text: &str,
+}
+
+impl Text for Held {
+    fn text(&self) -> &str {
+        self.text
+    }
+}
+
+fn make() -> Shared<dyn Text> {
+    let s = "a".to_string();
+    Shared::new(Held { text: &s })
+}
+
+fn main() {}

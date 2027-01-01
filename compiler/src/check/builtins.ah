@@ -179,6 +179,8 @@ impl Body {
                 (Vec::from([Ty::Range(Box::new(t))]), Ty::Tuple(has))
             }
             (Builtin::HostNumber, _) => (Vec::from([self.any(span)]), Ty::Bool),
+            (Builtin::HostEnd, _) => (Vec::from([self.any(span)]), Ty::unit()),
+            (Builtin::HostSize, _) => (Vec::from([self.any(span)]), Ty::Int(IntTy::Usize)),
             (Builtin::HostType, _) => (Vec::from([self.any(span)]), Ty::Int(IntTy::U64)),
             (Builtin::HostBits, _) => (Vec::from([self.any(span)]), self.any(span)),
             (Builtin::Panic, _) => (Vec::from([Ty::str_ref()]), Ty::Never),
@@ -275,6 +277,16 @@ impl Body {
                 _ => None,
             }) {
             return Some(self.search(place, name, by, args, span));
+        }
+        if items.is_some() && n == "get" && args.len() == 1 && self.is_range(&args[0]) {
+            let t = items.clone()?;
+            let list = self.borrow(place.clone(), false);
+            let list = self.coerce(list, &Ty::Ref(false, Box::new(Ty::Slice(Box::new(t.clone())))));
+            let at = self.check(&args[0], &Ty::Range(Box::new(usize)));
+            let f = self.ck.library("list", "part");
+            let targs = Vec::from([t]);
+            let (_, ret) = self.signature(f, &targs, span);
+            return Some(mk(ExprKind::Call(f, targs, Vec::from([list, at])), ret, span));
         }
         let one = |t: &Ty| Vec::from([t.clone().shared()]);
         let (b, by, params, ret, cap) = match (&ty, n) {
@@ -425,6 +437,22 @@ impl Body {
 }
 
 impl Body {
+    /// Whether an argument is a range, or a variable with one.
+    fn is_range(&self, arg: &ast::Expr) -> bool {
+        match &arg.kind {
+            ast::ExprKind::Range { .. } => true,
+            ast::ExprKind::Paren(e) => self.is_range(e),
+            ast::ExprKind::Path(p) if p.segments.len() == 1 => {
+                let Some(id) = self.find_local(&p.segments[0].ident.name) else { return false };
+                (match self.at(&self.locals[id].ty) {
+                    Ty::Range(_) => true,
+                    _ => false,
+                })
+            }
+            _ => false,
+        }
+    }
+
     /// Looks for something in a text. For another text there is a builtin, and for characters,
     /// lists of them and closures a function `by` of the library.
     fn search(

@@ -618,7 +618,31 @@ impl Checker {
         let before = found.len();
         crate::check::flow::check_fn(self, shared, id, &mut f, found);
         Self::explain(&mut found[before..], self.fns[id].derived);
+        self.suspect(&mut found[before..], id);
         self.fns[id].out = Some(f);
+    }
+
+    /// Points at a `dyn` in a type of the function if that may be why it seems to keep a borrow.
+    fn suspect(&self, found: &mut [Diagnostic], id: FnId) {
+        for d in found.iter_mut().filter(|d| d.code == "E0409") {
+            let f = &self.fns[id];
+            let mut seen = Vec::new();
+            let field = [&f.ret]
+                .into_iter()
+                .chain(&f.params)
+                .find_map(|t| crate::check::region::hiding_field(self, t, &mut seen));
+            *d = self.may_hide(d.clone(), &field);
+        }
+    }
+
+    /// Explains that the `dyn` in a field may be what holds a borrow.
+    pub fn may_hide(&self, d: Diagnostic, field: &Option<(AdtId, Span)>) -> Diagnostic {
+        let Some((adt, span)) = field else { return d };
+        let name = &self.adts[*adt].name;
+        d.see(
+            *span,
+            "a `dyn` value in `{name}` can hold references",
+        ).help("if it never does, add `+ Owned` to that `dyn` type")
     }
 
     /// Checks moves, once everything has its type.
@@ -1053,8 +1077,7 @@ impl Checker {
             let Some(d) = &ast.params[args.len()].default else {
                 // The library itself has no defaults.
                 if let Def::Adt(id) = def
-                    && self.adts[id].name == "ControlFlow"
-                    && self.adts[id].module == PRELUDE {
+                    && self.adts[id].name == "ControlFlow" && self.adts[id].module == PRELUDE {
                     args.push(Ty::unit());
                 }
                 return;
@@ -1511,6 +1534,8 @@ impl Checker {
                     "host_ends" => Builtin::HostEnds,
                     "host_number" => Builtin::HostNumber,
                     "host_type" => Builtin::HostType,
+                    "host_end" => Builtin::HostEnd,
+                    "host_size" => Builtin::HostSize,
                     "host_print" => Builtin::Print,
                     "host_eprint" => Builtin::Eprint,
                     "panic" => Builtin::Panic,
@@ -1710,6 +1735,16 @@ impl Checker {
     }
 
     /// Something in a module of `std`, which can be private there.
+    /// What a `Shared` or a `Weak` leads to.
+    pub fn shared_of(&self, ty: &Ty) -> Option<&Ty> from ty {
+        let Ty::Adt(id, args) = ty else { return None };
+        let name = self.adts[*id].name.as_str();
+        if name != "Shared" && name != "Weak" || self.std_def("sync", name) != Some(Def::Adt(*id)) {
+            return None;
+        }
+        args.first()
+    }
+
     pub fn std_def(&self, module: &str, name: &str) -> Option<Def> {
         let mut m = PRELUDE;
         for name in ["std", module] {
@@ -2890,7 +2925,7 @@ impl Checker {
                     Ty::Error
                 }
             },
-            TypeKind::Ptr(m, t) => Ty::Ptr(*m, Box::new(self.sized_ty(t, within))),
+            TypeKind::Ptr(m, t) => Ty::Ptr(*m, Box::new(self.ty(t, within))),
             TypeKind::Fn(ps, r) => {
                 let ps = ps.iter().map(|t| self.sized_ty(t, within)).collect();
                 let r = r.as_ref().map_or(Ty::unit(), |t| self.sized_ty(t, within));
@@ -3096,7 +3131,12 @@ impl Checker {
             }
             let ty = self.generic_arg(a, kinds.get(tys.len()).and_then(|k| *k), within);
             // What a box holds can have any size.
-            if let GenericArg::Type(t) = a && def != Def::Box {
+            let any_size = (match def {
+                Def::Box => true,
+                Def::Adt(id) => self.adts[id].generics.get(tys.len()).is_some_and(|g| g.unsized),
+                _ => false,
+            });
+            if let GenericArg::Type(t) = a && !any_size {
                 self.sized_in(&ty, within, t.span);
             }
             tys.push(ty);

@@ -611,6 +611,66 @@ impl String {
     pub fn from_utf8(bytes: &[u8]) -> Option<String> {
         host_text(bytes)
     }
+
+    /// The same with a `\u{FFFD}` in place of each part that is not UTF-8.
+    pub fn from_utf8_lossy(bytes: &[u8]) -> String {
+        if let Some(text) = host_text(bytes) {
+            return text;
+        }
+        let mut out = String::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            let (n, whole) = character(bytes, i);
+            match host_text(&bytes[i..i + n]) {
+                Some(part) if whole => out.push_str(&part),
+                _ => out.push('\u{FFFD}'),
+            }
+            i += n;
+        }
+        out
+    }
+}
+
+/// How many bytes from `i` on belong to one character in UTF-8, and whether that is all of it.
+fn character(bytes: &[u8], i: usize) -> (usize, bool) {
+    // How long the character is, and what its second byte can be.
+    let (n, low, high) = match bytes[i] {
+        0..=0x7f => return (1, true),
+        0xc2..=0xdf => (2, 0x80, 0xbf),
+        0xe0 => (3, 0xa0, 0xbf),
+        0xed => (3, 0x80, 0x9f),
+        0xe1..=0xef => (3, 0x80, 0xbf),
+        0xf0 => (4, 0x90, 0xbf),
+        0xf4 => (4, 0x80, 0x8f),
+        0xf1..=0xf3 => (4, 0x80, 0xbf),
+        _ => return (1, false),
+    };
+    let mut good = 1;
+    while good < n && i + good < bytes.len() {
+        let b = bytes[i + good];
+        let fits = if good == 1 { b >= low && b <= high } else { b >= 0x80 && b <= 0xbf };
+        if !fits {
+            break;
+        }
+        good += 1;
+    }
+    (good, good == n)
+}
+
+impl str {
+    /// The text that UTF-8 bytes stand for, without a copy, or `None` if they are something else.
+    pub fn from_utf8(bytes: &[u8]) -> Option<&str> {
+        let mut i = 0;
+        while i < bytes.len() {
+            let (n, whole) = character(bytes, i);
+            if !whole {
+                return None;
+            }
+            i += n;
+        }
+        // Both are where something starts and how many bytes it has.
+        unsafe { Some(*(&bytes as *const &[u8] as *const &str)) }
+    }
 }
 
 /// `String::new` where it is a value.

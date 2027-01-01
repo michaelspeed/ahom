@@ -141,6 +141,12 @@ pub fn from_rust(name: &str) -> Option<&str> {
         "Chars" => "the iterator that `chars()` gives is an `Items<char>`",
         "str" => "what `std::str` has are methods of `&str` here",
         "Cow" => "a `String` is enough, or a `&str` that is made one only where it changes",
+        "RangeInclusive"
+        | "RangeFrom"
+        | "RangeTo"
+        | "RangeToInclusive"
+        | "RangeFull"
+        | "RangeBounds" => "all ranges are a `Range<T>`, also `1..=5` and `..3`",
         "upgrade" | "downgrade" => "`std::sync` has `Shared` and `Weak`",
         "PartialEq" => "`Eq` is all that `==` needs",
         "PartialOrd" => "`Ord` is all that `<` needs",
@@ -160,7 +166,8 @@ pub fn from_rust(name: &str) -> Option<&str> {
         | "AtomicBool"
         | "atomic" => "`std::sync::Atomic<T>` holds a number or `bool` that tasks can change",
         "compare_exchange_weak" => "write `compare_exchange(old, new)`",
-        "borrow_mut" | "borrow" | "lock" => "write `x.with(|v| ..)`",
+        "borrow" => "write `x.with(|v| ..)`; instead of a `Cow`, a `String` is enough",
+        "borrow_mut" | "lock" => "write `x.with(|v| ..)`",
         _ => return None,
     })
 }

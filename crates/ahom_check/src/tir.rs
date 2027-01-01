@@ -440,6 +440,10 @@ pub enum Builtin {
     HostSeed,
     /// The bits of a number as another kind of number: the low ones if there is less room.
     HostBits,
+    /// Ends the value that a raw pointer leads to.
+    HostEnd,
+    /// How large the value is that a raw pointer leads to.
+    HostSize,
     /// Whether a type is a number. The answer takes its place before a program is run.
     HostNumber,
     /// What a range has: start, end, whether there is a start and an end, and whether the end is
@@ -543,6 +547,8 @@ impl Builtin {
                 | HostHash
                 | HostSeed
                 | HostBits
+                | HostEnd
+                | HostSize
                 | HostNumber
                 | HostEnds
         )
@@ -550,7 +556,7 @@ impl Builtin {
 
     pub fn only_native(self) -> bool {
         use Builtin::*;
-        matches!(self, SizeOf | AsPtr | IsNull | PtrAdd | PtrRead | PtrWrite)
+        matches!(self, SizeOf | AsPtr | IsNull | PtrAdd | PtrRead | PtrWrite | HostEnd | HostSize)
     }
 }
 

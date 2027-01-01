@@ -3066,6 +3066,114 @@ pub trait ShrAssign<Rhs = Self> {
     fn shr_assign(&mut self, rhs: Rhs);
 }
 
+impl<T: Whole + Add<Output = T>> AddAssign for T {
+    fn add_assign(&mut self, rhs: T) {
+        *self = *self + rhs;
+    }
+}
+
+impl<T: Whole + Sub<Output = T>> SubAssign for T {
+    fn sub_assign(&mut self, rhs: T) {
+        *self = *self - rhs;
+    }
+}
+
+impl<T: Whole + Mul<Output = T>> MulAssign for T {
+    fn mul_assign(&mut self, rhs: T) {
+        *self = *self * rhs;
+    }
+}
+
+impl<T: Whole + Div<Output = T>> DivAssign for T {
+    fn div_assign(&mut self, rhs: T) {
+        *self = *self / rhs;
+    }
+}
+
+impl<T: Whole + Rem<Output = T>> RemAssign for T {
+    fn rem_assign(&mut self, rhs: T) {
+        *self = *self % rhs;
+    }
+}
+
+impl<T: Whole + BitAnd<Output = T>> BitAndAssign for T {
+    fn bitand_assign(&mut self, rhs: T) {
+        *self = *self & rhs;
+    }
+}
+
+impl<T: Whole + BitOr<Output = T>> BitOrAssign for T {
+    fn bitor_assign(&mut self, rhs: T) {
+        *self = *self | rhs;
+    }
+}
+
+impl<T: Whole + BitXor<Output = T>> BitXorAssign for T {
+    fn bitxor_assign(&mut self, rhs: T) {
+        *self = *self ^ rhs;
+    }
+}
+
+impl AddAssign for f32 {
+    fn add_assign(&mut self, rhs: f32) {
+        *self = *self + rhs;
+    }
+}
+
+impl AddAssign for f64 {
+    fn add_assign(&mut self, rhs: f64) {
+        *self = *self + rhs;
+    }
+}
+
+impl SubAssign for f32 {
+    fn sub_assign(&mut self, rhs: f32) {
+        *self = *self - rhs;
+    }
+}
+
+impl SubAssign for f64 {
+    fn sub_assign(&mut self, rhs: f64) {
+        *self = *self - rhs;
+    }
+}
+
+impl MulAssign for f32 {
+    fn mul_assign(&mut self, rhs: f32) {
+        *self = *self * rhs;
+    }
+}
+
+impl MulAssign for f64 {
+    fn mul_assign(&mut self, rhs: f64) {
+        *self = *self * rhs;
+    }
+}
+
+impl DivAssign for f32 {
+    fn div_assign(&mut self, rhs: f32) {
+        *self = *self / rhs;
+    }
+}
+
+impl DivAssign for f64 {
+    fn div_assign(&mut self, rhs: f64) {
+        *self = *self / rhs;
+    }
+}
+
+impl RemAssign for f32 {
+    fn rem_assign(&mut self, rhs: f32) {
+        *self = *self % rhs;
+    }
+}
+
+impl RemAssign for f64 {
+    fn rem_assign(&mut self, rhs: f64) {
+        *self = *self % rhs;
+    }
+}
+
 /// Can be looked at as a `T`, as in `fn open<P: AsRef<str>>(path: P)`, which takes a `String` as
 /// well as a `&str`.
 pub trait AsRef<T: ?Sized> {

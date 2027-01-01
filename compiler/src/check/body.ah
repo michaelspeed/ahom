@@ -790,7 +790,12 @@ impl Body {
                     let found = self.ck.project(&ty, &tr, name);
                     if !self.unify(wanted, &found) {
                         let message = "`{self.show(&ty)}::{name}` is {self.quote(&found)} here, not {self.quote(wanted)}";
-                        self.error("E0201", span, message);
+                        let mut d = Diagnostic::error("E0201", span, message);
+                        let (found, wanted) = (self.at(&found), self.at(wanted));
+                        if let Ty::Ref(_, t) = &found && self.at(t) == wanted {
+                            d = d.help("go through copies of the items: `.iter().cloned()`");
+                        }
+                        self.ck.diags.push(d);
                     }
                 }
             }
@@ -945,10 +950,7 @@ impl Body {
                 _,
             ) if self.full(t)
                 == self.full(&f) => { d.help("borrow it with `{if *m { "&mut " } else { "&" }}`") }
-            (
-                Ty::Ref(false, t),
-                Ty::Vec(_) | Ty::Array(..) | Ty::String,
-            ) if (match self.at(t) {
+            (Ty::Ref(false, t), Ty::Vec(_) | Ty::Array(..) | Ty::String) if (match self.at(t) {
                 Ty::Slice(_) | Ty::Str => true,
                 _ => false,
             }) => { d.help("borrow it with `&`") }
@@ -994,18 +996,24 @@ impl Body {
             let span = e.span;
             return mk(ExprKind::Unsize(Box::new(e)), to, span);
         }
-        if let (Ty::Box(goal), Ty::Box(inner)) = (&to, &from) && self.up(inner, goal) {
-            return self.to_dyn(e, inner, to.clone());
-        }
-        if let (Ty::Box(goal), Ty::Box(inner)) = (&to, &from)
-            && let (Ty::Dyn(..), false) = (
-                self.at(goal),
-                (match self.at(inner) {
-                    Ty::Dyn(..) | Ty::Infer(_) | Ty::Error => true,
-                    _ => false,
-                }),
-            ) {
-            return self.to_dyn(e, inner, to.clone());
+        // A `Box` or a `Shared` of a value becomes one of a `dyn Trait`.
+        let ends = match (&to, &from) {
+            (Ty::Box(goal), Ty::Box(inner)) => Some(((**goal).clone(), (**inner).clone())),
+            (Ty::Adt(a, _), Ty::Adt(b, _)) if a == b => {
+                let goal = self.ck.shared_of(&to).cloned();
+                goal.and_then(|g| Some((g, self.ck.shared_of(&from)?.clone())))
+            }
+            _ => None,
+        };
+        if let Some((goal, inner)) = ends && let Ty::Dyn(..) = self.at(&goal) {
+            self.close_number(&inner);
+            if self.up(&inner, &goal)
+                    || !(match self.at(&inner) {
+                        Ty::Dyn(..) | Ty::Infer(_) | Ty::Error => true,
+                        _ => false,
+                    }) {
+                return self.to_dyn(e, &inner, to.clone());
+            }
         }
         if let (Ty::Ref(false, t), Ty::Ref(_, u)) = (&to, &from)
             && self.at(t) == Ty::str_ref()
@@ -1148,7 +1156,10 @@ impl Body {
     /// Turns a reference or box into one of a `dyn Trait`.
     pub fn to_dyn(&mut self, e: Expr, inner: &Ty, to: Ty) -> Expr {
         let span = e.span;
-        let (Ty::Ref(_, goal) | Ty::Box(goal)) = &to else { panic("unreachable") };
+        let goal = match &to {
+            Ty::Ref(_, goal) | Ty::Box(goal) => &**goal,
+            _ => self.ck.shared_of(&to).expect("something that leads to a `dyn`"),
+        };
         let Ty::Dyn(tr, assoc) = self.full(goal) else { panic("unreachable") };
         self.goals.push(Goal::Holds(Pred { ty: inner.clone(), tr, assoc }, span));
         if !(match self.at(inner) {
@@ -1920,7 +1931,11 @@ impl Body {
             A::Cast(e, t) => {
                 let (to, refined) = self.refined_ty(t);
                 let mut e = self.expr(e, None);
-                if let Ty::Box(t) | Ty::Ref(_, t) = &to && let Ty::Dyn(..) = self.at(t) {
+                let goal = match &to {
+                    Ty::Box(t) | Ty::Ref(_, t) => Some(&**t),
+                    _ => self.ck.shared_of(&to),
+                };
+                if let Some(t) = goal && let Ty::Dyn(..) = self.at(t) {
                     return self.coerce(e, &to);
                 }
                 let pointer = (match to {
@@ -2609,6 +2624,9 @@ impl Body {
         let b = self.expr(b, hint.as_ref());
         let given_b = self.user_ref(&b);
         let b = self.peel(b);
+        if !op.is_comparison() {
+            self.settle_any(&a.ty);
+        }
         let (mut at, bt) = (self.at(&a.ty), self.at(&b.ty));
         if op.is_comparison() {
             let (mut a, mut b) = (a, b);
@@ -2662,6 +2680,13 @@ impl Body {
                 let (x, y) = (x.as_ref().unwrap_or(&a), y.as_ref().unwrap_or(&b));
                 let tr = TraitRef { id: op_trait(op), args: Vec::from([self.full(&y.ty)]) };
                 if let Answer::Yes(_) = self.ck.solve(&self.full(&x.ty), &tr) {
+                    return self.op_call(tr.id, Vec::from([x.clone(), y.clone()]), span);
+                }
+            }
+            // Where the type of a number is open, no `impl` is certain yet.
+            if let (Some(x), Some(y)) = (&given_a, &given_b) {
+                let tr = TraitRef { id: op_trait(op), args: Vec::from([self.full(&y.ty)]) };
+                if let Answer::Maybe(_) = self.ck.solve(&self.full(&x.ty), &tr) {
                     return self.op_call(tr.id, Vec::from([x.clone(), y.clone()]), span);
                 }
             }
@@ -2898,6 +2923,7 @@ impl Body {
             None => self.check(value, &ty),
             Some(op) => {
                 let ty = target.ty.clone();
+                self.settle_any(&ty);
                 let shift = (match op {
                     BinOp::Shl | BinOp::Shr => true,
                     _ => false,
@@ -3487,6 +3513,13 @@ impl Body {
         }
     }
 
+    /// Finds out what a type is if nothing is known of it, and leaves the types of numbers open.
+    fn settle_any(&mut self, ty: &Ty) {
+        if let Ty::Infer(v) = self.at(ty) && self.vars[v].kind == VarKind::Any {
+            self.settle_now(ty);
+        }
+    }
+
     /// The same where the type has to be known now. Numbers that what is left depends on get the type
     /// that they would have in the end.
     fn settle_now(&mut self, ty: &Ty) {
@@ -3729,6 +3762,28 @@ impl Body {
         out
     }
 
+    /// Looks at the argument of a call after an error. What a closure gets is not known then, so
+    /// mistakes in it would mean nothing.
+    fn after_error(&mut self, e: &ast::Expr) {
+        let before = self.ck.diags.len();
+        self.expr(e, None);
+        if let ast::ExprKind::Closure { .. } = e.kind {
+            self.ck.diags.truncate(before);
+        }
+    }
+
+    /// The `dyn Fn(..)` that a closure becomes in a call such as `Shared::new(|x| x + 1)`.
+    fn shared_closure(&self, wanted: Option<&Ty>, ret: &Ty, args: &[ast::Expr]) -> Option<Ty> {
+        let [ast::Expr { kind: ast::ExprKind::Closure { .. }, .. }] = args else { return None };
+        self.ck.shared_of(&self.full(ret))?;
+        let wanted = self.full(wanted?);
+        let goal = self.ck.shared_of(&wanted)?;
+        match goal {
+            Ty::Dyn(..) => Some(goal.clone()),
+            _ => None,
+        }
+    }
+
     /// Lets the arguments of a call know that a list or box is wanted that holds `dyn` values: the
     /// result cannot be converted later. `Box<dyn T>` itself can.
     pub fn expect_dyn(&mut self, wanted: Option<&Ty>, ret: &Ty) {
@@ -3740,7 +3795,7 @@ impl Body {
         });
         let inside = (match &wanted {
             Ty::Box(t) | Ty::Ref(_, t) => !is_dyn(t),
-            _ => true,
+            t => !self.ck.shared_of(t).is_some_and(is_dyn),
         });
         if inside && wanted.any(is_dyn) && could_match(&wanted, &self.full(ret)) {
             self.unify(&wanted, ret);
@@ -3849,7 +3904,14 @@ impl Body {
                 let (needs, name) = (f.needs.clone(), f.name.clone());
                 self.check_needs(&needs, &name, span);
                 self.expect_dyn(wanted, &ret);
-                let mut args = self.arguments(args, &params, span);
+                let mut args = match self.shared_closure(wanted, &ret, args) {
+                    Some(goal) => {
+                        // `Shared<dyn Fn(i32)>` tells a closure what its parameters are.
+                        let f = self.expr(&args[0], Some(&goal));
+                        Vec::from([self.coerce(f, &params[0])])
+                    }
+                    None => self.arguments(args, &params, span),
+                };
                 args.extend(self.given(&needs, span));
                 self.progress();
                 mk(ExprKind::Call(id, targs, args), ret, span)
@@ -3893,7 +3955,7 @@ impl Body {
                     f = mk(ExprKind::Deref(Box::new(f)), *t, s);
                 }
                 Ty::Error | Ty::Never => {
-                    args.iter().for_each(|a| drop(self.expr(a, None)));
+                    args.iter().for_each(|a| self.after_error(a));
                     return self.err(span);
                 }
                 Ty::Infer(_) => return self.unknown(f.span),
@@ -4284,7 +4346,7 @@ impl Body {
             place.ty = self.at(&place.ty);
             let ty = place.ty.clone();
             if ty == Ty::Error {
-                args.iter().for_each(|a| drop(self.expr(a, None)));
+                args.iter().for_each(|a| self.after_error(a));
                 return self.err(span);
             }
             // The library has some of these as well, for paths such as `Vec::len`.
@@ -4302,7 +4364,18 @@ impl Body {
             if known && let Some(e) = self.builtin_method(&place, name, args, span) {
                 return e;
             }
-            if let Some((true, id, impl_args)) = self.find_impl(&ty, &name.name, span) {
+            // `repo.get(id)` is about the value, as the `get` of a `Shared` takes nothing. A
+            // `dyn` can have one too.
+            let of_value = name.name == "get"
+                && self.ck.shared_of(&ty).is_some_and(|t| {
+                    !args.is_empty()
+                        || (match self.at(t) {
+                            Ty::Dyn(..) => true,
+                            _ => false,
+                        })
+                });
+            if !of_value
+                && let Some((true, id, impl_args)) = self.find_impl(&ty, &name.name, span) {
                 return self.user_method(id, impl_args, place, name, targs, args, span);
             }
             if let Some(e) = self.builtin_method(&place, name, args, span) {
@@ -4320,6 +4393,7 @@ impl Body {
             if let (Ty::Ref(_, inner), [tr]) = (&ty, &found[..]) {
                 // `x.next()` with `x: &mut I` is about `I`, although `&mut I` has `next` as well.
                 let id = self.ck.traits[tr.id].function(&name.name);
+                self.settle_now(inner);
                 self.close_number(inner);
                 let by_ref = (match self.ck.fns[id].self_kind {
                     Some(SelfKind::Ref(_)) => true,

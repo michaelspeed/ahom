@@ -388,7 +388,15 @@ pub enum TypeKind {
 }
 
 impl Type {
-    /// Whether there is a `&static T` in this type.
+    /// Whether this is the trait `Owned`, as in `dyn Shape + Owned`.
+    pub fn is_owned(&self) -> bool {
+        match &self.kind {
+            TypeKind::Path(p) => p.segments.last().is_some_and(|s| s.ident.name == "Owned"),
+            _ => false,
+        }
+    }
+
+    /// Whether there is a `&static T` in this type, or a `dyn T + Owned`.
     pub fn lasting(&self) -> bool {
         let of = |ts: &[Type]| ts.iter().any(|t| t.lasting());
         let path = |p: &Path| {
@@ -407,7 +415,8 @@ impl Type {
             | TypeKind::Ptr(_, t)
             | TypeKind::Slice(t)
             | TypeKind::Array(t, _) => t.lasting(),
-            TypeKind::Tuple(ts) | TypeKind::Dyn(ts) | TypeKind::Impl(ts) => of(ts),
+            TypeKind::Dyn(ts) => of(ts) || ts.iter().any(|t| t.is_owned()),
+            TypeKind::Tuple(ts) | TypeKind::Impl(ts) => of(ts),
             TypeKind::Fn(ts, ret)
             | TypeKind::FnTrait(
                 _,

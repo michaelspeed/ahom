@@ -2107,6 +2107,78 @@ impl<K: Hash + Eq, V> Extend<(K, V)> for HashMap<K, V> {
     }
 }
 
+/// The values that both have: `&a & &b`.
+impl<T: Hash + Eq + Clone> BitAnd<&HashSet<T>> for &HashSet<T> {
+    type Output = HashSet<T>;
+
+    fn bitand(self, other: &HashSet<T>) -> HashSet<T> {
+        HashSet::from(self.intersection(other).cloned())
+    }
+}
+
+/// The values that at least one of the two has: `&a | &b`.
+impl<T: Hash + Eq + Clone> BitOr<&HashSet<T>> for &HashSet<T> {
+    type Output = HashSet<T>;
+
+    fn bitor(self, other: &HashSet<T>) -> HashSet<T> {
+        HashSet::from(self.union(other).cloned())
+    }
+}
+
+/// The values that only the first one has: `&a - &b`.
+impl<T: Hash + Eq + Clone> Sub<&HashSet<T>> for &HashSet<T> {
+    type Output = HashSet<T>;
+
+    fn sub(self, other: &HashSet<T>) -> HashSet<T> {
+        HashSet::from(self.difference(other).cloned())
+    }
+}
+
+/// The values that only one of the two has: `&a ^ &b`.
+impl<T: Hash + Eq + Clone> BitXor<&HashSet<T>> for &HashSet<T> {
+    type Output = HashSet<T>;
+
+    fn bitxor(self, other: &HashSet<T>) -> HashSet<T> {
+        HashSet::from(self.symmetric_difference(other).cloned())
+    }
+}
+
+/// The values that both have: `&a & &b`.
+impl<T: Ord + Clone> BitAnd<&BTreeSet<T>> for &BTreeSet<T> {
+    type Output = BTreeSet<T>;
+
+    fn bitand(self, other: &BTreeSet<T>) -> BTreeSet<T> {
+        BTreeSet::from(self.intersection(other).cloned())
+    }
+}
+
+/// The values that at least one of the two has: `&a | &b`.
+impl<T: Ord + Clone> BitOr<&BTreeSet<T>> for &BTreeSet<T> {
+    type Output = BTreeSet<T>;
+
+    fn bitor(self, other: &BTreeSet<T>) -> BTreeSet<T> {
+        BTreeSet::from(self.union(other).cloned())
+    }
+}
+
+/// The values that only the first one has: `&a - &b`.
+impl<T: Ord + Clone> Sub<&BTreeSet<T>> for &BTreeSet<T> {
+    type Output = BTreeSet<T>;
+
+    fn sub(self, other: &BTreeSet<T>) -> BTreeSet<T> {
+        BTreeSet::from(self.difference(other).cloned())
+    }
+}
+
+/// The values that only one of the two has: `&a ^ &b`.
+impl<T: Ord + Clone> BitXor<&BTreeSet<T>> for &BTreeSet<T> {
+    type Output = BTreeSet<T>;
+
+    fn bitxor(self, other: &BTreeSet<T>) -> BTreeSet<T> {
+        BTreeSet::from(self.symmetric_difference(other).cloned())
+    }
+}
+
 impl<T: Hash + Eq> Extend<T> for HashSet<T> {
     fn extend<I: IntoIterator<Item = T>>(&mut self, items: I) {
         for x in items {

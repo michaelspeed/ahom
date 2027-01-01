@@ -84,6 +84,40 @@ impl Gen {
                 self.expr(&es[0], Want::Mem(out))?;
                 return Ok(self.unit(want));
             }
+            B::HostEnd | B::HostSize => {
+                let (at, ty) = self.operand(&es[0])?;
+                let Ty::Ptr(_, of) = &ty else { panic("unreachable") };
+                let p = self.load(at, Type::I64);
+                let more = is_unsized(of).then(|| self.load(at.add(8), Type::I64));
+                let size = match (&**of, more) {
+                    (Ty::Dyn(..), Some(table)) => {
+                        let desc = self.load(At::Mem(table, 0), Type::I64);
+                        if b == B::HostEnd {
+                            self.rt("drop", &[desc, p]);
+                        }
+                        self.load(At::Mem(desc, 8), Type::I64)
+                    }
+                    (Ty::Slice(t), Some(len)) => {
+                        if b == B::HostEnd {
+                            self.end_all(t, p, len);
+                        }
+                        let size = self.size(t) as i64;
+                        self.b.imul_imm(len, size)
+                    }
+                    (_, Some(len)) => len,
+                    (t, None) => {
+                        if b == B::HostEnd {
+                            self.end_at(t, p);
+                        }
+                        let size = self.size(t) as i64;
+                        self.int(size)
+                    }
+                };
+                if b == B::HostEnd {
+                    return Ok(self.unit(want));
+                }
+                size
+            }
             B::HostBits => {
                 let (at, from) = self.operand(&es[0])?;
                 return self.bits(at, &from, ty, want);

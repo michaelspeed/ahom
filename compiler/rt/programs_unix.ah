@@ -167,6 +167,10 @@ pub fn talk_to(c: &Command, input: &[u8]) -> Result<i64, i64> {
         }
     }
     let at = socket::keep_program(here, started? as usize);
+    // A program may have ended already, which only matters if there is something to tell it.
+    if input.is_empty() {
+        return Ok(at);
+    }
     match socket::write(at, "0 0", input) {
         Ok(_) => Ok(at),
         Err(e) => {
