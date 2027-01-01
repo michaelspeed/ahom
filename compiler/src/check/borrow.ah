@@ -95,6 +95,7 @@ impl Flow {
             ).help("let it keep a copy, for example with `.clone()`");
             self.push(d);
         }
+        self.check_vague();
         self.check_header();
         if !self.loans.is_empty() {
             self.check_loans();

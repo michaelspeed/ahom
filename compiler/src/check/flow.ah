@@ -152,6 +152,8 @@ pub struct Flow {
     pub allowed: Vec<(Region, Region)>,
     /// The ones of the result, and the one that stands for all type parameters.
     pub results: Vec<Region>,
+    /// The function, if its header does not tell what its result is borrowed from.
+    pub vague: Option<FnId>,
     pub general: Option<Region>,
     /// In a closure, what belongs to the type parameters of the function around it. That lives
     /// longer than anything the closure knows of.
@@ -231,6 +233,7 @@ impl Flow {
             lasting: None,
             allowed: Vec::new(),
             results: Vec::new(),
+            vague: None,
             general: None,
             around: None,
             depth: 0,

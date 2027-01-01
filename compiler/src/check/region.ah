@@ -1286,8 +1286,12 @@ impl Flow {
             _ if fixed => Vec::from([0]),
             Source::Params(ps) => ps,
             Source::Unclear => {
-                if !ck.fns[id].ast.origin.is_empty() || wanted.is_none() {
+                let f = &ck.fns[id];
+                if f.in_trait.is_some() || f.ast.body.is_none() {
                     self.unclear(id);
+                } else if !f.ast.origin.is_empty() || wanted.is_none() {
+                    // That only matters if something is borrowed at all.
+                    self.vague = Some(id);
                 }
                 (0..out.len()).collect()
             }
@@ -1355,6 +1359,21 @@ impl Flow {
         );
         self.general = Some(general);
         (out, result)
+    }
+
+    /// Says that the header has to name a source, where a reference from outside gets into the
+    /// result. Callers take the result as borrowed from all parameters in any case, so what they
+    /// may do never depends on the body.
+    pub fn check_vague(&mut self) {
+        let Some(id) = self.vague else { return };
+        let outside = self.universals.clone();
+        let borrows = outside
+            .into_iter()
+            .filter(|u| self.lasting != Some(*u) && !self.results.contains(u))
+            .any(|u| self.reached(u).iter().any(|r| self.results.contains(r)));
+        if borrows {
+            self.unclear(id);
+        }
     }
 
     fn unclear(&mut self, id: FnId) {
