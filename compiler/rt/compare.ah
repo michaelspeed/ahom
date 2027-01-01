@@ -15,13 +15,7 @@ extern "C" {
 const NONE: i32 = 2;
 
 fn by<T: Ord>(a: T, b: T) -> i32 {
-    if a < b {
-        -1
-    } else if a > b {
-        1
-    } else {
-        0
-    }
+    (a > b) as i32 - (a < b) as i32
 }
 
 fn of_floats(a: f64, b: f64) -> i32 {
@@ -37,15 +31,34 @@ fn of_floats(a: f64, b: f64) -> i32 {
 }
 
 pub fn of_words(a: Name, b: Name) -> i32 {
-    let n = if a.len < b.len { a.len } else { b.len };
-    let o = if n == 0 { 0 } else { unsafe { memcmp(a.ptr, b.ptr, n) } };
-    if o < 0 {
-        -1
-    } else if o > 0 {
-        1
-    } else {
-        by(a.len, b.len)
+    order_words(a.ptr, a.len, b.ptr, b.len)
+}
+
+#[export_name = "ahom_order_words"]
+fn order_words(p: *const u8, len: usize, q: *const u8, other: usize) -> i32 {
+    let n = if len < other { len } else { other };
+    unsafe {
+        // Most texts differ early on.
+        let (
+            x,
+            y,
+        ) = if n >= 8 {
+            (*(p as *const u64), *(q as *const u64))
+        } else {
+            (rest(p, n), rest(q, n))
+        };
+        if x != y {
+            let at = (x ^ y).trailing_zeros() & 56;
+            return by(x >> at & 255, y >> at & 255);
+        }
+        if n > 8 {
+            let o = memcmp(p.add(8), q.add(8), n - 8);
+            if o != 0 {
+                return if o < 0 { -1 } else { 1 };
+            }
+        }
     }
+    by(len, other)
 }
 
 /// -1, 0, 1 or `NONE`. `n` and `m` are the lengths, where the values have no own ones.
@@ -141,11 +154,6 @@ fn peel(d: *const Desc, p: P) -> Target {
 
 /// -1, 0 or 1, or 2 if there is no order. The two may differ in how many references and which
 /// kind of list or text they are.
-#[export_name = "ahom_order_words"]
-fn order_words(a: *const u8, n: usize, b: *const u8, m: usize) -> i32 {
-    of_words(Name { ptr: a, len: n }, Name { ptr: b, len: m })
-}
-
 #[export_name = "ahom_order"]
 fn order_of(d: *const Desc, a: P, e: *const Desc, b: P, eq: u8) -> i32 {
     let (x, y) = (peel(d, a), peel(e, b));
@@ -181,31 +189,114 @@ fn sort(d: *const Desc, p: P, n: usize) {
         if n < 2 || size == 0 {
             return;
         }
-        let spare = obtain(n * size, 16);
-        let signed = (*d).kind == SIGNED;
-        if signed || (*d).kind == UNSIGNED {
-            // Plain numbers need no look at what they are each time.
-            match (size, signed) {
-                (1, false) => sort_plain(p, spare, n, |a, b| a < b),
-                (2, false) => sort_plain(p as *mut u16, spare as *mut u16, n, |a, b| a < b),
-                (4, false) => sort_plain(p as *mut u32, spare as *mut u32, n, |a, b| a < b),
-                (8, false) => sort_plain(p as *mut u64, spare as *mut u64, n, |a, b| a < b),
-                (1, true) => sort_plain(p as *mut i8, spare as *mut i8, n, |a, b| a < b),
-                (2, true) => sort_plain(p as *mut i16, spare as *mut i16, n, |a, b| a < b),
-                (4, true) => sort_plain(p as *mut i32, spare as *mut i32, n, |a, b| a < b),
-                (8, true) => sort_plain(p as *mut i64, spare as *mut i64, n, |a, b| a < b),
-                _ => sort_part(d, p, spare, n, size),
-            }
-        } else if (*d).kind == STRING {
-            sort_plain(p as *mut Words, spare as *mut Words, n, before);
-        } else {
-            sort_part(d, p, spare, n, size);
+        let kind = (*d).kind;
+        if kind == STRING || kind == REF && (*(*d).of).kind == STR {
+            return sort_texts(p, n, size);
         }
+        if (kind == SIGNED || kind == UNSIGNED) && size <= 8 {
+            // The highest bit turned around gives numbers with signs the order of those without.
+            let top = if kind == SIGNED { 1u64 << (size * 8 - 1) } else { 0 };
+            return match size {
+                1 => sort_numbers(p, n, size, |a| a as u64 ^ top),
+                2 => sort_numbers(p as *mut u16, n, size, |a| a as u64 ^ top),
+                4 => sort_numbers(p as *mut u32, n, size, |a| a as u64 ^ top),
+                _ => sort_numbers(p as *mut u64, n, size, |a| a ^ top),
+            };
+        }
+        let spare = obtain(n * size, 16);
+        sort_part(d, p, spare, n, size);
         give_back(spare, n * size);
     }
 }
 
-/// A `String` in a list that is sorted. It moves as it is in memory.
+/// Lists with so many items are sorted by moving each one to its place.
+const SHORT: usize = 16;
+
+unsafe fn sort_short<T: Copy, F: Fn(T, T) -> bool>(p: *mut T, n: usize, less: F) {
+    unsafe {
+        for i in 1..n {
+            let x = *p.add(i);
+            let mut j = i;
+            while j > 0 && less(x, *p.add(j - 1)) {
+                *p.add(j) = *p.add(j - 1);
+                j -= 1;
+            }
+            *p.add(j) = x;
+        }
+    }
+}
+
+/// The bytes that `sort_numbers` needs to count in.
+const COUNTS: usize = 256 * 8;
+
+/// Sorts numbers by their lowest byte, then by the next one, and so on. This needs no comparison,
+/// whose answer nobody could guess. Short lists are faster with some.
+unsafe fn sort_numbers<T: Copy, F: Fn(T) -> u64>(p: *mut T, n: usize, size: usize, key: F) {
+    unsafe {
+        if n <= SHORT {
+            return sort_short(p, n, |a, b| key(a) < key(b));
+        }
+        let first = key(*p);
+        let (mut last, mut all, mut falls) = (first, 0, false);
+        for i in 0..n {
+            let k = key(*p.add(i));
+            all |= k ^ first;
+            falls |= k < last;
+            last = k;
+        }
+        if !falls {
+            return;
+        }
+        let mut passes = 0;
+        for byte in 0..size {
+            passes += (all >> (byte * 8) & 255 != 0) as usize;
+        }
+        let whole = n * size + COUNTS;
+        let count = obtain(whole, 16) as *mut usize;
+        let spare = (count as P).add(COUNTS) as *mut T;
+        if n < passes * 24 {
+            sort_plain(p, spare, n, |a, b| key(a) < key(b));
+            return give_back(count as P, whole);
+        }
+        let (mut from, mut to) = (p, spare);
+        for byte in 0..size {
+            let down = byte * 8;
+            // All have the same one there.
+            if all >> down & 255 == 0 {
+                continue;
+            }
+            for i in 0..256 {
+                *count.add(i) = 0;
+            }
+            for i in 0..n {
+                let c = count.add((key(*from.add(i)) >> down & 255) as usize);
+                *c = (*c).wrapping_add(1);
+            }
+            let mut at = 0;
+            for i in 0..256 {
+                let c = count.add(i);
+                let more = *c;
+                *c = at;
+                at += more;
+            }
+            for i in 0..n {
+                let x = *from.add(i);
+                let c = count.add((key(x) >> down & 255) as usize);
+                *to.add(*c) = x;
+                *c = (*c).wrapping_add(1);
+            }
+            let other = from;
+            from = to;
+            to = other;
+        }
+        if from as usize != p as usize {
+            copy(from as *const u8, p as P, n * size);
+        }
+        give_back(count as P, whole);
+    }
+}
+
+/// A `String` as it is in memory.
 #[derive(Copy, Clone)]
 struct Words {
     ptr: *const u8,
@@ -213,12 +304,160 @@ struct Words {
     len: usize,
 }
 
-fn before(a: Words, b: Words) -> bool {
-    of_words(Name { ptr: a.ptr, len: a.len }, Name { ptr: b.ptr, len: b.len }) < 0
+/// A text in a list that is sorted: the first eight bytes that not all have in common, with the
+/// first one highest, and its place.
+#[derive(Copy, Clone)]
+struct Key {
+    next: u64,
+    at: usize,
+}
+
+/// Sorts a list of `String` or `&str`. Looking at the texts themselves takes long, because they are
+/// all over the memory.
+unsafe fn sort_texts(p: P, n: usize, size: usize) {
+    unsafe {
+        let name = |i: usize| {
+            let at = p.add(i * size);
+            Name { ptr: *(at as *const *const u8), len: *(at.add(size - 8) as *const usize) }
+        };
+        if n <= SHORT {
+            let less = |a: Name, b: Name| of_words(a, b) < 0;
+            if size == 16 {
+                return sort_short(p as *mut Name, n, less);
+            }
+            return sort_short(
+                p as *mut Words,
+                n,
+                |a, b| less(Name { ptr: a.ptr, len: a.len }, Name { ptr: b.ptr, len: b.len }),
+            );
+        }
+        let first = name(0);
+        let mut same = first.len;
+        for i in 1..n {
+            let other = name(i);
+            if same == 0 {
+                break;
+            }
+            if other.len < same || memcmp(first.ptr, other.ptr, same) != 0 {
+                let most = if other.len < same { other.len } else { same };
+                same = 0;
+                while same < most && *first.ptr.add(same) == *other.ptr.add(same) {
+                    same += 1;
+                }
+            }
+        }
+        let all = n * (16 + size);
+        let keys = obtain(all, 16) as *mut Key;
+        let spare = keys.add(n);
+        for i in 0..n {
+            let t = name(i);
+            let (from, len) = (t.ptr.add(same), t.len - same);
+            let next = if len >= 8 { *(from as *const u64) } else { rest(from, len) };
+            *keys.add(i) = Key { next: swapped(next), at: i };
+        }
+        let less = |a: Key, b: Key| a.next < b.next
+            || a.next == b.next && of_words(name(a.at), name(b.at)) < 0;
+        let mut falls = 0;
+        for i in 1..n {
+            falls += less(*keys.add(i), *keys.add(i - 1)) as usize;
+        }
+        if falls > 0 {
+            if falls < n / 16 {
+                sort_plain(keys, spare, n, less);
+            } else {
+                divide(keys, spare, n, 2 * n.ilog2(), &less);
+            }
+            let (from, to) = (p as *const u64, spare as *mut u64);
+            let words = size / 8;
+            for i in 0..n {
+                let at = (*keys.add(i)).at;
+                for k in 0..words {
+                    *to.add(i * words + k) = *from.add(at * words + k);
+                }
+            }
+            copy(spare as *const u8, p, n * size);
+        }
+        give_back(keys as P, all);
+    }
+}
+
+/// The bytes the other way around.
+fn swapped(x: u64) -> u64 {
+    let (a, b) = (0x00ff_00ff_00ff_00ff, 0x0000_ffff_0000_ffff);
+    let x = x >> 8 & a | (x & a).wrapping_mul(1 << 8);
+    let x = x >> 16 & b | (x & b).wrapping_mul(1 << 16);
+    x.rotate_left(32)
+}
+
+/// Moves the items below one in the middle to the front, and does the same with both parts. Equal
+/// items keep their order. After too many bad choices, `sort_plain` does the rest.
+unsafe fn divide<
+    T: Copy,
+    F: Fn(T, T) -> bool,
+>(p: *mut T, spare: *mut T, n: usize, tries: u32, less: &F) {
+    let (mut p, mut n, mut tries) = (p, n, tries);
+    unsafe {
+        while n > 24 && tries > 0 {
+            tries -= 1;
+            let of = |a: T, b: T, c: T| {
+                let x = less(a, b);
+                if x != less(a, c) {
+                    a
+                } else if x == less(b, c) {
+                    b
+                } else {
+                    c
+                }
+            };
+            let at = |i: usize| *p.add(n / 10 * i);
+            let middle = of(
+                of(at(1), at(2), at(3)),
+                of(at(4), at(5), at(6)),
+                of(at(7), at(8), at(9)),
+            );
+            let mut low = part_by(p, spare, n, |x| less(x, middle));
+            if low == 0 {
+                // It is the least one. All that are equal to it are done then.
+                low = part_by(p, spare, n, |x| !less(middle, x));
+                p = p.add(low);
+                n -= low;
+            } else if low < n / 2 {
+                // The smaller part first, so that this never goes deep.
+                divide(p, spare, low, tries, less);
+                p = p.add(low);
+                n -= low;
+            } else {
+                divide(p.add(low), spare, n - low, tries, less);
+                n = low;
+            }
+        }
+        sort_plain(p, spare, n, |a, b| less(a, b));
+    }
+}
+
+/// Moves the items for which `first` holds to the front, and gives their number.
+unsafe fn part_by<
+    T: Copy,
+    F: Fn(T) -> bool,
+>(p: *mut T, spare: *mut T, n: usize, first: F) -> usize {
+    unsafe {
+        let (mut low, mut high): (usize, usize) = (0, 0);
+        for i in 0..n {
+            // Both are written, and the next ones go over the wrong one.
+            let x = *p.add(i);
+            let yes = first(x) as usize;
+            *p.add(low) = x;
+            *spare.add(high) = x;
+            low = low.wrapping_add(yes);
+            high = high.wrapping_add(1).wrapping_sub(yes);
+        }
+        copy(spare as *const u8, p.add(low) as P, high * size_of::<T>());
+        low
+    }
 }
 
 /// Sorts short runs, and then puts two and two of them together, back and forth.
-fn sort_plain<T: Copy, F: Fn(T, T) -> bool>(p: *mut T, spare: *mut T, n: usize, less: F) {
+unsafe fn sort_plain<T: Copy, F: Fn(T, T) -> bool>(p: *mut T, spare: *mut T, n: usize, less: F) {
     unsafe {
         let run = 8;
         for i in 1..n {
@@ -241,14 +480,11 @@ fn sort_plain<T: Copy, F: Fn(T, T) -> bool>(p: *mut T, spare: *mut T, n: usize, 
                 if middle < hi && less(*from.add(middle), *from.add(middle - 1)) {
                     while a < middle && b < hi {
                         let (x, y) = (*from.add(a), *from.add(b));
-                        if less(y, x) {
-                            *to.add(at) = y;
-                            b += 1;
-                        } else {
-                            *to.add(at) = x;
-                            a += 1;
-                        }
-                        at += 1;
+                        let second = less(y, x) as usize;
+                        *to.add(at) = *from.add(a ^ (a ^ b) & 0usize.wrapping_sub(second));
+                        b = b.wrapping_add(second);
+                        a = a.wrapping_add(1).wrapping_sub(second);
+                        at = at.wrapping_add(1);
                     }
                 }
                 while a < middle {

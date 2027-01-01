@@ -172,3 +172,70 @@ fn main() {
 }
 
 //= sorted
+
+//# numbers_and_texts_of_all_shapes: run
+fn next(x: &mut u64) -> u64 {
+    *x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    *x ^ *x >> 29
+}
+
+fn in_order<T: Ord>(v: &[T]) -> bool {
+    (1..v.len()).all(|i| v[i - 1] <= v[i])
+}
+
+fn main() {
+    let mut x = 9;
+    let tops = ["", "a", "key ", "a longer start of all ", "\u{e9}\u{e9}"];
+    for n in [1, 2, 15, 16, 17, 40, 100, 145, 300] {
+        for shape in 0..6 {
+            let mut all: Vec<u64> = (0..n as u64).map(|i| match shape {
+                0 => next(&mut x),
+                1 => next(&mut x) % 3,
+                2 => i * 1000,
+                3 => u64::MAX - i * 77,
+                4 => next(&mut x) & 0xff0000ff00,
+                _ => if i == n as u64 / 2 { 0 } else { i },
+            }).collect();
+            let sum = all.iter().fold(0u64, |a, b| a.wrapping_add(b.wrapping_mul(b | 1)));
+            let mut a: Vec<
+                i64,
+            > = all.iter().map(|x| x.wrapping_mul(3).wrapping_to::<i64>()).collect();
+            let mut b: Vec<u32> = all.iter().map(|x| (x & 0xffffffff) as u32).collect();
+            let mut c: Vec<i32> = b.iter().map(|x| (*x as i64 - 0x80000000) as i32).collect();
+            let mut d: Vec<i16> = all.iter().map(|x| ((x & 65535) as i32 - 32768) as i16).collect();
+            let mut e: Vec<i8> = all.iter().map(|x| ((x & 255) as i32 - 128) as i8).collect();
+            let mut f: Vec<u8> = all.iter().map(|x| (x & 255) as u8).collect();
+            let top = tops[shape % 5];
+            let mut s: Vec<String> = all
+                .iter()
+                .map(|x| match x % 7 {
+                    0 => top.to_string(),
+                    1 => "{top}\0",
+                    2 => "{top}{x % 100}",
+                    _ => "{top}{x}",
+                })
+                .collect();
+            let whole: usize = s.iter().map(|s| s.len()).sum();
+            let copies = s.clone();
+            let mut r: Vec<&str> = copies.iter().map(|s| s.as_str()).collect();
+            all.sort();
+            a.sort();
+            b.sort();
+            c.sort();
+            d.sort();
+            e.sort();
+            f.sort();
+            s.sort();
+            r.sort();
+            assert(in_order(&all) && in_order(&a) && in_order(&b) && in_order(&c));
+            assert(in_order(&d) && in_order(&e) && in_order(&f) && in_order(&s));
+            assert(all.iter().fold(0u64, |a, b| a.wrapping_add(b.wrapping_mul(b | 1))) == sum);
+            let after: usize = s.iter().map(|s| s.len()).sum();
+            assert(after == whole);
+            assert((0..r.len()).all(|i| s[i] == r[i]));
+        }
+    }
+    println("sorted");
+}
+
+//= sorted
