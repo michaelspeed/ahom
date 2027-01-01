@@ -144,6 +144,13 @@ impl Body {
                 PatKind::Tuple(self.parts(ps, &tys, mode, names, span))
             }
             ast::PatKind::Slice(ps) => {
+                if let Ty::Array(_, n) = &ty
+                    && let Ty::Infer(_) = self.at(n)
+                    && !ps.iter().any(|p| rest_of(p).is_some()) {
+                    // Without a `..`, the pattern tells how long the array is.
+                    self.unify(n, &Ty::Num(ps.len() as i128));
+                }
+                let ty = self.full(&ty);
                 let (item, len) = match &ty {
                     Ty::Array(t, n) => ((**t).clone(), n.len().map(|n| n as usize)),
                     Ty::Slice(t) => ((**t).clone(), None),

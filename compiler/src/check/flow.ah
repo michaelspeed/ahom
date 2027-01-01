@@ -152,6 +152,8 @@ pub struct Flow {
     pub allowed: Vec<(Region, Region)>,
     /// The ones of the result, and the one that stands for all type parameters.
     pub results: Vec<Region>,
+    /// The function, if its header does not tell what its result is borrowed from.
+    pub vague: Option<FnId>,
     pub general: Option<Region>,
     /// In a closure, what belongs to the type parameters of the function around it. That lives
     /// longer than anything the closure knows of.
@@ -231,6 +233,7 @@ impl Flow {
             lasting: None,
             allowed: Vec::new(),
             results: Vec::new(),
+            vague: None,
             general: None,
             around: None,
             depth: 0,
@@ -555,10 +558,16 @@ impl Flow {
         }
         match &mut e.kind {
             ExprKind::Ref(m, inner) => {
+                if *m && self.part_gives_late(inner, inner) {
+                    self.short.push(inner.span);
+                }
                 let p = self.place(inner);
                 self.borrow(&p, *m, inner.span)
             }
             ExprKind::Assign(op, place, value) => {
+                if op.is_none() && self.part_gives_late(place, value) {
+                    self.short.push(value.span);
+                }
                 let v = self.value(value);
                 let held = self.hold(&v, span);
                 let p = self.place(place);
@@ -595,6 +604,16 @@ impl Flow {
             ExprKind::Adt { variant, fields, base, .. } => {
                 let out = self.fresh(&ty);
                 let vs = self.all(fields.iter_mut().map(|f| &mut f.1), span);
+                let Ty::Adt(id, targs) = &ty else { panic("unreachable") };
+                for (i, e) in fields.iter() {
+                    if self.gives_late(
+                            &self.ck.adts[*id].variants[*variant].fields[*i].ty,
+                            targs,
+                            e,
+                        ) {
+                        self.short.push(e.span);
+                    }
+                }
                 for ((i, e), v) in fields.iter().zip(vs) {
                     let to = self.field_regs(&ty, &out, *variant, *i, &e.ty);
                     self.pass(&v, &to, &e.ty);
@@ -618,6 +637,12 @@ impl Flow {
                 let vs = self.all(args.iter_mut(), span);
                 let tys: Vec<Ty> = args.iter().map(|a| a.ty.clone()).collect();
                 self.linear_call(*id, targs, span);
+                for ((decl, e), v) in self.ck.fns[*id].params.iter().zip(args.iter()).zip(&vs) {
+                    self.outlasts(&e.ty, v);
+                    if self.gives_late(decl, targs, e) {
+                        self.short.push(e.span);
+                    }
+                }
                 let out = self.call(*id, targs, &vs, &tys, &ty);
                 self.returned(&ty, out)
             }
@@ -630,6 +655,7 @@ impl Flow {
             }
             ExprKind::CallValue(f, args) => {
                 let vs = self.all(args.iter_mut().chain([&mut **f]), span);
+                args.iter().zip(&vs).for_each(|(a, v)| self.outlasts(&a.ty, v));
                 let (on, args) = vs.split_last().unwrap();
                 let out = self.fresh(&ty);
                 let exact = self.slots(&ty);
@@ -655,6 +681,7 @@ impl Flow {
             }
             ExprKind::CallDyn(_, args) => {
                 let vs = self.all(args.iter_mut(), span);
+                args.iter().zip(&vs).for_each(|(a, v)| self.outlasts(&a.ty, v));
                 // What a `dyn Trait<T>` is given may stay in it.
                 let skip = if let Ty::Ref(..) = args[0].ty { 2 } else { 1 };
                 let inside: Regs = vs[0].iter().skip(skip).copied().collect();
@@ -906,7 +933,14 @@ impl Flow {
                 for p in &self.ck.fns[*f].opaque {
                     for (name, decl) in &p.assoc {
                         let mut held = self.inst(&[had.clone()], Vec::from([from.to_vec()]));
-                        let given = self.projected(&on, &p.tr, name, &mut held, false);
+                        let given = self.projected(
+                            &on,
+                            &p.tr,
+                            name,
+                            &mut held,
+                            false,
+                            &mut |s, _| s.region(),
+                        );
                         let parts = self.split(args, &to[1..]);
                         let mut inst = self.inst(args, parts);
                         let goal = self.walk(decl, &mut inst, &mut |_, _| to[0]);
@@ -973,7 +1007,7 @@ impl Flow {
         let mut inst = self.inst(&[ty.clone()], Vec::from([held.to_vec()]));
         let mut all = Vec::new();
         for (name, _) in assoc {
-            all.extend(self.projected(&on, tr, name, &mut inst, true));
+            all.extend(self.projected(&on, tr, name, &mut inst, true, &mut |s, _| s.region()));
         }
         if all.len() + 1 != slots.len() {
             return false;

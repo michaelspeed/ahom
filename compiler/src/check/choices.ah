@@ -151,6 +151,7 @@ pub fn from_rust(name: &str) -> Option<&str> {
         | "RangeFull"
         | "RangeBounds" => "all ranges are a `Range<T>`, also `1..=5` and `..3`",
         "upgrade" | "downgrade" => "`std::sync` has `Shared` and `Weak`",
+        "ToString" => "`to_string` belongs to `Display`, as in `map(Display::to_string)`",
         "PartialEq" => "`Eq` is all that `==` needs",
         "PartialOrd" => "`Ord` is all that `<` needs",
         "Send" | "Sync" => "the compiler finds out what tasks can share, so this is not needed",

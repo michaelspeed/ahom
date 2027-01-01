@@ -33,6 +33,7 @@ impl Body {
         self.default_numbers();
         self.progress();
         self.default_numbers();
+        while self.extends_itself(None) {}
         // What is left depends on types that nothing else says anything about.
         // Report each unknown type once, and only if nothing else went wrong in this body.
         let errors = self.ck.diags.iter().any(|d| d.is_error());

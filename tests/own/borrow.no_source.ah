@@ -1,0 +1,85 @@
+//# only_literals: run
+fn kind(s: &str, t: &str) -> Option<&str> {
+    if s == t { Some("same") } else { None }
+}
+
+fn check(a: &[u8], b: &[u8]) -> Result<usize, &str> {
+    if a == b { Ok(a.len()) } else { Err("they differ") }
+}
+
+fn words(a: &str, b: &str) -> Vec<&str> {
+    let mut v = Vec::from([a, b]);
+    v.clear();
+    Vec::from(["x", "y"])
+}
+
+fn main() {
+    println("{kind("a", "a"):?} {kind("a", "b"):?}");
+    println("{check(&[1], &[1]):?} {check(&[1], &[2]):?} {words("a", "b"):?}");
+}
+
+//= Some("same") None
+//= Ok(1) Err("they differ") ["x", "y"]
+
+//# one_way_borrows: error E0409 it is not clear what this result is borrowed from
+fn kind(s: &str, t: &str) -> &str {
+    if s == t { "same" } else { t }
+}
+
+fn main() {}
+
+//# through_a_list: error E0409 it is not clear what this result is borrowed from
+fn kind(s: &str, t: &str) -> &str {
+    let mut v = Vec::from(["x"]);
+    v.push(s);
+    v[0]
+}
+
+fn main() {}
+
+//# through_a_closure: error E0409 it is not clear what this result is borrowed from
+fn kind(s: &str, t: &str) -> &str {
+    let f = || t;
+    f()
+}
+
+fn main() {}
+
+//# callers_know_the_header_only: error E0408 does not live long enough
+fn kind(s: &str, t: &str) -> &str {
+    "text"
+}
+
+fn main() {
+    let k;
+    {
+        let s = "a".to_string();
+        k = kind(&s, "b");
+    }
+    println(k);
+}
+
+//# static_says_more: run
+fn kind(s: &str, t: &str) -> &static str {
+    "text"
+}
+
+fn main() {
+    let k;
+    {
+        let s = "a".to_string();
+        k = kind(&s, "b");
+    }
+    println(k);
+}
+
+//= text
+
+//# in_a_trait: error E0409 it is not clear what this result is borrowed from
+trait Kind {
+    fn kind(s: &str, t: &str) -> &str {
+        "text"
+    }
+}
+
+fn main() {}

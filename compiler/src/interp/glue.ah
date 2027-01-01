@@ -41,6 +41,10 @@ impl Vm {
             Value::Array(vs) => Value::Array(self.clone_values(vs, span)?),
             Value::Vec(vs) => Value::Vec(self.clone_values(vs, span)?),
             Value::Box(v) => Value::Box(Box::new(self.clone_value(v, span)?)),
+            Value::Iter(vs) => {
+                let left: Vec<Value> = vs.iter().cloned().collect();
+                Value::Iter(VecDeque::from(self.clone_values(&left, span)?))
+            }
             v => v.clone(),
         })
     }

@@ -525,6 +525,10 @@ impl<T> Iterator for Windows<T> {
         self.rest = &rest[1..];
         Some(&rest[..self.size])
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.len(), Some(self.len()))
+    }
 }
 
 impl<T> DoubleEndedIterator for Windows<T> {
@@ -561,6 +565,10 @@ impl<T> Iterator for Chunks<T> {
         let n = self.size.min(rest.len());
         self.rest = &rest[n..];
         Some(&rest[..n])
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.len(), Some(self.len()))
     }
 }
 
@@ -731,13 +739,6 @@ impl<T> Vec<T> {
     /// Removes items for which `f` gives the same as for the one before.
     pub fn dedup_by_key<K: Eq, F: FnMut(&T) -> K>(&mut self, mut f: F) {
         self.dedup_by(|a, b| f(a) == f(b));
-    }
-
-    /// Adds all items of an iterator.
-    pub fn extend<I: IntoIterator<Item = T>>(&mut self, items: I) {
-        for x in items {
-            self.push(x);
-        }
     }
 
     /// Moves all items of `other` to the end of this list.
@@ -1361,5 +1362,229 @@ impl<T, const N: usize> [T; N] {
 
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         self
+    }
+}
+
+impl<T, F: FnMut(&T) -> bool> DoubleEndedIterator for SplitList<T, F> {
+    fn next_back(&mut self) -> Option<&[T]> {
+        let rest = self.rest?;
+        for i in (0..rest.len()).rev() {
+            if (self.f)(&rest[i]) {
+                self.rest = Some(&rest[..i]);
+                return Some(&rest[i + 1..]);
+            }
+        }
+        self.rest = None;
+        Some(rest)
+    }
+}
+
+/// What `splitn` and `rsplitn` give for a list.
+pub struct SplitListN<T, F> {
+    parts: SplitList<T, F>,
+    left: usize,
+    back: bool,
+}
+
+impl<T, F: FnMut(&T) -> bool> Iterator for SplitListN<T, F> {
+    type Item = &[T];
+
+    fn next(&mut self) -> Option<&[T]> {
+        if self.left == 0 {
+            return None;
+        }
+        self.left -= 1;
+        if self.left == 0 {
+            return self.parts.rest.take();
+        }
+        if self.back { self.parts.next_back() } else { self.parts.next() }
+    }
+}
+
+/// What `split_mut` gives for a list.
+pub struct SplitListMut<T, F> {
+    rest: Option<&mut [T]>,
+    f: F,
+}
+
+impl<T, F: FnMut(&T) -> bool> Iterator for SplitListMut<T, F> {
+    type Item = &mut [T];
+
+    fn next(&mut self) -> Option<&mut [T]> {
+        let rest = self.rest.take()?;
+        let Some(at) = rest.iter().position(|x| (self.f)(x)) else { return Some(rest) };
+        let mut rest = rest;
+        let all = &mut rest as *mut &mut [T];
+        // The two parts have no item in common.
+        unsafe {
+            self.rest = Some(&mut (*all)[at + 1..]);
+            Some(&mut (*all)[..at])
+        }
+    }
+}
+
+/// What `array_windows` gives.
+#[derive(Clone)]
+pub struct ArrayWindows<T, const N: usize> {
+    rest: &[T],
+}
+
+impl<T, const N: usize> Iterator for ArrayWindows<T, N> {
+    type Item = &[T; N];
+
+    fn next(&mut self) -> Option<&[T; N]> {
+        let rest = self.rest;
+        let out = rest.first_chunk::<N>()?;
+        self.rest = &rest[1..];
+        Some(out)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.len(), Some(self.len()))
+    }
+}
+
+impl<T, const N: usize> DoubleEndedIterator for ArrayWindows<T, N> {
+    fn next_back(&mut self) -> Option<&[T; N]> {
+        let rest = self.rest;
+        let out = rest.last_chunk::<N>()?;
+        self.rest = &rest[..rest.len() - 1];
+        Some(out)
+    }
+}
+
+impl<T, const N: usize> ExactSizeIterator for ArrayWindows<T, N> {
+    fn len(&self) -> usize {
+        (self.rest.len() + 1).saturating_sub(N)
+    }
+}
+
+impl<T> [T] {
+    /// The first `N` items as an array, if there are so many.
+    pub fn first_chunk<const N: usize>(&self) -> Option<&[T; N]> {
+        // An array is its items, one after the other.
+        if self.len() < N { None } else { Some(unsafe { &*(self.as_ptr() as *const [T; N]) }) }
+    }
+
+    /// The last `N` items as an array, if there are so many.
+    pub fn last_chunk<const N: usize>(&self) -> Option<&[T; N]> {
+        self[self.len().saturating_sub(N)..].first_chunk::<N>()
+    }
+
+    /// Every `N` items that stand next to each other, as arrays.
+    pub fn array_windows<const N: usize>(&self) -> ArrayWindows<T, N> {
+        assert(N > 0);
+        ArrayWindows { rest: self }
+    }
+
+    /// The pieces between the items for which `f` holds, the last one first.
+    pub fn rsplit<F: FnMut(&T) -> bool>(&self, f: F) -> Rev<SplitList<T, F>> from self {
+        self.split(f).rev()
+    }
+
+    /// At most `n` pieces between the items for which `f` holds. The last one is all that is left.
+    pub fn splitn<F: FnMut(&T) -> bool>(&self, n: usize, f: F) -> SplitListN<T, F> {
+        SplitListN { parts: self.split(f), left: n, back: false }
+    }
+
+    /// The same from the end: the last one that it gives is all that is left at the start.
+    pub fn rsplitn<F: FnMut(&T) -> bool>(&self, n: usize, f: F) -> SplitListN<T, F> {
+        SplitListN { parts: self.split(f), left: n, back: true }
+    }
+
+    /// The pieces between the items for which `f` holds, to change them.
+    pub fn split_mut<F: FnMut(&T) -> bool>(&mut self, f: F) -> SplitListMut<T, F> {
+        SplitListMut { rest: Some(self), f }
+    }
+
+    /// Moves items until the one at `at` is where it would be in a sorted list, with no larger ones
+    /// before it and no smaller ones after it. Gives these three parts.
+    pub fn select_nth_unstable(&mut self, at: usize) -> (&mut [T], &mut T, &mut [T])
+    where
+        T: Ord,
+    {
+        self.select_nth_unstable_by(at, |a, b| a.cmp(b))
+    }
+
+    pub fn select_nth_unstable_by_key<
+        K: Ord,
+        F: FnMut(&T) -> K,
+    >(&mut self, at: usize, f: F) -> (&mut [T], &mut T, &mut [T]) from self {
+        let mut f = f;
+        self.select_nth_unstable_by(at, |a, b| f(a).cmp(&f(b)))
+    }
+
+    pub fn select_nth_unstable_by<
+        F: FnMut(&T, &T) -> Ordering,
+    >(&mut self, at: usize, f: F) -> (&mut [T], &mut T, &mut [T]) from self {
+        assert(at < self.len());
+        select(self, at, f);
+        let (before, rest) = self.split_at_mut(at);
+        let (one, after) = rest.split_at_mut(1);
+        (before, &mut one[0], after)
+    }
+}
+
+fn select<T, F: FnMut(&T, &T) -> Ordering>(list: &mut [T], at: usize, f: F) {
+    let mut f = f;
+    let (mut from, mut to) = (0, list.len());
+    let mut tries = 2 * (to.ilog2() + 1);
+    while to - from > 1 {
+        if tries == 0 {
+            // The choices below were bad ones, and this takes no more than n log n steps.
+            list[from..to].sort_by(f);
+            return;
+        }
+        tries -= 1;
+        // The middle one of three goes first.
+        let (a, b) = (from + (to - from) / 2, to - 1);
+        if f(&list[a], &list[from]) == Ordering::Less {
+            list.swap(a, from);
+        }
+        if f(&list[b], &list[from]) == Ordering::Less {
+            list.swap(b, from);
+        }
+        if f(&list[b], &list[a]) == Ordering::Less {
+            list.swap(b, a);
+        }
+        list.swap(from, a);
+        // What is equal to it stands in `low..i`, what is less before that, and the rest from
+        // `high` on.
+        let (mut low, mut i, mut high) = (from, from + 1, to);
+        while i < high {
+            match f(&list[i], &list[low]) {
+                Ordering::Less => {
+                    list.swap(i, low);
+                    low += 1;
+                    i += 1;
+                }
+                Ordering::Equal => i += 1,
+                Ordering::Greater => {
+                    high -= 1;
+                    list.swap(i, high);
+                }
+            }
+        }
+        if at < low {
+            to = low;
+        } else if at < high {
+            return;
+        } else {
+            from = high;
+        }
+    }
+}
+
+impl<T> Vec<T> {
+    /// How many items it can hold before it has to move them.
+    pub fn capacity(&self) -> usize {
+        if size_of::<T>() == 0 {
+            return usize::MAX;
+        }
+        if host_native() {
+            unsafe { (*(self as *const Vec<T> as *const Bare)).room }
+        } else {
+            self.len()
+        }
     }
 }

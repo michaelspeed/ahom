@@ -1211,6 +1211,14 @@ impl<T: Piece> Piece for &T {
     }
 }
 
+impl<P: Piece> Extend<P> for String {
+    fn extend<I: IntoIterator<Item = P>>(&mut self, items: I) {
+        for x in items {
+            x.add_to(self);
+        }
+    }
+}
+
 /// `contains` with a pattern that is no text.
 pub fn holds<P: Pattern>(text: &str, by: P) -> bool {
     let mut by = by;
@@ -1648,5 +1656,70 @@ impl String {
         if host_native() {
             unsafe { (*(self as *mut String as *mut Vec<u8>)).reserve(more) };
         }
+    }
+
+    /// How many bytes it can hold before it has to move.
+    pub fn capacity(&self) -> usize {
+        if host_native() {
+            unsafe { (*(self as *const String as *const Vec<u8>)).capacity() }
+        } else {
+            self.len()
+        }
+    }
+}
+
+impl str {
+    /// All parts that match, the last one first.
+    pub fn rmatches<P: Pattern>(&self, what: P) -> Items<&str> from self {
+        let all: Vec<&str> = self.rmatch_indices(what).into_iter().map(|m| m.1).collect();
+        all.into_iter()
+    }
+
+    /// The same with the places where they start.
+    pub fn rmatch_indices<P: Pattern>(&self, what: P) -> Vec<(usize, &str)> from self {
+        let mut what = what;
+        let mut out = Vec::new();
+        let mut rest = self;
+        while let Some((at, end)) = what.last_in(rest) {
+            out.push((at, &self[at..end]));
+            if end > at {
+                rest = &self[..at];
+            } else if let Some(c) = rest[..at].chars().next_back() {
+                rest = &self[..at - c.len_utf8()];
+            } else {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Like `rsplit`, but without an empty piece after the last separator.
+    pub fn rsplit_terminator<P: Pattern>(&self, by: P) -> Rev<Split<P>> from { self, by } {
+        self.split_terminator(by).rev()
+    }
+}
+
+/// Any of the characters.
+impl Pattern for &[char] {
+    fn first_in(&mut self, text: &str) -> Option<(usize, usize)> {
+        let all = *self;
+        (|x: char| all.contains(&x)).first_in(text)
+    }
+
+    fn last_in(&mut self, text: &str) -> Option<(usize, usize)> {
+        let all = *self;
+        (|x: char| all.contains(&x)).last_in(text)
+    }
+}
+
+impl<const N: usize> Pattern for &[char; N] {
+    fn first_in(&mut self, text: &str) -> Option<(usize, usize)> {
+        let all = *self;
+        (|x: char| all.contains(&x)).first_in(text)
+    }
+
+    fn last_in(&mut self, text: &str) -> Option<(usize, usize)> {
+        let all = *self;
+        (|x: char| all.contains(&x)).last_in(text)
     }
 }

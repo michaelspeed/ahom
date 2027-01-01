@@ -54,7 +54,7 @@ variant  = attr* ident ('(' type,* ')' | '{' (ident ':' type),* '}')? ('=' expr)
 trait    = 'trait' ident generics? (':' bounds)? where? '{' member* derive? '}'
 derive   = 'derive' '{' member* '}'
 impl     = 'unsafe'? 'impl' generics? (type 'for')? type where? '{' member* '}'
-member   = attr* vis? (function | const | 'type' ident (':' bounds)? ('=' type)? ';')
+member   = attr* vis? (function | const | 'type' ident generics? (':' bounds)? ('=' type)? where? ';')
 type     = 'type' ident generics? '=' type ('where' expr)? ';'
 const    = 'const' ident ':' type ('=' expr)? ';'
 static   = 'static' ident ':' type '=' expr ';'

@@ -46,3 +46,111 @@ fn main() {
 //= 1 3
 //= [9, 2, 3]
 //= ABC abc
+
+//# references_to_copies: run
+use std::collections::{HashSet, VecDeque, BTreeMap, HashMap, BTreeSet, BinaryHeap};
+
+fn main() {
+    let a = Vec::from([1, 2]);
+    let mut v = Vec::new();
+    v.extend(&a);
+    v.extend(a.iter());
+    v.extend(&[5, 6]);
+    v.extend(a.iter().filter(|x| **x > 1));
+    println("{v:?}");
+    let mut s = String::new();
+    s.extend(&['a', 'b']);
+    s.extend("cd".chars());
+    s.extend(["x", "y"]);
+    println("{s}");
+    let mut h: HashSet<i32> = HashSet::new();
+    h.extend(&a);
+    let mut q: VecDeque<i32> = VecDeque::new();
+    q.extend(&a);
+    q.extend(a.iter());
+    let mut b: BTreeSet<i32> = BTreeSet::new();
+    b.extend(&a);
+    let mut m: BTreeMap<i32, char> = BTreeMap::new();
+    m.extend([(1, 'a')]);
+    let m2 = m.clone();
+    m.extend(&m2);
+    let mut bh: BinaryHeap<i32> = BinaryHeap::new();
+    bh.extend(&a);
+    println("{h.len()} {q:?} {b:?} {m:?} {bh.len()}");
+    let mut w: Vec<&str> = Vec::new();
+    w.extend(&["a", "b"]);
+    println("{w:?}");
+}
+
+//= [1, 2, 1, 2, 5, 6, 2]
+//= abcdxy
+//= 2 [1, 2, 1, 2] {1, 2} {1: 'a'} 2
+//= ["a", "b"]
+
+//# references_or_copies: run
+use std::collections::HashMap;
+
+fn main() {
+    let mut w: Vec<&i32> = Vec::new();
+    let xs = [1, 2];
+    w.extend(&xs);
+    w.extend(xs.iter().filter(|x| **x > 1));
+    w.extend([&xs[0], &xs[1]].iter());
+    println("{w:?}");
+    let mut v = Vec::new();
+    v.extend(xs.iter());
+    println("{v[0] + 1} {v:?} {v.len()}");
+    let mut t = Vec::new();
+    t.extend(xs.iter());
+    let u: Vec<i32> = t;
+    println("{u:?}");
+    let mut m = HashMap::new();
+    m.extend([(1, 2)]);
+    println("{m:?}");
+}
+
+//= [1, 2, 2, 1, 2]
+//= 2 [1, 2] 2
+//= [1, 2]
+//= {1: 2}
+
+//# numbers_stay_open: run
+fn main() {
+    let xs = [1, 2];
+    let mut v = Vec::new();
+    v.extend(xs.iter());
+    println("{v[0] + 1}");
+    println("{v.iter().map(|x| *x + 1).sum::<i32>()}");
+}
+
+//= 2
+//= 5
+
+//# no_copies: error E0201 is `&String` here
+fn main() {
+    let names = Vec::from(["a".to_string()]);
+    let mut v: Vec<String> = Vec::new();
+    v.extend(&names);
+}
+
+//# open_types_settle: run
+fn main() {
+    let mut m = HashMap::new();
+    m.extend([("a", 1)]);
+    m.extend(Vec::from([("b", 2)]));
+    println("{m["b"]} {m.len()}");
+    let data = Vec::from([Vec::from([1, 2]), Vec::from([3])]);
+    let mut all = Vec::new();
+    for d in &data {
+        all.extend(d);
+    }
+    println("{all.len()} {all.iter().map(|x| **x).sum::<i32>()}");
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes.extend([0; 2]);
+    bytes.extend(b"ab");
+    println("{bytes:?}");
+}
+
+//= 2 2
+//= 3 6
+//= [0, 0, 97, 98]

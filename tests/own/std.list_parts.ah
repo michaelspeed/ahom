@@ -1,0 +1,99 @@
+//# arrays_in_lists: run
+fn main() {
+    let v = Vec::from([5, 1, 4, 2, 3]);
+    println("{v.first_chunk::<2>():?} {v.last_chunk::<2>():?} {v.first_chunk::<6>():?}");
+    if let Some([a, b]) = v.first_chunk() {
+        println("{a} {b}");
+    }
+    println(
+        "{v.array_windows::<2>().map(|[a, b]| a + b).collect::<Vec<_>>():?} {v.array_windows::<3>().len()} {v.array_windows::<6>().count()}",
+    );
+    for [a, b, c] in v.array_windows() {
+        print("{a}{b}{c} ");
+    }
+    println("");
+}
+
+//= Some([5, 1]) Some([2, 3]) None
+//= 5 1
+//= [6, 5, 6, 5] 3 0
+//= 514 142 423 
+
+//# pieces: run
+fn main() {
+    let z = [1, 0, 2, 3, 0, 4];
+    println(
+        "{z.rsplit(|x| *x == 0).collect::<Vec<_>>():?} {z.splitn(2, |x| *x == 0).collect::<Vec<_>>():?} {z.rsplitn(2, |x| *x == 0).collect::<Vec<_>>():?} {z.splitn(0, |x| *x == 0).count()}",
+    );
+    let mut w = z;
+    for part in w.split_mut(|x| *x == 0) {
+        part[0] = 9;
+    }
+    println("{w:?}");
+}
+
+//= [[4], [2, 3], [1]] [[1], [2, 3, 0, 4]] [[4], [1, 0, 2, 3]] 0
+//= [9, 0, 9, 3, 0, 9]
+
+//# selected: run
+fn main() {
+    let mut s = Vec::from([5, 1, 4, 2, 3, 3, 9, 0]);
+    let (a, m, b) = s.select_nth_unstable(3);
+    a.sort();
+    b.sort();
+    println("{a:?} {m} {b:?}");
+    *s.select_nth_unstable_by(0, |a, b| b.cmp(a)).1 = 100;
+    println("{s[0]} {*s.select_nth_unstable_by_key(7, |x| -*x).1}");
+}
+
+//= [0, 1, 2] 3 [3, 4, 5, 9]
+//= 100 0
+
+//# selected_like_sorted: run
+fn main() {
+    let mut seed: u64 = 7;
+    let mut bad = 0;
+    for round in 0..600 {
+        let n = 1 + round % 60;
+        let m = 1 + (round / 60) as u64;
+        let mut v: Vec<u64> = (0..n).map(|_| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % m
+        }).collect();
+        let mut s = v.clone();
+        s.sort();
+        let at = (seed >> 20) as usize % n;
+        let (a, x, b) = v.select_nth_unstable(at);
+        if *x != s[at] || a.iter().any(|y| *y > s[at]) || b.iter().any(|y| *y < s[at]) {
+            bad += 1;
+        }
+        v.sort();
+        if v != s {
+            bad += 1;
+        }
+    }
+    let mut big: Vec<u32> = (0..50000).collect();
+    println("{bad} {*big.select_nth_unstable(30000).1}");
+}
+
+//= 0 30000
+
+//# room: run
+fn main() {
+    let mut v: Vec<u16> = Vec::with_capacity(10);
+    let n = v.capacity();
+    v.extend(0..10);
+    println("{n >= 10} {v.capacity() == n}");
+    println(
+        "{String::with_capacity(5).capacity() >= 5} {Vec::from([(), ()]).capacity() == usize::MAX}",
+    );
+}
+
+//= true true
+//= true true
+
+//# no_length: error E0202 cannot be worked out
+fn main() {
+    let v = [1, 2, 3];
+    println("{v.first_chunk().is_some()}");
+}

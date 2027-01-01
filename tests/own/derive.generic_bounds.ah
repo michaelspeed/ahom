@@ -25,3 +25,91 @@ fn main() {
 
 //= P { x: 0.0, y: [0.0, 0.0] } false
 //= 2 Some(3)
+
+//# fields_with_an_impl: run
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+#[derive(Debug, Clone, Default)]
+struct Graph<N, W = u32> {
+    edges: HashMap<N, Vec<(N, W)>>,
+    seen: HashSet<N>,
+    next: VecDeque<W>,
+}
+
+#[derive(Debug, Clone, Eq)]
+struct Tree<T> {
+    value: T,
+    kids: BTreeMap<String, Tree<T>>,
+}
+
+#[derive(Debug, Clone, Eq)]
+struct Index<K: Hash + Eq, V> {
+    at: HashMap<K, V>,
+    order: Vec<K>,
+}
+
+use std::collections::Hash;
+
+struct Own<T>(T);
+
+impl<T: Clone> Clone for Own<T> {
+    fn clone(&self) -> Own<T> {
+        Own(self.0.clone())
+    }
+}
+
+#[derive(Clone)]
+enum Two<A, B> {
+    One(Own<A>),
+    Both(Box<Own<A>>, Option<Own<B>>),
+}
+
+fn main() {
+    let mut g: Graph<char> = Graph::default();
+    g.edges.entry('a').or_default().push(('b', 1));
+    g.seen.insert('a');
+    let h = g.clone();
+    g.edges.clear();
+    println("{h:?} {g:?}");
+    let t = Tree {
+        value: 1,
+        kids: [("x".to_string(), Tree { value: 2, kids: BTreeMap::new() })].into(),
+    };
+    println("{t.clone() == t} {t:?}");
+    let i = Index { at: [(1, "a")].into(), order: Vec::from([1]) };
+    println("{i == i.clone()}");
+    let b: Two<String, i32> = Two::Both(Box::new(Own("s".to_string())), Some(Own(1)));
+    if let Two::Both(s, Some(n)) = b.clone() {
+        println("{s.0} {n.0}");
+    }
+}
+
+//= Graph { edges: {'a': [('b', 1)]}, seen: {'a'}, next: [] } Graph { edges: {}, seen: {'a'}, next: [] }
+//= true Tree { value: 1, kids: {"x": Tree { value: 2, kids: {} }} }
+//= true
+//= s 1
+
+//# field_needs_more: error E0205 `G` cannot have `Eq`
+use std::collections::HashMap;
+
+#[derive(Eq)]
+struct G<N> {
+    e: HashMap<N, N>,
+}
+
+fn main() {}
+
+//# only_where_the_parameter_has_it: error E0205 `G<No>` does not have `Clone`
+use std::collections::HashMap;
+
+#[derive(Clone)]
+struct G<N> {
+    e: HashMap<N, u8>,
+}
+
+struct No;
+
+fn main() {
+    let g = G { e: HashMap::<No, u8>::new() };
+    let h = g.clone();
+}

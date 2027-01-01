@@ -16,7 +16,7 @@ use crate::check::group::{AttributeDef, Described, Group};
 use crate::check::service::{LayerDef, ServiceDef};
 use crate::check::tir::{self, Builtin, ConstId, FnId, Shape};
 use crate::check::traits::{Answer, Source, TraitDef, head, header_span};
-use crate::check::ty::{AdtId, Cap, IntTy, Pred, TraitId, TraitRef, Ty, home};
+use crate::check::ty::{AdtId, Cap, IntTy, OWN_PARAMS, Pred, TraitId, TraitRef, Ty, home};
 use crate::ast::*;
 use crate::diag::Diagnostic;
 use crate::source::SourceMap;
@@ -422,6 +422,8 @@ pub struct ImplDef {
     pub generics: usize,
     pub preds: Vec<Pred>,
     pub assoc: HashMap<String, Ty>,
+    /// What each associated type with type parameters asks of them.
+    pub asked: Vec<(String, Pred, Span)>,
     pub span: Span,
     pub fns: HashMap<&str, FnId>,
     pub consts: HashMap<&str, ConstId>,
@@ -520,6 +522,8 @@ enum Contained {
 pub struct TyScope {
     pub module: ModId,
     pub generics: &[Generic],
+    /// The parameters of the associated type that is read.
+    pub own: Vec<Generic>,
     pub self_ty: Option<&Ty>,
     pub preds: Vec<Pred>,
     /// Associated types that the `impl` around it sets.
@@ -545,6 +549,7 @@ impl TyScope {
         TyScope {
             module,
             generics,
+            own: Vec::new(),
             self_ty: None,
             preds: Vec::new(),
             assoc: None,
@@ -1710,6 +1715,7 @@ impl Checker {
             generics,
             supers: Vec::new(),
             assoc: Vec::new(),
+            generic: HashMap::new(),
             fns: HashMap::new(),
             consts: HashMap::new(),
         });
@@ -1717,7 +1723,7 @@ impl Checker {
         self.traits.len() - 1
     }
 
-    fn names_only(&self, g: &Generics) -> Vec<Generic> {
+    pub fn names_only(&self, g: &Generics) -> Vec<Generic> {
         g.params.iter().map(generic).collect()
     }
 
@@ -2871,12 +2877,25 @@ impl Checker {
                     );
                 }
             }
-            for f in adt.variants.iter().flat_map(|v| &v.fields) {
+        }
+        for cap in adt.caps.clone() {
+            // The type has the trait where its type parameters do, so they count as having it. An
+            // `impl` for the type of a field may ask for that.
+            let adt = &self.adts[id];
+            let params = adt.generics.iter().enumerate().filter(|(_, g)| g.of.is_none());
+            let given = params.map(|(
+                i,
+                g,
+            )| { Pred { ty: g.param(i), tr: cap.tr(), assoc: Vec::new() } });
+            let env: Vec<Pred> = adt.preds.iter().cloned().chain(given).collect();
+            let outer = self.enter(&env);
+            for f in self.adts[id].variants.iter().flat_map(|v| &v.fields) {
                 if !self.has(&f.ty, cap, true) {
                     let message = "`{name}` cannot have `{cap.name()}`, because `{self.show(&f.ty)}` does not";
                     diags.push(Diagnostic::error("E0205", f.span, message));
                 }
             }
+            self.env = outer;
         }
         self.diags.extend(diags);
     }
@@ -2964,7 +2983,10 @@ impl Checker {
                     && self.own_bounds(ty).iter().any(|p| p.tr.id == cap as usize)
             }
             Ty::Assoc(..) if params => true,
-            Ty::Assoc(..) => self.env.iter().any(|p| p.ty == *ty && p.tr.id == cap as usize),
+            Ty::Assoc(..) => {
+                let own = self.own_bounds(ty);
+                self.env.iter().chain(&own).any(|p| p.ty == *ty && p.tr.id == cap as usize)
+            }
             Ty::String => cap != Cap::Copy,
             Ty::Tuple(ts) => cap != Cap::Display && ts.iter().all(|t| self.has(t, cap, params)),
             Ty::Array(t, _) => cap != Cap::Display && self.has(t, cap, params),
@@ -2985,7 +3007,7 @@ impl Checker {
                 Cap::Clone | Cap::Debug | Cap::Eq => true,
                 _ => false,
             }),
-            Ty::Iter(_) => false,
+            Ty::Iter(t) => cap == Cap::Clone && self.has(t, cap, params),
             Ty::Ref(false, _) if (match cap {
                 Cap::Copy | Cap::Clone => true,
                 _ => false,
@@ -3212,13 +3234,32 @@ impl Checker {
                 return;
             }
         };
+        // What a bound says about the types that are found adds more of them, as `U` in
+        // `impl<F: Fn() -> U, U> Make for By<F>`.
+        let mut found: Vec<Ty> = of_trait.iter().flat_map(|t| &t.args).cloned().collect();
+        found.push(ty.clone());
+        let mut rest: Vec<&Pred> = within.preds.iter().collect();
+        loop {
+            let count = rest.len();
+            let mut later = Vec::new();
+            for p in rest {
+                let open = |t: &Ty| t.any(|t| match t {
+                    Ty::Param(i, _) => !names_param(&found, *i),
+                    _ => false,
+                });
+                if open(&p.ty) || p.tr.args.iter().any(open) {
+                    later.push(p);
+                } else {
+                    found.extend(p.assoc.iter().map(|a| a.1.clone()));
+                }
+            }
+            rest = later;
+            if rest.len() == count {
+                break;
+            }
+        }
         for (n, g) in generics.iter().enumerate() {
-            let is_it = |t: &Ty| (match t {
-                Ty::Param(i, _) if *i == n => true,
-                _ => false,
-            });
-            let in_trait = of_trait.iter().flat_map(|t| &t.args).any(|t| t.any(is_it));
-            if !ty.any(is_it) && !in_trait {
+            if !names_param(&found, n) {
                 let span = i.generics.params[n].name.span;
                 let message = "`{g.name}` does not appear in `{self.show(&ty)}`";
                 self.error("E0202", span, message);
@@ -3226,6 +3267,7 @@ impl Checker {
         }
         // Later members can use these, so they come first.
         let mut assoc = HashMap::new();
+        let mut asked = Vec::new();
         for m in &i.members {
             let ItemKind::TypeAlias(t) = &m.kind else { continue };
             within.self_ty = Some(&ty);
@@ -3246,10 +3288,23 @@ impl Checker {
                 self.diags.push(d);
                 continue;
             }
+            let wanted = of_trait.as_ref().and_then(|tr| self.assoc_item(tr.id, &t.name.name));
+            let wanted = wanted.map_or(0, |t| t.generics.params.len());
+            if wanted != t.generics.params.len() {
+                let s = if wanted == 1 { "" } else { "s" };
+                let message = "the trait gives `{t.name.name}` {wanted} type parameter{s}";
+                self.error("E0208", t.name.span, message);
+            }
+            let outer = within.preds.len();
+            for p in self.own_params(t, &mut within) {
+                asked.push((t.name.name.clone(), p, t.name.span));
+            }
             let out = match &t.ty {
                 Some(t) => self.ty(t, &mut within),
                 None => Ty::Error,
             };
+            within.preds.truncate(outer);
+            within.own.clear();
             if assoc.insert(t.name.name.clone(), out).is_some() {
                 self.error("E0102", t.name.span, "`{t.name.name}` is defined twice");
             }
@@ -3260,13 +3315,16 @@ impl Checker {
             let generics = self.traits[tr.id].generics.clone();
             let this = Ty::Param(0, "Self".to_string());
             for m in &ast.members {
-                if let ItemKind::TypeAlias(TypeItem { name, ty: Some(default), .. }) = &m.kind
+                if let ItemKind::TypeAlias(
+                        TypeItem { name, ty: Some(default), generics: item_generics, .. },
+                    ) = &m.kind
                     && !assoc.contains_key(&name.name) {
                     let mut within = TyScope::new(module, &generics);
                     within.self_ty = Some(&this);
                     let args = generics[1..].iter().enumerate().map(|(i, g)| g.param(i + 1));
                     let own = TraitRef { id: tr.id, args: args.collect() };
                     within.preds.push(Pred { ty: this.clone(), tr: own, assoc: Vec::new() });
+                    within.own = self.names_only(item_generics);
                     let t = self.ty(default, &mut within).subst(&full);
                     assoc.insert(name.name.clone(), t);
                 }
@@ -3279,6 +3337,7 @@ impl Checker {
             generics: generics.len(),
             preds: preds.clone(),
             assoc: assoc.clone(),
+            asked,
             span: header_span(i),
             fns: HashMap::new(),
             consts: HashMap::new(),
@@ -3383,7 +3442,7 @@ impl Checker {
     // Types
 
     /// Refuses a type without a fixed size, or one that may have none.
-    fn sized_in(&mut self, ty: &Ty, within: &TyScope, span: Span) {
+    pub fn sized_in(&mut self, ty: &Ty, within: &TyScope, span: Span) {
         if !self.param_size(ty, within.generics, span) {
             self.sized(ty, span);
         }
@@ -3447,7 +3506,8 @@ impl Checker {
                 let on = self.ty(on, within);
                 self.assoc_ty(on, name, within)
             }
-            TypeKind::Of(on, Some(tr), name) => {
+            TypeKind::Of(on, Some(tr), of) => {
+                let name = &of.ident;
                 let on = self.ty(on, within);
                 let Some(tr) = self.one_trait(&on, tr, within) else { return Ty::Error };
                 if !self.assoc_names(tr.id).contains(&name.name.as_str()) {
@@ -3455,9 +3515,13 @@ impl Checker {
                     self.error("E0207", name.span, message);
                     return Ty::Error;
                 }
-                Ty::Assoc(Box::new(on), Box::new(tr), name.name.clone())
+                match self.with_own(tr, of, within) {
+                    Some(tr) => Ty::Assoc(Box::new(on), Box::new(tr), name.name.clone()),
+                    None => Ty::Error,
+                }
             }
             TypeKind::Never => Ty::Never,
+            TypeKind::Unsized => Ty::Error,
             TypeKind::Known(id) => {
                 let args = within.generics.iter().enumerate().map(|(i, g)| g.param(i));
                 Ty::Adt(*id, args.collect())
@@ -3580,14 +3644,14 @@ impl Checker {
 
     fn path_ty(&mut self, p: &Path, within: &mut TyScope) -> Ty {
         if let [on, name] = &p.segments[..] && !p.global {
-            let generic = last_position(&within.generics, |g| g.name == on.ident.name);
+            let generic = named(within, &on.ident.name);
             let base = match generic {
                 _ if on.ident.name == "Self" => within.self_ty.cloned(),
                 Some(i) => Some(Ty::Param(i, on.ident.name.clone())),
                 None => None,
             };
             if let Some(base) = base {
-                return self.assoc_ty(base, &name.ident, within);
+                return self.assoc_ty(base, name, within);
             }
         }
         if let [one] = &p.segments[..] && !p.global {
@@ -3599,11 +3663,11 @@ impl Checker {
                 self.error("E0101", p.span, "`Self` has a meaning only inside an `impl` or a type");
                 return Ty::Error;
             }
-            if let Some(i) = last_position(&within.generics, |g| g.name == *name) {
+            if let Some(i) = named(within, name) {
                 if !one.args.is_empty() {
                     self.error("E0204", p.span, "a type parameter takes no arguments");
                 }
-                if within.generics[i].of.is_some() {
+                if within.generics.get(i).is_some_and(|g| g.of.is_some()) {
                     self.error("E0201", p.span, "`{name}` is a number, not a type");
                     return Ty::Error;
                 }
@@ -3796,9 +3860,39 @@ impl Checker {
                 let p = Pred { ty: Ty::Error, tr: (**tr).clone(), assoc: assoc.clone() };
                 "dyn {self.show_bound(&p)}"
             }
-            Ty::Assoc(t, _, n) => "{self.show(t)}::{n}",
+            Ty::Assoc(t, tr, n) => match self.own_args(tr) {
+                [] => "{self.show(t)}::{n}",
+                own => "{self.show(t)}::{n}<{list(own)}>",
+            },
             Ty::Infer(_) | Ty::Error => "_".to_string(),
         }
+    }
+}
+
+/// Whether the type parameter at this position can be read off one of the types. An associated type
+/// does not tell what it belongs to.
+fn names_param(tys: &[Ty], n: usize) -> bool {
+    tys.iter().any(|t| {
+        let mut found = false;
+        t.map(
+            &mut |t| match t {
+                Ty::Param(i, _) if *i == n => {
+                    found = true;
+                    None
+                }
+                Ty::Assoc(..) => Some(Ty::Error),
+                _ => None,
+            },
+        );
+        found
+    })
+}
+
+/// The position of the type parameter with this name.
+fn named(within: &TyScope, name: &str) -> Option<usize> {
+    match within.own.iter().position(|g| g.name == name) {
+        Some(i) => Some(OWN_PARAMS + i),
+        None => last_position(&within.generics, |g| g.name == name),
     }
 }
 

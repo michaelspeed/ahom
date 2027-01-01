@@ -8,7 +8,7 @@ use std::collections::{HashMap};
 use crate::check::repeat;
 use crate::check::defs::{Checker, SelfKind};
 use crate::check::flow::Flow;
-use crate::check::tir::{Bind, FnId, FnKind};
+use crate::check::tir::{Bind, Builtin, Expr, ExprKind, FnId, FnKind};
 use crate::check::traits::{Answer, Source as From};
 use crate::check::ty::{AdtId, FN, FN_ONCE, ITERATOR, TraitRef, Ty};
 use crate::diag::Diagnostic;
@@ -57,6 +57,11 @@ struct Shape {
     /// Whether something can be put in through it, so that the regions in its type arguments have
     /// to match exactly.
     exact: bool,
+    /// Whether what a type parameter stands for is behind the references in `refs`, as in
+    /// `struct Rest<T> { rest: &[T] }`, and behind those in `holder`. It lasts at least as long as
+    /// they do then.
+    over_refs: bool,
+    over_holder: bool,
 }
 
 impl Shape {
@@ -66,11 +71,20 @@ impl Shape {
             | (self.firm as u8) << 2
             | (self.holder as u8) << 3
             | (self.exact as u8) << 4
+            | (self.over_refs as u8) << 5
+            | (self.over_holder as u8) << 6
     }
 
     fn from_bits(n: u8) -> Shape {
         let has = |i: u32| n >> i & 1 == 1;
-        Shape { refs: has(1), firm: has(2), holder: has(3), exact: has(4) }
+        Shape {
+            refs: has(1),
+            firm: has(2),
+            holder: has(3),
+            exact: has(4),
+            over_refs: has(5),
+            over_holder: has(6),
+        }
     }
 
     /// How many slots its own references have.
@@ -91,6 +105,9 @@ pub enum Own {
     Firm,
     /// The hidden type of an `impl Trait`.
     Hidden,
+    /// In what an associated type belongs to, as in `<&T as IntoIterator>::Iter` or
+    /// `T::Name<&str>`. Nothing tells how such a type uses it.
+    Tied,
     /// In what a `dyn Trait` says about its types, as in `dyn Iterator<Item = &T>`.
     Part,
 }
@@ -328,13 +345,19 @@ pub fn rest(regs: &[Region], from: usize) -> &[Region] {
 
 /// Notes the references in the type of a field.
 fn find_refs(ck: &Checker, ty: &Ty, deep: bool, s: &mut Shape, seen: &mut Vec<(AdtId, bool)>) {
+    let over = |t: &Ty| t.any(|t| match t {
+        Ty::Param(..) => true,
+        _ => false,
+    });
     let mut mark = || {
         s.refs = true;
         s.firm |= deep;
+        s.over_refs |= over(ty);
     };
     match ty {
         Ty::Ref(true, t) if !deep => {
             s.holder = true;
+            s.over_holder |= over(t);
             find_refs(ck, t, true, s, seen);
         }
         Ty::Ref(_, t) => {
@@ -701,7 +724,7 @@ impl Flow {
             }
             Ty::Param(i, _) => out.extend(inst.regs.get(*i).into_iter().flatten().copied()),
             Ty::Assoc(on, tr, name) => {
-                let regs = self.projected(on, tr, name, inst, exact);
+                let regs = self.projected(on, tr, name, inst, exact, &mut |s, _| own(s, Own::Tied));
                 out.extend(regs);
             }
             Ty::Closure(..) => {
@@ -724,6 +747,7 @@ impl Flow {
         name: &str,
         inst: &mut Inst,
         exact: bool,
+        own: &mut dyn FnMut(&mut Self, Own) -> Region,
     ) -> Regs {
         // A result only takes from what the type holds. A parameter could put something in.
         let gives = self.gives && !exact;
@@ -741,7 +765,7 @@ impl Flow {
         if n == 0 {
             return Vec::new();
         }
-        let mut regs = self.walk(on, inst, &mut |s, _| s.region());
+        let mut regs = self.walk(on, inst, own);
         if let (Ty::Iter(_), ITERATOR) = (&known, tr.id) {
             return regs.split_off(1);
         }
@@ -776,7 +800,7 @@ impl Flow {
             }
         }
         for t in &tr.args {
-            regs.extend(self.walk(t, inst, &mut |s, _| s.region()));
+            regs.extend(self.walk(t, inst, own));
         }
         if let Answer::Yes(From::Impl(i, args)) = self.ck.solve(&known, &tr_known)
             && let Some(decl) = self.ck.trait_impls[i].assoc.get(&name.to_string()) {
@@ -793,6 +817,15 @@ impl Flow {
                 self.matching(d, t, &regs[at..at + n], &mut found);
                 at += n;
             }
+            // `T::Name<A>` has arguments of its own, which stand for themselves.
+            let own = self.ck.own_args(&tr_known);
+            found.extend(self.split(own, &regs[at..]).into_iter().map(|r| Vec::from([r])));
+            let args: Vec<Ty> = args.into_iter().chain(own.iter().cloned()).collect();
+            let first = args.len() - own.len();
+            let places: Vec<
+                Ty,
+            > = (first..args.len()).map(|i| Ty::Param(i, String::new())).collect();
+            let decl = &decl.subst_both(&[], &places);
             // What the type holds itself, and not through its type parameters.
             let mut around = regs.clone();
             for r in found.iter().flatten().flatten() {
@@ -997,7 +1030,8 @@ impl Flow {
             });
             firm.extend(rest(regs, skip).iter().copied());
         }
-        let every: Regs = params.iter().chain(&inst.regs).flatten().copied().collect();
+        let types: Regs = inst.regs.iter().flatten().copied().collect();
+        let every: Regs = params.iter().flatten().chain(&types).copied().collect();
         let apart = self.apart(id, &sources);
         // What a `dyn` type says about its types lasts at least as long as the value.
         let mut around = None;
@@ -1018,6 +1052,9 @@ impl Flow {
                     Own::Firm => {
                         firm.iter().for_each(|a| s.link(*a, r));
                         inner.iter().for_each(|a| s.same(*a, r));
+                    }
+                    Own::Tied => {
+                        all.iter().chain(&types).for_each(|a| s.same(*a, r));
                     }
                     Own::Hidden if exact => every.iter().for_each(|a| s.same(*a, r)),
                     Own::Hidden => every.iter().for_each(|a| s.link(*a, r)),
@@ -1091,7 +1128,7 @@ impl Flow {
             self.tied(p, &on, inst);
             for (name, ty) in &p.assoc {
                 let regs = self.walk(ty, inst, &mut |s, _| s.region());
-                let given = self.projected(&p.ty, &p.tr, name, inst, true);
+                let given = self.projected(&p.ty, &p.tr, name, inst, true, &mut |s, _| s.region());
                 if given.len() == regs.len() {
                     given.iter().zip(&regs).for_each(|(g, r)| self.same(*g, *r));
                     continue;
@@ -1188,6 +1225,7 @@ impl Flow {
                 *late.last().unwrap()
             },
         );
+        let gives = self.ck.normalize(&ret.subst(&inst.tys));
         let ret = self.walk(
             ret,
             inst,
@@ -1197,8 +1235,22 @@ impl Flow {
             },
         );
         let edges = self.through(ty, on, &params, &ret);
+        let mut of = ty;
+        while let Ty::Ref(_, t) | Ty::Box(t) = of {
+            of = t;
+        }
+        // As where such a function is called, nothing that lasts for one call gets into a type
+        // parameter in the result, because that was chosen before.
+        let long = match of {
+            Ty::Closure(..) => Vec::new(),
+            _ => self.from_params(&gives),
+        };
         for (from, to) in edges {
-            if late.contains(&from) && !open.contains(&to) {
+            if late.contains(&from)
+                && let Some(general) = self.general.or(self.around)
+                && ret.iter().zip(&long).any(|(r, long)| *r == to && *long) {
+                self.link(general, to);
+            } else if late.contains(&from) && !open.contains(&to) {
                 self.short.push(self.span);
             } else {
                 self.link(from, to);
@@ -1290,8 +1342,12 @@ impl Flow {
             _ if fixed => Vec::from([0]),
             Source::Params(ps) => ps,
             Source::Unclear => {
-                if !ck.fns[id].ast.origin.is_empty() || wanted.is_none() {
+                let f = &ck.fns[id];
+                if f.in_trait.is_some() || f.ast.body.is_none() {
                     self.unclear(id);
+                } else if !f.ast.origin.is_empty() || wanted.is_none() {
+                    // That only matters if something is borrowed at all.
+                    self.vague = Some(id);
                 }
                 (0..out.len()).collect()
             }
@@ -1332,8 +1388,14 @@ impl Flow {
                 }
                 let r = s.universal();
                 s.results.push(r);
+                if kind == Own::Tied {
+                    for a in all.iter().chain([&general]) {
+                        s.allowed.push((*a, r));
+                        s.allowed.push((r, *a));
+                    }
+                }
                 let from = match kind {
-                    Own::Plain | Own::Holder => &all,
+                    Own::Plain | Own::Holder | Own::Tied => &all,
                     Own::Part if apart => &all,
                     Own::Firm => &firm,
                     Own::Exact | Own::Part => &inner,
@@ -1353,6 +1415,21 @@ impl Flow {
         );
         self.general = Some(general);
         (out, result)
+    }
+
+    /// Says that the header has to name a source, where a reference from outside gets into the
+    /// result. Callers take the result as borrowed from all parameters in any case, so what they
+    /// may do never depends on the body.
+    pub fn check_vague(&mut self) {
+        let Some(id) = self.vague else { return };
+        let outside = self.universals.clone();
+        let borrows = outside
+            .into_iter()
+            .filter(|u| self.lasting != Some(*u) && !self.results.contains(u))
+            .any(|u| self.reached(u).iter().any(|r| self.results.contains(r)));
+        if borrows {
+            self.unclear(id);
+        }
     }
 
     fn unclear(&mut self, id: FnId) {
@@ -1382,6 +1459,120 @@ impl Flow {
         r
     }
 
+    /// The regions in the type arguments of a struct, and the ones of its own references that these
+    /// have to outlast.
+    fn under(&self, shape: Shape, regs: &[Region]) -> Vec<(Region, Region)> {
+        let mut own = Vec::new();
+        if shape.over_refs {
+            own.extend(regs.first().copied());
+        }
+        if shape.over_holder {
+            own.extend(regs.get(shape.own() - 1).copied());
+        }
+        own.iter().flat_map(|o| rest(regs, shape.own()).iter().map(move |r| (*r, *o))).collect()
+    }
+
+    /// What a function may assume about the structs that it gets, as `nested` says it.
+    pub fn outlasts(&mut self, ty: &Ty, regs: &[Region]) {
+        match ty {
+            Ty::Ref(_, t) | Ty::Iter(t) if !regs.is_empty() => self.outlasts(t, &regs[1..]),
+            Ty::Array(t, _) | Ty::Slice(t) | Ty::Vec(t) | Ty::Box(t) => self.outlasts(t, regs),
+            Ty::Tuple(ts) if !regs.is_empty() => {
+                for (t, regs) in ts.iter().zip(self.split(ts, regs)) {
+                    self.outlasts(t, &regs);
+                }
+            }
+            Ty::Adt(id, args) if !regs.is_empty() && !args.is_empty() => {
+                let shape = self.shared.shape(self.ck, *id);
+                for (r, own) in self.under(shape, regs) {
+                    self.link(r, own);
+                }
+                for (t, regs) in args.iter().zip(self.split(args, rest(regs, shape.own()))) {
+                    self.outlasts(t, &regs);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether `e` goes where a function is wanted whose result is a type parameter, as in
+    /// `f: fn(&T) -> B`, and gives something there that only lasts for one call. The one who calls
+    /// it relies on `B` being chosen before. `tys` are the type arguments of the declaration.
+    pub fn gives_late(&mut self, decl: &Ty, tys: &[Ty], e: &Expr) -> bool {
+        let ck = self.ck;
+        let mut found = Vec::new();
+        decl.map(
+            &mut |t| {
+                match t {
+                    Ty::Fn(ps, r) => found.push((ps.clone(), (**r).clone())),
+                    Ty::Dyn(tr, assoc) if (FN..=FN_ONCE).contains(&tr.id) => {
+                        found.extend(assoc.iter().map(|a| (tr.args.clone(), a.1.clone())));
+                    }
+                    _ => {}
+                }
+                None
+            },
+        );
+        let mut chosen = Vec::new();
+        for (ps, r) in &found {
+            if ps.iter().any(|p| self.shared.has_own(ck, p)) {
+                r.map(
+                    &mut |t| {
+                        if let Ty::Param(i, _) = t {
+                            chosen.push(*i);
+                        }
+                        None
+                    },
+                );
+            }
+        }
+        // What is a type parameter here as well was chosen before.
+        let late = chosen.into_iter().any(
+            |i| tys.get(i).is_some_and(|t| self.from_params(t).contains(&false)),
+        );
+        if !late {
+            return false;
+        }
+        let mut at = e;
+        loop {
+            match &at.kind {
+                ExprKind::Unsize(e) | ExprKind::ToDyn(e, _) | ExprKind::Ref(_, e) => at = e,
+                ExprKind::Builtin(Builtin::BoxNew, args) => at = &args[0],
+                _ => break,
+            }
+        }
+        let Ty::Closure(id, _) = &at.ty else { return true };
+        self.shared.closures.with(|all| {
+            all.get(id).is_none_or(|links| {
+                links.iter().any(|l| match l {
+                    (Slot::Param(_), Slot::Result(_)) => true,
+                    _ => false,
+                })
+            })
+        })
+    }
+
+    /// The same for what gets into a part of a struct, as in `h.f = e`. Whoever can change the part
+    /// could put in anything that has its type, so `&mut h.f` counts as well.
+    pub fn part_gives_late(&mut self, place: &Expr, e: &Expr) -> bool {
+        let calls = place.ty.any(|t| match t {
+            Ty::Fn(..) => true,
+            Ty::Dyn(tr, _) => (FN..=FN_ONCE).contains(&tr.id),
+            _ => false,
+        });
+        let mut at = place;
+        while calls {
+            let (ExprKind::Field(inner, _) | ExprKind::Index(inner, _)) = &at.kind else { break };
+            if let (ExprKind::Field(_, i), Ty::Adt(id, tys)) = (&at.kind, &inner.ty)
+                && !self.ck.adts[*id].is_enum
+                    && self.gives_late(&self.ck.adts[*id].variants[0].fields[*i].ty, tys, e) {
+                return true;
+            }
+            at = inner;
+        }
+        false
+    }
+
     /// What is behind a reference lives at least as long as the reference.
     fn nested(&mut self, ty: &Ty, regs: &[Region]) {
         match ty {
@@ -1400,6 +1591,8 @@ impl Flow {
                 if shape.own() == 2 && shape.firm && regs.len() > 1 {
                     self.allowed.push((regs[0], regs[1]));
                 }
+                let under = self.under(shape, regs);
+                self.allowed.extend(under);
                 let parts = self.split(args, rest(regs, shape.own()));
                 for (t, regs) in args.iter().zip(parts) {
                     self.nested(t, &regs);

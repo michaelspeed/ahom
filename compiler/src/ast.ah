@@ -386,7 +386,7 @@ pub enum TypeKind {
     Dyn(Vec<Type>),
     Impl(Vec<Type>),
     /// `<T as Trait>::Name`, or `<T>::Name`.
-    Of(Box<Type>, Option<Box<Type>>, Ident),
+    Of(Box<Type>, Option<Box<Type>>, Segment),
     Never,
     Infer,
     /// A struct or an enum by its number. No source has this; derives use it.
@@ -395,11 +395,29 @@ pub enum TypeKind {
     FieldOf(usize, usize, usize),
     /// The type of a parameter of a function, or of its result.
     PartOf(usize, Option<usize>),
+    /// `?Sized` among the bounds of a `where`, or on an associated type.
+    Unsized,
     /// `&static T`: a reference to something that never ends.
     Lasting(Box<Type>),
 }
 
 impl Type {
+    /// Whether a type is nothing but this name.
+    pub fn is_word(&self, word: &str) -> bool {
+        match &self.kind {
+            TypeKind::Path(p) => p.segments.len() == 1 && p.segments[0].ident.name == word,
+            _ => false,
+        }
+    }
+
+    /// Whether this is `?Sized`.
+    pub fn is_unsized(&self) -> bool {
+        match self.kind {
+            TypeKind::Unsized => true,
+            _ => false,
+        }
+    }
+
     /// Whether this is the trait `Owned`, as in `dyn Shape + Owned`.
     pub fn is_owned(&self) -> bool {
         match &self.kind {

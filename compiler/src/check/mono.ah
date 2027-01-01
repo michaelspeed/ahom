@@ -300,7 +300,8 @@ impl Mono {
             let at = *at;
             if !self.w.beside && self.w.only_beside.remove(&at) {
                 // It is called from other places too, so what it needs counts after all.
-                self.w.todo.push(Todo::Fn(at, id, key.1));
+                let code = self.left_in(id, &key.1).unwrap_or_else(|| (id, key.1));
+                self.w.todo.push(Todo::Fn(at, code.0, code.1));
             }
             return at;
         }
@@ -315,9 +316,25 @@ impl Mono {
             self.w.only_beside.insert(at);
             self.w.ever_beside.insert(at);
         }
-        self.w.todo.push(Todo::Fn(at, id, key.1.clone()));
+        let code = self.left_in(id, &key.1).unwrap_or_else(|| (id, key.1.clone()));
+        self.w.todo.push(Todo::Fn(at, code.0, code.1));
         self.w.fn_ids.insert(key, at);
         at
+    }
+
+    /// What does the work of `size_hint` for the iterators that the compiler makes itself. They
+    /// have no `impl` that could do it.
+    fn left_in(&self, id: FnId, args: &[Ty]) -> Option<(FnId, Vec<Ty>)> {
+        let (name, of) = match args.first()? {
+            Ty::Iter(t) => ("items_left", t),
+            Ty::Range(t) => ("numbers_left", t),
+            _ => return None,
+        };
+        let f = &self.ck.fns[id];
+        if f.in_trait != Some(ITERATOR) || f.name != "size_hint" {
+            return None;
+        }
+        Some((self.ck.library("iter", name), Vec::from([(**of).clone()])))
     }
 
     fn constant(&mut self, id: ConstId, args: Vec<Ty>) -> usize {
@@ -787,16 +804,18 @@ impl Mono {
         let Some(tr) = f.in_trait else { return Callee::Fn(id, args) };
         let n = self.ck.traits[tr].generics.len();
         let of = TraitRef { id: tr, args: args[1..n].to_vec() };
-        if let Answer::Yes(Source::Impl(i, mut impl_args)) = self.ck.solve_impls(&args[0], &of)
-            && let Some(&f) = self.ck.trait_impls[i].fns.get(&f.name.as_str()) {
-            impl_args.extend_from_slice(&args[n..]);
-            return Callee::Fn(f, impl_args);
-        }
+        // What the value behind a `dyn` has comes before an `impl<T> Trait for T`, which could be
+        // for the `dyn` type as well.
         if let Ty::Dyn(on, _) = &args[0]
             && let Some(
                 slot,
             ) = self.ck.table(on).iter().position(|(t, f)| *f == id && self.same(t, &of)) {
             return Callee::Dyn(slot);
+        }
+        if let Answer::Yes(Source::Impl(i, mut impl_args)) = self.ck.solve_impls(&args[0], &of)
+            && let Some(&f) = self.ck.trait_impls[i].fns.get(&f.name.as_str()) {
+            impl_args.extend_from_slice(&args[n..]);
+            return Callee::Fn(f, impl_args);
         }
         if f.ast.body.is_some() { Callee::Fn(id, args) } else { Callee::Builtin }
     }

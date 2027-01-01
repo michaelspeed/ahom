@@ -694,7 +694,11 @@ impl Body {
         let (vars, ck) = (&mut self.vars, &*self.ck);
         let out = ty.map(
             &mut |t| match t {
-                Ty::Assoc(on, tr, name) if on.is_open() || tr.args.iter().any(Ty::is_open) => {
+                Ty::Assoc(
+                    on,
+                    tr,
+                    name,
+                ) if on.is_open() || tr.args.iter().any(Ty::is_open) || holds_closure(on) => {
                     vars.push(Var { kind: VarKind::Any, value: None, span });
                     let out = Ty::Infer(vars.len() - 1);
                     let (ty, tr, name) = ((**on).clone(), (**tr).clone(), name.clone());
@@ -771,9 +775,13 @@ impl Body {
         let ty = self.ck.normalize(&ty);
         let source = match self.ck.solve(&ty, &tr) {
             Answer::Yes(s) => s,
-            Answer::Maybe(found) => {
+            Answer::Maybe(mut found) => {
+                if found.len() > 1 {
+                    found.retain(|s| self.takes_number(s, &tr));
+                }
                 // With one candidate left, its shape is what the open types must be.
-                let open = ty.is_open() || tr.args.iter().any(Ty::is_open) || is_call(tr.id);
+                let call = is_call(tr.id) || holds_closure(&ty);
+                let open = call || ty.is_open() || tr.args.iter().any(Ty::is_open);
                 match &found[..] {
                     [s] if open
                         && !(match ty {
@@ -852,11 +860,26 @@ impl Body {
         Ok(())
     }
 
+    /// Whether an `impl` fits where its trait gets a number whose type is open. A reference is none.
+    fn takes_number(&self, s: &Source, tr: &TraitRef) -> bool {
+        let Source::Impl(i, _) = s else { return true };
+        let of = self.ck.trait_impls[*i].of_trait.as_ref().unwrap();
+        of.args.iter().zip(&tr.args).all(|(own, given)| self.may_be(own, given))
+    }
+
+    fn may_be(&self, own: &Ty, given: &Ty) -> bool {
+        match (own, self.at(given)) {
+            (Ty::Ref(..), Ty::Infer(v)) => self.vars[v].kind == VarKind::Any,
+            (Ty::Tuple(a), Ty::Tuple(b)) => a.iter().zip(&b).all(|(a, b)| self.may_be(a, b)),
+            _ => true,
+        }
+    }
+
     /// Makes the open arguments of a trait those of the chosen candidate.
     fn commit(&mut self, s: &Source, ty: &Ty, tr: &TraitRef, span: Span) {
         let args = match s {
             Source::Given(p) => p.tr.args.clone(),
-            Source::Impl(i, _) => {
+            Source::Impl(i, known) => {
                 let def = &self.ck.trait_impls[*i];
                 let (n, on) = (def.generics, def.ty.clone());
                 let of = def.of_trait.clone().unwrap();
@@ -866,14 +889,14 @@ impl Body {
                 for (a, b) in args.iter().zip(&tr.args) {
                     self.unify(a, b);
                 }
-                // Variables that stay open are not the program's.
-                for v in &vars {
-                    if (match self.at(v) {
-                            Ty::Infer(_) => true,
-                            _ => false,
-                        })
-                            && !tr.args.iter().any(Ty::is_open) {
-                        self.unify(v, &Ty::Error);
+                // Only a bound of the `impl` tells the others. They are not the program's.
+                for (v, t) in vars.iter().zip(known) {
+                    if let Ty::Infer(at) = self.at(v) && !tr.args.iter().any(Ty::is_open) {
+                        if *t == Ty::Error || t.any(|t| *t == Ty::Error) {
+                            self.vars[at].value = Some(Ty::Error);
+                        } else {
+                            self.unify(v, t);
+                        }
                     }
                 }
                 return;
@@ -922,7 +945,8 @@ impl Body {
             let p = p.subst(&vars);
             let (on, tr) = (self.full(&p.ty), self.full_ref(&p.tr));
             let broken = |t: &Ty| t.any(|t| *t == Ty::Error);
-            let open = on.is_open() || tr.args.iter().any(Ty::is_open);
+            let call = is_call(tr.id) && holds_closure(&on);
+            let open = call || on.is_open() || tr.args.iter().any(Ty::is_open);
             if !open || broken(&on) || tr.args.iter().any(broken) {
                 continue;
             }
@@ -1396,6 +1420,7 @@ impl Body {
         let mut within = TyScope {
             module: self.module,
             generics: &self.generics,
+            own: Vec::new(),
             self_ty: self.self_ty.as_ref(),
             preds: self.ck.env.clone(),
             assoc: Some(&self.assoc),
@@ -1403,7 +1428,8 @@ impl Body {
             result_of: None,
             infer: Some(&mut infer),
         };
-        self.ck.refined_ty(t, &mut within)
+        let (ty, met) = self.ck.refined_ty(t, &mut within);
+        (if ty.has_assoc() { self.inst(&ty, &[], t.span) } else { ty }, met)
     }
 
     fn generic_arg(&mut self, a: &ast::GenericArg, of: Option<IntTy>, span: Span) -> Ty {
@@ -1439,6 +1465,7 @@ impl Body {
         let mut within = TyScope {
             module: self.module,
             generics: &self.generics,
+            own: Vec::new(),
             self_ty: self.self_ty.as_ref(),
             preds: self.ck.env.clone(),
             assoc: Some(&self.assoc),
@@ -1890,7 +1917,7 @@ impl Body {
                 path,
                 fields,
                 base,
-            } => { self.struct_lit(path, fields, base.as_ref().map(|b| &**b), span) }
+            } => { self.struct_lit(path, fields, base.as_ref().map(|b| &**b), wanted, span) }
             A::Tuple(es) => {
                 let wanted = wanted.map(|t| self.at(t));
                 let mut out = Vec::new();
@@ -2583,6 +2610,7 @@ impl Body {
     fn unary(&mut self, op: UnOp, inner: &ast::Expr, wanted: Option<&Ty>, span: Span) -> Expr {
         if op == UnOp::Deref {
             let e = self.expr(inner, None);
+            self.settle_now(&e.ty);
             return match self.at(&e.ty) {
                 Ty::Ref(_, t) | Ty::Box(t) => mk(ExprKind::Deref(Box::new(e)), *t, span),
                 Ty::Ptr(_, t) => {
@@ -2621,6 +2649,9 @@ impl Body {
 
     /// Operators look through references.
     pub fn peel(&mut self, mut e: Expr) -> Expr {
+        if let Ty::Infer(v) = self.at(&e.ty) && self.vars[v].kind == VarKind::Any {
+            self.extends_itself(Some(&e.ty));
+        }
         while let Ty::Ref(_, t) = self.at(&e.ty) {
             if self.at(&t) == Ty::Str {
                 break;
@@ -3209,6 +3240,7 @@ impl Body {
         let mut within = TyScope {
             module: self.module,
             generics: &self.generics,
+            own: Vec::new(),
             self_ty: self.self_ty.as_ref(),
             preds: self.ck.env.clone(),
             assoc: Some(&self.assoc),
@@ -3352,6 +3384,7 @@ impl Body {
         path: &ast::Path,
         fields: &[(Ident, Option<ast::Expr>)],
         base: Option<&ast::Expr>,
+        wanted: Option<&Ty>,
         span: Span,
     ) -> Expr {
         let Some((adt, variant, args)) = self.constructor(path) else {
@@ -3361,6 +3394,7 @@ impl Body {
             return self.err(span);
         };
         let ty = Ty::Adt(adt, args.clone());
+        self.expect_dyn(wanted, &ty);
         let preds = self.ck.adts[adt].preds.clone();
         self.require(&preds, &args, span);
         let mut out: Vec<(usize, Expr)> = Vec::new();
@@ -3559,6 +3593,9 @@ impl Body {
     pub fn settle_ty(&mut self, ty: &Ty) {
         if self.full(ty).is_open() && !self.goals.is_empty() {
             self.progress();
+            if let Ty::Infer(v) = self.at(ty) && self.vars[v].kind == VarKind::Any {
+                self.extends_itself(Some(ty));
+            }
         }
     }
 
@@ -3603,6 +3640,35 @@ impl Body {
             open.iter().for_each(|t| self.close_number(t));
             self.progress();
         }
+    }
+
+    /// `v.extend(xs.iter())` can put the references or what they lead to into `v`. If nothing else
+    /// tells, it is the references. With `ty`, only what helps to find that type is decided.
+    pub fn extends_itself(&mut self, ty: Option<&Ty>) -> bool {
+        let wanted = ty.map(|t| self.full(t));
+        for i in 0..self.goals.len() {
+            let Goal::Holds(p, span) = &self.goals[i] else { continue };
+            if self.ck.traits[p.tr.id].name != "Extend" || p.tr.id != self.ck.known("Extend") {
+                continue;
+            }
+            let (on, tr, span) = (self.full(&p.ty), self.full_ref(&p.tr), *span);
+            if !on.is_open()
+                    || (match on {
+                        Ty::Infer(_) => true,
+                        _ => false,
+                    })
+                    || wanted.as_ref().is_some_and(|w| !on.any(|t| t == w)) {
+                continue;
+            }
+            if let Answer::Maybe(found) = self.ck.solve(&on, &tr) && found.len() > 1 {
+                self.commit(&found[0], &on, &tr, span);
+                if self.full(&on) != on {
+                    self.progress();
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn unknown(&mut self, span: Span) -> Expr {
@@ -4677,6 +4743,14 @@ impl Body {
 }
 
 /// Whether operators on a type come from traits.
+/// What a closure gives may not be known yet, which its type does not show.
+fn holds_closure(ty: &Ty) -> bool {
+    ty.any(|t| match t {
+        Ty::Closure(..) => true,
+        _ => false,
+    })
+}
+
 fn is_user(ty: &Ty) -> bool {
     (match ty {
         Ty::Adt(..) | Ty::Param(..) | Ty::Assoc(..) | Ty::Opaque(..) => true,

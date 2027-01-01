@@ -2001,7 +2001,7 @@ impl<'a> Checker<'a> {
             }
             Ty::Box(t) => cap != Cap::Copy && self.has(t, cap, params),
             Ty::Range(_) => matches!(cap, Cap::Clone | Cap::Debug | Cap::Eq),
-            Ty::Iter(_) => false,
+            Ty::Iter(t) => cap == Cap::Clone && self.has(t, cap, params),
             Ty::Ref(false, _) if matches!(cap, Cap::Copy | Cap::Clone) => true,
             Ty::Ref(true, _) if matches!(cap, Cap::Copy | Cap::Clone) => false,
             Ty::Ref(_, t) => self.has(t, cap, params),
@@ -2586,8 +2586,13 @@ impl<'a> Checker<'a> {
             }
             let ty = self.generic_arg(a, kinds.get(tys.len()).copied().flatten(), scope);
             // What a box holds can have any size.
+            let any_size = match def {
+                Def::Box => true,
+                Def::Adt(id) => self.adts[id].generics.get(tys.len()).is_some_and(|g| g.r#unsized),
+                _ => false,
+            };
             if let GenericArg::Type(t) = a
-                && def != Def::Box
+                && !any_size
             {
                 self.sized(&ty, t.span);
             }

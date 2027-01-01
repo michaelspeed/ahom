@@ -236,7 +236,7 @@ pub struct Lexed {
 
 pub fn lex(file: FileId, text: &str) -> Lexed {
     let mut bytes = text.as_bytes().to_vec();
-    bytes.extend([0; 4]);
+    bytes.extend([0u8; 4]);
     let marks = PUNCT.iter().map(|p| code(p)).collect();
     let mut lx = Lexer {
         file,

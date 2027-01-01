@@ -43,6 +43,7 @@ impl Vm<'_, '_> {
             Value::Array(vs) => Value::Array(list(self, vs)?),
             Value::Vec(vs) => Value::Vec(list(self, vs)?),
             Value::Box(v) => Value::Box(Box::new(self.clone_value(v, span)?)),
+            Value::Iter(vs) => Value::Iter(list(self, &Vec::from(vs.clone()))?.into()),
             v => v.clone(),
         })
     }

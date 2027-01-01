@@ -555,6 +555,70 @@ pub trait Iterator {
         }
     }
 
+    /// Whether the two differ in an item or in length.
+    fn ne<J: IntoIterator<Item = Self::Item>>(self, other: J) -> bool
+    where
+        Self::Item: Eq,
+    {
+        !self.eq(other)
+    }
+
+    /// Whether this one comes before the other, in the order of `cmp`.
+    fn lt<J: IntoIterator<Item = Self::Item>>(self, other: J) -> bool
+    where
+        Self::Item: Ord,
+    {
+        self.cmp(other) == Ordering::Less
+    }
+
+    fn le<J: IntoIterator<Item = Self::Item>>(self, other: J) -> bool
+    where
+        Self::Item: Ord,
+    {
+        self.cmp(other) != Ordering::Greater
+    }
+
+    fn gt<J: IntoIterator<Item = Self::Item>>(self, other: J) -> bool
+    where
+        Self::Item: Ord,
+    {
+        self.cmp(other) == Ordering::Greater
+    }
+
+    fn ge<J: IntoIterator<Item = Self::Item>>(self, other: J) -> bool
+    where
+        Self::Item: Ord,
+    {
+        self.cmp(other) != Ordering::Less
+    }
+
+    /// How many items are left at least, and at most if that is known.
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, None)
+    }
+
+    /// Puts a copy of `between` between any two items.
+    fn intersperse(self, between: Self::Item) -> std::iter::Intersperse<Self>
+    where
+        Self::Item: Clone,
+    {
+        std::iter::intersperse(self, between)
+    }
+
+    /// Arrays of every `N` items. What is left at the end makes none.
+    fn array_chunks<const N: usize>(self) -> std::iter::ArrayChunks<Self, N> {
+        std::iter::array_chunks(self)
+    }
+
+    /// What `f` makes of every `N` items that come after each other.
+    fn map_windows<
+        B,
+        F: FnMut(&[Self::Item; N]) -> B,
+        const N: usize,
+    >(self, f: F) -> std::iter::MapWindows<Self, F, B, N> {
+        std::iter::map_windows(self, f)
+    }
+
     /// Whether every item is at least as large as the one before.
     fn is_sorted(self) -> bool
     where
@@ -1250,6 +1314,10 @@ impl<I: Iterator> Iterator for &mut I {
     fn next(&mut self) -> Option<I::Item> {
         (**self).next()
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (**self).size_hint()
+    }
 }
 
 impl<I: Iterator> Iterator for Box<I> {
@@ -1257,6 +1325,10 @@ impl<I: Iterator> Iterator for Box<I> {
 
     fn next(&mut self) -> Option<I::Item> {
         (**self).next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (**self).size_hint()
     }
 }
 
@@ -1271,6 +1343,11 @@ impl<T> Iterator for Once<T> {
 
     fn next(&mut self) -> Option<T> {
         self.item.take()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = if self.item.is_some() { 1 } else { 0 };
+        (n, Some(n))
     }
 }
 
@@ -1486,6 +1563,10 @@ impl<T: Clone, I: Iterator<Item = &T>> Iterator for Cloned<I, T> {
             None => None,
         }
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.items.size_hint()
+    }
 }
 
 pub struct Flatten<I, J: IntoIterator> {
@@ -1526,6 +1607,10 @@ impl<I: Iterator, S, B, F: FnMut(&mut S, I::Item) -> Option<B>> Iterator for Sca
         let x = self.items.next()?;
         (self.f)(&mut self.state, x)
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, self.items.size_hint().1)
+    }
 }
 
 #[derive(Clone)]
@@ -1544,6 +1629,10 @@ impl<B, I: Iterator, F: FnMut(I::Item) -> Option<B>> Iterator for FilterMap<I, F
             }
         }
         None
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, self.items.size_hint().1)
     }
 }
 
@@ -1565,6 +1654,10 @@ impl<I: Iterator, F: FnMut(&I::Item) -> bool> Iterator for SkipWhile<I, F> {
             }
         }
         None
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        if self.done { self.items.size_hint() } else { (0, self.items.size_hint().1) }
     }
 }
 
@@ -1588,6 +1681,10 @@ impl<B, I: Iterator, F: FnMut(I::Item) -> B> Iterator for Map<I, F, B> {
             None => None,
         }
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.items.size_hint()
+    }
 }
 
 #[derive(Clone)]
@@ -1606,6 +1703,10 @@ impl<I: Iterator, F: FnMut(&I::Item) -> bool> Iterator for Filter<I, F> {
             }
         }
         None
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, self.items.size_hint().1)
     }
 }
 
@@ -1652,6 +1753,10 @@ impl<I: Iterator> Iterator for Enumerate<I> {
             None => None,
         }
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.items.size_hint()
+    }
 }
 
 #[derive(Clone)]
@@ -1667,6 +1772,15 @@ impl<I: Iterator, J: Iterator> Iterator for Zip<I, J> {
         let Some(a) = self.a.next() else { return None };
         let Some(b) = self.b.next() else { return None };
         Some((a, b))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let (a, b) = (self.a.size_hint(), self.b.size_hint());
+        let most = match (a.1, b.1) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (x, y) => x.or(y),
+        };
+        (a.0.min(b.0), most)
     }
 }
 
@@ -1688,6 +1802,17 @@ impl<I: Iterator, J: Iterator<Item = I::Item>> Iterator for Chain<I, J> {
         }
         self.b.next()
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let b = self.b.size_hint();
+        let Some(a) = &self.a else { return b };
+        let a = a.size_hint();
+        let most = match (a.1, b.1) {
+            (Some(x), Some(y)) => x.checked_add(y),
+            _ => None,
+        };
+        (a.0.saturating_add(b.0), most)
+    }
 }
 
 #[derive(Clone)]
@@ -1706,6 +1831,11 @@ impl<I: Iterator> Iterator for Take<I> {
         self.left -= 1;
         self.items.next()
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let (least, most) = self.items.size_hint();
+        (least.min(self.left), Some(most.map_or(self.left, |n| n.min(self.left))))
+    }
 }
 
 #[derive(Clone)]
@@ -1723,6 +1853,11 @@ impl<I: Iterator> Iterator for Skip<I> {
             let Some(_) = self.items.next() else { return None };
         }
         self.items.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let (least, most) = self.items.size_hint();
+        (least.saturating_sub(self.left), most.map(|n| n.saturating_sub(self.left)))
     }
 }
 
@@ -1747,6 +1882,10 @@ impl<I: Iterator, F: FnMut(&I::Item) -> bool> Iterator for TakeWhile<I, F> {
         self.done = true;
         None
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, if self.done { Some(0) } else { self.items.size_hint().1 })
+    }
 }
 
 /// An iterator that can give its items from the end as well.
@@ -1757,6 +1896,14 @@ pub trait DoubleEndedIterator: Iterator {
     /// The items from the last to the first.
     fn rev(self) -> Rev<Self> {
         Rev { items: self }
+    }
+
+    /// The item before the last `n`, which are left out.
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        for _ in 0..n {
+            self.next_back()?;
+        }
+        self.next_back()
     }
 
     /// The last item for which `f` holds.
@@ -1811,6 +1958,10 @@ impl<I: DoubleEndedIterator> Iterator for Rev<I> {
 
     fn next(&mut self) -> Option<I::Item> {
         self.items.next_back()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.items.size_hint()
     }
 }
 
@@ -2451,6 +2602,15 @@ pub mod std {
     }
 
     pub mod net;
+
+    /// For `type Result<T> = std::result::Result<T, MyError>`.
+    pub mod result {
+        pub use super::super::Result;
+    }
+
+    pub mod option {
+        pub use super::super::Option;
+    }
 
     /// What the operators mean.
     pub mod ops {
@@ -3323,6 +3483,14 @@ impl<T> Extend<T> for Vec<T> {
     fn extend<I: IntoIterator<Item = T>>(&mut self, items: I) {
         for x in items {
             self.push(x);
+        }
+    }
+}
+
+impl<T: Copy> Extend<&T> for Vec<T> {
+    fn extend<I: IntoIterator<Item = &T>>(&mut self, items: I) {
+        for x in items {
+            self.push(*x);
         }
     }
 }

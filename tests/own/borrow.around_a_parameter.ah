@@ -1,0 +1,106 @@
+//# taken_apart_and_kept: run
+struct Rest<T> {
+    rest: Option<&mut [T]>,
+}
+
+impl<T> Iterator for Rest<T> {
+    type Item = &mut T;
+
+    fn next(&mut self) -> Option<&mut T> {
+        let (one, more) = self.rest.take()?.split_first_mut()?;
+        self.rest = Some(more);
+        Some(one)
+    }
+}
+
+struct Seen<T> {
+    rest: &[T],
+}
+
+impl<T> Iterator for Seen<T> {
+    type Item = &T;
+
+    fn next(&mut self) -> Option<&T> {
+        let (one, more) = self.rest.split_first()?;
+        self.rest = more;
+        Some(one)
+    }
+}
+
+fn main() {
+    let mut v = Vec::from([1, 2, 3]);
+    for x in (Rest { rest: Some(&mut v) }) {
+        *x *= 2;
+    }
+    let words = Vec::from(["a".to_string(), "b".into()]);
+    let mut seen = Seen { rest: &words };
+    println("{v:?} {seen.next():?} {seen.collect::<Vec<_>>():?}");
+}
+
+//= [2, 4, 6] Some("a") ["b"]
+
+//# still_borrowed_through_it: error E0408 `s` does not live long enough
+struct P<T> {
+    x: T,
+    f: fn(&T) -> &str,
+}
+
+fn g<T>(w: &P<T>) -> &str {
+    (w.f)(&w.x)
+}
+
+fn un(x: &&str) -> &str {
+    *x
+}
+
+fn main() {
+    let r;
+    let p;
+    {
+        let s = "abcdefgh".to_string();
+        p = P { x: s.as_str(), f: un };
+        r = g(&p);
+    }
+    let z = "ijklmnop".to_string();
+    println(r);
+    println(&z);
+}
+
+//# still_borrowed_through_a_function: error E0408 `s` does not live long enough
+fn g<T>(w: &T, f: fn(&T) -> &str) -> &str from w {
+    f(w)
+}
+
+fn un(x: &&str) -> &str {
+    *x
+}
+
+fn main() {
+    let r;
+    let t;
+    {
+        let s = "abcdefgh".to_string();
+        t = s.as_str();
+        r = g(&t, un);
+    }
+    let z = "ijklmnop".to_string();
+    println(r);
+    println(&z);
+}
+
+//# a_part_of_it: run
+struct Two<T> {
+    name: &str,
+    more: &[T],
+}
+
+fn first<T>(t: &Two<T>) -> Option<&T> {
+    t.more.first()
+}
+
+fn main() {
+    let t = Two { name: "a", more: &[1, 2] };
+    println("{t.name} {first(&t):?}");
+}
+
+//= a Some(1)
