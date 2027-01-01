@@ -180,6 +180,8 @@ On Windows, unpack the archive from the [release page](https://github.com/michae
 | `ahom update [PATH]` | looks for new versions and commits of packages |
 | `ahom lsp` | talks to [your editor](docs/editors.md) |
 
+The same program is also `awm`, the Ahom Warehouse Manager. `awm add shapes` uses a package by name and version, and `awm publish` offers one to others after checking that it breaks nobody. Each version is on a computer once, for all programs, and the `ahom.lock` of each program says which it uses. There is no public warehouse yet: `AHOM_WAREHOUSE` names a folder or a server.
+
 Good first reads are [`calculator.ah`](examples/calculator.ah), [`contracts.ah`](examples/contracts.ah), and [`examples/tasks`](examples/tasks): a service with accounts and a database, and its desktop client, which share their code.
 
 ## If you know Rust

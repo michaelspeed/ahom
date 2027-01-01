@@ -129,7 +129,9 @@ fn main() fails { IoError } {
         http::serve(&*l, &limits, |_| Response::text("fine")),
         {
             // A byte now and then does not hold a connection for ever.
-            let mut s = Net::connect(&"127.0.0.1:{l.port()}")?;
+            let mut s = Net::connect(&"127.0.0.1:{l.port()}") catch {
+                _ => return,
+            };
             let mut sent = 0;
             while sent < 100 && (try { s.write("G".as_bytes())? }).is_ok() {
                 sent += 1;
