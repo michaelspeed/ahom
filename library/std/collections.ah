@@ -1,5 +1,7 @@
 //! Maps, sets and queues.
 
+use super::list::set_len;
+
 /// A type that can be a key. Equal values have to give the same hash.
 pub trait Hash {
     fn hash(&self, into: &mut Hasher);
@@ -28,7 +30,7 @@ impl Hasher {
 
     pub fn add(&mut self, n: u64) {
         // Every bit has to change the lowest ones, which pick the slot.
-        let x = self.state ^ n ^ 0x9e3779b97f4a7c15;
+        let x = self.state ^ n;
         let x = (x ^ x >> 32).wrapping_mul(0xd6e8feb86659fd93);
         let x = (x ^ x >> 32).wrapping_mul(0xd6e8feb86659fd93);
         self.state = x ^ x >> 32;
@@ -54,20 +56,97 @@ struct Entry<K, V> {
     value: V,
 }
 
+/// What `find` gives for a key that is not there.
+const NOWHERE: usize = usize::MAX;
+/// Each group has 8 slots, and looks best with no more entries than this on average.
+const FULL: usize = 6;
+/// How many words a group has: one with a byte for each slot, and four with their places.
+const GROUP: usize = 5;
+/// The highest bit of each byte, which says that a slot is taken.
+const TAKEN: u64 = 0x8080_8080_8080_8080;
+const ONES: u64 = 0x0101_0101_0101_0101;
+const HIGHEST: u64 = 0x8000_0000_0000_0000;
+
+extern "C" {
+    fn ahom_raw_zeros(n: u64) -> usize;
+}
+
+/// The first slot whose highest bit is set. Slots count from the highest byte.
+fn first(taken: u64) -> usize {
+    if host_native() {
+        unsafe { ahom_raw_zeros(taken) >> 3 & 7 }
+    } else {
+        taken.leading_zeros() as usize / 8
+    }
+}
+
+/// Adds an item to the slots, which have to have room for it.
+fn lead(slots: &mut Vec<u64>, mask: usize, hash: u64, i: usize) {
+    let mut group = hash as usize & mask;
+    loop {
+        let at = group.wrapping_mul(GROUP);
+        let word = if host_native() { unsafe { *slots.as_ptr().add(at) } } else { slots[at] };
+        let free = !word & TAKEN;
+        if free != 0 {
+            let slot = first(free);
+            let word = word | (hash >> 56 | 0x80) << 56 >> (slot * 8);
+            if host_native() {
+                unsafe {
+                    let p = (slots.as_ptr() as *mut u64).add(at);
+                    *p = word;
+                    *(p.add(1) as *mut u32).add(slot) = i as u32;
+                }
+            } else {
+                slots[at] = word;
+                slots[at + 1 + slot / 2] |= (i as u64) << (slot % 2 * 32);
+            }
+            return;
+        }
+        group = group.wrapping_add(1) & mask;
+    }
+}
+
 /// Finds values by their keys. The entries keep the order in which their keys came.
 ///
-/// `items` holds the entries, with a gap where one was removed. The lower half of a slot is a place
-/// in `items`, counted from 1, and the upper half is that of the key's hash. This half also says at
-/// which slot to look first. If another key has that one, the place stands in one of those after it.
+/// `items` holds the entries, with a gap where one was removed. `slots` leads to them. It has groups
+/// of 8 slots, and the lowest bits of a key's hash say in which group to look first. The byte of a
+/// slot has the highest 7 bits of the hash, so one look at all bytes of a group finds the few slots
+/// that matter. The place of a slot is where its entry is in `items`. If a group has an empty slot,
+/// no key that is not in it went on to the next one. There always is one.
 pub struct HashMap<K, V> {
     items: Vec<Option<Entry<K, V>>>,
     slots: Vec<u64>,
+    /// The number of groups, which is a power of two, without 1.
+    mask: usize,
+    /// How many items there may be before there have to be more groups.
+    room: usize,
     len: usize,
+}
+
+/// Leaves out what is `None`.
+fn close_gaps<T>(items: &mut Vec<Option<T>>) {
+    if host_native() {
+        let p = items.as_mut_ptr();
+        let mut at = 0;
+        for i in 0..items.len() {
+            unsafe {
+                if (*p.add(i)).is_some() {
+                    if at < i {
+                        p.add(at).write(p.add(i).read());
+                    }
+                    at += 1;
+                }
+            }
+        }
+        unsafe { set_len(items, at) };
+    } else {
+        items.retain(|e| e.is_some());
+    }
 }
 
 impl<K, V> HashMap<K, V> {
     pub fn new() -> HashMap<K, V> {
-        HashMap { items: Vec::new(), slots: Vec::new(), len: 0 }
+        HashMap { items: Vec::new(), slots: Vec::new(), mask: 0, room: 0, len: 0 }
     }
 
     /// The same as `new`. Room is made when it is needed.
@@ -86,6 +165,7 @@ impl<K, V> HashMap<K, V> {
     pub fn clear(&mut self) {
         self.items.clear();
         self.slots.clear();
+        self.room = 0;
         self.len = 0;
     }
 
@@ -147,47 +227,31 @@ impl<K, V> HashMap<K, V> {
         out
     }
 
-    /// Closes the gaps, and makes slots for `len` entries.
-    fn rebuild(&mut self, len: usize) {
-        let mut size = 8;
-        while size < len * 2 + 2 {
-            size *= 2;
+    /// A word of `slots`. The mask keeps all groups in there.
+    fn word(&self, at: usize) -> u64 {
+        if host_native() { unsafe { *self.slots.as_ptr().add(at) } } else { self.slots[at] }
+    }
+
+    /// The place of a slot in the group that starts at `at`.
+    fn place(&self, at: usize, slot: usize) -> usize {
+        if host_native() {
+            unsafe { *(self.slots.as_ptr().add(at).add(1) as *const u32).add(slot) as usize }
+        } else {
+            (self.slots[at + 1 + slot / 2] >> (slot % 2 * 32) & 0xffff_ffff) as usize
         }
-        if size > 1 << 32 {
-            panic("a hash map cannot hold so many entries");
+    }
+
+    /// The item to which a slot leads, which is always there.
+    fn item(&self, i: usize) -> &Option<Entry<K, V>> from self {
+        if host_native() { unsafe { &*self.items.as_ptr().add(i) } } else { &self.items[i] }
+    }
+
+    fn item_mut(&mut self, i: usize) -> &mut Option<Entry<K, V>> from self {
+        if host_native() {
+            unsafe { &mut *(self.items.as_ptr() as *mut Option<Entry<K, V>>).add(i) }
+        } else {
+            &mut self.items[i]
         }
-        // Where the entries go, if some have to move.
-        let mut places = Vec::new();
-        if self.items.len() > self.len {
-            places.reserve(self.items.len());
-            let mut items = Vec::with_capacity(self.len);
-            for e in replace(&mut self.items, Vec::new()) {
-                if e.is_some() {
-                    items.push(e);
-                    places.push(items.len() as u64);
-                } else {
-                    places.push(0);
-                }
-            }
-            self.items = items;
-        }
-        let mut slots: Vec<u64> = Vec::with_capacity(size);
-        slots.resize(size, 0);
-        let mask = size - 1;
-        for old in &self.slots {
-            let mut place = *old & 0xffff_ffff;
-            if place != 0 && !places.is_empty() {
-                place = places[place as usize - 1];
-            }
-            if place != 0 {
-                let mut at = (*old >> 32) as usize & mask;
-                while slots[at] != 0 {
-                    at = (at + 1) & mask;
-                }
-                slots[at] = *old >> 32 << 32 | place;
-            }
-        }
-        self.slots = slots;
     }
 }
 
@@ -201,45 +265,86 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
         out
     }
 
-    fn find(&self, hash: u64, key: &K) -> Option<usize> {
-        if self.slots.is_empty() {
-            return None;
+    /// Closes the gaps, and makes slots for twice as many entries as there are.
+    fn rebuild(&mut self) {
+        // If a `hash` panics, there are no slots that lead to a wrong place.
+        self.slots = Vec::new();
+        self.room = 0;
+        if self.items.len() > self.len {
+            close_gaps(&mut self.items);
         }
-        let mask = self.slots.len() - 1;
-        let half = hash >> 32;
-        let mut at = half as usize & mask;
-        loop {
-            let slot = self.slots[at];
-            if slot == 0 {
-                return None;
+        let mut groups = 1;
+        while groups * FULL < self.len * 2 {
+            groups *= 2;
+        }
+        if groups > 1 << 29 {
+            panic("a hash map cannot hold so many entries");
+        }
+        let mut slots = Vec::with_capacity(groups * GROUP);
+        slots.resize(groups * GROUP, 0);
+        let mask = groups - 1;
+        for i in 0..self.items.len() {
+            if let Some(e) = self.item(i) {
+                lead(&mut slots, mask, hash_of(&e.key), i);
             }
-            if slot >> 32 == half {
-                let i = (slot & 0xffff_ffff) as usize - 1;
-                if let Some(e) = &self.items[i] {
+        }
+        self.slots = slots;
+        self.mask = mask;
+        self.room = groups * FULL;
+    }
+
+    /// The place of a key in `items`, or `NOWHERE`.
+    fn find(&self, hash: u64, key: &K) -> usize {
+        if self.slots.is_empty() {
+            return NOWHERE;
+        }
+        let tags = (hash >> 56 | 0x80).wrapping_mul(ONES);
+        let mut group = hash as usize & self.mask;
+        loop {
+            let at = group.wrapping_mul(GROUP);
+            let word = self.word(at);
+            // The highest bit of each byte that is zero now. One above such a byte may have it as
+            // well, which the key finds out.
+            let same = word ^ tags;
+            let mut found = same.wrapping_sub(ONES) & !same & TAKEN;
+            while found != 0 {
+                let slot = first(found);
+                let i = self.place(at, slot);
+                if let Some(e) = self.item(i) {
                     if e.key == *key {
-                        return Some(i);
+                        return i;
                     }
                 }
+                found ^= HIGHEST >> (slot * 8);
             }
-            at = (at + 1) & mask;
+            if !word & TAKEN != 0 {
+                return NOWHERE;
+            }
+            group = group.wrapping_add(1) & self.mask;
         }
     }
 
     pub fn contains_key(&self, key: &K) -> bool {
-        self.find(hash_of(key), key).is_some()
+        self.find(hash_of(key), key) != NOWHERE
     }
 
     pub fn get(&self, key: &K) -> Option<&V> from self {
-        let i = self.find(hash_of(key), key)?;
-        match &self.items[i] {
+        let i = self.find(hash_of(key), key);
+        if i == NOWHERE {
+            return None;
+        }
+        match self.item(i) {
             Some(e) => Some(&e.value),
             None => None,
         }
     }
 
     pub fn get_mut(&mut self, key: &K) -> Option<&mut V> from self {
-        let i = self.find(hash_of(key), key)?;
-        match &mut self.items[i] {
+        let i = self.find(hash_of(key), key);
+        if i == NOWHERE {
+            return None;
+        }
+        match self.item_mut(i) {
             Some(e) => Some(&mut e.value),
             None => None,
         }
@@ -248,8 +353,9 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
     /// Sets the value of a key, and returns the one that it had.
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
         let hash = hash_of(&key);
-        if let Some(i) = self.find(hash, &key) {
-            if let Some(e) = &mut self.items[i] {
+        let i = self.find(hash, &key);
+        if i != NOWHERE {
+            if let Some(e) = self.item_mut(i) {
                 return Some(replace(&mut e.value, value));
             }
         }
@@ -260,14 +366,12 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
     /// The value of a key. If it has none yet, it gets what `f` gives.
     pub fn get_or_insert_with<F: FnOnce() -> V>(&mut self, key: K, f: F) -> &mut V from self {
         let hash = hash_of(&key);
-        let i = match self.find(hash, &key) {
-            Some(i) => i,
-            None => {
-                self.add(hash, key, f());
-                self.items.len() - 1
-            }
-        };
-        match &mut self.items[i] {
+        let mut i = self.find(hash, &key);
+        if i == NOWHERE {
+            self.add(hash, key, f());
+            i = self.items.len() - 1;
+        }
+        match self.item_mut(i) {
             Some(e) => &mut e.value,
             None => panic("a slot leads to a gap"),
         }
@@ -276,9 +380,11 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
     /// The place of a key, to fill it if it is empty: `m.entry(k).or_insert(0)`.
     pub fn entry(&mut self, key: K) -> hash_map::Entry<K, V> {
         let hash = hash_of(&key);
-        match self.find(hash, &key) {
-            Some(at) => hash_map::Entry::Occupied(hash_map::OccupiedEntry { map: self, at }),
-            None => hash_map::Entry::Vacant(hash_map::VacantEntry { map: self, hash, key }),
+        let at = self.find(hash, &key);
+        if at == NOWHERE {
+            hash_map::Entry::Vacant(hash_map::VacantEntry { map: self, hash, key })
+        } else {
+            hash_map::Entry::Occupied(hash_map::OccupiedEntry { map: self, at })
         }
     }
 
@@ -291,16 +397,11 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
 
     fn add(&mut self, hash: u64, key: K, value: V) {
         // Gaps count as well, because their slots are still in the way.
-        if (self.items.len() + 1) * 4 > self.slots.len() * 3 {
-            self.rebuild(self.len + 1);
+        if self.items.len() >= self.room {
+            self.rebuild();
         }
-        let mask = self.slots.len() - 1;
-        let mut at = (hash >> 32) as usize & mask;
-        while self.slots[at] != 0 {
-            at = (at + 1) & mask;
-        }
+        lead(&mut self.slots, self.mask, hash, self.items.len());
         self.items.push(Some(Entry { key, value }));
-        self.slots[at] = hash >> 32 << 32 | self.items.len() as u64;
         self.len += 1;
     }
 
@@ -311,23 +412,26 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
 
     /// Removes a key, and returns it with its value.
     pub fn remove_entry(&mut self, key: &K) -> Option<(K, V)> {
-        self.take_at(self.find(hash_of(key), key)?)
+        let i = self.find(hash_of(key), key);
+        if i == NOWHERE { None } else { self.take_at(i) }
     }
 
     fn take_at(&mut self, i: usize) -> Option<(K, V)> {
         let e = self.items[i].take()?;
         self.len -= 1;
         if self.len == 0 {
-            self.items.clear();
-            self.slots.clear();
+            self.clear();
         }
         Some((e.key, e.value))
     }
 
     /// The key that the map has, and its value.
     pub fn get_key_value(&self, key: &K) -> Option<(&K, &V)> from self {
-        let i = self.find(hash_of(key), key)?;
-        match &self.items[i] {
+        let i = self.find(hash_of(key), key);
+        if i == NOWHERE {
+            return None;
+        }
+        match self.item(i) {
             Some(e) => Some((&e.key, &e.value)),
             None => None,
         }
@@ -346,7 +450,7 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
             }
         }
         if self.len < self.items.len() {
-            self.rebuild(self.len);
+            self.rebuild();
         }
     }
 }
@@ -360,7 +464,13 @@ impl<K: Clone, V: Clone> Clone for HashMap<K, V> {
                 None => None,
             });
         }
-        HashMap { items, slots: self.slots.clone(), len: self.len }
+        HashMap {
+            items,
+            slots: self.slots.clone(),
+            mask: self.mask,
+            room: self.room,
+            len: self.len,
+        }
     }
 }
 
@@ -411,21 +521,21 @@ pub mod hash_map {
     impl<K: Hash + Eq, V> OccupiedEntry<K, V> {
         /// The key that the map has.
         pub fn key(&self) -> &K {
-            match &self.map.items[self.at] {
+            match self.map.item(self.at) {
                 Some(e) => &e.key,
                 None => panic("a slot leads to a gap"),
             }
         }
 
         pub fn get(&self) -> &V {
-            match &self.map.items[self.at] {
+            match self.map.item(self.at) {
                 Some(e) => &e.value,
                 None => panic("a slot leads to a gap"),
             }
         }
 
         pub fn get_mut(&mut self) -> &mut V {
-            match &mut self.map.items[self.at] {
+            match self.map.item_mut(self.at) {
                 Some(e) => &mut e.value,
                 None => panic("a slot leads to a gap"),
             }
@@ -433,7 +543,7 @@ pub mod hash_map {
 
         /// The value, for as long as the map is borrowed.
         pub fn into_mut(self) -> &mut V {
-            match &mut self.map.items[self.at] {
+            match self.map.item_mut(self.at) {
                 Some(e) => &mut e.value,
                 None => panic("a slot leads to a gap"),
             }

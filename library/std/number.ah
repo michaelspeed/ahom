@@ -1,5 +1,10 @@
 //! More functions of whole numbers.
 
+extern "C" {
+    /// One instruction that gives `leading_zeros`.
+    fn ahom_raw_zeros(n: u64) -> usize;
+}
+
 impl i8 {
     /// The number with the other sign, or the one that is left when it does not fit.
     pub fn wrapping_neg(self) -> i8 {
@@ -1113,7 +1118,7 @@ impl u8 {
 
     /// How many bits are 0 after the last 1.
     pub fn trailing_zeros(self) -> u32 {
-        (!self & self.wrapping_sub(1)).count_ones()
+        8 - (!self & self.wrapping_sub(1)).leading_zeros()
     }
 
     /// The bits moved up by `n` places. Those that fall out come in again below.
@@ -1321,7 +1326,7 @@ impl u16 {
 
     /// How many bits are 0 after the last 1.
     pub fn trailing_zeros(self) -> u32 {
-        (!self & self.wrapping_sub(1)).count_ones()
+        16 - (!self & self.wrapping_sub(1)).leading_zeros()
     }
 
     /// The bits moved up by `n` places. Those that fall out come in again below.
@@ -1529,7 +1534,7 @@ impl u32 {
 
     /// How many bits are 0 after the last 1.
     pub fn trailing_zeros(self) -> u32 {
-        (!self & self.wrapping_sub(1)).count_ones()
+        32 - (!self & self.wrapping_sub(1)).leading_zeros()
     }
 
     /// The bits moved up by `n` places. Those that fall out come in again below.
@@ -1736,6 +1741,9 @@ impl u64 {
 
     /// How many bits are 0 before the first 1.
     pub fn leading_zeros(self) -> u32 {
+        if host_native() {
+            return unsafe { ahom_raw_zeros(self) } as u32;
+        }
         // Every place below the first 1 becomes 1 as well.
         let mut n = self;
         n |= n >> 1;
@@ -1749,7 +1757,7 @@ impl u64 {
 
     /// How many bits are 0 after the last 1.
     pub fn trailing_zeros(self) -> u32 {
-        (!self & self.wrapping_sub(1)).count_ones()
+        64 - (!self & self.wrapping_sub(1)).leading_zeros()
     }
 
     /// The bits moved up by `n` places. Those that fall out come in again below.
@@ -2175,7 +2183,7 @@ impl usize {
 
     /// How many bits are 0 after the last 1.
     pub fn trailing_zeros(self) -> u32 {
-        (!self & self.wrapping_sub(1)).count_ones()
+        64 - (!self & self.wrapping_sub(1)).leading_zeros()
     }
 
     /// The bits moved up by `n` places. Those that fall out come in again below.

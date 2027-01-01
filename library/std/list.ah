@@ -548,8 +548,8 @@ impl<T> Vec<T> {
                 unsafe { q.add(i - at).write(p.add(i).read()) };
             }
             unsafe {
-                (*(self as *mut Vec<T> as *mut Bare)).len = at;
-                (*(&mut out as *mut Vec<T> as *mut Bare)).len = n - at;
+                set_len(self, at);
+                set_len(&mut out, n - at);
             }
             return out;
         }
@@ -559,6 +559,11 @@ impl<T> Vec<T> {
         out.reverse();
         out
     }
+}
+
+/// Changes only how many items a list says it has.
+pub unsafe fn set_len<T>(list: &mut Vec<T>, n: usize) {
+    unsafe { (*(list as *mut Vec<T> as *mut Bare)).len = n };
 }
 
 /// How a list looks in memory.
