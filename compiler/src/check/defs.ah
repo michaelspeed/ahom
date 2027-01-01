@@ -2518,12 +2518,25 @@ impl Checker {
                     );
                 }
             }
-            for f in adt.variants.iter().flat_map(|v| &v.fields) {
+        }
+        for cap in adt.caps.clone() {
+            // The type has the trait where its type parameters do, so they count as having it. An
+            // `impl` for the type of a field may ask for that.
+            let adt = &self.adts[id];
+            let params = adt.generics.iter().enumerate().filter(|(_, g)| g.of.is_none());
+            let given = params.map(|(
+                i,
+                g,
+            )| { Pred { ty: g.param(i), tr: cap.tr(), assoc: Vec::new() } });
+            let env: Vec<Pred> = adt.preds.iter().cloned().chain(given).collect();
+            let outer = self.enter(&env);
+            for f in self.adts[id].variants.iter().flat_map(|v| &v.fields) {
                 if !self.has(&f.ty, cap, true) {
                     let message = "`{name}` cannot have `{cap.name()}`, because `{self.show(&f.ty)}` does not";
                     diags.push(Diagnostic::error("E0205", f.span, message));
                 }
             }
+            self.env = outer;
         }
         self.diags.extend(diags);
     }
