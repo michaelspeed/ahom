@@ -326,7 +326,7 @@ impl Pool {
     /// A pool with up to `most` connections to a server, whose address is like
     /// `postgres://user:password@localhost:5432/database`. The first one opens when it is needed.
     /// With `?sslmode=require` at its end, connections are encrypted, and the server has to show a
-    /// certificate for its name.
+    /// certificate for its name. Without it, or with `?sslmode=disable`, they are not.
     pub fn new(address: &str, most: usize) -> Pool fails { DbError }
         requires most > 0
     {
@@ -388,8 +388,14 @@ impl Address {
         let mut safe = false;
         for o in options.split("&") {
             match o.strip_prefix("sslmode=") {
-                None | Some("disable" | "allow" | "prefer") => {}
+                None | Some("disable") => {}
                 Some("require" | "verify-ca" | "verify-full") => safe = true,
+                // These go on without encryption if somebody on the way says so.
+                Some("allow" | "prefer") => {
+                    fail DbError::Address(
+                        "`{o}` does not say whether others may read along; write `sslmode=require` or `sslmode=disable`",
+                    )
+                }
                 Some(_) => fail DbError::Address("`{o}` is not known"),
             }
         }

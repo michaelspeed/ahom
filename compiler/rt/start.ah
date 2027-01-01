@@ -186,6 +186,12 @@ pub fn stop(message: &str, loc: *const Loc) -> ! {
     stop_with(message, loc, "", nowhere())
 }
 
+/// Like `stop`, for the place where the program called the library.
+pub fn stop_call(message: &str) -> ! {
+    let Some((file, line, column)) = crate::sites::last_call() else { stop(message, nowhere()) };
+    stop(message, &Loc { file, line, column })
+}
+
 /// Stops the program, although somebody may catch panics.
 pub fn end_program(message: &str) -> ! {
     end_with("panic: {message}\n")

@@ -24,3 +24,17 @@ fn main() {
         spawn(|| drop(m[&1]));
     }
 }
+
+//# of_a_lock: panic :6:5: a panic left what this lock protects unfinished
+use std::sync::{Lock, catch_panic};
+
+fn main() {
+    let l = Lock::new(1);
+    let _ = catch_panic(|| l.with(|n| change(n)));
+    l.with(|n| *n += 1);
+}
+
+fn change(n: &mut i32) {
+    *n = 2;
+    panic("in the middle")
+}

@@ -3,7 +3,7 @@
 use crate::memory::{give_back, obtain};
 use crate::order;
 use crate::order::Op;
-use crate::start::{end_program, stop};
+use crate::start::{end_program, stop_call};
 use crate::system::{Mutex, now};
 use crate::timers;
 use crate::types::*;
@@ -348,7 +348,7 @@ fn next_item(f: P) -> bool {
         f.lender = borrow();
         this.begins = FLOWS;
     } else if !is_free(f) {
-        stop("this generator waits inside a `scope` of another task", nowhere());
+        stop_call("this generator waits inside a `scope` of another task");
     }
     let around = this.group;
     if !f.group.is_null() {
@@ -397,7 +397,7 @@ pub fn flow(this: &mut Local) {
 fn give(f: P) -> bool {
     let this = me();
     if this.flow as usize != f as usize {
-        stop("an item can only be given by the generator itself", nowhere());
+        stop_call("an item can only be given by the generator itself");
     }
     let f = unsafe { &mut *(f as *mut Flow) };
     let lender = unsafe { &mut *f.lender };
@@ -755,7 +755,7 @@ fn enter(p: *mut usize) -> bool {
             return false;
         }
         if was == NOBODY {
-            stop("a panic left what this lock protects unfinished", nowhere());
+            stop_call("a panic left what this lock protects unfinished");
         }
         wait(p as usize, false, true, None, &|| load(p) <= NOBODY);
     }
