@@ -16,12 +16,11 @@ fn sort_items<T, F: FnMut(&T, &T) -> bool>(list: &mut [T], less: F) {
         return unsafe { sort_short(p, n, &mut less) };
     }
     // It owns no items, only room for them.
-    let mut spare: Vec<T> = Vec::with_capacity(n + 1);
-    // `divide` needs the place before it as well.
-    let other = unsafe { spare.as_mut_ptr().add(1) };
+    let mut spare: Vec<T> = Vec::with_capacity(n);
+    let other = spare.as_mut_ptr();
     // Large items are better not moved often.
     let mut breaks = 0;
-    if size_of::<T>() <= 32 {
+    if size_of::<T>() <= 16 {
         for i in 1..n {
             breaks += less(unsafe { &*p.add(i) }, unsafe { &*p.add(i - 1) }) as usize;
         }
@@ -70,13 +69,11 @@ unsafe fn divide<
                 return sort_runs(p, spare, n, less);
             }
             tries -= 1;
-            // The items move while they are compared with this one.
-            let middle = spare.offset(-1);
-            middle.write(p.add(pick(p, n, less)).read());
-            let middle = &*middle;
+            let middle = &*p.add(pick(p, n, less));
             let mut low = part_by(p, spare, n, |x| less(x, middle));
             if low == 0 {
                 // It is the least one. So are all that are equal to it, which are done then.
+                let middle = &*p.add(pick(p, n, less));
                 low = part_by(p, spare, n, |x| !less(middle, x));
             } else {
                 divide(p, spare, low, tries, less);
@@ -112,19 +109,20 @@ unsafe fn pick<T, F: FnMut(&T, &T) -> bool>(p: *mut T, n: usize, less: &mut F) -
 unsafe fn part_by<T, F: FnMut(&T) -> bool>(p: *mut T, spare: *mut T, n: usize, first: F) -> usize {
     let mut first = first;
     unsafe {
-        let (mut low, mut high): (usize, usize) = (0, 0);
+        let mut low: usize = 0;
         for i in 0..n {
-            // Nobody can guess the answer, so there is no jump for it. Both places are written, and
-            // the next item goes over the wrong one.
-            let from = p.add(i);
-            let yes = first(&*from) as usize;
-            spare.add(high).write(from.read());
-            p.add(low).write(from.read());
+            // Nobody can guess the answer, so there is no jump for it. The others go to the end, the
+            // last one first.
+            let yes = first(&*p.add(i)) as usize;
+            let back = (n - 1).wrapping_sub(i) & yes.wrapping_sub(1);
+            spare.add(low.wrapping_add(back)).write(p.add(i).read());
             low = low.wrapping_add(yes);
-            high = high.wrapping_add(1).wrapping_sub(yes);
         }
-        for i in 0..high {
-            p.add(low.wrapping_add(i)).write(spare.add(i).read());
+        for i in 0..low {
+            p.add(i).write(spare.add(i).read());
+        }
+        for i in low..n {
+            p.add(i).write(spare.add((n - 1).wrapping_sub(i - low)).read());
         }
         low
     }

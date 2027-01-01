@@ -912,7 +912,6 @@ impl Asm {
         self.jump(no, next);
     }
 
-    /// Finds the values for which the stack pointer itself can be compared.
     /// Finds the steps in loops that should not be made for two words at once. Processors hand on what
     /// was just written to the next read of the same word in no time, but not to or from a pair, and
     /// a loop may wait for that in each turn.
@@ -1003,6 +1002,7 @@ impl Asm {
         self.alone = alone;
     }
 
+    /// Finds the values for which the stack pointer itself can be compared.
     fn find_stacks(&mut self) {
         for b in &self.homes.order {
             let steps = &self.code.blocks[b.0 as usize];
