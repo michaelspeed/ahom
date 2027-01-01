@@ -259,7 +259,7 @@ pub enum Op {
     Func(FuncId),
     Call(FuncId, Vec<Value>),
     /// A call of an address.
-    CallPtr(Signature, Value, Vec<Value>),
+    CallPtr(Box<Signature>, Value, Vec<Value>),
     // The last step of a block
     Jump(Block),
     Branch(Value, Block, Block),
@@ -1271,7 +1271,7 @@ impl Code {
 
     pub fn call_indirect(&mut self, sig: Signature, f: Value, args: &[Value]) -> Option<Value> {
         let out = sig.returns.map(|t| self.fresh(t));
-        self.add(Op::CallPtr(sig, f, args.to_vec()), out);
+        self.add(Op::CallPtr(Box::new(sig), f, args.to_vec()), out);
         out
     }
 }

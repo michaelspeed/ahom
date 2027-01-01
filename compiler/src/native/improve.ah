@@ -31,6 +31,8 @@ pub fn improve(code: &mut Code) {
     settle(code);
     simplify(code);
     sweep(code);
+    // What comes next is faster without the values that are gone.
+    code.tidy();
     // An address that was kept in one piece may be what held back another one.
     let mut rounds = 0;
     while rounds < 4 && slots(code) {
@@ -688,6 +690,8 @@ fn simplify(code: &mut Code) {
     let mut same: Vec<Option<Value>> = repeat(&None, count);
     // Whether a value is 0 or 1.
     let mut flags = repeat(&false, count);
+    // Whether a value was ever part of `lent`, so that most need no search there.
+    let mut lends = repeat(&false, count);
     for b in &code.blocks {
         for s in b {
             let Some(out) = s.out else { continue };
@@ -733,21 +737,30 @@ fn simplify(code: &mut Code) {
                     }
                     if let Some(from) = same[v.0 as usize] {
                         v = from;
-                    } else if let Some(l) = lent.iter().find(|l| l.0 == v) {
-                        v = l.1;
-                    } else {
+                        continue;
+                    }
+                    if !lends[v.0 as usize] {
                         return v;
                     }
+                    let Some(l) = lent.iter().find(|l| l.0 == v) else { return v };
+                    v = l.1;
                 }
             });
             fold(code, s, &mut flags);
             let Some(out) = s.out else { continue };
-            lent.retain(|l| l.0 != out && l.1 != out);
+            if lends.get(out.0 as usize) == Some(&true) {
+                lent.retain(|l| l.0 != out && l.1 != out);
+            }
             if let Op::One(One::Copy, v) = s.op {
                 if once(out) && once(v) {
                     same[out.0 as usize] = Some(v);
                 } else if v != out && lent.len() < 32 {
                     lent.push((out, v));
+                    for v in [out, v] {
+                        if (v.0 as usize) < count {
+                            lends[v.0 as usize] = true;
+                        }
+                    }
                 }
             }
         }
@@ -1103,8 +1116,7 @@ fn key(kind: u64, a: u64, b: u64, more: u64) -> Key {
 /// What is known on the way to a block. Everything that is added can be taken back, for the other
 /// ways.
 struct Seen {
-    all: HashMap<Key, Value>,
-    log: Vec<Key>,
+    all: Table,
     /// Another number whenever memory of this kind or a variable may have changed.
     memory: [u64; KINDS],
     versions: Vec<u64>,
@@ -1116,19 +1128,80 @@ struct Seen {
     /// Variables have at least this version, because the way to here is not known.
     start: u64,
     /// The limits of values, for one version of each.
-    limits: Vec<Option<(u64, Reach)>>,
+    limits: Vec<u32>,
+    /// All limits so far, which `limits` has the places of. The first one stands for none.
+    reaches: Vec<(u64, Reach)>,
     /// The versions that were there before.
     former: Vec<(usize, u64)>,
     /// The limits that were there before.
-    older: Vec<(usize, Option<(u64, Reach)>)>,
+    older: Vec<(usize, u32)>,
     /// The questions that were asked, with the versions of what they are about.
-    asked: Vec<Option<Asked>>,
+    asked: Vec<u32>,
+    questions: Vec<Asked>,
 }
 
 #[derive(Clone)]
 struct Asked {
     op: Op,
-    versions: Vec<(Value, u64)>,
+    versions: [u64; 3],
+}
+
+/// The values for keys. The last ones that were added go first, so there are no gaps to care about.
+struct Table {
+    /// The place of each entry in `all` plus one, or 0. The length is a power of two.
+    places: Vec<u32>,
+    all: Vec<(Key, Value)>,
+}
+
+impl Table {
+    fn new() -> Table {
+        Table { places: repeat(&0, 64), all: Vec::new() }
+    }
+
+    /// Where a key is, or would be.
+    fn place(&self, k: &Key) -> usize {
+        let mix = |h: u64, x: u64| (h ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
+        let hash = mix(mix(mix(mix(0, k.a), k.b), k.more), k.kind);
+        let last = self.places.len() - 1;
+        let mut at = (hash >> 7) as usize & last;
+        loop {
+            let i = self.places[at];
+            if i == 0 || self.all[i as usize - 1].0 == *k {
+                return at;
+            }
+            at = (at + 1) & last;
+        }
+    }
+
+    fn get(&self, k: &Key) -> Option<Value> {
+        let i = self.places[self.place(k)];
+        if i == 0 { None } else { Some(self.all[i as usize - 1].1) }
+    }
+
+    /// Adds a value if there is none for the key.
+    fn add(&mut self, k: Key, v: Value) {
+        let at = self.place(&k);
+        if self.places[at] != 0 {
+            return;
+        }
+        self.all.push((k, v));
+        self.places[at] = self.all.len() as u32;
+        if self.all.len() * 2 > self.places.len() {
+            self.places = repeat(&0, self.places.len() * 4);
+            for i in 0..self.all.len() {
+                let at = self.place(&self.all[i].0);
+                self.places[at] = i as u32 + 1;
+            }
+        }
+    }
+
+    fn shorten(&mut self, to: usize) {
+        while self.all.len() > to {
+            let at = self.place(&self.all[self.all.len() - 1].0);
+            self.places[at] = 0;
+            self.all.pop();
+        }
+    }
 }
 
 impl Seen {
@@ -1150,14 +1223,11 @@ impl Seen {
     }
 
     fn find(&self, k: Key) -> Option<Value> {
-        self.all.get(&k).copied()
+        self.all.get(&k)
     }
 
     fn add(&mut self, k: Key, v: Value) {
-        if self.all.get(&k).is_none() {
-            self.all.insert(k, v);
-            self.log.push(k);
-        }
+        self.all.add(k, v);
     }
 
     /// Which value something has now. Values that do not change have only one.
@@ -1171,39 +1241,40 @@ impl Seen {
             return Reach::one(n, t);
         }
         match self.limits[v.0 as usize] {
-            Some((own, r)) if own == version => r,
-            _ => Reach::all(t),
+            0 => Reach::all(t),
+            i => {
+                let (own, r) = self.reaches[i as usize];
+                if own == version { r } else { Reach::all(t) }
+            }
         }
     }
 
     fn limit(&mut self, v: Value, version: u64, r: Reach) {
         let v = v.0 as usize;
         self.older.push((v, self.limits[v]));
-        self.limits[v] = Some((version, r));
+        self.limits[v] = self.reaches.len() as u32;
+        self.reaches.push((version, r));
     }
 
     /// Takes in what the answer to a question says.
     fn learn(&mut self, code: &Code, question: Value, holds: bool) {
-        let Some(asked) = self.asked[question.0 as usize].clone() else { return };
-        let of = |seen: &Seen, i: usize| {
-            let (v, version) = asked.versions[i];
-            seen.limits(code, v, version)
-        };
+        let Some(asked) = self.question(question).cloned() else { return };
+        let of = |seen: &Seen, v: Value, i: usize| seen.limits(code, v, asked.versions[i]);
         match &asked.op {
             Op::Int(cc, a, b) => {
                 let t = code.type_of(*a);
-                let (x, y) = (of(self, 0), of(self, 1));
+                let (x, y) = (of(self, *a, 0), of(self, *b, 1));
                 if code.known(*a).is_none() {
-                    self.limit(*a, asked.versions[0].1, reach::learn(*cc, holds, x, y, t));
+                    self.limit(*a, asked.versions[0], reach::learn(*cc, holds, x, y, t));
                 }
                 if code.known(*b).is_none() {
                     let r = reach::learn(cc.turned(), holds, y, x, t);
-                    self.limit(*b, asked.versions[1].1, r);
+                    self.limit(*b, asked.versions[1], r);
                 }
             }
-            Op::Over(op, false, a, _, v) if !holds && code.known(*v).is_none() => {
-                let r = reach::sum(*op, of(self, 0), of(self, 1), code.type_of(*a));
-                self.limit(*v, asked.versions[2].1, r);
+            Op::Over(op, false, a, b, v) if !holds && code.known(*v).is_none() => {
+                let r = reach::sum(*op, of(self, *a, 0), of(self, *b, 1), code.type_of(*a));
+                self.limit(*v, asked.versions[2], r);
             }
             _ => {}
         }
@@ -1233,10 +1304,10 @@ impl Seen {
         }
     }
 
-    fn undo(&mut self, to: usize) {
-        while self.log.len() > to {
-            let k = self.log.pop().expect("there are more");
-            self.all.remove(&k);
+    fn question(&self, v: Value) -> Option<&Asked> {
+        match self.asked[v.0 as usize] {
+            0 => None,
+            i => Some(&self.questions[i as usize - 1]),
         }
     }
 }
@@ -1280,6 +1351,36 @@ pub fn forwards(code: &Code) -> Vec<usize> {
 
 pub const NOBODY: usize = usize::MAX;
 
+/// A list for each of some numbers, all in one piece.
+pub struct Lists {
+    starts: Vec<usize>,
+    all: Vec<usize>,
+}
+
+impl Lists {
+    /// Each pair adds its second number to the list of the first one.
+    pub fn new(count: usize, pairs: &[(usize, usize)]) -> Lists {
+        let mut starts = repeat(&0, count + 1);
+        for p in pairs {
+            starts[p.0 + 1] += 1;
+        }
+        for i in 0..count {
+            starts[i + 1] += starts[i];
+        }
+        let mut next = starts.clone();
+        let mut all = repeat(&0, pairs.len());
+        for p in pairs {
+            all[next[p.0]] = p.1;
+            next[p.0] += 1;
+        }
+        Lists { starts, all }
+    }
+
+    pub fn of(&self, i: usize) -> &[usize] {
+        &self.all[self.starts[i]..self.starts[i + 1]]
+    }
+}
+
 /// For each block the closest one that every way to it goes through, and how many ways lead to it.
 pub fn gates(code: &Code, order: &[usize]) -> (Vec<usize>, Vec<u32>) {
     let mut places = repeat(&NOBODY, code.blocks.len());
@@ -1287,15 +1388,16 @@ pub fn gates(code: &Code, order: &[usize]) -> (Vec<usize>, Vec<u32>) {
         places[*b] = i;
     }
     let mut ways = repeat(&(0 as u32), code.blocks.len());
-    let mut before: Vec<Vec<usize>> = repeat(&Vec::new(), order.len());
+    let mut pairs = Vec::with_capacity(2 * order.len());
     for (i, b) in order.iter().enumerate() {
         for n in after(&code.blocks[*b]) {
             if let Some(n) = n {
                 ways[n.0 as usize] += 1;
-                before[places[n.0 as usize]].push(i);
+                pairs.push((places[n.0 as usize], i));
             }
         }
     }
+    let before = Lists::new(order.len(), &pairs);
     // By the places in the order, in which a gate comes first.
     let mut gate = repeat(&NOBODY, order.len());
     gate[0] = 0;
@@ -1304,7 +1406,7 @@ pub fn gates(code: &Code, order: &[usize]) -> (Vec<usize>, Vec<u32>) {
         changed = false;
         for i in 1..order.len() {
             let mut new = NOBODY;
-            for p in &before[i] {
+            for p in before.of(i) {
                 if gate[*p] == NOBODY {
                     continue;
                 }
@@ -1331,14 +1433,14 @@ pub fn gates(code: &Code, order: &[usize]) -> (Vec<usize>, Vec<u32>) {
 }
 
 /// The blocks that each one is the gate of.
-pub fn behind(gate: &[usize], order: &[usize]) -> Vec<Vec<usize>> {
-    let mut out: Vec<Vec<usize>> = repeat(&Vec::new(), gate.len());
+pub fn behind(gate: &[usize], order: &[usize]) -> Lists {
+    let mut pairs = Vec::with_capacity(order.len());
     for b in order {
         if gate[*b] != NOBODY {
-            out[gate[*b]].push(*b);
+            pairs.push((gate[*b], *b));
         }
     }
-    out
+    Lists::new(gate.len(), &pairs)
 }
 
 /// Removes what is written to variables that nobody reads before they are written again. Often that
@@ -1583,7 +1685,7 @@ fn settle(code: &mut Code) {
         }
         if !done {
             work.push((b, true));
-            work.extend(behind[b].iter().map(|n| (*n, false)));
+            work.extend(behind.of(b).iter().map(|n| (*n, false)));
         }
     }
     for v in 0..count {
@@ -1603,27 +1705,29 @@ fn share(code: &mut Code) {
     let (gate, ways) = gates(code, &order);
     let behind = behind(&gate, &order);
     let mut seen = Seen {
-        all: HashMap::new(),
-        log: Vec::new(),
+        all: Table::new(),
         memory: [0; KINDS],
         versions: repeat(&(0 as u64), count),
         last: 0,
         start: 0,
         from: (0..count).map(|v| v as u64).collect(),
         same: repeat(&None, count),
-        limits: repeat(&None, count),
+        limits: repeat(&0, count),
+        reaches: Vec::from([(0, Reach::one(0, Type::I64))]),
         former: Vec::new(),
         older: Vec::new(),
-        asked: repeat(&None, count),
+        asked: repeat(&0, count),
+        questions: Vec::new(),
     };
-    let mut before: Vec<Vec<usize>> = repeat(&Vec::new(), code.blocks.len());
+    let mut pairs = Vec::with_capacity(2 * order.len());
     for b in &order {
         for n in after(&code.blocks[*b]) {
             if let Some(n) = n {
-                before[n.0 as usize].push(*b);
+                pairs.push((n.0 as usize, *b));
             }
         }
     }
+    let before = Lists::new(code.blocks.len(), &pairs);
     let mut blocks = take(&mut code.blocks);
     seen.forget(u32::MAX);
     // What each block starts with: how much of the log counts, and the state of memory. The answer
@@ -1648,7 +1752,7 @@ fn share(code: &mut Code) {
         answer: None,
     });
     while let Some(t) = work.pop() {
-        seen.undo(t.log);
+        seen.all.shorten(t.log);
         seen.undo_limits(t.older);
         seen.undo_versions(t.former);
         if ways[t.b] == 1 || t.b == 0 && ways[0] == 0 {
@@ -1680,7 +1784,7 @@ fn share(code: &mut Code) {
             ) if lasting[v.0 as usize] && *yes != *no => { Some((*v, *yes, *no)) }
             _ => None,
         };
-        for n in &behind[t.b] {
+        for n in behind.of(t.b) {
             let answer = match question {
                 Some((v, yes, no)) if ways[*n] == 1 => {
                     let n = *n as u32;
@@ -1688,7 +1792,7 @@ fn share(code: &mut Code) {
                 }
                 _ => None,
             };
-            let (log, older) = (seen.log.len(), seen.older.len());
+            let (log, older) = (seen.all.all.len(), seen.older.len());
             let (memory, start) = (seen.memory, seen.start);
             let former = seen.former.len();
             work.push(Turn { b: *n, log, older, former, memory, start, answer });
@@ -1702,7 +1806,7 @@ fn share(code: &mut Code) {
 fn changed(
     code: &Code,
     blocks: &[Vec<Step>],
-    before: &[Vec<usize>],
+    before: &Lists,
     gate: usize,
     to: usize,
 ) -> Option<(Vec<Value>, u32)> {
@@ -1710,7 +1814,7 @@ fn changed(
         return None;
     }
     let mut found: Vec<usize> = Vec::new();
-    let mut work = before[to].clone();
+    let mut work = before.of(to).to_vec();
     while let Some(b) = work.pop() {
         if b == gate || found.contains(&b) {
             continue;
@@ -1719,7 +1823,7 @@ fn changed(
             return None;
         }
         found.push(b);
-        work.extend_from_slice(&before[b]);
+        work.extend_from_slice(before.of(b));
     }
     let mut writes = Vec::new();
     let mut memory = 0u32;
@@ -1769,9 +1873,13 @@ fn find_limits(code: &mut Code, s: &mut Step, seen: &mut Seen, lasting: &[bool])
         _ => false,
     };
     if asks {
-        let mut versions = Vec::new();
-        s.reads(|v| versions.push((v, seen.version(code, v))));
-        seen.asked[out.0 as usize] = Some(Asked { op: s.op.clone(), versions });
+        let (mut versions, mut i) = ([0; 3], 0);
+        s.reads(|v| {
+            versions[i] = seen.version(code, v);
+            i += 1;
+        });
+        seen.questions.push(Asked { op: s.op.clone(), versions });
+        seen.asked[out.0 as usize] = seen.questions.len() as u32;
     }
     r
 }
@@ -1891,7 +1999,7 @@ fn look(code: &mut Code, steps: &mut [Step], seen: &mut Seen, lasting: &[bool]) 
                         Op::Int(cc, a, b) => plainly(*cc, *a, *b).3,
                         _ => false,
                     };
-                    let before = seen.asked[v.0 as usize].as_ref();
+                    let before = seen.question(v);
                     let turned = before.is_some_and(|q| negated(&q.op)) != negated(&s.op);
                     let holds = (n == 1) != turned;
                     s.op = Op::One(One::Copy, code.iconst(Type::I8, holds as i64));
@@ -2351,26 +2459,29 @@ fn sweep(code: &mut Code) {
             s.reads(|v| reads[v.0 as usize] += 1);
         }
     }
+    let mut gone: Vec<usize> = Vec::new();
     let mut more = true;
     while more {
         more = false;
         for steps in code.blocks.iter_mut().rev() {
-            let mut drops = false;
-            let mut keep = repeat(&true, steps.len());
             for j in (0..steps.len()).rev() {
                 let s = &steps[j];
                 let idle = s.out.is_some_and(|v| reads[v.0 as usize] == 0);
                 if idle && !s.is_call() {
                     s.reads(|v| reads[v.0 as usize] -= 1);
-                    keep[j] = false;
-                    drops = true;
+                    gone.push(j);
                 }
             }
-            if drops {
+            if !gone.is_empty() {
                 let mut j = 0;
+                // The first one is the last in this list.
                 steps.retain(|_| {
                     j += 1;
-                    keep[j - 1]
+                    let keep = gone.last() != Some(&(j - 1));
+                    if !keep {
+                        gone.pop();
+                    }
+                    keep
                 });
                 more = true;
             }
