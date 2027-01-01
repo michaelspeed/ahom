@@ -103,3 +103,72 @@ fn order(n: u32) -> u32
 }
 
 fn main() {}
+
+//# lists_of_all_shapes: run
+fn next(x: &mut u64) -> u64 {
+    *x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    *x >> 33
+}
+
+fn key(shape: u64, i: u64, n: u64, r: u64) -> u64 {
+    match shape {
+        0 => r,
+        1 => r % 3,
+        2 => i,
+        3 => n - i,
+        4 => if i < n / 2 { i } else { n - i },
+        5 => if r % 20 == 0 { r % 1000 } else { i },
+        6 => 7,
+        _ => i % 17,
+    }
+}
+
+fn check(shape: u64, n: u64, x: &mut u64) {
+    let mut small: Vec<(u32, u32)> = Vec::new();
+    let mut large: Vec<(u64, String, u64)> = Vec::new();
+    for i in 0..n {
+        let k = key(shape, i, n, next(x));
+        small.push((k as u32, i as u32));
+        large.push((k, k.to_string(), i));
+    }
+    let mut back = small.clone();
+    small.sort_by_key(|a| a.0);
+    back.sort_by(|a, b| b.0.cmp(&a.0));
+    large.sort_by(|a, b| a.1.cmp(&b.1));
+    let mut seen = Vec::filled(n as usize, 0);
+    for i in 0..small.len() {
+        seen[small[i].1 as usize] += 1;
+        seen[back[i].1 as usize] += 1;
+        seen[large[i].2 as usize] += 1;
+        assert(large[i].1 == large[i].0.to_string());
+        if i > 0 {
+            let (a, b) = (small[i - 1], small[i]);
+            assert(a.0 < b.0 || a.0 == b.0 && a.1 < b.1);
+            let (a, b) = (back[i - 1], back[i]);
+            assert(a.0 > b.0 || a.0 == b.0 && a.1 < b.1);
+            let (a, b) = (&large[i - 1], &large[i]);
+            assert(a.1 < b.1 || a.1 == b.1 && a.2 < b.2);
+        }
+    }
+    assert(seen.iter().all(|s| *s == 3));
+}
+
+fn main() {
+    let mut x = 5;
+    for n in [0u64, 1, 2, 15, 16, 17, 33, 127, 128, 400] {
+        for shape in 0..8 {
+            check(shape, n, &mut x);
+        }
+    }
+    // An order that contradicts itself may give any order, but it ends and loses no item.
+    let mut v: Vec<u64> = (0..300).collect();
+    v.sort_by(|_, _| if next(&mut x) % 2 == 0 { Ordering::Less } else { Ordering::Greater });
+    let mut w: Vec<u64> = (0..300).collect();
+    w.sort_by(|_, _| Ordering::Less);
+    v.sort();
+    w.sort();
+    assert(v.iter().enumerate().all(|(i, x)| i as u64 == *x) && v == w);
+    println("sorted");
+}
+
+//= sorted
