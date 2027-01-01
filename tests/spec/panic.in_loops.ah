@@ -316,4 +316,69 @@ fn main() {
     let (mut x, mut y) = (1.0, 1.0);
     println("{both(&mut x)} {many(&mut y, 4)} {parts(&mut [1, 2], 3)}");
 }
+
 //= 3.0 15.0 1030
+
+//# references_read_and_written_by_pointers: run
+fn view(words: &mut [u64]) -> &mut [u8] {
+    let w = &mut *words;
+    unsafe { (&w as *const &mut [u64] as *const &mut [u8]).read() }
+}
+
+fn one(words: &mut [u64]) -> u64 {
+    let before = words[0];
+    let b = view(&mut *words);
+    b[0] = 9;
+    before + words[0]
+}
+
+fn back(words: &mut [u64]) -> u64 {
+    let mut sum = 0;
+    for i in 0..3 {
+        let b = view(&mut *words);
+        sum += b[0] as u64;
+        words[0] = i as u64 + 5;
+        sum += view(&mut *words)[0] as u64;
+    }
+    sum
+}
+
+fn part(x: &mut f64) -> f64 {
+    let before = *x;
+    let pair = (1usize, &mut *x);
+    let other = unsafe { (&pair as *const (usize, &mut f64) as *const (usize, &mut u64)).read() };
+    *other.1 = 4611686018427387904;
+    before + *x
+}
+
+fn put(x: &mut f64, y: &mut u64) -> f64 {
+    let before = *x;
+    let mut at = &mut *y;
+    unsafe {
+        (&mut at as *mut &mut u64 as *mut &mut f64).write(&mut *x);
+    }
+    *at = 4611686018427387904;
+    before + *x
+}
+
+fn number(x: &mut f64, y: &mut u64) -> f64 {
+    let before = *x;
+    let mut at = &mut *y;
+    unsafe {
+        (&mut at as *mut &mut u64 as *mut usize).write(&mut *x as *mut f64 as usize);
+    }
+    *at = 4611686018427387904;
+    before + *x
+}
+
+fn main() {
+    let mut a: Vec<u64> = Vec::from([1, 2]);
+    println("{one(&mut a)} {back(&mut a)}");
+    let mut x = 1.0;
+    println("{part(&mut x)}");
+    let (mut y, mut z, mut n) = (1.0, 1.0, 0u64);
+    println("{put(&mut y, &mut n)} {number(&mut z, &mut n)} {n}");
+}
+//= 10 38
+//= 3.0
+//= 3.0 3.0 0

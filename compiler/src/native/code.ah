@@ -414,8 +414,9 @@ pub struct Code {
     params: Vec<Value>,
     /// Blocks that the program hardly ever gets to. Those without a place here are not such.
     pub rare: Vec<bool>,
-    /// Whether this follows raw pointers. These can make references to memory that has another kind
-    /// of value for the rest of the code, so kinds say nothing here.
+    /// Whether this follows raw pointers, or reads references or writes anything through them. This
+    /// can make references to memory that has another kind of value for the rest of the code, so kinds
+    /// say nothing here.
     pub raw: bool,
     /// For debuggers: the number of the place in the source for each step, or 0. This is empty for
     /// all other code, which may change its steps.

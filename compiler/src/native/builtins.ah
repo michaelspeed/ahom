@@ -427,6 +427,14 @@ impl Gen {
                 self.b.iadd(args[0], by)
             }
             B::PtrRead => {
+                // A reference, or something with one in it, may lead to memory of another type.
+                let plain = (match ty {
+                    Ty::Ptr(..) => true,
+                    _ => kind(ty) != 0,
+                });
+                if !plain {
+                    self.b.raw = true;
+                }
                 let p = self.scalar(&es[0], Type::I64)?;
                 let from = At::Mem(p, 0);
                 if reg(ty).is_some() {
@@ -436,6 +444,9 @@ impl Gen {
                 return Ok(self.unit(want));
             }
             B::PtrWrite => {
+                // What is there may be a reference for the rest of the code, even if this writes a
+                // number.
+                self.b.raw = true;
                 let args = self.consumed(es)?;
                 let x = self.held(es, &args, 1);
                 self.copy_value(x.0, At::Mem(args[0], 0), &x.1);
