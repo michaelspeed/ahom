@@ -36,3 +36,55 @@ fn main() {
 //= [18, 52, 86, 120] [120, 86, 52, 18] 16909060 -1 [255, 254] [7]
 //= 3 192 8 8 9 4294967295 9 0 5
 //= (4, true) Some(1073741824) None Some(-2147483648) 5 Some(1) 18446744073709551615 15
+
+//# same_sum_asked_twice: run
+fn add(a: u64, b: u64) -> u64 needs { Stdio } {
+    println("{a.saturating_add(b)}");
+    println("{a.saturating_add(b)}");
+    a.saturating_sub(b)
+}
+
+fn sub(a: i32, b: i32, c: u32, d: u32) needs { Stdio } {
+    println("{a.saturating_sub(b)} {c.saturating_add(d)} {c.saturating_sub(d)} {c.saturating_mul(d)} {a.saturating_mul(b)}");
+    println("{a.saturating_sub(b)} {c.saturating_add(d)} {c.saturating_sub(d)} {c.saturating_mul(d)} {a.saturating_mul(b)}");
+    println("{a.checked_sub(b):?} {c.checked_add(d):?} {c.checked_sub(d):?} {c.checked_mul(d):?} {a.checked_mul(b):?}");
+}
+
+fn main() {
+    println("{add(18446744073709551000, 5000)} {add(7, 9)}");
+    sub(-2000000000, 2000000000, 4000000000, 4000000000);
+    sub(5, 6, 7, 8);
+    println("{18446744073709551000u64.saturating_add(5000)} {18446744073709551000u64.saturating_add(5000)}");
+    println("{2000000000i32.saturating_add(2000000000)} {3000000000u32.saturating_mul(2)}");
+    println("{2000000000i32.saturating_add(2000000000)} {3000000000u32.saturating_mul(2)}");
+}
+
+//= 18446744073709551615
+//= 18446744073709551615
+//= 16
+//= 16
+//= 18446744073709546000 0
+//= -2147483648 4294967295 0 4294967295 -2147483648
+//= -2147483648 4294967295 0 4294967295 -2147483648
+//= None None Some(0) None None
+//= -1 15 0 56 30
+//= -1 15 0 56 30
+//= Some(-1) Some(15) None Some(56) Some(30)
+//= 18446744073709551615 18446744073709551615
+//= 2147483647 4294967295
+//= 2147483647 4294967295
+
+//# same_product_asked_twice: run
+fn main() {
+    println("{250u8.saturating_add(10)} {3u8.saturating_sub(4)} {100u8.saturating_mul(3)}");
+    println("{250u8.saturating_add(10)} {3u8.saturating_sub(4)} {100u8.saturating_mul(3)}");
+    println("{100i8.saturating_add(100)} {(-100i8).saturating_add(-100)}");
+    println("{100i8.saturating_sub(-100)} {(-100i8).saturating_sub(100)}");
+    println("{100i8.saturating_mul(-2)} {(-100i8).saturating_mul(-2)} {5i8.saturating_mul(-2)}");
+}
+
+//= 255 0 255
+//= 255 0 255
+//= 127 -128
+//= 127 -128
+//= -128 127 -10
