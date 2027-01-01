@@ -379,6 +379,7 @@ fn main() {
     let (mut y, mut z, mut n) = (1.0, 1.0, 0u64);
     println("{put(&mut y, &mut n)} {number(&mut z, &mut n)} {n}");
 }
+
 //= 10 38
 //= 3.0
 //= 3.0 3.0 0
@@ -399,4 +400,115 @@ fn main() {
     println("{steps(3, 5, &[1, 2, 3, 4])}");
     println("{steps(3, 4294967295, &[1, 2, 3, 4])}");
 }
+
 //= 21
+
+//# places_that_stay_in_registers: run
+struct Ball {
+    at: f64,
+    speed: f64,
+    mass: f64,
+}
+
+fn pull(all: &mut [Ball]) {
+    let n = all.len();
+    for i in 0..n {
+        let mut j = i + 1;
+        while j < n {
+            let way = all[i].at - all[j].at;
+            all[i].speed -= way * all[j].mass;
+            all[j].speed += way * all[i].mass;
+            j += 1;
+        }
+    }
+}
+
+// The item that changes is one of those that are read.
+fn into_one(list: &mut [u64], k: usize) {
+    for i in 0..list.len() {
+        list[k] = list[k].wrapping_mul(3).wrapping_add(list[i]);
+    }
+}
+
+fn before_it(list: &mut [u64], k: usize) {
+    for i in 0..k {
+        list[k] = list[k].wrapping_mul(3).wrapping_add(list[i]);
+    }
+}
+
+// The other way around: what is read at one place is changed through another.
+fn from_one(list: &mut [u64], k: usize) {
+    let mut i = 0;
+    while i < list.len() {
+        list[i] += list[k];
+        list[k] += 1;
+        i += 1;
+    }
+}
+
+fn downwards(list: &mut [u64], k: usize) {
+    let mut i = list.len();
+    while i > 0 {
+        i -= 1;
+        list[k] += list[i] * 2;
+    }
+}
+
+fn now_and_then(list: &mut [u64], k: usize) -> u64 {
+    let mut sum = 0;
+    for i in 0..list.len() {
+        if list[i] % 3 == 0 {
+            list[k] += i as u64;
+        }
+        sum += list[i];
+        if sum > 40 {
+            break;
+        }
+    }
+    sum
+}
+
+fn main() {
+    let mut all: Vec<Ball> = Vec::new();
+    for i in 0..4 {
+        all.push(Ball { at: i as f64 * 1.5, speed: 0.25, mass: 1.0 + i as f64 });
+    }
+    pull(&mut all);
+    for b in &all {
+        println("{b.at} {b.speed} {b.mass}");
+    }
+    for k in 0..5 {
+        let mut list = [1u64, 2, 3, 4, 5];
+        into_one(&mut list, k);
+        before_it(&mut list, k);
+        from_one(&mut list, k);
+        downwards(&mut list, k);
+        println("{now_and_then(&mut list, k)} {list:?}");
+    }
+    into_one(&mut [], 7);
+}
+
+//= 0.0 30.25 1.0
+//= 1.5 15.25 2.0
+//= 3.0 0.25 3.0
+//= 4.5 -14.75 4.0
+//= 22947 [22947, 847, 849, 851, 853]
+//= 2402 [2402, 105808, 4808, 4810, 4812]
+//= 10527 [10527, 10529, 358033, 21061, 21063]
+//= 40978 [40978, 40980, 40982, 983562, 81966]
+//= 150071 [150071, 150073, 150075, 150077, 2101039]
+
+//# a_place_in_a_register_when_it_stops: panic :3:20: index 3 is out of bounds; the length is 3
+fn add(sums: &mut [u64], from: &[u64], k: usize, n: usize) {
+    for i in 0..n {
+        sums[k] += from[i];
+    }
+}
+
+fn main() {
+    let mut sums = [0u64, 7];
+    add(&mut sums, &[1, 2, 3], 1, 3);
+    println("{sums:?}");
+    add(&mut sums, &[1, 2, 3], 1, 4);
+}
+//= [0, 13]

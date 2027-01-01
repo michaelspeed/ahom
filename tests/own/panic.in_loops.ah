@@ -25,3 +25,36 @@ fn main() {
 //= 3: 18, 3 turns
 //= 4: 99, 4 turns
 //= 5: 99, 4 turns
+
+//# a_place_in_a_register_is_written_back: run
+use std::sync::catch_panic;
+
+// This calls itself, so that it stays a function of its own, without the raw pointers of `main`.
+fn into(sums: &mut [usize], list: &[usize], k: usize, n: usize, more: bool) {
+    if more {
+        return into(sums, list, k, n, false);
+    }
+    for i in 0..n {
+        sums[k] += list[i];
+    }
+}
+
+// Nothing is unwound, so only a raw pointer shows what was there when the program stopped.
+fn main() {
+    for n in 0..6 {
+        let mut sums: Vec<usize> = Vec::from([1, 0]);
+        let at = &mut sums as *mut Vec<usize> as usize;
+        let ended = catch_panic(|| {
+            let list: Vec<usize> = Vec::from([5, 6, 7, 18446744073709551600, 1]);
+            into(unsafe { &mut *(at as *mut Vec<usize>) }, &list, 1, n, true);
+        });
+        println("{n}: {ended.is_ok()} {sums:?}");
+    }
+}
+
+//= 0: true [1, 0]
+//= 1: true [1, 5]
+//= 2: true [1, 11]
+//= 3: true [1, 18]
+//= 4: false [1, 18]
+//= 5: false [1, 18]

@@ -13,7 +13,12 @@ impl Gen {
     /// What a reference or box at this place leads to.
     pub fn target(&mut self, at: At, to: &Ty) -> Place {
         let p = self.load(at, Type::I64);
-        let meta = is_unsized(to).then(|| self.load(at.add(8), Type::I64));
+        self.b.mark(LIST);
+        let meta = is_unsized(to).then(|| {
+            let n = self.load(at.add(8), Type::I64);
+            self.b.mark(LIST);
+            n
+        });
         Place { at: At::Mem(p, 0), meta }
     }
 
