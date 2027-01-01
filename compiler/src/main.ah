@@ -1,6 +1,7 @@
 //! The compiler of Ahom, written in Ahom.
 
 mod ast;
+mod awm;
 mod check;
 mod command;
 mod diag;
@@ -17,7 +18,9 @@ mod parser;
 mod source;
 mod tools;
 mod verify;
+mod version;
 mod walk;
+mod warehouse;
 
 use diag::Diagnostic;
 use native::target::Target;
@@ -34,6 +37,11 @@ fn main() -> u8 {
     if args.first().is_some_and(|a| a == "dev") {
         dev(&args[1..]);
         return 0;
+    }
+    // The same file is also there under the name `awm`.
+    let name = Env::program().and_then(|p| std::path::name(&p).map(|n| n.to_ascii_lowercase()));
+    if name.is_some_and(|n| n == "awm" || n == "awm.exe") {
+        return awm::command(&args);
     }
     command::command(&args)
 }

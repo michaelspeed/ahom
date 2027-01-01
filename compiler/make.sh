@@ -15,6 +15,9 @@ end=
 case "$(uname -s)" in MINGW* | MSYS*) end=.exe ;; esac
 "$with" build "$here/compiler" -o "$to/bin/new$end"
 mv "$to/bin/new$end" "$to/bin/ahom$end"
+# The same file under this name is the package manager.
+ln -f "$to/bin/ahom$end" "$to/bin/awm$end" 2> /dev/null \
+    || cp "$to/bin/ahom$end" "$to/bin/awm$end"
 # Its messages name its files, which should not depend on the folder.
 cd "$to/lib/ahom"
 "../../bin/ahom$end" dev runtime rt/main.ah rt.o

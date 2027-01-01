@@ -1517,10 +1517,187 @@ fn packages_come_from_git() {
     assert_eq!(run().1, "2\n");
 }
 
+/// Packages with versions, which only the compiler in Ahom knows, from a folder that is a warehouse.
+#[test]
+fn packages_come_from_a_warehouse() {
+    let f = Folder::new("warehouse");
+    f.write("ware/readme", "");
+    let named = |name: &str| f.0.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let (ahom, awm) = (named("ahom"), named("awm"));
+    std::fs::copy(ahomc(), &ahom).unwrap();
+    std::fs::hard_link(&ahom, &awm).unwrap();
+    std::fs::write(f.0.join("rt.o"), own_runtime(false, OWN)).unwrap();
+    let call = |program: &Path, dir: &str, ware: &str, args: &[&str]| {
+        let mut c = Command::new(program);
+        c.args(args).current_dir(f.0.join(dir)).env("AHOM_STD", library_of_both());
+        c.env("AHOM_RT", f.0.join("rt.o"))
+            .env("AHOM_HOME", f.0.join("home"))
+            .env("AHOM_CACHE", f.0.join("cache"));
+        c.env("AHOM_WAREHOUSE", if ware.is_empty() { ware.into() } else { f.0.join(ware) });
+        let out = c.stdin(Stdio::null()).output().unwrap();
+        let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
+        (out.status.code().unwrap(), text(out.stdout), text(out.stderr))
+    };
+    let fine = |program: &Path, dir: &str, args: &[&str]| {
+        let (status, out, err) = call(program, dir, "ware", args);
+        assert_eq!(status, 0, "{args:?}: {out}{err}");
+        out
+    };
+    let fails = |program: &Path, dir: &str, ware: &str, args: &[&str], text: &str| {
+        let (status, out, err) = call(program, dir, ware, args);
+        assert!(status != 0 && err.contains(text), "{args:?}: `{text}` in {out}{err}");
+    };
+    let library = |name: &str, version: &str, more: &str, uses: &str, code: &str| {
+        let head = "about = \"For a test.\"\nlicense = \"MIT\"";
+        let of = format!("name = \"{name}\"\nversion = \"{version}\"\n{head}\n{more}");
+        let text = format!("[package]\n{of}\n[dependencies]\n{uses}\n");
+        f.write(&format!("{name}/ahom.toml"), &text);
+        f.write(&format!("{name}/src/lib.ah"), code);
+    };
+    let one = "pub struct Rect { pub w: i32 }\npub fn rect(w: i32) -> Rect { Rect { w } }\n";
+    library("shapes", "1.2.0", "", "", one);
+    f.write("shapes/a.pem", "secret");
+    f.write("shapes/notes.txt", "-----BEGIN PRIVATE KEY-----");
+    f.write("shapes/.env", "secret");
+    f.write("shapes/target/made", "");
+    let shown = fine(&awm, ".", &["publish", "shapes", "--dry-run"]);
+    assert!(shown.contains(": 2 files") && shown.ends_with("nothing was published\n"), "{shown}");
+    assert!(shown.contains("a secret: a.pem") && shown.contains("a secret: notes.txt"), "{shown}");
+    assert!(!f.0.join("ware/index").exists());
+    fine(&awm, ".", &["publish", "shapes"]);
+    fails(&awm, ".", "ware", &["publish", "shapes"], "a version never changes");
+
+    // A change that breaks others needs another number.
+    library("shapes", "1.4.0", "", "", "pub struct Rect { pub w: i32 }\n");
+    fails(&awm, ".", "ware", &["publish", "shapes"], "1.4.0 after 1.2.0 does not say so");
+    library("shapes", "1.4.0", "", "", &format!("{one}pub fn four() -> i32 {{ 4 }}\n"));
+    fine(&awm, ".", &["publish", "shapes"]);
+    library("shapes", "2.0.0", "", "", &one.replace("i32", "i64"));
+    fine(&awm, ".", &["publish", "shapes"]);
+    library("charts", "1.0.0", "", "shapes = \"1.4\"", "pub fn bars() -> i32 { shapes::four() }\n");
+    fine(&awm, ".", &["publish", "charts"]);
+    let raw = "pub fn read(x: &i32) -> i32 { let p = x as *const i32; unsafe { *p } }\n";
+    library("raw", "0.1.0", "", "", raw);
+    fails(&awm, ".", "ware", &["publish", "raw"], "what `asks` in the ahom.toml names");
+    library("raw", "0.1.0", "asks = [\"unsafe\"]", "", raw);
+    fine(&awm, ".", &["publish", "raw"]);
+    library("near", "0.1.0", "", "shapes = { path = \"../shapes\" }", "");
+    fails(&awm, ".", "ware", &["publish", "near"], "can only use others from there");
+
+    // Each program has the versions that it asks for, and its lock file names them.
+    let lock = |app: &str| {
+        let text = std::fs::read_to_string(f.0.join(app).join("ahom.lock")).unwrap();
+        let lines = text.lines().filter(|l| !l.starts_with('#'));
+        lines.map(|l| l.rsplit_once(' ').unwrap().0.to_string()).collect::<Vec<_>>()
+    };
+    fine(&ahom, ".", &["new", "one"]);
+    fine(&ahom, ".", &["new", "two"]);
+    fine(&awm, "one", &["add", "shapes@1.2"]);
+    fine(&awm, "two", &["add", "shapes"]);
+    assert_eq!(
+        (lock("one"), lock("two")),
+        (vec!["shapes 1.2.0".into()], vec!["shapes 2.0.0".into()])
+    );
+    f.write("one/src/main.ah", "fn main() { println(\"{shapes::rect(3).w}\"); }\n");
+    f.write("two/src/main.ah", "fn main() { println(\"{shapes::rect(1 << 40).w}\"); }\n");
+    // What is here already needs no warehouse.
+    assert_eq!(call(&ahom, "one", "", &["run"]), (0, "3\n".into(), String::new()));
+    assert_eq!(call(&ahom, "two", "", &["run"]), (0, "1099511627776\n".into(), String::new()));
+
+    // The lowest version that is enough for all, and two that do not fit next to each other.
+    let shown = fine(&awm, "two", &["add", "charts"]);
+    assert!(shown.contains("shapes is there as 2.0.0 and 1.4.0"), "{shown}");
+    let tree = "two 0.1.0\n  shapes 2.0.0\n  charts 1.0.0\n    shapes 1.4.0\n";
+    assert!(fine(&awm, "two", &["tree"]).starts_with(tree));
+    fine(&awm, "one", &["add", "charts"]);
+    assert_eq!(lock("one"), ["charts 1.0.0", "shapes 1.4.0"]);
+    fine(&awm, "one", &["remove", "charts"]);
+    assert_eq!(lock("one"), ["shapes 1.4.0"]);
+
+    // Types of two versions are two types, and the message says which.
+    f.write(
+        "charts/src/lib.ah",
+        "pub fn bars() -> i32 { 4 }\npub fn show(r: shapes::Rect) -> i32 { r.w }\n",
+    );
+    let text = std::fs::read_to_string(f.0.join("charts/ahom.toml")).unwrap();
+    f.write("charts/ahom.toml", &text.replace("1.0.0", "1.1.0"));
+    fine(&awm, ".", &["publish", "charts"]);
+    fine(&awm, "two", &["update"]);
+    let kept = std::fs::read_to_string(f.0.join("two/src/main.ah")).unwrap();
+    f.write("two/src/main.ah", "fn main() { charts::show(shapes::rect(1)); }\n");
+    let text = "one of shapes 1.4.0, used by charts, and one of shapes 2.0.0, used by this program";
+    fails(&ahom, "two", "ware", &["check"], text);
+    f.write("two/src/main.ah", &kept);
+
+    // Nothing is allowed without a yes, and then everything stays as it was.
+    let manifest = || std::fs::read_to_string(f.0.join("one/ahom.toml")).unwrap();
+    let before = manifest();
+    fails(&awm, "one", "ware", &["add", "raw"], "raw was not added");
+    assert_eq!((manifest(), lock("one")), (before, vec!["shapes 1.4.0".to_string()]));
+    fine(&awm, "one", &["add", "raw", "--allow", "unsafe"]);
+    assert!(manifest().contains("raw = { version = \"0.1.0\", allow = [\"unsafe\"] }"));
+    fine(&awm, "one", &["remove", "raw"]);
+
+    // A newer version comes only when it is asked for.
+    library("shapes", "1.5.0", "", "", &format!("{one}pub fn four() -> i32 {{ 5 }}\n"));
+    fine(&awm, ".", &["publish", "shapes"]);
+    fine(&ahom, "one", &["run"]);
+    assert_eq!(lock("one"), ["shapes 1.4.0"]);
+    let shown = fine(&awm, "one", &["update"]);
+    assert!(shown.starts_with("shapes 1.4.0 is 1.5.0 now\nthere is shapes 2.0.0 too"), "{shown}");
+    assert_eq!(lock("one"), ["shapes 1.5.0"]);
+
+    // What changed on the way is refused, and leaves nothing behind.
+    let index = std::fs::read_to_string(f.0.join("ware/index/shapes")).unwrap();
+    let sum = index.lines().last().unwrap().split(' ').nth(1).unwrap().to_string();
+    let archive = f.0.join(format!("ware/archives/{sum}.tar.gz"));
+    let kept = std::fs::read(&archive).unwrap();
+    let mut other = kept.clone();
+    other[20] ^= 1;
+    std::fs::write(&archive, other).unwrap();
+    remove_read_only(&f.0.join("home/warehouse/shapes/2.0.0"));
+    fails(&ahom, "two", "ware", &["run"], "is not the one that was published");
+    assert!(!f.0.join("home/warehouse/shapes/2.0.0").exists());
+    std::fs::write(&archive, kept).unwrap();
+    // Not even the warehouse can put something else in the place of a version.
+    let changed = index.replace(&sum, &"0".repeat(64));
+    std::fs::write(f.0.join("ware/index/shapes"), changed).unwrap();
+    fails(&ahom, "two", "ware", &["run"], "is not the one that the lock file names");
+    std::fs::write(f.0.join("ware/index/shapes"), index).unwrap();
+    // Several programs can fetch the same at the same time.
+    let ran = each(4, |_| call(&ahom, "two", "ware", &["run"]));
+    assert!(ran.iter().all(|r| r.0 == 0 && r.1 == "1099511627776\n"), "{ran:?}");
+    let left = std::fs::read_dir(f.0.join("home/warehouse/shapes")).unwrap();
+    assert!(left.into_iter().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with('.')));
+    fails(&awm, "one", "", &["add", "charts"], "there is no public warehouse yet");
+    // Windows does not remove what is read-only.
+    remove_read_only(&f.0.join("home"));
+}
+
+/// Removes a folder in which files are read-only.
+fn remove_read_only(dir: &Path) {
+    for e in std::fs::read_dir(dir).unwrap().map(|e| e.unwrap()) {
+        let mut rights = e.metadata().unwrap().permissions();
+        if e.path().is_dir() {
+            remove_read_only(&e.path());
+        } else {
+            #[allow(clippy::permissions_set_readonly_false)]
+            rights.set_readonly(false);
+            std::fs::set_permissions(e.path(), rights).unwrap();
+            std::fs::remove_file(e.path()).unwrap();
+        }
+    }
+    std::fs::remove_dir(dir).unwrap();
+}
+
 /// Tokens or a syntax tree without what only the compiler in Ahom has: attributes on parameters,
 /// paths that belong to another module, formats, and patterns such as `1..`.
 fn known_to_both(tree: &str) -> String {
-    tree.replace(", within: None", "")
+    // Only one of them has the versions of packages.
+    let mut parts = tree.split(", version: \"");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    out.extend(parts.map(|p| p.split_once('"').map_or(p, |x| x.1)));
+    out.replace(", within: None", "")
         .replace(", attrs: []", "")
         .replace(", form: None", "")
         .replace(", is_gen: false", "")
@@ -1587,7 +1764,6 @@ fn both_loaders_agree() {
         format!("{near}\n{near}"),
         "near = { path = \"../near\" }".into(),
         "empty = { path = \"../empty\" }".into(),
-        "b = \"1.0\"".into(),
         "B = { path = \"..\" }".into(),
         "b = { path = \"../gone\" }".into(),
         "b = { path = \"../near\", rev = \"1\" }".into(),
@@ -2036,6 +2212,8 @@ fn both_servers_agree_about_all_programs() {
     let mut all: Vec<_> = all_cases().into_iter().filter(|c| c.name.contains(&only)).collect();
     // The one in Ahom knows a type there that the other one does not.
     all.retain(|c| c.name != "trait.iterator/a_reference_as_self");
+    // And it finds the methods of a lock in a `Shared`.
+    all.retain(|c| c.name != "task.share/shared");
     let answers = each(all.len(), |i| {
         let (text, uri) = (&all[i].source, ahom_lsp::to_uri(&f.0.join(format!("{i}.ah"))));
         let mut sent = String::new();

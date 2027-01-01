@@ -79,6 +79,7 @@ struct Module {
 struct Home {
     root: ModId,
     name: &str,
+    version: &str,
     uses: HashMap<&str, ModId>,
     /// Whether it may do what each `Right` is about.
     may: [bool; 2],
@@ -479,7 +480,13 @@ impl Checker {
                 }
             }
         };
-        self.packages.push(Home { root: ROOT, name: "", uses: HashMap::new(), may: [true; 2] });
+        self.packages.push(Home {
+            root: ROOT,
+            name: "",
+            version: "",
+            uses: HashMap::new(),
+            may: [true; 2],
+        });
         self.declare(PRELUDE, &prelude.items);
         variants(&mut self);
         self.headers();
@@ -493,7 +500,13 @@ impl Checker {
                 uses: Vec::new(),
             });
             let may = [p.may_unsafe, p.may_system];
-            self.packages.push(Home { root: id, name: &p.name, uses: HashMap::new(), may });
+            self.packages.push(Home {
+                root: id,
+                name: &p.name,
+                version: &p.version,
+                uses: HashMap::new(),
+                may,
+            });
         }
         let uses = once(&root.uses).chain(root.packages.iter().map(|p| &p.uses));
         for (i, uses) in uses.enumerate() {
@@ -1769,6 +1782,43 @@ impl Checker {
     fn home(&self, m: ModId) -> &Home {
         let root = self.root_of(m);
         self.packages.iter().find(|p| p.root == root).unwrap_or(&self.packages[0])
+    }
+
+    /// Where two types come from that have the same name, if one is in each of these.
+    pub fn namesakes(&self, a: &Ty, b: &Ty) -> Option<String> {
+        let holds = |ty: &Ty, id: usize| ty.any(
+            |t| (match t {
+                Ty::Adt(i, _) => *i == id,
+                _ => false,
+            }),
+        );
+        for i in (0..self.adts.len()).filter(|i| holds(a, *i)) {
+            for k in (0..self.adts.len()).filter(|k| *k != i && holds(b, *k)) {
+                let (one, two) = (self.home(self.adts[i].module), self.home(self.adts[k].module));
+                if self.adts[k].name == self.adts[i].name && one.root != two.root {
+                    return Some(
+                        "these are two types: one of {self.origin(one)}, and one of {self.origin(two)}",
+                    );
+                }
+            }
+        }
+        None
+    }
+
+    /// A package with its version, and who uses it.
+    fn origin(&self, p: &Home) -> String {
+        if self.is_own(p.root) {
+            return "this program".to_string();
+        }
+        let mut by: Vec<&str> = Vec::new();
+        for o in self.packages.iter().filter(|o| o.uses.values().any(|to| *to == p.root)) {
+            let name = if self.is_own(o.root) { "this program" } else { o.name };
+            if !by.contains(&name) {
+                by.push(name);
+            }
+        }
+        let by = if by.is_empty() { String::new() } else { ", used by {by.join(" and ")}" };
+        "{p.name} {p.version}{by}"
     }
 
     /// Whether a module belongs to the program itself or to the library next to it, and not to a

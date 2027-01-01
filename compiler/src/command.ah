@@ -50,7 +50,7 @@ Commands:
                           although the version does not allow that
   doc [PATH] [-o FILE]    make a page about a library; `ahom doc --std` is about `std`
   fmt [--check] PATH...   rewrite files in the standard layout; --check only lists them
-  update [PATH]           take the newest commits of the packages that a package uses
+  update [PATH]           take the newest versions and commits of the packages that are used
   lsp                     talk to an editor over standard input and output
 
 PATH is a source file, or a folder that holds `src/main.ah`, `main.ah` or `src/lib.ah`.
@@ -97,7 +97,7 @@ fn usage(message: &str) -> u8 needs { Stdio } {
 }
 
 /// Says what went wrong.
-fn failed(message: &str) -> u8 needs { Stdio } {
+pub fn failed(message: &str) -> u8 needs { Stdio } {
     eprintln("error: {message}");
     1
 }
@@ -174,7 +174,7 @@ impl Given {
     }
 }
 
-fn root_file(path: &str) -> Result<String, String> needs { Files } {
+pub fn root_file(path: &str) -> Result<String, String> needs { Files } {
     if !Files::is_folder(path) {
         return Ok(path.to_string());
     }
@@ -202,7 +202,7 @@ fn report(diags: &[Diagnostic], map: &SourceMap) needs { Stdio } {
     }
 }
 
-fn checked_with(
+pub fn checked_with(
     path: &str,
     how: Options,
 ) -> Option<(Checked, SourceMap)> needs { Env, Files, Programs, Random, Stdio } {
@@ -670,7 +670,7 @@ fn new(args: &[String]) -> u8 needs { Files, Stdio } {
 }
 
 /// What the library in a package offers, with its name and version.
-fn library(
+pub fn library(
     path: &str,
 ) -> Option<(package::Manifest, Vec<public::Entry>)> needs { Env, Files, Programs, Random, Stdio } {
     let file = path::join(path, "src/lib.ah");
@@ -772,25 +772,42 @@ fn document(args: &[String]) -> u8 needs { Env, Files, Programs, Random, Stdio }
     0
 }
 
-/// `ahom update`: forgets the commits that were kept, and looks them up again.
+/// `ahom update`: takes the newest versions and commits of packages.
 fn update(path: &str) -> u8 needs { Env, Files, Programs, Random, Stdio } {
     let home = root_file(path).ok().and_then(|p| package::home(&p));
-    let Some(home) = home else { return failed(&"{path} has no {package::MANIFEST}") };
-    let lock = path::join(&home, package::LOCK);
-    let old = try { read_text(&lock)? }.ok();
-    if old.is_some() {
-        if let Err(e) = try { Files::remove(&lock)? } {
-            return failed(&"cannot remove {lock}: {e}");
+    if home.is_none() {
+        return failed(&"{path} has no {package::MANIFEST}");
+    }
+    if loaded(path, Some("")).is_some() && checked_with(path, Options::new()).is_some() {
+        0
+    } else {
+        1
+    }
+}
+
+/// Reads a program and its packages, and says what is wrong. `newest` names a package to update, or
+/// is empty for all of them.
+pub fn loaded(
+    path: &str,
+    newest: Option<&str>,
+) -> Option<loader::Loaded> needs { Env, Files, Programs, Random, Stdio } {
+    let found = root_file(path).and_then(|p| {
+        let found = match newest {
+            Some(name) => loader::update(&p, name),
+            None => loader::load(&p),
+        };
+        found.map_err(|e| "cannot read {p}: {e}")
+    });
+    match found {
+        Ok(l) => {
+            report(&l.diags, &l.map);
+            if l.diags.iter().any(|d| d.is_error()) { None } else { Some(l) }
+        }
+        Err(message) => {
+            failed(&message);
+            None
         }
     }
-    let fine = checked_with(path, Options::new()).is_some();
-    // What does not even arrive leaves everything as it was.
-    if let Some(old) = old && !fine && !package::is_file(&lock) {
-        write_text(&lock, &old) catch {
-            _ => {}
-        };
-    }
-    if fine { 0 } else { 1 }
 }
 
 // Layout

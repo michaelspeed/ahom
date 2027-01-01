@@ -2,6 +2,8 @@
 
 use crate::diag::Diagnostic;
 use crate::source::{SourceMap, Span};
+use crate::version::{Chosen, Range, Version, Wanted};
+use crate::warehouse;
 use std::env::{Env, system};
 use std::fs::{Files, read_text, write_text};
 use std::os::IoError;
@@ -21,6 +23,8 @@ pub enum Origin {
     Path(String),
     /// An address and a tag, branch or commit there.
     Git(String, String),
+    /// A version from the warehouse.
+    Warehouse(Range),
 }
 
 #[derive(Clone, Debug)]
@@ -36,6 +40,12 @@ pub struct Manifest {
     pub dir: String,
     pub name: String,
     pub version: String,
+    /// What it is for, in one line.
+    pub about: String,
+    pub license: String,
+    pub repository: String,
+    /// What programs have to allow for it.
+    pub asks: Vec<String>,
     pub dependencies: Vec<Dependency>,
 }
 
@@ -192,13 +202,21 @@ impl Reader {
                         out.name = t;
                     }
                     ("package", "version", Value::Text(t)) => out.version = t,
+                    ("package", "about", Value::Text(t)) => out.about = t,
+                    ("package", "license", Value::Text(t)) => out.license = t,
+                    ("package", "repository", Value::Text(t)) => out.repository = t,
+                    ("package", "asks", Value::List(all)) => out.asks = rights(all, span)?,
                     ("package", "edition", Value::Text(t)) => edition = Some((t, span)),
                     ("dependencies", _, Value::Table(parts)) => {
                         out.dependencies.push(dependency(dir, name, span, parts)?);
                     }
+                    ("dependencies", _, Value::Text(t)) => {
+                        let parts = Vec::from([("version".to_string(), span, Value::Text(t))]);
+                        out.dependencies.push(dependency(dir, name, span, parts)?);
+                    }
                     ("dependencies", ..) => {
-                        let message = "a dependency is `{{ path = \"..\" }}` or `{{ git = \"..\", \
-                                       rev = \"..\" }}`";
+                        let message = "a dependency is a version, `{{ path = \"..\" }}` or \
+                                       `{{ git = \"..\", rev = \"..\" }}`";
                         return Err((span, message.to_string()));
                     }
                     ("", ..) => return Err((span, "this belongs under `[package]`".to_string())),
@@ -233,6 +251,14 @@ pub fn is_name(t: &str) -> bool {
         && t != "std"
 }
 
+/// What can be allowed.
+fn rights(all: Vec<String>, span: Span) -> Read<Vec<String>> {
+    match all.iter().find(|a| !RIGHTS.contains(&a.as_str())) {
+        Some(a) => Err((span, "`{a}` cannot be allowed; there are `unsafe` and `system`")),
+        None => Ok(all),
+    }
+}
+
 fn dependency(
     dir: &str,
     name: String,
@@ -243,6 +269,7 @@ fn dependency(
         return Err((span, "`{name}` cannot be the name of a package"));
     }
     let (mut path, mut git, mut rev, mut allow) = (None, None, None, Vec::new());
+    let mut version = None;
     for (key, span, value) in parts {
         match (key.as_str(), value) {
             ("path", Value::Text(t)) => path = Some(t),
@@ -267,24 +294,30 @@ fn dependency(
                 }
                 rev = Some(t);
             }
-            ("allow", Value::List(all)) => {
-                if let Some(a) = all.iter().find(|a| !RIGHTS.contains(&a.as_str())) {
-                    let message = "`{a}` cannot be allowed; there are `unsafe` and `system`";
-                    return Err((span, message));
-                }
-                allow = all;
+            ("version", Value::Text(t)) => {
+                let Some(range) = Range::parse(&t) else {
+                    let message = "a version is like `1.4`, which means that one or a newer one \
+                                   that fits, or `=1.4.2` for only that one";
+                    return Err((span, message.to_string()));
+                };
+                version = Some(range);
             }
+            ("allow", Value::List(all)) => allow = rights(all, span)?,
             _ => return Err((span, "`{key}` has no meaning here")),
         }
     }
-    let origin = match (path, git, rev) {
-        (Some(p), None, None) => Origin::Path(path::join(dir, &p)),
-        (None, Some(g), Some(r)) => Origin::Git(g, r),
-        (None, Some(_), None) => {
+    let origin = match (path, git, rev, version) {
+        (Some(p), None, None, None) => Origin::Path(path::join(dir, &p)),
+        (None, None, None, Some(v)) => Origin::Warehouse(v),
+        (None, Some(g), Some(r), None) => Origin::Git(g, r),
+        (None, Some(_), None, None) => {
             let message = "`rev` has to name a tag, branch or commit";
             return Err((span, message.to_string()));
         }
-        _ => return Err((span, "this needs either `path`, or `git` and `rev`".to_string())),
+        _ => {
+            let message = "this needs either a `version`, a `path`, or `git` and `rev`";
+            return Err((span, message.to_string()));
+        }
     };
     Ok(Dependency { name, span, origin, allow })
 }
@@ -354,7 +387,8 @@ pub fn home(file: &str) -> Option<String> needs { Files } {
     above(&path::join(&real(".")?, file))
 }
 
-/// The commits that the packages of a program come from, by address and name there.
+/// The commits that the packages of a program come from, by address and name there. For packages
+/// from the warehouse, these are the sums of their archives, by name and version.
 #[derive(Default, Clone, Eq)]
 pub struct Lock(Vec<[String; 3]>);
 
@@ -375,10 +409,23 @@ impl Lock {
         self.0.iter().find(|l| l[0] == url && l[1] == rev).map(|l| l[2].as_str())
     }
 
+    /// The packages from the warehouse.
+    pub fn chosen(&self) -> Vec<Chosen> {
+        let mut out = Vec::new();
+        for [name, version, sum] in &self.0 {
+            // An address has a `:`.
+            if let Some(version) = Version::parse(version) && is_name(name) {
+                out.push(Chosen { name: name.clone(), version, sum: sum.clone() });
+            }
+        }
+        out
+    }
+
     fn text(&self) -> String {
         let mut lines: Vec<String> = self.0.iter().map(|l| "{l.join(" ")}\n").collect();
         lines.sort();
-        let head = "# Written by `ahom`: where the packages come from, and their commits.\n";
+        let head = "# Written by `ahom`: where the packages come from, and their commits \
+                    or sums.\n";
         "{head}{lines.join("")}"
     }
 }
@@ -402,12 +449,49 @@ pub struct Store {
     lock: Lock,
     used: Lock,
     fetch: bool,
+    /// The packages from the warehouse, once they are chosen.
+    chosen: Vec<Chosen>,
+    newest: Option<String>,
+    /// Whether all folders were found, so that the lock file can be written.
+    pub whole: bool,
 }
 
 impl Store {
     /// With `fetch`, packages that are missing are fetched.
     pub fn new(root: &str, fetch: bool) -> Store needs { Files } {
-        Store { root: root.to_string(), lock: Lock::open(root), used: Lock::default(), fetch }
+        Store {
+            root: root.to_string(),
+            lock: Lock::open(root),
+            used: Lock::default(),
+            fetch,
+            chosen: Vec::new(),
+            newest: None,
+            whole: true,
+        }
+    }
+
+    /// Takes the newest version of a package that fits, or of all packages if the name is empty.
+    /// The latter also looks up the commits of the others again.
+    pub fn renew(&mut self, name: &str) {
+        self.newest = Some(name.to_string());
+        if name.is_empty() {
+            let old = self.lock.chosen();
+            self.lock.0.retain(|l| old.iter().any(|c| c.name == l[0]));
+        }
+    }
+
+    /// Chooses the versions of packages from the warehouse, for all that ask for some.
+    pub fn choose(
+        &mut self,
+        wanted: &[Wanted],
+    ) -> Result<(), String> needs { Files, Env, Programs, Random, Stdio } {
+        self.chosen = warehouse::choose(
+            wanted,
+            &self.lock.chosen(),
+            self.fetch,
+            self.newest.as_deref(),
+        )?;
+        Ok(())
     }
 
     pub fn folder(
@@ -417,6 +501,15 @@ impl Store {
         let (url, rev) = match &d.origin {
             Origin::Path(p) => return real(p).ok_or("there is no folder {p}"),
             Origin::Git(url, rev) => (url, rev),
+            Origin::Warehouse(range) => {
+                let fits = |c: &&Chosen| c.name == d.name && c.version.line() == range.least.line();
+                let Some(c) = self.chosen.iter().find(fits).cloned() else {
+                    return Err("there is no version of {d.name} for this".to_string());
+                };
+                let dir = warehouse::folder(&c, self.fetch)?;
+                self.keep(&c.name, &c.version.text(), &c.sum);
+                return Ok(dir);
+            }
         };
         let Some(cache) = cache() else {
             return Err("there is no place for packages; set `AHOM_CACHE`".to_string());
@@ -446,6 +539,7 @@ impl Store {
     /// Writes the lock file, if it changed.
     pub fn finish(self) needs { Files } fails { IoError } {
         if !self.fetch
+                || !self.whole
                 || self.used == self.lock
                 || self.used.0.is_empty() && self.lock.0.is_empty() {
             return;
@@ -460,7 +554,7 @@ impl Store {
 }
 
 /// Runs `git` in a folder, and gives what it wrote.
-fn git(dir: &str, args: &[&str]) -> Result<String, String> needs { Programs } {
+pub fn git(dir: &str, args: &[&str]) -> Result<String, String> needs { Programs } {
     // Hooks and other settings of the user have no say in this, and nothing asks for passwords.
     let mut all = Vec::from(["-C", dir, "-c", "core.hooksPath=/dev/null"]);
     all.extend_from_slice(args);

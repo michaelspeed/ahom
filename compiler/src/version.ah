@@ -1,0 +1,205 @@
+//! Versions of packages, and which ones a program gets.
+
+/// Three numbers. A change that can break others raises the first one that is not 0.
+#[derive(Clone, Copy, Eq, Ord, Debug)]
+pub struct Version {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+}
+
+fn number(t: &str) -> Option<u32> {
+    // `01` would be another way to write `1`.
+    if t.is_empty() || t.len() > 1 && t.starts_with("0") || !t.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    t.parse::<u32>()
+}
+
+impl Version {
+    /// Reads all three numbers of a version.
+    pub fn parse(t: &str) -> Option<Version> {
+        let parts: Vec<&str> = t.split(".").collect();
+        let [major, minor, patch] = parts[..] else { return None };
+        Some(Version { major: number(major)?, minor: number(minor)?, patch: number(patch)? })
+    }
+
+    pub fn text(self) -> String {
+        "{self.major}.{self.minor}.{self.patch}"
+    }
+
+    /// Versions with the same numbers here can stand for each other, if they are not older.
+    pub fn line(self) -> (u32, u32, u32) {
+        if self.major > 0 {
+            (self.major, 0, 0)
+        } else if self.minor > 0 {
+            (0, self.minor, 0)
+        } else {
+            (0, 0, self.patch)
+        }
+    }
+}
+
+/// What somebody asks for: `1.4` is that version or a newer one that fits, and `=1.4.2` only that.
+#[derive(Clone, Copy, Eq, Debug)]
+pub struct Range {
+    pub least: Version,
+    pub exact: bool,
+}
+
+impl Range {
+    pub fn parse(t: &str) -> Option<Range> {
+        if let Some(v) = t.strip_prefix("=") {
+            return Some(Range { least: Version::parse(v)?, exact: true });
+        }
+        let parts: Vec<&str> = t.split(".").collect();
+        let whole = match parts.len() {
+            1 => "{t}.0.0",
+            2 => "{t}.0",
+            _ => t.to_string(),
+        };
+        let least = Version::parse(&whole)?;
+        // Before 1.0, versions with another second number do not fit, so `0` says too little.
+        if least.major == 0 && parts.len() == 1 {
+            return None;
+        }
+        Some(Range { least, exact: false })
+    }
+
+    pub fn text(self) -> String {
+        if self.exact { "={self.least.text()}" } else { self.least.text() }
+    }
+
+    pub fn holds(self, v: Version) -> bool {
+        if self.exact { v == self.least } else { v >= self.least && v.line() == self.least.line() }
+    }
+}
+
+/// What is known about a version of a package.
+#[derive(Clone, Debug)]
+pub struct Release {
+    pub version: Version,
+    /// The SHA-256 of its archive.
+    pub sum: String,
+    /// What a program has to allow.
+    pub asks: Vec<String>,
+    pub needs: Vec<(String, Range)>,
+    /// Only programs that have it already get it.
+    pub withdrawn: bool,
+}
+
+/// Somebody asks for a package.
+#[derive(Clone, Debug)]
+pub struct Wanted {
+    pub name: String,
+    pub range: Range,
+    pub by: String,
+}
+
+/// A version that a program gets.
+#[derive(Clone, Eq, Debug)]
+pub struct Chosen {
+    pub name: String,
+    pub version: Version,
+    pub sum: String,
+}
+
+/// Chooses the versions for a program: of each line of a package the lowest one that is enough for
+/// everybody. So it only changes when somebody asks for more. Versions of different lines can be in
+/// one program, next to each other. `locked` are those that the program has already. The packages that
+/// `newest` names get the newest version that fits instead.
+pub fn choose(
+    wanted: &[Wanted],
+    locked: &[Chosen],
+    newest: &dyn Fn(&str) -> bool,
+    releases: &mut dyn FnMut(&str) -> Result<Vec<Release>, String>,
+) -> Result<Vec<Chosen>, String> {
+    let mut all: Vec<Wanted> = wanted.to_vec();
+    let mut known: Vec<(String, Vec<Release>)> = Vec::new();
+    let mut out: Vec<Chosen> = Vec::new();
+    let mut at = 0;
+    while at < all.len() {
+        let w = all[at].clone();
+        at += 1;
+        if !known.iter().any(|k| k.0 == w.name) {
+            known.push((w.name.clone(), releases(&w.name)?));
+        }
+        let found = &known.iter().find(|k| k.0 == w.name).expect("it was just added").1;
+        let line = w.range.least.line();
+        let same: Vec<
+            &Wanted,
+        > = all[..at].iter().filter(|o| o.name == w.name && o.range.least.line() == line).collect();
+        let version = pick(&same, found, locked, newest(&w.name))?;
+        let old = out.iter().position(|c| c.name == w.name && c.version.line() == line);
+        if old.is_some_and(|i| out[i].version == version) {
+            continue;
+        }
+        let r = found.iter().find(|r| r.version == version).expect("it was chosen from these");
+        // A published version never changes.
+        let had = locked.iter().find(|l| l.name == w.name && l.version == version);
+        if had.is_some_and(|l| l.sum != r.sum) {
+            return Err(
+                "{w.name} {version.text()} in the warehouse is not the one that the lock file names",
+            );
+        }
+        let new = Chosen { name: w.name.clone(), version, sum: r.sum.clone() };
+        for (name, range) in &r.needs {
+            let by = "{w.name} {version.text()}";
+            all.push(Wanted { name: name.clone(), range: *range, by });
+        }
+        match old {
+            Some(i) => out[i] = new,
+            None => out.push(new),
+        }
+    }
+    Ok(out)
+}
+
+/// The version that is enough for all of these, who ask for the same line of a package.
+fn pick(
+    same: &[&Wanted],
+    releases: &[Release],
+    locked: &[Chosen],
+    newest: bool,
+) -> Result<Version, String> {
+    let mut most = same[0];
+    for w in same {
+        if w.range.least > most.range.least {
+            most = *w;
+        }
+    }
+    let name = &most.name;
+    if let Some(exact) = same.iter().find(|w| w.range.exact) {
+        if let Some(other) = same.iter().find(|w| !w.range.holds(exact.range.least)) {
+            return Err(
+                "{exact.by} asks for exactly {name} {exact.range.least.text()}, and {other.by} for \
+                 {other.range.text()}",
+            );
+        }
+    }
+    let has = |v: Version| locked.iter().any(|l| l.name == *name && l.version == v);
+    let fits = |r: &&Release| same.iter().all(|w| w.range.holds(r.version));
+    let all: Vec<&Release> = releases.iter().filter(fits).collect();
+    // What the program has stays, as long as it is enough.
+    let kept = all.iter().filter(|r| has(r.version)).map(|r| r.version).min();
+    let mut free = all.iter().filter(|r| !r.withdrawn).map(|r| r.version);
+    if newest {
+        if let Some(v) = free.max().max(kept) {
+            return Ok(v);
+        }
+    }
+    let mut free = all.iter().filter(|r| !r.withdrawn).map(|r| r.version);
+    let new = free.min();
+    if let Some(v) = kept.or(new) {
+        return Ok(v);
+    }
+    let asked = "{most.by} asks for {name} {most.range.text()}";
+    if releases.is_empty() {
+        return Err("{asked}, but there is no such package");
+    }
+    if !all.is_empty() {
+        return Err("{asked}, but that was withdrawn, and there is no newer one that fits");
+    }
+    let newest = releases.iter().map(|r| r.version).max().expect("there are some");
+    Err("{asked}, but there is none that fits; the newest is {newest.text()}")
+}

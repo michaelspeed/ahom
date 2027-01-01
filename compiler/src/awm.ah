@@ -1,0 +1,650 @@
+//! `awm`, the Ahom Warehouse Manager: the packages that a program uses, and making new ones.
+
+use crate::check::Options;
+use crate::check::public;
+use crate::command::{VERSION, checked_with, failed, library, loaded, root_file};
+use crate::loader::Loaded;
+use crate::package::{self, LOCK, MANIFEST, Manifest, Origin, is_file, is_name, real};
+use crate::source::SourceMap;
+use crate::version::{Range, Release, Version};
+use crate::warehouse;
+use std::crypto::{hex, sha256};
+use std::env::Env;
+use std::fs::{Files, read_text, write_text};
+use std::gzip;
+use std::io::{Stdin, Stdio};
+use std::path;
+use std::process::Programs;
+use std::random::Random;
+use std::tar;
+
+const HELP: &str = "\
+Usage: awm <command>
+
+Commands:
+  add NAME[@VERSION] [--allow RIGHTS]
+                          use a package; RIGHTS are `unsafe`, `system` or `unsafe,system`
+  remove NAME             stop using a package
+  update [NAME]           take the newest versions that fit, of one package or of all
+  tree                    show all packages that are used, and by which others
+  info NAME               show the versions of a package
+  publish [PATH] [--dry-run]
+                          check a package, pack it and put it into the warehouse; --dry-run only
+                          shows what would be in it
+
+They work on the package in the current folder or around it. Every version of a package is once on
+this computer, in `~/.ahom/warehouse`, for all programs. The `ahom.lock` of each program says which
+ones it uses. `AHOM_WAREHOUSE` names the folder that packages come from.
+";
+
+/// The longest line that says what a package is for.
+const MOST_ABOUT: usize = 200;
+
+pub fn command(args: &[String]) -> u8 needs { Env, Files, Programs, Random, Stdin, Stdio } {
+    let words: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
+    match words[..] {
+        ["add", ..] => add(&words[1..]),
+        ["remove", name] => ended(remove_package(name)),
+        ["update"] => ended(update_package("")),
+        ["update", name] if !name.starts_with("-") => ended(update_package(name)),
+        ["tree"] => ended(show_tree()),
+        ["info", name] => ended(show_versions(name)),
+        ["publish", ..] => publish(&words[1..]),
+        ["--version"] | ["-V"] => {
+            println("awm {VERSION}");
+            0
+        }
+        ["help"] | ["--help"] | ["-h"] => {
+            print(HELP);
+            0
+        }
+        [] => usage("a command is missing"),
+        [first, ..] => usage(&"`awm {first}` does not work like this"),
+    }
+}
+
+fn usage(message: &str) -> u8 needs { Stdio } {
+    eprint("error: {message}\n\n{HELP}");
+    2
+}
+
+/// What a step gives, or what went wrong. Without a text, that was said already.
+type Done<T> = Result<T, String>;
+
+fn ended(r: Done<()>) -> u8 needs { Stdio } {
+    match r {
+        Ok(_) => 0,
+        Err(message) => {
+            if !message.is_empty() {
+                failed(&message);
+            }
+            1
+        }
+    }
+}
+
+/// The package that the commands work on, with the text of its manifest.
+struct Here {
+    home: String,
+    text: String,
+    lock: Option<String>,
+}
+
+impl Here {
+    fn find() -> Done<Here> needs { Files } {
+        let start = real(".").ok_or("the current folder is gone".to_string())?;
+        let home = package::home(
+            &path::join(&start, MANIFEST),
+        ).ok_or("there is no {MANIFEST} here or in the folders around")?;
+        let file = path::join(&home, MANIFEST);
+        let text = (try { read_text(&file)? }).map_err(|e| "cannot read {file}: {e}")?;
+        let lock = try { read_text(&path::join(&home, LOCK))? }.ok();
+        Ok(Here { home, text, lock })
+    }
+
+    fn manifest(&self) -> Done<Manifest> {
+        parsed(&self.home, &self.text)
+    }
+
+    /// Writes the manifest.
+    fn write(&self, text: &str) -> Done<()> needs { Files } {
+        let file = path::join(&self.home, MANIFEST);
+        (try { write_text(&file, text)? }).map_err(|e| "cannot write {file}: {e}")
+    }
+
+    /// Makes everything as it was.
+    fn undo(&self) needs { Files, Stdio } {
+        let lock = path::join(&self.home, LOCK);
+        let done = try {
+            write_text(&path::join(&self.home, MANIFEST), &self.text)?;
+            match &self.lock {
+                Some(text) => write_text(&lock, text)?,
+                None => {
+                    if Files::exists(&lock) {
+                        Files::remove(&lock)?;
+                    }
+                }
+            }
+        };
+        if let Err(e) = done {
+            failed(&"cannot undo the change in {self.home}: {e}");
+        }
+    }
+
+    /// Reads all packages, which also writes the lock file.
+    fn load(
+        &self,
+        newest: Option<&str>,
+    ) -> Done<Loaded> needs { Env, Files, Programs, Random, Stdio } {
+        loaded(&self.home, newest).ok_or(String::new())
+    }
+}
+
+fn parsed(home: &str, text: &str) -> Done<Manifest> {
+    let (mut map, mut diags) = (SourceMap::new(), Vec::new());
+    let found = package::read(&path::join(home, MANIFEST), text.to_string(), &mut map, &mut diags);
+    found.ok_or_else(|| warehouse::said(&diags, &map))
+}
+
+// The manifest
+
+/// Whether a line of a manifest gives a value to this name.
+fn is_about(line: &str, name: &str) -> bool {
+    line.trim().strip_prefix(name).is_some_and(|rest| rest.trim().starts_with("="))
+}
+
+/// A manifest with another line for a package, or without one. All else stays as it is, also the
+/// comments.
+fn changed(text: &str, name: &str, new: Option<&str>) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut inside = false;
+    let mut done = new.is_none();
+    // Where a new line goes: after the last one that says something in the table.
+    let mut end = None;
+    for line in text.lines() {
+        let words = line.trim();
+        if words.starts_with("[") {
+            inside = words.starts_with("[dependencies]");
+        }
+        if inside && is_about(line, name) {
+            if let Some(new) = new && !done {
+                out.push(new.to_string());
+                done = true;
+                end = Some(out.len());
+            }
+            continue;
+        }
+        out.push(line.to_string());
+        if inside && !words.is_empty() {
+            end = Some(out.len());
+        }
+    }
+    if let Some(new) = new && !done {
+        match end {
+            Some(at) => out.insert(at, new.to_string()),
+            None => {
+                if out.last().is_some_and(|l| !l.trim().is_empty()) {
+                    out.push(String::new());
+                }
+                out.push("[dependencies]".to_string());
+                out.push(new.to_string());
+            }
+        }
+    }
+    "{out.join("\n")}\n"
+}
+
+/// Changes the manifest, if that changes only what it should.
+fn edit(here: &Here, name: &str, new: Option<&str>) -> Done<()> needs { Files } {
+    let text = changed(&here.text, name, new);
+    let others = |m: &Manifest| {
+        let all = m.dependencies.iter().filter(|d| d.name != name);
+        let all: Vec<String> = all.map(|d| "{d.name} {d.origin:?} {d.allow:?}").collect();
+        all
+    };
+    let fine = match parsed(&here.home, &text) {
+        Ok(
+            m,
+        ) => {
+            others(&m) == others(&here.manifest()?)
+                && m.dependencies.iter().any(|d| d.name == name) == new.is_some()
+        }
+        Err(_) => false,
+    };
+    if !fine {
+        let what = new.unwrap_or("nothing about this package");
+        return Err("cannot change {here.home}/{MANIFEST}; please write {what} there yourself");
+    }
+    here.write(&text)
+}
+
+fn line(name: &str, range: Range, allow: &[String]) -> String {
+    if allow.is_empty() {
+        return "{name} = \"{range.text()}\"";
+    }
+    let rights: Vec<String> = allow.iter().map(|a| "\"{a}\"").collect();
+    "{name} = {{ version = \"{range.text()}\", allow = [{rights.join(", ")}] }}"
+}
+
+// Using packages
+
+fn add(args: &[&str]) -> u8 needs { Env, Files, Programs, Random, Stdin, Stdio } {
+    let (mut what, mut allow) = (None, Vec::new());
+    let mut at = 0;
+    while at < args.len() {
+        if args[at] == "--allow" && at + 1 < args.len() {
+            allow = args[at + 1].split(",").map(|a| a.to_string()).collect();
+            at += 1;
+        } else if args[at].starts_with("-") || what.is_some() {
+            return usage(&"`add` does not know what to do with `{args[at]}`");
+        } else {
+            what = Some(args[at]);
+        }
+        at += 1;
+    }
+    let Some(what) = what else { return usage("`add` needs the name of a package") };
+    if let Some(a) = allow.iter().find(|a| !package::RIGHTS.contains(&a.as_str())) {
+        return usage(&"`{a}` cannot be allowed; there are `unsafe` and `system`");
+    }
+    ended(add_package(what, allow))
+}
+
+fn add_package(
+    what: &str,
+    allow: Vec<String>,
+) -> Done<()> needs { Env, Files, Programs, Random, Stdin, Stdio } {
+    let (name, range) = what.split_once("@").map_or((what, None), |(n, r)| (n, Some(r)));
+    if !is_name(name) {
+        return Err("`{name}` is not the name of a package".to_string());
+    }
+    let here = Here::find()?;
+    let old = here.manifest()?.dependencies.into_iter().find(|d| d.name == name);
+    let range = match range {
+        Some(r) => Range::parse(r).ok_or("`{r}` is not a version; `1.4` and `=1.4.2` are")?,
+        None => {
+            let all = warehouse::releases(&warehouse::place()?, name)?;
+            let free = all.iter().filter(|r| !r.withdrawn).map(|r| r.version);
+            let newest = free.max().ok_or("there is no package `{name}` in the warehouse")?;
+            Range { least: newest, exact: false }
+        }
+    };
+    let mut allow = allow;
+    allow.extend(old.map_or(Vec::new(), |d| d.allow));
+    edit(&here, name, Some(&line(name, range, &[])))?;
+    let done = add_rights(&here, name, range, &allow);
+    if done.is_err() {
+        here.undo();
+    }
+    done
+}
+
+/// Fetches a package that is in the manifest now, and asks for what it needs to be allowed.
+fn add_rights(
+    here: &Here,
+    name: &str,
+    range: Range,
+    allow: &[String],
+) -> Done<()> needs { Env, Files, Programs, Random, Stdin, Stdio } {
+    let all = here.load(None)?;
+    let line_of = range.least.line();
+    let fits = |f: &&crate::loader::Found| f.name == name
+        && Version::parse(&f.version).is_some_and(|v| v.line() == line_of);
+    let found = all.found.iter().skip(1).find(fits).ok_or("{name} did not arrive")?;
+    let asks = warehouse::manifest(&found.folder)?.asks;
+    let more: Vec<&str> = asks.iter().filter(|a| !allow.contains(*a)).map(|a| a.as_str()).collect();
+    if !more.is_empty() {
+        println("{name} {found.version} asks to be allowed:");
+        for a in &more {
+            println("  {a}: {meaning(a)}");
+        }
+        print("Allow this? [y/N] ");
+        let answer = Stdin::read_line().unwrap_or(String::new());
+        if !["y", "yes"].contains(&answer.trim().to_lowercase().as_str()) {
+            println("");
+            let rights = asks.join(",");
+            return Err("{name} was not added; `--allow {rights}` allows it without a question");
+        }
+    }
+    if !asks.is_empty() {
+        edit(here, name, Some(&line(name, range, &asks)))?;
+    }
+    println("{here.manifest()?.name} uses {name} {found.version} now");
+    twice(&all);
+    Ok(())
+}
+
+fn meaning(right: &str) -> &str {
+    if right == "unsafe" {
+        "code whose use of memory the compiler cannot check"
+    } else {
+        "files, the network and other programs, without saying so in its functions"
+    }
+}
+
+/// Says which packages are there in several versions.
+fn twice(all: &Loaded) needs { Stdio } {
+    let mut said: Vec<&str> = Vec::new();
+    for f in all.found.iter().skip(1) {
+        let same: Vec<
+            &str,
+        > = all.found
+            .iter()
+            .skip(1)
+            .filter(|o| o.name == f.name)
+            .map(|o| o.version.as_str())
+            .collect();
+        if same.len() > 1 && !said.contains(&f.name.as_str()) {
+            said.push(&f.name);
+            println("note: {f.name} is there as {same.join(" and ")}, and their types differ");
+        }
+    }
+}
+
+fn remove_package(name: &str) -> Done<()> needs { Env, Files, Programs, Random, Stdio } {
+    let here = Here::find()?;
+    let m = here.manifest()?;
+    if !m.dependencies.iter().any(|d| d.name == name) {
+        return Err("{m.name} does not use `{name}`");
+    }
+    edit(&here, name, None)?;
+    if let Err(e) = here.load(None) {
+        here.undo();
+        return Err(e);
+    }
+    println("{m.name} no longer uses {name}");
+    Ok(())
+}
+
+fn update_package(name: &str) -> Done<()> needs { Env, Files, Programs, Random, Stdio } {
+    let here = Here::find()?;
+    let old = package::Lock::open(&here.home).chosen();
+    if !name.is_empty() && !old.iter().any(|c| c.name == name) {
+        return Err("{here.manifest()?.name} does not use `{name}` from the warehouse");
+    }
+    let all = here.load(Some(name))?;
+    let new = package::Lock::open(&here.home).chosen();
+    let mut same = true;
+    for n in new.iter().filter(|n| !old.contains(*n)) {
+        same = false;
+        let line = n.version.line();
+        let before = old.iter().find(|o| o.name == n.name && o.version.line() == line);
+        match before {
+            Some(o) => println("{n.name} {o.version.text()} is {n.version.text()} now"),
+            None => println("{n.name} {n.version.text()} is new"),
+        }
+    }
+    if same {
+        println("these are the newest versions that fit");
+    }
+    newer(&here, &new)?;
+    twice(&all);
+    Ok(())
+}
+
+/// Says which versions are newer than what the manifest allows.
+fn newer(here: &Here, chosen: &[crate::version::Chosen]) -> Done<()> needs { Env, Files, Stdio } {
+    for d in here.manifest()?.dependencies {
+        let Origin::Warehouse(range) = d.origin else { continue };
+        let all = warehouse::releases(&warehouse::place()?, &d.name)?;
+        let Some(newest) = all.iter().filter(|r| !r.withdrawn).map(|r| r.version).max() else {
+            continue;
+        };
+        if !range.holds(newest) && chosen.iter().all(|c| c.name != d.name || c.version < newest) {
+            println("there is {d.name} {newest.text()} too; `awm add {d.name}` takes it");
+        }
+    }
+    Ok(())
+}
+
+fn show_tree() -> Done<()> needs { Env, Files, Programs, Random, Stdio } {
+    let all = Here::find()?.load(None)?;
+    let mut seen = Vec::new();
+    branch(&all, 0, 0, &mut seen);
+    twice(&all);
+    Ok(())
+}
+
+fn branch(all: &Loaded, at: usize, depth: usize, seen: &mut Vec<usize>) needs { Stdio } {
+    let Some(f) = all.found.get(at) else { return };
+    let uses = &all.root.packages[at].uses;
+    let again = seen.contains(&at) && !uses.is_empty();
+    println("{"  ".repeat(depth)}{f.name} {f.version}{if again { " (see above)" } else { "" }}");
+    if again {
+        return;
+    }
+    seen.push(at);
+    for (_, to) in uses {
+        branch(all, *to, depth + 1, seen);
+    }
+}
+
+fn show_versions(name: &str) -> Done<()> needs { Env, Files, Stdio } {
+    let all = warehouse::releases(&warehouse::place()?, name)?;
+    if all.is_empty() {
+        return Err("there is no package `{name}` in the warehouse");
+    }
+    println("{name}");
+    for r in all.iter().rev() {
+        let mut parts = Vec::new();
+        if r.withdrawn {
+            parts.push("withdrawn".to_string());
+        }
+        if !r.asks.is_empty() {
+            parts.push("asks for {r.asks.join(", ")}");
+        }
+        if !r.needs.is_empty() {
+            let needs: Vec<String> = r.needs.iter().map(|n| "{n.0} {n.1.text()}").collect();
+            parts.push("uses {needs.join(", ")}");
+        }
+        let more = parts.join("; ");
+        println("  {r.version.text()}{if more.is_empty() { "" } else { "  " }}{more}");
+    }
+    Ok(())
+}
+
+// Making packages
+
+fn publish(args: &[&str]) -> u8 needs { Env, Files, Programs, Random, Stdio } {
+    let dry = args.contains(&"--dry-run");
+    let paths: Vec<&str> = args.iter().filter(|a| **a != "--dry-run").copied().collect();
+    match paths[..] {
+        [] => ended(publish_package(".", dry)),
+        [path] if !path.starts_with("-") => ended(publish_package(path, dry)),
+        _ => usage("`publish` needs at most one path"),
+    }
+}
+
+fn publish_package(
+    path: &str,
+    dry: bool,
+) -> Done<()> needs { Env, Files, Programs, Random, Stdio } {
+    let home = real(path).ok_or("there is no folder {path}")?;
+    let to = if dry { String::new() } else { warehouse::place()? };
+    // This also checks it.
+    let (m, offers) = library(path).ok_or(String::new())?;
+    let version = Version::parse(
+        &m.version,
+    ).ok_or("the version `{m.version}` is not made of three numbers")?;
+    for (what, text) in [("about", &m.about), ("license", &m.license)] {
+        if text.trim().is_empty() || text.contains("\n") || text.len() > MOST_ABOUT {
+            return Err("the `[package]` needs `{what}`, with a line of at most 200 characters");
+        }
+    }
+    let Some(needs) = warehouse::needs(&m) else {
+        return Err(
+            "a package in the warehouse can only use others from there, by their versions".to_string(),
+        );
+    };
+    let files = collect(&home)?;
+    let packed = pack(&files)?;
+    as_others_see(&m, &files)?;
+    println("{m.name} {m.version}: {files.len()} files, {packed.len()} bytes packed");
+    for f in &files {
+        println("  {f.path}");
+    }
+    if !m.asks.is_empty() {
+        println("programs have to allow: {m.asks.join(", ")}");
+    }
+    let api = public::write(&m.name, &m.version, &offers);
+    // Without a warehouse, there is nothing to compare with.
+    let from = if dry { warehouse::place().unwrap_or(String::new()) } else { to.clone() };
+    let mut all = Vec::new();
+    if !from.is_empty() {
+        all = warehouse::releases(&from, &m.name)?;
+        if all.iter().any(|r| r.version == version) {
+            return Err("{m.name} {m.version} is there already, and a version never changes");
+        }
+        compare(&from, &m, version, &all, &api)?;
+    }
+    if dry {
+        println("nothing was published");
+        return Ok(());
+    }
+    let sum = hex(&sha256(&packed));
+    warehouse::put(&path::join(&to, "archives"), &"{sum}.tar.gz", &packed)?;
+    warehouse::put(&path::join(&to, "api"), &"{m.name}-{m.version}", api.as_bytes())?;
+    all.push(Release { version, sum, asks: m.asks.clone(), needs, withdrawn: false });
+    all.sort_by_key(|r| r.version);
+    warehouse::write_releases(&to, &m.name, &all)?;
+    println("published {m.name} {m.version}");
+    Ok(())
+}
+
+/// Refuses changes that break the code of others, if the version does not say so.
+fn compare(
+    from: &str,
+    m: &Manifest,
+    version: Version,
+    all: &[Release],
+    api: &str,
+) -> Done<()> needs { Files, Stdio } {
+    let Some(before) = all.iter().map(|r| r.version).filter(|v| *v < version).max() else {
+        return Ok(());
+    };
+    let file = path::join(&path::join(from, "api"), &"{m.name}-{before.text()}");
+    let old = (try { read_text(&file)? }).map_err(|e| "cannot read {file}: {e}")?;
+    let change = public::compare(&public::parse(&old).1, &public::parse(api).1);
+    if change.breaks.is_empty() || before.line() != version.line() {
+        return Ok(());
+    }
+    for b in &change.breaks {
+        println("BREAKS {b}");
+    }
+    Err("this can break the code of others, and {m.version} after {before.text()} does not say so")
+}
+
+/// Whether a file could hold a secret, going by its name.
+fn is_secret(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let ends = [".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".env"];
+    let starts = ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "credentials", "service-account"];
+    ends.iter().any(|e| name.ends_with(*e)) || starts.iter().any(|s| name.starts_with(*s))
+}
+
+/// The files of a package that others get.
+fn collect(home: &str) -> Done<Vec<tar::Entry>> needs { Files, Programs, Stdio } {
+    // Git knows what does not belong to the package.
+    let listed = ["ls-files", "-z", "--cached", "--others", "--exclude-standard"];
+    let mut names: Vec<String> = match package::git(home, &listed) {
+        Ok(text) => text.split("\0").filter(|n| !n.is_empty()).map(|n| n.to_string()).collect(),
+        Err(_) => {
+            let mut out = Vec::new();
+            (try { walk(home, "", &mut out)? }).map_err(|e| "cannot read {home}: {e}")?;
+            out
+        }
+    };
+    names.sort();
+    names.dedup();
+    let (mut out, mut size) = (Vec::new(), 0);
+    for name in names {
+        let hidden = name.split("/").any(|p| p.starts_with("."));
+        if hidden || name.starts_with("target/") || name == LOCK {
+            continue;
+        }
+        let file = name.split("/").fold(home.to_string(), |at, part| path::join(&at, part));
+        if !is_file(&file) {
+            continue;
+        }
+        if real(&file) != Some(file.clone()) {
+            return Err("{name} is a link, which a package cannot hold");
+        }
+        let bytes = (try { Files::read(&file)? }).map_err(|e| "cannot read {file}: {e}")?;
+        let text = String::from_utf8(&bytes).unwrap_or(String::new());
+        if is_secret(path::name(&file).unwrap_or("")) || text.contains("PRIVATE KEY-----") {
+            println("left out, because it looks like a secret: {name}");
+            continue;
+        }
+        size += bytes.len();
+        if size > warehouse::MOST {
+            return Err("the files have more than {warehouse::MOST >> 20} MB");
+        }
+        out.push(tar::Entry { path: name, bytes });
+    }
+    Ok(out)
+}
+
+fn walk(
+    home: &str,
+    inside: &str,
+    out: &mut Vec<String>,
+) needs { Files } fails { std::os::IoError } {
+    let dir = if inside.is_empty() { home.to_string() } else { path::join(home, inside) };
+    for name in Files::list(&dir)? {
+        let within = if inside.is_empty() { name.clone() } else { "{inside}/{name}" };
+        if name.starts_with(".") || within == "target" {
+            continue;
+        }
+        let file = path::join(&dir, &name);
+        // A link to a folder is refused later, as if it was a file.
+        if Files::is_folder(&file) && real(&file) == real(&dir).map(|d| path::join(&d, &name)) {
+            walk(home, &within, out)?;
+        } else {
+            out.push(within);
+        }
+    }
+}
+
+fn pack(files: &[tar::Entry]) -> Done<Vec<u8>> {
+    let all = (try { tar::write(files)? }).map_err(|e| e.to_string())?;
+    if all.len() > warehouse::MOST {
+        return Err("the files have more than {warehouse::MOST >> 20} MB");
+    }
+    let packed = gzip::compress(&all);
+    if packed.len() > warehouse::MOST_PACKED {
+        return Err("the package has more than {warehouse::MOST_PACKED >> 20} MB");
+    }
+    Ok(packed)
+}
+
+/// Checks a program that uses only the files that were packed, and allows only what the package asks
+/// for.
+fn as_others_see(
+    m: &Manifest,
+    files: &[tar::Entry],
+) -> Done<()> needs { Env, Files, Programs, Random, Stdio } {
+    let dir = path::join(&warehouse::store()?, &".check-{Random::next()}");
+    let program = path::join(&dir, "program");
+    let rights: Vec<String> = m.asks.iter().map(|a| "\"{a}\"").collect();
+    let uses = "{m.name} = {{ path = \"../package\", allow = [{rights.join(", ")}] }}";
+    let made = try {
+        for f in files {
+            let to = path::join(&path::join(&dir, "package"), &f.path);
+            Files::make_folder(path::parent(&to).unwrap_or(&dir))?;
+            Files::write(&to, &f.bytes)?;
+        }
+        Files::make_folder(&path::join(&program, "src"))?;
+        let text = "[package]\nname = \"program\"\n\n[dependencies]\n{uses}\n";
+        write_text(&path::join(&program, MANIFEST), &text)?;
+        write_text(&path::join(&program, "src/main.ah"), "fn main() {{}}\n")?;
+    };
+    let fine = made.is_ok() && checked_with(&program, Options::new()).is_some();
+    warehouse::remove(&dir);
+    made.map_err(|e| "cannot write into {dir}: {e}")?;
+    if !fine {
+        return Err(
+            "a program cannot use {m.name} like this, with only the files that are packed and what \
+             `asks` in the {MANIFEST} names",
+        );
+    }
+    Ok(())
+}

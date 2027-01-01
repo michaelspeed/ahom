@@ -996,7 +996,10 @@ impl Body {
                 _ => false,
             }) => { d.help("borrow it with `&`") }
             (_, t) if t.is_unit() => d.help("a `;` after the last expression drops its value"),
-            _ => d,
+            _ => match self.ck.namesakes(&self.full(wanted), &self.full(found)) {
+                Some(text) => d.help(text),
+                None => d,
+            },
         };
         self.ck.diags.push(d);
     }
@@ -4376,7 +4379,9 @@ impl Body {
     /// Whether a type has a method of its own with this name that takes only `self`.
     fn takes_nothing(&self, ty: &Ty, name: &str) -> bool {
         let Some(home) = home(&self.at(ty)) else { return false };
-        self.ck.impls.get(&home).is_some_and(|all| {
+        self.ck.impls.get(
+            &home,
+        ).is_some_and(|all| {
             all.iter().any(|i| {
                 i.fns.get(&name.to_string()).is_some_and(|f| self.ck.fns[*f].params.len() == 1)
             })

@@ -42,7 +42,9 @@ const SUM: usize = 148;
 
 /// Whether a path stays in its folder and means the same on every system.
 pub fn is_plain(path: &str) -> bool {
-    let odd = |c: char| (c as u32) < 32 || c as u32 == 127 || "\\:*?\"<>|".contains(c);
+    let odd = |c: char| {
+        (c as u32) < 32 || c as u32 == 127 || "\\:*?\"<>|".chars().any(|o| o == c)
+    };
     !path.is_empty()
         && !path.chars().any(odd)
         && path.split(

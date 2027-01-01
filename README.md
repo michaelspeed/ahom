@@ -177,7 +177,7 @@ On Windows, unpack the archive from the [release page](https://github.com/michae
 | `ahom bench [PATH] [--only TEXT]` | measures the tests that are marked `#[bench]` |
 | `ahom fmt PATH...` | rewrites files in the standard layout |
 | `ahom doc [PATH]`, `ahom api [PATH]` | documents a library, and finds changes that break its users |
-| `ahom update [PATH]` | looks for new commits of packages |
+| `ahom update [PATH]` | looks for new versions and commits of packages |
 | `ahom lsp` | talks to [your editor](docs/editors.md) |
 
 Good first reads are [`calculator.ah`](examples/calculator.ah), [`contracts.ah`](examples/contracts.ah), and [`examples/tasks`](examples/tasks): a service with accounts and a database, and its desktop client, which share their code.

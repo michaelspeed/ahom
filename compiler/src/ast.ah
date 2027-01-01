@@ -55,6 +55,7 @@ pub struct File {
 #[derive(Clone, Debug)]
 pub struct Package {
     pub name: String,
+    pub version: String,
     pub items: Vec<Item>,
     pub uses: Vec<(String, usize)>,
     /// Whether it may have `unsafe` code.

@@ -45,6 +45,10 @@ for f in bin/ahom lib/libahom_ui.a; do
     cp "ahom/$f" "$home/$f.new"
     mv -f "$home/$f.new" "$home/$f"
 done
+# The package manager is the same file under another name. Older versions have none.
+if [ -e ahom/bin/awm ]; then
+    ln -f "$home/bin/ahom" "$home/bin/awm" 2> /dev/null || cp "$home/bin/ahom" "$home/bin/awm"
+fi
 # The standard library and the runtime.
 if [ -d ahom/lib/ahom ]; then
     rm -rf "$home/lib/ahom"

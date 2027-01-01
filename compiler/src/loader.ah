@@ -2,9 +2,10 @@
 
 use crate::ast::{File, Item, ItemKind, Package};
 use crate::diag::Diagnostic;
-use crate::package::{self, MANIFEST, Manifest, Store};
+use crate::package::{self, MANIFEST, Manifest, Origin, Store};
 use crate::parser::parse;
 use crate::source::{SourceMap, Span};
+use crate::version::Wanted;
 use std::env::Env;
 use std::fs::{Files, read_text};
 use std::os::IoError;
@@ -19,30 +20,50 @@ pub struct Loaded {
     pub map: SourceMap,
     pub root: File,
     pub diags: Vec<Diagnostic>,
+    /// What the packages are, in the order of those in `root`.
+    pub found: Vec<Found>,
+}
+
+/// A package that a program uses. The first one is the program itself.
+#[derive(Clone, Debug)]
+pub struct Found {
+    pub name: String,
+    pub version: String,
+    pub folder: String,
 }
 
 /// Reads a program from the disk, and fetches the packages that it needs.
 pub fn load(path: &str) -> Result<Loaded, IoError> needs { Files, Env, Programs, Random, Stdio } {
-    load_all(path, &|p: &str| try { read_text(p)? }, true)
+    load_all(path, &|p: &str| try { read_text(p)? }, true, None)
+}
+
+/// Like `load`, but takes the newest version of a package that fits, or of all packages if the name
+/// is empty.
+pub fn update(
+    path: &str,
+    name: &str,
+) -> Result<Loaded, IoError> needs { Files, Env, Programs, Random, Stdio } {
+    load_all(path, &|p: &str| try { read_text(p)? }, true, Some(name))
 }
 
 pub fn load_with(
     path: &str,
     read: Reader,
 ) -> Result<Loaded, IoError> needs { Files, Env, Programs, Random, Stdio } {
-    load_all(path, read, false)
+    load_all(path, read, false, None)
 }
 
 fn load_all(
     path: &str,
     read: Reader,
     fetch: bool,
+    newest: Option<&str>,
 ) -> Result<Loaded, IoError> needs { Files, Env, Programs, Random, Stdio } {
     let text = read(path)?;
     let mut map = SourceMap::new();
     let id = map.add(path.to_string(), text.clone());
     let parsed = parse(id, &text);
-    let mut loaded = Loaded { map, root: parsed.file, diags: parsed.diags };
+    let mut loaded = Loaded { map, root: parsed.file, diags: parsed.diags, found: Vec::new() };
     let dir = path::parent(path).unwrap_or("").to_string();
     let mut items = take(&mut loaded.root.items);
     loaded.modules(&mut items, &dir, read);
@@ -57,9 +78,40 @@ fn load_all(
     }
     loaded.root.items = items;
     if let Some(home) = package::home(path) {
-        loaded.packages(&home, path, read, fetch);
+        loaded.packages(&home, path, read, fetch, newest);
     }
     Ok(loaded)
+}
+
+/// What a program and the packages beside it or from Git ask for from the warehouse. What those from
+/// there ask for is known there.
+fn wanted(
+    root: &Manifest,
+    store: &mut Store,
+    read: Reader,
+) -> Vec<Wanted> needs { Files, Env, Programs, Random, Stdio } {
+    let mut out = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut open = Vec::from([root.clone()]);
+    while let Some(m) = open.pop() {
+        for d in &m.dependencies {
+            if let Origin::Warehouse(range) = &d.origin {
+                out.push(Wanted { name: d.name.clone(), range: *range, by: m.name.clone() });
+                continue;
+            }
+            // What goes wrong here is said when the packages are read for good.
+            let Ok(folder) = store.folder(d) else { continue };
+            if seen.contains(&folder) {
+                continue;
+            }
+            seen.push(folder.clone());
+            let path = path::join(&folder, MANIFEST);
+            if let Ok(text) = read(&path) {
+                open.extend(package::read(&path, text, &mut SourceMap::new(), &mut Vec::new()));
+            }
+        }
+    }
+    out
 }
 
 /// Whether a root file belongs to a library.
@@ -87,9 +139,23 @@ impl Loaded {
         path: &str,
         read: Reader,
         fetch: bool,
+        newest: Option<&str>,
     ) needs { Files, Env, Programs, Random, Stdio } {
         let Some(root) = self.manifest(home, None, read) else { return };
         let mut store = Store::new(home, fetch);
+        if let Some(name) = newest {
+            store.renew(name);
+        }
+        let wanted = wanted(&root, &mut store, read);
+        if !wanted.is_empty() && let Err(message) = store.choose(&wanted) {
+            let from = |d: &&package::Dependency| (match &d.origin {
+                Origin::Warehouse(_) => true,
+                _ => false,
+            });
+            let span = root.dependencies.iter().find(from).map(|d| d.span).unwrap_or_default();
+            self.diags.push(Diagnostic::error("E0012", span, message));
+            return;
+        }
         // The folder of each package, and what it may do. The first one is the program itself.
         let mut folders = Vec::from([
             package::real(&path::join(home, ".")).unwrap_or(home.to_string()),
@@ -109,6 +175,7 @@ impl Loaded {
                 let folder = match store.folder(&d) {
                     Ok(f) => f,
                     Err(message) => {
+                        store.whole = false;
                         self.diags.push(Diagnostic::error("E0012", d.span, message));
                         continue;
                     }
@@ -162,8 +229,15 @@ impl Loaded {
             if !itself || beside {
                 items = self.library(&lib, read);
             }
+            let version = manifests[i].as_ref().map_or(String::new(), |m| m.version.clone());
+            self.found.push(Found {
+                name: name.clone(),
+                version: version.clone(),
+                folder: folder.clone(),
+            });
             self.root.packages.push(Package {
                 name,
+                version,
                 items,
                 uses: uses[i].clone(),
                 may_unsafe: rights[i][0],

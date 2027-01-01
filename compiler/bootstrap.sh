@@ -15,7 +15,14 @@ if [ -z "$first" ]; then
 fi
 end=
 case "$(uname -s)" in MINGW* | MSYS*) end=.exe ;; esac
-sh "$here/make.sh" "$first" "$work/one"
+# An older `ahom` has an older library, which can lack what the compiler uses now. The one in Rust
+# holds the library of this folder, and knows no `dev`.
+if AHOM_STD="$here/../library" "$first" dev runtime "$here/rt/main.ah" "$work/rt.o" 2> /dev/null \
+    && [ -s "$work/rt.o" ]; then
+    AHOM_STD="$here/../library" AHOM_RT="$work/rt.o" sh "$here/make.sh" "$first" "$work/one"
+else
+    sh "$here/make.sh" "$first" "$work/one"
+fi
 sh "$here/make.sh" "$work/one/bin/ahom$end" "$work/two"
 sh "$here/make.sh" "$work/two/bin/ahom$end" "$work/three"
 # The linker may write the name of the file, which is the same for all of them.
@@ -23,4 +30,6 @@ cmp "$work/two/bin/ahom$end" "$work/three/bin/ahom$end"
 cmp "$work/two/lib/ahom/rt.o" "$work/three/lib/ahom/rt.o"
 mkdir -p "$to"
 cp -R "$work/three/." "$to/"
+# Copying makes two files of one.
+ln -f "$to/bin/ahom$end" "$to/bin/awm$end" 2> /dev/null || true
 "$to/bin/ahom$end" --version

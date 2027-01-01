@@ -279,7 +279,12 @@ fn dependency(
             let message = "`rev` has to name a tag, branch or commit";
             return Err((span, message.into()));
         }
-        _ => return Err((span, "this needs either `path`, or `git` and `rev`".into())),
+        _ => {
+            return Err((
+                span,
+                "this needs either a `version`, a `path`, or `git` and `rev`".into(),
+            ));
+        }
     };
     Ok(Dependency { name, span, origin, allow })
 }

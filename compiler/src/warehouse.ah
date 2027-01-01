@@ -1,0 +1,332 @@
+//! Packages from a warehouse, each version of which is once on this computer, for all programs.
+//!
+//! A warehouse holds only plain files, so it can be a folder:
+//! - `index/NAME` has a line for each version: the version, the sum of its archive, what programs
+//!   have to allow, what it uses itself, and whether it was withdrawn. `-` stands for nothing.
+//! - `archives/SUM.tar.gz` is a version, named by the SHA-256 of these bytes.
+//! - `api/NAME-VERSION` is what it offers, as `ahom api` writes it.
+
+use crate::diag::Diagnostic;
+use crate::package::{self, MANIFEST, Manifest, Origin, is_file, is_name};
+use crate::source::SourceMap;
+use crate::version::{self, Chosen, Range, Release, Version, Wanted};
+use std::crypto::{hex, sha256};
+use std::env::{Env, system};
+use std::fs::{Files, read_text, write_text};
+use std::gzip;
+use std::os::IoError;
+use std::path;
+use std::process::{Command, Programs};
+use std::random::Random;
+use std::tar;
+
+/// How large the files of a package can be, packed and not.
+pub const MOST_PACKED: usize = 10 << 20;
+pub const MOST: usize = 50 << 20;
+/// In the folder of a version, the sum of the archive that it came from.
+const SUM: &str = ".sum";
+
+/// Where the warehouse is.
+pub fn place() -> Result<String, String> needs { Env, Files } {
+    let Some(p) = Env::var("AHOM_WAREHOUSE").filter(|p| !p.is_empty()) else {
+        return Err(
+            "there is no public warehouse yet; `AHOM_WAREHOUSE` can name a folder that is one".to_string(),
+        );
+    };
+    if !Files::is_folder(&p) {
+        return Err("there is no folder {p}, which `AHOM_WAREHOUSE` names");
+    }
+    Ok(p)
+}
+
+/// The folder with all versions that are on this computer.
+pub fn store() -> Result<String, String> needs { Env } {
+    let home = match Env::var("AHOM_HOME") {
+        Some(h) => Some(h),
+        None => {
+            let user = if system() == "windows" { "USERPROFILE" } else { "HOME" };
+            Env::var(user).map(|h| path::join(&h, ".ahom"))
+        }
+    };
+    let home = home.ok_or("there is no place for packages; set `AHOM_HOME`".to_string())?;
+    Ok(path::join(&home, "warehouse"))
+}
+
+fn list(words: &str) -> Vec<&str> from words {
+    if words == "-" { Vec::new() } else { words.split(",").collect() }
+}
+
+fn words(all: &[String]) -> String {
+    if all.is_empty() { "-".to_string() } else { all.join(",") }
+}
+
+/// Reads a line of the index.
+fn release(line: &str) -> Option<Release> {
+    let parts: Vec<&str> = line.split(" ").collect();
+    let [version, sum, asks, needs, state] = parts[..] else { return None };
+    if sum.len() != 64 || !sum.chars().all(|c| c.is_ascii_digit() || c >= 'a' && c <= 'f') {
+        return None;
+    }
+    let mut uses = Vec::new();
+    for n in list(needs) {
+        let (name, range) = n.split_once(":")?;
+        if !is_name(name) {
+            return None;
+        }
+        uses.push((name.to_string(), Range::parse(range)?));
+    }
+    Some(Release {
+        version: Version::parse(version)?,
+        sum: sum.to_string(),
+        asks: list(asks).iter().map(|a| a.to_string()).collect(),
+        needs: uses,
+        withdrawn: state == "withdrawn",
+    })
+}
+
+fn line(r: &Release) -> String {
+    let needs: Vec<String> = r.needs.iter().map(|n| "{n.0}:{n.1.text()}").collect();
+    let state = if r.withdrawn { "withdrawn" } else { "-" };
+    "{r.version.text()} {r.sum} {words(&r.asks)} {words(&needs)} {state}\n"
+}
+
+/// All versions of a package in the warehouse, or none if there is no such package.
+pub fn releases(from: &str, name: &str) -> Result<Vec<Release>, String> needs { Files } {
+    let path = path::join(&path::join(from, "index"), name);
+    if !is_name(name) || !is_file(&path) {
+        return Ok(Vec::new());
+    }
+    let text = match try { read_text(&path)? } {
+        Ok(t) => t,
+        Err(e) => return Err("cannot read {path}: {e}"),
+    };
+    let mut out = Vec::new();
+    for l in text.lines() {
+        out.push(release(l).ok_or("{path} is damaged")?);
+    }
+    Ok(out)
+}
+
+/// Writes down all versions of a package. The file is never there in part.
+pub fn write_releases(
+    to: &str,
+    name: &str,
+    all: &[Release],
+) -> Result<(), String> needs { Files, Random } {
+    let lines: Vec<String> = all.iter().map(|r| line(r)).collect();
+    put(&path::join(to, "index"), name, lines.join("").as_bytes())
+}
+
+/// Puts a whole file into a folder.
+pub fn put(dir: &str, name: &str, bytes: &[u8]) -> Result<(), String> needs { Files, Random } {
+    let (to, new) = (path::join(dir, name), path::join(dir, ".new-{Random::next()}"));
+    let done = try {
+        Files::make_folder(dir)?;
+        Files::write(&new, bytes)?;
+        Files::rename(&new, &to)?;
+    };
+    done.map_err(|e| "cannot write {to}: {e}")
+}
+
+/// The names of all packages in a warehouse.
+pub fn names(from: &str) -> Vec<String> needs { Files } {
+    let all = try { Files::list(&path::join(from, "index"))? };
+    all.unwrap_or(Vec::new()).into_iter().filter(|n| is_name(n)).collect()
+}
+
+/// Chooses versions. What the program has already is enough without a look at the warehouse, if all
+/// of it is here, and nobody asks for the newest versions: `newest` names a package, or is empty for
+/// all of them.
+pub fn choose(
+    wanted: &[Wanted],
+    locked: &[Chosen],
+    fetch: bool,
+    newest: Option<&str>,
+) -> Result<Vec<Chosen>, String> needs { Files, Env } {
+    let store = store()?;
+    let here = version::choose(
+        wanted,
+        locked,
+        &|_: &str| false,
+        &mut |name: &str| Ok(locked_releases(&store, name, locked)),
+    );
+    if here.is_ok() && newest.is_none() {
+        return here;
+    }
+    if !fetch {
+        return Err("packages are not here yet; `ahom check` fetches them".to_string());
+    }
+    let from = place()?;
+    version::choose(
+        wanted,
+        locked,
+        &|name: &str| newest.is_some_and(|n| n.is_empty() || n == name),
+        &mut |name: &str| releases(&from, name),
+    )
+}
+
+/// The versions that are in the lock file and on this computer.
+fn locked_releases(store: &str, name: &str, locked: &[Chosen]) -> Vec<Release> needs { Files } {
+    let mut out = Vec::new();
+    for l in locked.iter().filter(|l| l.name == name) {
+        let dir = path::join(&path::join(store, name), &l.version.text());
+        if !has(&dir, &l.sum) {
+            continue;
+        }
+        let Ok(m) = manifest(&dir) else { continue };
+        let Some(needs) = needs(&m) else { continue };
+        out.push(Release {
+            version: l.version,
+            sum: l.sum.clone(),
+            asks: m.asks.clone(),
+            needs,
+            withdrawn: false,
+        });
+    }
+    out
+}
+
+/// What a package asks for from the warehouse, if it uses nothing else.
+pub fn needs(m: &Manifest) -> Option<Vec<(String, Range)>> {
+    let mut out = Vec::new();
+    for d in &m.dependencies {
+        match &d.origin {
+            Origin::Warehouse(r) => out.push((d.name.clone(), *r)),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+pub fn manifest(dir: &str) -> Result<Manifest, String> needs { Files } {
+    let path = path::join(dir, MANIFEST);
+    let text = match try { read_text(&path)? } {
+        Ok(t) => t,
+        Err(e) => return Err("cannot read {path}: {e}"),
+    };
+    let (mut map, mut diags) = (SourceMap::new(), Vec::new());
+    let found = package::read(&path, text, &mut map, &mut diags);
+    found.ok_or_else(|| said(&diags, &map))
+}
+
+pub fn said(diags: &[Diagnostic], map: &SourceMap) -> String {
+    let all: Vec<String> = diags.iter().map(|d| d.render(map)).collect();
+    all.join("\n")
+}
+
+/// Whether a folder holds the version with this sum.
+fn has(dir: &str, sum: &str) -> bool needs { Files } {
+    let path = path::join(dir, SUM);
+    is_file(&path) && (try { read_text(&path)? }.ok()) == Some(sum.to_string())
+}
+
+/// The folder of a version, which is fetched if it is not here.
+pub fn folder(
+    c: &Chosen,
+    fetch: bool,
+) -> Result<String, String> needs { Files, Env, Programs, Random, Stdio } {
+    let of = path::join(&store()?, &c.name);
+    let version = c.version.text();
+    let dir = path::join(&of, &version);
+    if has(&dir, &c.sum) {
+        return Ok(dir);
+    }
+    if Files::is_folder(&dir) {
+        return Err(
+            "{dir} holds another {c.name} {version} than the one in the lock file or the warehouse",
+        );
+    }
+    if !fetch {
+        return Err("{c.name} {version} is not here yet; `ahom check` fetches it");
+    }
+    let from = place()?;
+    let path = path::join(&path::join(&from, "archives"), &"{c.sum}.tar.gz");
+    eprintln("fetching {c.name} {version}");
+    let packed = match try { Files::read(&path)? } {
+        Ok(b) => b,
+        Err(e) => return Err("cannot read {path}: {e}"),
+    };
+    let files = unpack(c, &packed)?;
+    // Several programs may do this at the same time, and each one only sees a whole folder.
+    let new = path::join(&of, ".new-{Random::next()}");
+    let made = try {
+        for f in &files {
+            let to = path::join(&new, &f.path);
+            Files::make_folder(path::parent(&to).unwrap_or(&new))?;
+            Files::write(&to, &f.bytes)?;
+        }
+        write_text(&path::join(&new, SUM), &c.sum)?;
+    };
+    let made = made.map_err(|e| "cannot unpack {c.name} {version}: {e}");
+    if made.is_ok() {
+        keep(&new, &files);
+        // If another program was faster, its folder is as good.
+        if let Err(e) = try { Files::rename(&new, &dir)? } && !has(&dir, &c.sum) {
+            remove(&new);
+            return Err("cannot make {dir}: {e}");
+        }
+    }
+    if Files::is_folder(&new) {
+        remove(&new);
+    }
+    made?;
+    Ok(dir)
+}
+
+/// The files of an archive, if it is the one that was chosen.
+fn unpack(c: &Chosen, packed: &[u8]) -> Result<Vec<tar::Entry>, String> {
+    let what = "{c.name} {c.version.text()}";
+    if hex(&sha256(packed)) != c.sum {
+        return Err("the archive of {what} is not the one that was published");
+    }
+    if packed.len() > MOST_PACKED {
+        return Err("the archive of {what} is too large");
+    }
+    let data = match try { gzip::decompress(packed, MOST)? } {
+        Ok(d) => d,
+        Err(e) => return Err("{what}: {e}"),
+    };
+    let files = match try { tar::read(&data)? } {
+        Ok(f) => f,
+        Err(e) => return Err("{what}: {e}"),
+    };
+    let Some(m) = files.iter().find(|f| f.path == MANIFEST) else {
+        return Err("{what} has no {MANIFEST}");
+    };
+    let text = String::from_utf8(&m.bytes).unwrap_or(String::new());
+    let (mut map, mut diags) = (SourceMap::new(), Vec::new());
+    let m = package::read(MANIFEST, text, &mut map, &mut diags);
+    if !m.is_some_and(|m| m.name == c.name && m.version == c.version.text()) {
+        return Err("the archive of {what} holds something else");
+    }
+    Ok(files)
+}
+
+/// Makes files read-only, so that nobody changes them for all programs by accident.
+fn keep(dir: &str, files: &[tar::Entry]) needs { Programs } {
+    let mut at = 0;
+    while at < files.len() {
+        let end = files.len().min(at + 200);
+        let paths: Vec<String> = files[at..end].iter().map(|f| f.path.clone()).collect();
+        at = end;
+        if system() == "windows" {
+            for p in &paths {
+                run(dir, "attrib", &["+R", &p.replace("/", "\\")]);
+            }
+            continue;
+        }
+        let mut args = Vec::from(["a-w", "--"]);
+        args.extend(paths.iter().map(|p| p.as_str()));
+        run(dir, "chmod", &args);
+    }
+}
+
+/// It is fine if this does not work.
+fn run(dir: &str, program: &str, args: &[&str]) needs { Programs } {
+    let command = Command::new(program, args).within(dir);
+    let _ = try { Programs::run(&command)? };
+}
+
+pub fn remove(dir: &str) needs { Files } {
+    let _ = try { Files::remove_all(dir)? };
+}
