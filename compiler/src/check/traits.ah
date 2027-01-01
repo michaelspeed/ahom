@@ -1,5 +1,6 @@
 //! Finds out which types implement which traits.
 
+use super::derive::lasting;
 use super::least;
 use super::ty::is_call;
 use std::collections::{HashMap};
@@ -35,14 +36,14 @@ pub struct TraitDef {
     pub supers: Vec<Pred>,
     /// Associated types, with the bounds on each.
     pub assoc: Vec<(String, Vec<Pred>)>,
-    pub fns: HashMap<String, FnId>,
-    pub consts: HashMap<String, ConstId>,
+    pub fns: HashMap<&str, FnId>,
+    pub consts: HashMap<&str, ConstId>,
 }
 
 impl TraitDef {
     /// The function with this name, which has to be there.
     pub fn function(&self, name: &str) -> FnId {
-        *self.fns.get(&name.to_string()).expect("a function of the trait")
+        *self.fns.get(&name).expect("a function of the trait")
     }
 }
 
@@ -117,6 +118,48 @@ fn fit(pat: &Ty, ty: &Ty, binds: &mut [Option<Ty>]) -> Fit {
         (_, Ty::Assoc(..)) if ty.is_open() => Fit::Maybe,
         _ => Fit::No,
     }
+}
+
+/// Whether two types cannot fit because of what stands outermost in them, which is quick to see.
+fn unlike(pat: &Ty, ty: &Ty) -> bool {
+    let (Some(a), Some(b)) = (kind(pat), kind(ty)) else { return false };
+    a != b
+        || (match (pat, ty) {
+            (Ty::Adt(x, _), Ty::Adt(y, _)) => x != y,
+            (Ty::Int(x), Ty::Int(y)) => x != y,
+            (Ty::Ref(x, _), Ty::Ref(y, _)) => x != y,
+            (Ty::Tuple(xs), Ty::Tuple(ys)) => xs.len() != ys.len(),
+            _ => false,
+        })
+}
+
+/// What a type is, unless it may turn out to be something else.
+fn kind(ty: &Ty) -> Option<u8> {
+    Some(match ty {
+        Ty::Int(_) => 0,
+        Ty::Float(_) => 1,
+        Ty::Bool => 2,
+        Ty::Char => 3,
+        Ty::Str => 4,
+        Ty::String => 5,
+        Ty::Never => 6,
+        Ty::Tuple(_) => 7,
+        Ty::Array(..) => 8,
+        Ty::Num(_) => 9,
+        Ty::Slice(_) => 10,
+        Ty::Vec(_) => 11,
+        Ty::Box(_) => 12,
+        Ty::Range(_) => 13,
+        Ty::Iter(_) => 14,
+        Ty::Ref(..) => 15,
+        Ty::Ptr(..) => 16,
+        Ty::Adt(..) => 17,
+        Ty::Fn(..) => 18,
+        Ty::Closure(..) => 19,
+        Ty::Opaque(..) => 20,
+        Ty::Dyn(..) => 21,
+        Ty::Param(..) | Ty::Assoc(..) | Ty::Infer(_) | Ty::Error => return None,
+    })
 }
 
 /// Compares lists. Every part is visited, so that every parameter is bound.
@@ -256,6 +299,12 @@ impl Checker {
         if maybe.is_empty() { Answer::No } else { Answer::Maybe(maybe) }
     }
 
+    /// Every `impl` of a trait.
+    pub fn with_trait(&self, id: TraitId) -> impl Iterator<Item = &ImplDef> {
+        let all = self.impls_by_trait.get(id).into_iter().flatten();
+        all.map(move |i| &self.trait_impls[*i])
+    }
+
     /// Like `solve`, but only looks at `impl`s.
     pub fn solve_impls(&self, ty: &Ty, tr: &TraitRef) -> Answer {
         self.impls_at(ty, tr, 0)
@@ -276,8 +325,11 @@ impl Checker {
     }
 
     fn try_impl(&self, def: &ImplDef, ty: &Ty, tr: &TraitRef, depth: usize) -> (Fit, Vec<Ty>) {
-        let mut binds = repeat(&None, def.generics);
         let of = def.of_trait.as_ref().unwrap();
+        if unlike(&def.ty, ty) || of.args.iter().zip(&tr.args).any(|(a, b)| unlike(a, b)) {
+            return (Fit::No, Vec::new());
+        }
+        let mut binds = repeat(&None, def.generics);
         let mut best = fit(&def.ty, ty, &mut binds);
         for (a, b) in of.args.iter().zip(&tr.args) {
             best = least(best, fit(a, b, &mut binds));
@@ -777,8 +829,8 @@ impl Checker {
                     continue;
                 }
             };
-            if self.traits[id].fns.contains_key(&name.name)
-                    || self.traits[id].consts.contains_key(&name.name) {
+            if self.traits[id].fns.contains_key(&name.name.as_str())
+                    || self.traits[id].consts.contains_key(&name.name.as_str()) {
                 self.twice(name);
             }
             // Whoever can name the trait can use what is in it.
@@ -788,7 +840,7 @@ impl Checker {
                     let f_id = self.add_fn(module, f, Vis::Public, &generics, Some(this.clone()));
                     self.fns[f_id].outer_preds = preds;
                     self.fns[f_id].in_trait = Some(id);
-                    self.traits[id].fns.insert(name.name.clone(), f_id);
+                    self.traits[id].fns.insert(lasting(&name.name).as_str(), f_id);
                 }
                 ItemKind::Const(c) => {
                     let c_id = self.add_const(module, c, Vis::Public, Some(this.clone()));
@@ -796,7 +848,7 @@ impl Checker {
                     def.generics = generics.clone();
                     def.preds = Vec::from([own.clone()]);
                     def.in_trait = Some(id);
-                    self.traits[id].consts.insert(name.name.clone(), c_id);
+                    self.traits[id].consts.insert(lasting(&name.name).as_str(), c_id);
                 }
                 _ => {}
             }
@@ -829,12 +881,10 @@ impl Checker {
         let (tr, ty, span) = (def.of_trait.clone().unwrap(), def.ty.clone(), def.span);
         let (preds, generics) = (def.preds.clone(), def.generics);
         let name = self.show_trait(&tr);
-        for other in &self.trait_impls[..at] {
+        for other in self.impls_by_trait[tr.id].iter().take_while(|i| **i < at) {
+            let other = &self.trait_impls[*other];
             let o = other.of_trait.as_ref().unwrap();
             // The parameters of the two are unrelated.
-            if o.id != tr.id {
-                continue;
-            }
             let mut all = Vec::from([(&other.ty, &ty)]);
             all.extend(o.args.iter().zip(&tr.args));
             if let Some(known) = crate::check::defs::meeting(&all)
@@ -873,12 +923,14 @@ impl Checker {
         for m in &ast.members {
             let def = &self.trait_impls[at];
             match &m.kind {
-                ItemKind::Fn(f) if f.body.is_none() && !def.fns.contains_key(&f.name.name) => {
+                ItemKind::Fn(
+                    f,
+                ) if f.body.is_none() && !def.fns.contains_key(&f.name.name.as_str()) => {
                     missing.push("`fn {f.name.name}`");
                 }
                 ItemKind::Const(
                     c,
-                ) if c.value.is_none() && !def.consts.contains_key(&c.name.name) => {
+                ) if c.value.is_none() && !def.consts.contains_key(&c.name.name.as_str()) => {
                     missing.push("`const {c.name.name}`");
                 }
                 ItemKind::TypeAlias(t) if !def.assoc.contains_key(&t.name.name) => {
@@ -896,7 +948,7 @@ impl Checker {
         }
         let mut fns: Vec<
             (String, FnId),
-        > = self.trait_impls[at].fns.iter().map(|(n, f)| (n.clone(), *f)).collect();
+        > = self.trait_impls[at].fns.iter().map(|(n, f)| (n.to_string(), *f)).collect();
         fns.sort_by_key(|f| f.1);
         for (fn_name, id) in fns {
             let ast = self.fns[id].ast;
@@ -911,7 +963,7 @@ impl Checker {
                     self.diags.push(d);
                 }
             }
-            if let Some(&wanted) = self.traits[tr.id].fns.get(&fn_name) {
+            if let Some(&wanted) = self.traits[tr.id].fns.get(&fn_name.as_str()) {
                 let (own, asked) = (&self.fns[id].refined, &self.fns[wanted].refined);
                 if own.iter().any(|r| r.0.is_some() && !asked.contains(r)) {
                     let message = "an `impl` cannot take a refined type where its trait does not";
@@ -925,10 +977,10 @@ impl Checker {
         }
         let consts: Vec<
             (String, ConstId),
-        > = self.trait_impls[at].consts.iter().map(|(n, c)| (n.clone(), *c)).collect();
+        > = self.trait_impls[at].consts.iter().map(|(n, c)| (n.to_string(), *c)).collect();
         for (const_name, id) in consts {
             let span = self.consts[id].ast.name.span;
-            let Some(&wanted) = self.traits[tr.id].consts.get(&const_name) else {
+            let Some(&wanted) = self.traits[tr.id].consts.get(&const_name.as_str()) else {
                 self.error("E0208", span, "`{name}` has no constant `{const_name}`");
                 continue;
             };
@@ -984,12 +1036,9 @@ impl Checker {
 
     /// Whether an `impl` says what happens when such a struct or enum ends.
     pub fn has_destructor(&self, id: AdtId) -> bool {
-        self.trait_impls.iter().any(|i| {
-            i.of_trait.as_ref().is_some_and(|t| t.id == DROP)
-                && (match &i.ty {
-                    Ty::Adt(a, _) if *a == id => true,
-                    _ => false,
-                })
+        self.with_trait(DROP).any(|i| match &i.ty {
+            Ty::Adt(a, _) => *a == id,
+            _ => false,
         })
     }
 
@@ -1123,7 +1172,7 @@ impl Checker {
 /// Why a trait cannot be used as `dyn`, if that is so. Functions that have code do not count: those
 /// that cannot be in the table work for types with a size.
 fn not_dyn(ck: &Checker, id: TraitId) -> Option<String> {
-    let mut names: Vec<(&String, &FnId)> = ck.traits[id].fns.iter().collect();
+    let mut names: Vec<(&&str, &FnId)> = ck.traits[id].fns.iter().collect();
     names.sort_by_key(|f| f.1);
     let counts = |f: &FnItem| f.body.is_none() && !needs_size(f);
     let mut needed = names.into_iter().filter(|f| counts(ck.fns[*f.1].ast));

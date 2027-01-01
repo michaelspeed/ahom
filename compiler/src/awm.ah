@@ -1,8 +1,7 @@
 //! `awm`, the Ahom Warehouse Manager: the packages that a program uses, and making new ones.
 
-use crate::check::Options;
 use crate::check::public;
-use crate::command::{VERSION, checked_with, failed, library, loaded, root_file};
+use crate::command::{VERSION, checked_with, failed, library, loaded, no_code, root_file};
 use crate::loader::Loaded;
 use crate::package::{self, LOCK, MANIFEST, Manifest, Origin, is_file, is_name, real};
 use crate::remote::{Place, ask, place, plain, show};
@@ -960,7 +959,7 @@ fn as_others_see(
         write_text(&path::join(&program, MANIFEST), &text)?;
         write_text(&path::join(&program, "src/main.ah"), "fn main() {{}}\n")?;
     };
-    let fine = laid.is_ok() && made.is_ok() && checked_with(&program, Options::new()).is_some();
+    let fine = laid.is_ok() && made.is_ok() && checked_with(&program, no_code()).is_some();
     warehouse::remove(&dir);
     laid?;
     made.map_err(|e| "cannot write into {dir}: {e}")?;

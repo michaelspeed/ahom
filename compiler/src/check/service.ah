@@ -316,7 +316,7 @@ impl Checker {
     /// The function of a service, or a layer that belongs to it.
     fn in_service(&self, service: usize, name: &str) -> Option<Def> {
         let s = &self.services[service];
-        let of = self.traits[s.of].fns.get(&name.to_string());
+        let of = self.traits[s.of].fns.get(&name);
         let layer = s.layers.iter().find(|l| l.0 == name);
         of.map(|f| Def::Fn(*f)).or(layer.map(|l| Def::Layer(l.1)))
     }

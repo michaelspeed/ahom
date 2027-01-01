@@ -471,7 +471,7 @@ impl Body {
         }
         let Ok(
             (Def::Trait(id), _),
-        ) = self.ck.resolve_from(PRELUDE, &["From"], false, Ns::Type, &mut Vec::new()) else {
+        ) = self.ck.resolve_from(PRELUDE, &["From"], false, Ns::Type, None) else {
             return value;
         };
         let mut fits = to.into_iter().filter(|t| {
@@ -524,7 +524,9 @@ impl Body {
     }
 
     fn unlisted(&mut self, ty: &Ty, span: Span) -> Expr {
-        if let Some(Handler::Row(row) | Handler::Panic { row: Some(row), .. }) = self.handlers.last()
+        if let Some(
+                Handler::Row(row) | Handler::Panic { row: Some(row), .. },
+            ) = self.handlers.last()
             && row.iter().any(|t| t.any(|t| *t == Ty::Error)) {
             // The header has a mistake already.
             return self.err(span);

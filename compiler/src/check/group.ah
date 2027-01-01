@@ -174,7 +174,7 @@ impl Checker {
         let mut fits = all.filter(|(
             id,
             t,
-        )| { t.fns.contains_key(&name.to_string()) && self.has_in_scope(m, *id) });
+        )| { t.fns.contains_key(&name) && self.has_in_scope(m, *id) });
         fits.next().map(|(_, t)| t.name.clone())
     }
 
@@ -1088,7 +1088,7 @@ impl Body {
     /// The number of a described function.
     fn described_id(&self, d: &Described, f: &FnItem) -> Option<usize> {
         let all = self.ck.impls.get(&d.adt)?;
-        all.iter().filter_map(|i| i.fns.get(&f.name.name)).next().copied()
+        all.iter().filter_map(|i| i.fns.get(&f.name.name.as_str())).next().copied()
     }
 
     /// The body of a loop over the parameters of a function, once for each.

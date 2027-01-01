@@ -80,11 +80,14 @@ pub struct Options {
     /// Whether to list what the program's package offers to others, or with `true` what the
     /// standard library does.
     pub public: Option<bool>,
+    /// Whether somebody wants the program itself. Otherwise it has no code, unless there is
+    /// something to prove.
+    pub code: bool,
 }
 
 impl Options {
     pub fn new() -> Options {
-        Options { notes: false, whole: false, prove: Prove::Marked, public: None }
+        Options { notes: false, whole: false, prove: Prove::Marked, public: None, code: true }
     }
 }
 
@@ -226,6 +229,7 @@ pub fn check(std: &Library, map: &mut SourceMap, root: &File, how: Options) -> C
     checker.whole = how.whole;
     checker.prove = how.prove;
     checker.offer = how.public;
+    checker.code = how.code;
     let mut out = checker.run(&prelude.file, root);
     // This one is only of use if there is nothing better to say.
     if out.diags.iter().any(|d| d.is_error() && d.message != flow::NO_VALUE) {

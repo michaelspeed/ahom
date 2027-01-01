@@ -808,6 +808,58 @@ impl Expr {
         out
     }
 
+    /// Gives each of the `children` to `f`, without a list for the usual kinds of expressions.
+    pub fn each_child(&mut self, f: &mut dyn FnMut(&mut Expr)) {
+        match &mut self.kind {
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Char(_) => {}
+            ExprKind::Str(_) | ExprKind::Const(..) | ExprKind::Static(_) => {}
+            ExprKind::Param(_) | ExprKind::FnValue(..) | ExprKind::Local(_) => {}
+            ExprKind::Tuple(es)
+            | ExprKind::Array(es)
+            | ExprKind::Call(_, _, es)
+            | ExprKind::Builtin(_, es) => es.iter_mut().for_each(|e| f(e)),
+            ExprKind::Repeat(e)
+            | ExprKind::Unary(_, e)
+            | ExprKind::Cast(e)
+            | ExprKind::Field(e, _)
+            | ExprKind::Deref(e)
+            | ExprKind::Ref(_, e)
+            | ExprKind::Unsize(e)
+            | ExprKind::ToDyn(e, _)
+            | ExprKind::Let(_, e)
+            | ExprKind::Loop(_, e) => f(e),
+            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+                f(a);
+                f(b);
+            }
+            ExprKind::If(c, a, b) => {
+                f(c);
+                f(a);
+                if let Some(e) = b {
+                    f(e);
+                }
+            }
+            ExprKind::Block(stmts, tail) => {
+                for s in stmts.iter_mut() {
+                    match s {
+                        Stmt::Declare { .. } | Stmt::RunDefers(_) => {}
+                        Stmt::Expr(e) | Stmt::Defer(_, e) => f(e),
+                        Stmt::Let { init, els, .. } => {
+                            f(init);
+                            if let Some(e) = els {
+                                f(e);
+                            }
+                        }
+                    }
+                }
+                if let Some(e) = tail {
+                    f(e);
+                }
+            }
+            _ => self.children().into_iter().for_each(|e| f(e)),
+        }
+    }
+
     /// The patterns directly inside this expression.
     pub fn pats(&mut self) -> Vec<&mut Pat> {
         let mut out: Vec<&mut Pat> = Vec::new();

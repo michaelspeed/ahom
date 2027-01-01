@@ -1676,11 +1676,8 @@ impl Body {
             .get(&home(ty)?)?
             .iter()
             .filter_map(|i| {
-                let f = i.fns.get(&name.to_string()).map(|f| (true, *f));
-                let (
-                    is_fn,
-                    id,
-                ) = f.or_else(|| i.consts.get(&name.to_string()).map(|c| (false, *c)))?;
+                let f = i.fns.get(&name).map(|f| (true, *f));
+                let (is_fn, id) = f.or_else(|| i.consts.get(&name).map(|c| (false, *c)))?;
                 Some((i.ty.clone(), i.generics, is_fn, id))
             })
             .collect();
@@ -1742,9 +1739,9 @@ impl Body {
         let ty = self.ck.normalize(&self.full(ty));
         let has = |s: &Self, id: usize| {
             let t = &s.ck.traits[id];
-            match t.fns.get(&name.to_string()) {
+            match t.fns.get(&name) {
                 Some(f) => !method || s.ck.fns[*f].self_kind.is_some(),
-                None => !method && t.consts.contains_key(&name.to_string()),
+                None => !method && t.consts.contains_key(&name),
             }
         };
         let mut out: Vec<TraitRef> = Vec::new();
@@ -1828,8 +1825,8 @@ impl Body {
             args.push(self.any(span));
         }
         let t = &self.ck.traits[id];
-        let f = t.fns.get(&name.ident.name).copied();
-        let c = t.consts.get(&name.ident.name).copied();
+        let f = t.fns.get(&name.ident.name.as_str()).copied();
+        let c = t.consts.get(&name.ident.name.as_str()).copied();
         match (f, c) {
             (Some(f), _) => {
                 let args = self.fn_args(f, args, &name.args, span);
@@ -4352,7 +4349,6 @@ impl Body {
     /// Whether `Result` has such a method.
     fn of_result(&self, name: &str) -> bool {
         let Some(home) = home(&Ty::Adt(RESULT, Vec::new())) else { return false };
-        let name = name.to_string();
         self.ck.impls.get(&home).is_some_and(|all| all.iter().any(|i| i.fns.contains_key(&name)))
     }
 
@@ -4366,7 +4362,7 @@ impl Body {
         let Some(home) = home(&ty) else { return false };
         self.ck.impls.get(&home).is_some_and(|all| {
             all.iter().any(|i| {
-                i.fns.get(&name.to_string()).is_some_and(|f| {
+                i.fns.get(&name).is_some_and(|f| {
                     (match self.ck.fns[*f].self_kind {
                         Some(SelfKind::Ref(_)) => true,
                         _ => false,
@@ -4383,7 +4379,7 @@ impl Body {
             &home,
         ).is_some_and(|all| {
             all.iter().any(|i| {
-                i.fns.get(&name.to_string()).is_some_and(|f| self.ck.fns[*f].params.len() == 1)
+                i.fns.get(&name).is_some_and(|f| self.ck.fns[*f].params.len() == 1)
             })
         })
     }

@@ -530,7 +530,9 @@ impl Body {
             }
             let names: BTreeSet<
                 String,
-            > = BTreeSet::from(self.ck.traits.iter().flat_map(|t| t.fns.keys().cloned()));
+            > = BTreeSet::from(
+                self.ck.traits.iter().flat_map(|t| t.fns.keys().map(|n| n.to_string())),
+            );
             for name in names {
                 for tr in self.find_trait(&ty, &name, true, base.span) {
                     let f = self.ck.traits[tr.id].function(&name);

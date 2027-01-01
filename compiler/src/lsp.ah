@@ -313,6 +313,7 @@ impl Server {
         }
         let mut how = check::Options::new();
         how.notes = true;
+        how.code = false;
         let checked = check::check(&self.std, &mut l.map, &l.root, how);
         let mut diags = checked.diags;
         if depth == Depth::Proofs && let Some(p) = &checked.program {

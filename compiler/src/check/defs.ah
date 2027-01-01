@@ -71,7 +71,7 @@ struct Module {
     parent: Option<ModId>,
     /// The items of a block, whose names add to the ones outside.
     block: bool,
-    items: HashMap<(Ns, String), (Def, Visible, Span)>,
+    items: HashMap<(Ns, &str), (Def, Visible, Span)>,
     uses: Vec<Use>,
 }
 
@@ -280,8 +280,8 @@ pub struct ImplDef {
     pub preds: Vec<Pred>,
     pub assoc: HashMap<String, Ty>,
     pub span: Span,
-    pub fns: HashMap<String, FnId>,
-    pub consts: HashMap<String, ConstId>,
+    pub fns: HashMap<&str, FnId>,
+    pub consts: HashMap<&str, ConstId>,
 }
 
 pub enum Header {
@@ -318,6 +318,8 @@ pub struct Checker {
     pub prove: super::Prove,
     /// Whether to list what is public, in `std` or else in the program.
     pub offer: Option<bool>,
+    /// Whether somebody wants the program itself.
+    pub code: bool,
     /// The attributes of functions, by the places of their names.
     marks: HashMap<Span, tir::Marks>,
     /// The names that C knows functions by, with the places of the functions.
@@ -353,6 +355,18 @@ pub struct Checker {
     derives: Vec<(AdtId, Path)>,
     /// How many types `check_marks` has seen.
     marked: usize,
+    /// What `bounded` found out about each type.
+    contained: Vec<Contained>,
+}
+
+/// What is known about whether a type can be part of itself.
+#[derive(Clone, Copy, Eq)]
+enum Contained {
+    New,
+    /// It is being looked at.
+    Busy,
+    /// It is not, and neither are the types in it.
+    Bounded,
 }
 
 /// Where a type is written.
@@ -391,6 +405,27 @@ impl TyScope {
             result_of: None,
             infer: None,
         }
+    }
+}
+
+/// The names that are being looked up, the last one first. Modules can take names from each other.
+pub struct Seen {
+    module: ModId,
+    ns: Ns,
+    name: &str,
+    before: Option<&Seen>,
+}
+
+impl Seen {
+    fn has(all: Option<&Seen>, module: ModId, ns: Ns, name: &str) -> bool {
+        let mut next = all;
+        while let Some(s) = next {
+            if s.module == module && s.ns == ns && s.name == name {
+                return true;
+            }
+            next = s.before;
+        }
+        false
     }
 }
 
@@ -449,6 +484,7 @@ impl Checker {
             std,
             derives: Vec::new(),
             marked: 0,
+            contained: Vec::new(),
             groups: Vec::new(),
             new_groups: Vec::new(),
             attributes: Vec::new(),
@@ -458,6 +494,7 @@ impl Checker {
             shapes: None,
             prove: super::Prove::Marked,
             offer: None,
+            code: true,
             marks: HashMap::new(),
             exports: Vec::new(),
             services: Vec::new(),
@@ -473,10 +510,10 @@ impl Checker {
         let variants = |c: &mut Self| {
             for (id, name) in [(0, "Option"), (1, "Result")] {
                 assert(c.adts[id].name == name);
-                for v in 0..c.adts[id].variants.len() {
-                    let name = c.adts[id].variants[v].name.clone();
+                let ItemKind::Enum(e) = &c.adts[id].item.kind else { continue };
+                for (v, variant) in e.variants.iter().enumerate() {
                     let def = (Def::Variant(id, v), None, Span::default());
-                    c.mods[PRELUDE].items.insert((Ns::Value, name), def);
+                    c.mods[PRELUDE].items.insert((Ns::Value, &variant.name.name), def);
                 }
             }
         };
@@ -826,9 +863,7 @@ impl Checker {
     }
 
     fn find_main(&mut self, root: &File) -> Option<FnId> {
-        let Some(
-            &(Def::Fn(id), _, _),
-        ) = self.mods[ROOT].items.get(&(Ns::Value, "main".to_string())) else {
+        let Some(&(Def::Fn(id), _, _)) = self.mods[ROOT].items.get(&(Ns::Value, "main")) else {
             let start = Span { hi: root.span.lo, ..root.span };
             let d = Diagnostic::error(
                 "E0601",
@@ -929,7 +964,7 @@ impl Checker {
 
     pub fn add(&mut self, module: ModId, ns: Ns, name: &Ident, vis: Vis, def: Def) {
         let visible = self.visible(vis, module);
-        let key = (ns, name.name.clone());
+        let key = (ns, lasting(&name.name).as_str());
         if let Some((_, _, first)) = self.mods[module].items.get(&key) {
             let message = "`{name.name}` is defined twice";
             let d = Diagnostic::error(
@@ -1401,7 +1436,7 @@ impl Checker {
                     for (k, part) in u.path.iter().enumerate() {
                         for ns in [Ns::Type, Ns::Value] {
                             let to = &names[..k + 1];
-                            let found = self.resolve_from(m, to, u.global, ns, &mut Vec::new());
+                            let found = self.resolve_from(m, to, u.global, ns, None);
                             if let Ok((def, n)) = found && n == to.len() {
                                 self.note_def(part.span, def);
                             }
@@ -1412,7 +1447,7 @@ impl Checker {
                     let twice = uses[..i].iter().find(|o| {
                         o.name.is_some_and(|n| n.name == name.name)
                             && [Ns::Type, Ns::Value].iter().any(|&ns| {
-                                let found = |u: &Use| self.follow(m, u, ns, &mut Vec::new());
+                                let found = |u: &Use| self.follow(m, u, ns, None);
                                 found(o).is_ok() && found(u).is_ok()
                             })
                     });
@@ -1426,9 +1461,8 @@ impl Checker {
                         self.diags.push(d);
                     }
                     for ns in [Ns::Type, Ns::Value] {
-                        let item = self.mods[m].items.get(&(ns, name.name.clone()));
-                        if let Some((_, _, span)) = item
-                            && self.follow(m, u, ns, &mut Vec::new()).is_ok() {
+                        let item = self.mods[m].items.get(&(ns, name.name.as_str()));
+                        if let Some((_, _, span)) = item && self.follow(m, u, ns, None).is_ok() {
                             let message = "`{name.name}` is defined twice";
                             let d = Diagnostic::error(
                                 "E0102",
@@ -1440,8 +1474,8 @@ impl Checker {
                         }
                     }
                 }
-                let a = self.follow(m, u, Ns::Type, &mut Vec::new());
-                let b = self.follow(m, u, Ns::Value, &mut Vec::new());
+                let a = self.follow(m, u, Ns::Type, None);
+                let b = self.follow(m, u, Ns::Value, None);
                 let error = match (a, b) {
                     (Err(PathError::Private(i)), Err(_))
                     | (Err(_), Err(PathError::Private(i))) => { PathError::Private(i) }
@@ -1531,13 +1565,7 @@ impl Checker {
         out
     }
 
-    fn follow(
-        &self,
-        m: ModId,
-        u: &Use,
-        ns: Ns,
-        seen: &mut Vec<(ModId, Ns, String)>,
-    ) -> Result<Def, PathError> {
+    fn follow(&self, m: ModId, u: &Use, ns: Ns, seen: Option<&Seen>) -> Result<Def, PathError> {
         let ns = if u.name.is_none() { Ns::Type } else { ns };
         let names: Vec<&str> = u.path.iter().map(|i| i.name.as_str()).collect();
         let (def, used) = self.resolve_from(m, &names, u.global, ns, seen)?;
@@ -1561,21 +1589,20 @@ impl Checker {
         name: &str,
         ns: Ns,
         from: ModId,
-        seen: &mut Vec<(ModId, Ns, String)>,
+        seen: Option<&Seen>,
     ) -> Option<Result<Def, ()>> {
-        if let Some((def, visible, _)) = self.mods[m].items.get(&(ns, name.to_string())) {
+        if let Some((def, visible, _)) = self.mods[m].items.get(&(ns, name)) {
             return Some(if self.can_see(*visible, from) { Ok(*def) } else { Err(()) });
         }
-        let key = (m, ns, name.to_string());
-        if seen.contains(&key) {
+        if Seen::has(seen, m, ns, name) {
             return None;
         }
-        seen.push(key);
+        let here = Seen { module: m, ns, name, before: seen };
+        let seen = Some(&here);
         let mut hidden = false;
         for u in self.mods[m].uses.iter().filter(|u| u.name.is_some_and(|n| n.name == name)) {
             if let Ok(def) = self.follow(m, u, ns, seen) {
                 if self.can_see(u.visible, from) {
-                    seen.pop();
                     return Some(Ok(def));
                 }
                 hidden = true;
@@ -1592,11 +1619,9 @@ impl Checker {
                 _ => None,
             };
             if let Some(Ok(def)) = found {
-                seen.pop();
                 return Some(Ok(def));
             }
         }
-        seen.pop();
         hidden.then_some(Err(()))
     }
 
@@ -1663,13 +1688,13 @@ impl Checker {
         let mut out = Vec::new();
         for ((_, name), (def, visible, _)) in self.mods[m].items.iter() {
             if self.can_see(*visible, from) {
-                out.push((name.clone(), *def));
+                out.push((name.to_string(), *def));
             }
         }
         for u in self.mods[m].uses.iter().filter(|u| self.can_see(u.visible, from)) {
             let Some(name) = u.name else { continue };
             for ns in [Ns::Type, Ns::Value] {
-                if let Ok(def) = self.follow(m, u, ns, &mut Vec::new()) {
+                if let Ok(def) = self.follow(m, u, ns, None) {
                     out.push((name.name.clone(), def));
                 }
             }
@@ -1700,13 +1725,13 @@ impl Checker {
                     _ => false,
                 });
             if visible.is_none() && !maker {
-                out.push((name.clone(), space(*ns), *def));
+                out.push((name.to_string(), space(*ns), *def));
             }
         }
         let names: Vec<_> = self.mods[m].uses.iter().filter(|u| u.visible.is_none()).collect();
         for u in names.iter().filter(|u| u.name.is_some()) {
             for ns in [Ns::Type, Ns::Value] {
-                if let Ok(def) = self.follow(m, u, ns, &mut Vec::new())
+                if let Ok(def) = self.follow(m, u, ns, None)
                     && !(ns == Ns::Value
                         && (match def {
                             Def::Adt(_) | Def::Error => true,
@@ -1723,7 +1748,7 @@ impl Checker {
             }
         }
         for u in names.iter().filter(|u| u.name.is_none()) {
-            if let Ok(Def::Mod(inner)) = self.follow(m, u, Ns::Type, &mut Vec::new()) {
+            if let Ok(Def::Mod(inner)) = self.follow(m, u, Ns::Type, None) {
                 self.add_exports(inner, out, seen);
             }
         }
@@ -1749,7 +1774,7 @@ impl Checker {
     pub fn globs_in(&self, m: ModId, from: ModId) -> Vec<Def> {
         let globs = self.mods[m].uses.iter().filter(|u| u.name.is_none());
         let seen = globs.filter(|u| self.can_see(u.visible, from));
-        seen.filter_map(|u| self.follow(m, u, Ns::Type, &mut Vec::new()).ok()).collect()
+        seen.filter_map(|u| self.follow(m, u, Ns::Type, None).ok()).collect()
     }
 
     /// The module around a block.
@@ -1759,7 +1784,7 @@ impl Checker {
 
     /// What a whole path leads to.
     pub fn known_def(&self, m: ModId, path: &[&str]) -> Option<Def> {
-        let (def, n) = self.resolve_from(m, path, false, Ns::Type, &mut Vec::new()).ok()?;
+        let (def, n) = self.resolve_from(m, path, false, Ns::Type, None).ok()?;
         (n == path.len()).then_some(def)
     }
 
@@ -1873,14 +1898,12 @@ impl Checker {
     pub fn std_def(&self, module: &str, name: &str) -> Option<Def> {
         let mut m = PRELUDE;
         for name in ["std", module] {
-            let Some(
-                (Def::Mod(inner), _, _),
-            ) = self.mods[m].items.get(&(Ns::Type, name.to_string())) else {
+            let Some((Def::Mod(inner), _, _)) = self.mods[m].items.get(&(Ns::Type, name)) else {
                 return None;
             };
             m = *inner;
         }
-        let find = |ns| self.mods[m].items.get(&(ns, name.to_string())).map(|i| i.0);
+        let find = |ns| self.mods[m].items.get(&(ns, name)).map(|i| i.0);
         find(Ns::Value).or_else(|| find(Ns::Type))
     }
 
@@ -1902,7 +1925,7 @@ impl Checker {
             &|p| {
                 let names: Vec<&str> = p.segments.iter().map(|s| s.ident.name.as_str()).collect();
                 let m = p.within.unwrap_or(module);
-                let found = self.resolve_from(m, &names, p.global, Ns::Type, &mut Vec::new());
+                let found = self.resolve_from(m, &names, p.global, Ns::Type, None);
                 let Ok((Def::Alias(id), _)) = found else { return false };
                 let of = &self.aliases[id];
                 // An alias of itself is an error that others find.
@@ -1913,7 +1936,7 @@ impl Checker {
     }
 
     pub fn is_control_flow(&self, id: usize) -> bool {
-        let found = self.mods[PRELUDE].items.get(&(Ns::Type, "ControlFlow".to_string()));
+        let found = self.mods[PRELUDE].items.get(&(Ns::Type, "ControlFlow"));
         found.is_some_and(|f| f.0 == Def::Adt(id))
     }
 
@@ -1926,7 +1949,7 @@ impl Checker {
     /// A function in a module of `std`.
     pub fn library(&self, module: &str, name: &str) -> FnId {
         let ns = Ns::Value;
-        match self.resolve_from(PRELUDE, &["std", module, name], false, ns, &mut Vec::new()) {
+        match self.resolve_from(PRELUDE, &["std", module, name], false, ns, None) {
             Ok((Def::Fn(id), _)) => id,
             _ => panic("`std` has no `{module}::{name}`"),
         }
@@ -1935,7 +1958,7 @@ impl Checker {
     pub fn resolve(&self, m: ModId, path: &Path, ns: Ns) -> Resolved {
         let m = path.within.unwrap_or(m);
         let names: Vec<&str> = path.segments.iter().map(|s| s.ident.name.as_str()).collect();
-        let found = self.resolve_from(m, &names, path.global, ns, &mut Vec::new());
+        let found = self.resolve_from(m, &names, path.global, ns, None);
         if self.notes.is_some() && names.last().is_some_and(|n| marked(n)) {
             self.choose(m, &names, Vec::new());
         }
@@ -1953,7 +1976,7 @@ impl Checker {
     pub fn find_group(&self, m: ModId, path: &Path) -> Option<usize> {
         let names: Vec<&str> = path.segments.iter().map(|s| s.ident.name.as_str()).collect();
         let at = path.within.unwrap_or(m);
-        match self.resolve_from(at, &names, path.global, Ns::Value, &mut Vec::new()) {
+        match self.resolve_from(at, &names, path.global, Ns::Value, None) {
             Ok((Def::Group(g), n)) if n == names.len() => {
                 self.note_def(path.segments[n - 1].ident.span, Def::Group(g));
                 Some(g)
@@ -1972,8 +1995,7 @@ impl Checker {
     /// Whether a module, or a block in it, can use a trait by its plain name.
     pub fn has_in_scope(&self, m: ModId, id: TraitId) -> bool {
         let name = self.traits[id].name.as_str();
-        self.resolve_from(m, &[name], false, Ns::Type, &mut Vec::new()).ok()
-            == Some((Def::Trait(id), 1))
+        self.resolve_from(m, &[name], false, Ns::Type, None).ok() == Some((Def::Trait(id), 1))
     }
 
     pub fn resolve_from(
@@ -1982,7 +2004,7 @@ impl Checker {
         path: &[&str],
         global: bool,
         ns: Ns,
-        seen: &mut Vec<(ModId, Ns, String)>,
+        seen: Option<&Seen>,
     ) -> Resolved {
         let ns_at = |i: usize| if i + 1 == path.len() { ns } else { Ns::Type };
         let mut i = 0;
@@ -1991,7 +2013,7 @@ impl Checker {
         let package = || self.home(m).uses.get(&path[0]).map(|p| Def::Mod(*p));
         if global {
             // `::std` works even if something else has the name.
-            let std = || self.mods[PRELUDE].items.get(&(Ns::Type, "std".to_string())).map(|i| i.0);
+            let std = || self.mods[PRELUDE].items.get(&(Ns::Type, "std")).map(|i| i.0);
             let std = if path[0] == "std" { std() } else { None };
             def = package().or(std);
             if def.is_none() {
@@ -2473,16 +2495,21 @@ impl Checker {
 
     fn adt_checks(&mut self, id: AdtId) {
         self.check_linear_fields(id);
-        let adt = &self.adts[id];
-        let name = adt.name.clone();
+        let name = self.adts[id].name.clone();
         let mut diags = Vec::new();
+        // Most types cannot contain themselves, which is quick to see.
+        let mut state = take(&mut self.contained);
+        state.resize(self.adts.len(), Contained::New);
+        let bounded = self.bounded(id, &mut state);
+        self.contained = state;
+        let adt = &self.adts[id];
         let contains = |outer: AdtId, inner: AdtId| {
             let mut fields = self.adts[outer].variants.iter().flat_map(|v| &v.fields);
             fields.any(|f| self.holds(&f.ty, inner, &mut Vec::new()))
         };
         // A cycle is reported once, at its first type.
-        let known = (0..id).any(|first| contains(first, id) && contains(id, first));
-        for f in adt.variants.iter().flat_map(|v| &v.fields).filter(|_| !known) {
+        let done = bounded || (0..id).any(|first| contains(first, id) && contains(id, first));
+        for f in adt.variants.iter().flat_map(|v| &v.fields).filter(|_| !done) {
             if self.holds(&f.ty, id, &mut Vec::new()) {
                 let message = "`{name}` contains itself, so it has no finite size";
                 let d = Diagnostic::error(
@@ -2520,6 +2547,34 @@ impl Checker {
             }
         }
         self.diags.extend(diags);
+    }
+
+    /// Whether no type is part of itself among this one and those that stand in its fields. It may
+    /// say no for a type that is fine, because it does not look at what the arguments of a type are
+    /// for.
+    fn bounded(&self, id: AdtId, state: &mut Vec<Contained>) -> bool {
+        match state[id] {
+            Contained::Bounded => return true,
+            Contained::Busy => return false,
+            Contained::New => {}
+        }
+        state[id] = Contained::Busy;
+        let mut fields = self.adts[id].variants.iter().flat_map(|v| &v.fields);
+        let fine = fields.all(|f| self.parts_bounded(&f.ty, state));
+        state[id] = if fine { Contained::Bounded } else { Contained::New };
+        fine
+    }
+
+    fn parts_bounded(&self, ty: &Ty, state: &mut Vec<Contained>) -> bool {
+        match ty {
+            Ty::Tuple(ts) => ts.iter().all(|t| self.parts_bounded(t, state)),
+            Ty::Array(t, _) | Ty::Range(t) => self.parts_bounded(t, state),
+            Ty::Adt(
+                id,
+                args,
+            ) => { self.bounded(*id, state) && args.iter().all(|t| self.parts_bounded(t, state)) }
+            _ => true,
+        }
     }
 
     /// Whether a value of type `ty` directly contains one of `target`.
@@ -2624,14 +2679,11 @@ impl Checker {
 
     /// Whether a struct or enum gets a trait by an `impl` instead of by `derive`.
     fn has_impl(&self, ty: &Ty, cap: Cap) -> bool {
-        self.trait_impls.iter().any(|i| {
-            i.of_trait.as_ref().is_some_and(|t| t.id == cap as usize)
-                && overlaps(&i.ty, ty)
-                && (match self.solve_impls(ty, &cap.tr()) {
-                    Answer::Yes(Source::Impl(..)) => true,
-                    _ => false,
-                })
-        })
+        self.with_trait(cap as usize).any(|i| overlaps(&i.ty, ty))
+            && (match self.solve_impls(ty, &cap.tr()) {
+                Answer::Yes(Source::Impl(..)) => true,
+                _ => false,
+            })
     }
 
     fn fn_header(&mut self, id: FnId) {
@@ -2920,7 +2972,8 @@ impl Checker {
             };
             let near = self.impls_of(adt).iter().filter(|_| def.of_trait.is_none());
             let taken = near.chain([&def]).any(|d| {
-                let has = d.fns.contains_key(&name.name) || d.consts.contains_key(&name.name);
+                let has = d.fns.contains_key(&name.name.as_str())
+                    || d.consts.contains_key(&name.name.as_str());
                 has && overlaps(&d.ty, &ty)
             });
             if taken {
@@ -2937,7 +2990,7 @@ impl Checker {
                         let adt = *adt;
                         self.fns[id].derived = Some(self.adts[adt].span);
                     }
-                    def.fns.insert(name.name.clone(), id);
+                    def.fns.insert(lasting(&name.name).as_str(), id);
                 }
                 ItemKind::Const(c) => {
                     let vis = if def.of_trait.is_some() { Vis::Public } else { m.vis };
@@ -2945,7 +2998,7 @@ impl Checker {
                     self.consts[id].generics = generics.clone();
                     self.consts[id].preds = preds.clone();
                     self.consts[id].assoc = assoc.clone();
-                    def.consts.insert(name.name.clone(), id);
+                    def.consts.insert(lasting(&name.name).as_str(), id);
                 }
                 _ => {}
             }

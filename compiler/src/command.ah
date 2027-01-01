@@ -63,7 +63,7 @@ pub fn command(args: &[String]) -> u8 needs { Env, Files, Programs, Random, Stdi
     match name.as_str() {
         "run" => run(rest),
         "build" => build(rest),
-        "check" => one_path(rest, |p| if checked(p).is_some() { 0 } else { 1 }),
+        "check" => one_path(rest, |p| if checked_as(p, no_code()).is_some() { 0 } else { 1 }),
         "test" => test(rest),
         "bench" => bench(rest),
         "verify" => prove(rest),
@@ -238,7 +238,21 @@ pub fn checked_with(
 
 /// Checks a program, and proves what its attributes ask for.
 fn checked(path: &str) -> Option<Good> needs { Env, Files, Programs, Random, Stdio } {
-    let (found, map) = checked_with(path, Options::new())?;
+    checked_as(path, Options::new())
+}
+
+/// For those who only want to know whether a program is fine.
+pub fn no_code() -> Options {
+    let mut how = Options::new();
+    how.code = false;
+    how
+}
+
+fn checked_as(
+    path: &str,
+    how: Options,
+) -> Option<Good> needs { Env, Files, Programs, Random, Stdio } {
+    let (found, map) = checked_with(path, how)?;
     let program = found.program?;
     let r = verify::prove_marked(&program);
     for d in &r.diags {
@@ -693,6 +707,7 @@ pub fn library(
     report(&diags, &map);
     let mut how = Options::new();
     how.public = Some(false);
+    how.code = false;
     let (found, _) = checked_with(&file, how)?;
     Some((manifest?, found.public))
 }
@@ -746,6 +761,7 @@ fn standard(std: &Library) -> Vec<public::Entry> {
     let mut how = Options::new();
     how.whole = true;
     how.public = Some(true);
+    how.code = false;
     check(std, &mut map, &root.file, how).public
 }
 
@@ -780,11 +796,7 @@ fn update(path: &str) -> u8 needs { Env, Files, Programs, Random, Stdio } {
     if home.is_none() {
         return failed(&"{path} has no {package::MANIFEST}");
     }
-    if loaded(path, Some("")).is_some() && checked_with(path, Options::new()).is_some() {
-        0
-    } else {
-        1
-    }
+    if loaded(path, Some("")).is_some() && checked_with(path, no_code()).is_some() { 0 } else { 1 }
 }
 
 /// Reads a program and its packages, and says what is wrong. `newest` names a package to update, or
