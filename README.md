@@ -152,7 +152,7 @@ The compiler is written in Ahom, too. It builds itself, and what comes out build
 
 ## Try it
 
-On macOS or Linux, this installs release 0.1.0 into `~/.ahom`:
+On macOS or Linux, this installs release 0.2.0 into `~/.ahom`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/michaelspeed/ahom/main/install.sh | sh
@@ -164,7 +164,7 @@ cd hello
 ahom run
 ```
 
-The release is older than this page. It does not have edges, modules, tasks that hold no thread, or the new machine code yet. For those, [build Ahom from source](docs/building.md).
+On Windows, unpack the archive from the [release page](https://github.com/michaelspeed/ahom/releases). For changes that came after the release, [build Ahom from source](docs/building.md).
 
 | Command | What it does |
 |---|---|

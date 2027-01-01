@@ -154,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "ahom"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ahom_check",
  "ahom_fmt",
@@ -167,21 +167,21 @@ dependencies = [
 
 [[package]]
 name = "ahom_check"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ahom_syntax",
 ]
 
 [[package]]
 name = "ahom_fmt"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ahom_syntax",
 ]
 
 [[package]]
 name = "ahom_interp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ahom_check",
  "ahom_syntax",
@@ -189,7 +189,7 @@ dependencies = [
 
 [[package]]
 name = "ahom_lsp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ahom_check",
  "ahom_fmt",
@@ -199,7 +199,7 @@ dependencies = [
 
 [[package]]
 name = "ahom_native"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ahom_check",
  "ahom_syntax",
@@ -214,11 +214,11 @@ dependencies = [
 
 [[package]]
 name = "ahom_syntax"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "ahom_ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -234,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "ahom_verify"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ahom_check",
  "ahom_syntax",

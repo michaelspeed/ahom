@@ -8,7 +8,7 @@ AHOM=path/to/ahom sh compiler/bootstrap.sh ~/ahom     # makes ~/ahom/bin/ahom, i
 
 The third round has to come out the same as the second, byte for byte.
 
-It has to be an `ahom` that knows everything that the compiler uses, which the release 0.1.0 does not. Until there is a newer one, the compiler in Rust makes the first. It is in `crates`, and stays there as a second opinion for the tests. For that, you need [Rust](https://rustup.rs) 1.93 or newer, and a C toolchain that links native programs: `cc` on macOS and Linux, and the C++ build tools of Visual Studio on Windows. Cargo downloads [Cranelift](https://cranelift.dev), with which the compiler in Rust writes machine code.
+It has to be an `ahom` that knows everything that the compiler uses, which the release 0.2.0 does, but 0.1.0 does not. The compiler in Rust can make the first one, too. It is in `crates`, and stays there as a second opinion for the tests. For that, you need [Rust](https://rustup.rs) 1.93 or newer, and a C toolchain that links native programs: `cc` on macOS and Linux, and the C++ build tools of Visual Studio on Windows. Cargo downloads [Cranelift](https://cranelift.dev), with which the compiler in Rust writes machine code.
 
 ```sh
 cargo build --release

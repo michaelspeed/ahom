@@ -24,7 +24,7 @@ use std::path;
 use std::process::{Command, Programs};
 use std::random::Random;
 
-pub const VERSION: &str = "0.1.0";
+pub const VERSION: &str = "0.2.0";
 
 const HELP: &str = "\
 Usage: ahom <command> [path]

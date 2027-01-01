@@ -2,7 +2,7 @@
   "name": "ahom",
   "displayName": "Ahom",
   "description": "Errors, suggestions, layout and colours for the Ahom language",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "ahom",
   "private": true,
   "engines": { "vscode": "^1.82.0" },
