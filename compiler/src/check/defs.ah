@@ -15,7 +15,7 @@ use super::Library;
 use crate::check::group::{AttributeDef, Described, Group};
 use crate::check::service::{LayerDef, ServiceDef};
 use crate::check::tir::{self, Builtin, ConstId, FnId, Shape};
-use crate::check::traits::{Answer, Source, TraitDef, header_span};
+use crate::check::traits::{Answer, Source, TraitDef, head, header_span};
 use crate::check::ty::{AdtId, Cap, IntTy, Pred, TraitId, TraitRef, Ty, home};
 use crate::ast::*;
 use crate::diag::Diagnostic;
@@ -451,8 +451,8 @@ pub struct Checker {
     pub impls: HashMap<AdtId, Vec<ImplDef>>,
     pub traits: Vec<TraitDef>,
     pub trait_impls: Vec<ImplDef>,
-    /// Which of them belong to each trait.
-    pub impls_by_trait: Vec<Vec<usize>>,
+    /// Which of them belong to each trait, each after the `head` of the type that it is for.
+    pub impls_by_trait: Vec<Vec<(usize, usize)>>,
     pub closures: Closures,
     /// Whether a refined type can stand where the next type is read, and the ones that did.
     allow: bool,
@@ -3338,7 +3338,7 @@ impl Checker {
             while self.impls_by_trait.len() <= id {
                 self.impls_by_trait.push(Vec::new());
             }
-            self.impls_by_trait[id].push(self.trait_impls.len());
+            self.impls_by_trait[id].push((head(&def.ty), self.trait_impls.len()));
             self.trait_impls.push(def);
         } else {
             self.impls.get_or_insert_with(adt, || Vec::new()).push(def);

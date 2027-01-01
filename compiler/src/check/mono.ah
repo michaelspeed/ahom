@@ -39,6 +39,7 @@ pub fn start(ck: &Checker, main: FnId) -> Work {
         beside: false,
         only_beside: HashSet::new(),
         ever_beside: HashSet::new(),
+        plain: HashMap::new(),
         known: HashMap::new(),
         known_for: Vec::new(),
         waiting: Vec::new(),
@@ -50,6 +51,7 @@ pub fn start(ck: &Checker, main: FnId) -> Work {
         main: 0,
     };
     let mut m = Mono { ck, w };
+    m.w.keeps |= (0..ck.fns.len()).any(|id| m.to_prove(id));
     for (i, imp) in ck.trait_impls.iter().enumerate() {
         m.w.implements.extend(imp.fns.values().map(|f| (*f, i)));
     }
@@ -68,14 +70,14 @@ pub fn start(ck: &Checker, main: FnId) -> Work {
     m.w.subjects = m.subjects();
     m.w.edges = m.edge_checks(main);
     m.w.proofs = m.proofs();
-    m.w.keeps |= !m.w.proofs.is_empty();
     m.w
 }
 
 /// Goes on until everything is there, or only functions are left whose bodies were not checked
 /// yet. Those are in `missing` then, and once they are checked, this can go on.
 ///
-/// This takes the code of functions out of `ck` where nothing else can need it.
+/// This takes the code of functions out of `ck` where nothing else can need it. If nobody wants the
+/// program, it only looks at the code and puts it back.
 pub fn go_on(ck: &mut Checker, mut w: Work) -> Result<Work, Diagnostic> {
     assert(ck.env.is_empty());
     w.missing.clear();
@@ -96,7 +98,9 @@ pub fn go_on(ck: &mut Checker, mut w: Work) -> Result<Work, Diagnostic> {
         };
         // Each function without type parameters is made once, or twice if it was only called from
         // code for native programs at first.
+        let keeps = w.keeps;
         let code = match &t {
+            Todo::Fn(_, id, _) if !keeps => ck.fns[*id].out.take(),
             Todo::Fn(
                 at,
                 id,
@@ -106,10 +110,12 @@ pub fn go_on(ck: &mut Checker, mut w: Work) -> Result<Work, Diagnostic> {
             _ => None,
         };
         let value = match &t {
+            Todo::Const(_, id, _) if !keeps => ck.consts[*id].out.take(),
             Todo::Const(_, id, args) if args.is_empty() => ck.consts[*id].out.take(),
             Todo::Const(_, id, _) => ck.consts[*id].out.clone(),
             _ => None,
         };
+        let mut back = (None, None);
         let mut m = Mono { ck: &*ck, w };
         match t {
             Todo::Fn(at, id, args) => {
@@ -128,18 +134,25 @@ pub fn go_on(ck: &mut Checker, mut w: Work) -> Result<Work, Diagnostic> {
                 m.contracts(&mut f, id, &args);
                 m.w.native |= f.foreign.is_some() && !m.w.beside;
                 m.w.beside = false;
-                f.std = m.ck.is_std(m.ck.fns[id].module);
-                f.prelude = m.ck.fns[id].module == crate::check::defs::PRELUDE;
-                f.marks = m.ck.marks(id);
-                f.export = m.ck.export(id).cloned();
-                if m.w.keeps {
+                if keeps {
+                    f.std = m.ck.is_std(m.ck.fns[id].module);
+                    f.prelude = m.ck.fns[id].module == crate::check::defs::PRELUDE;
+                    f.marks = m.ck.marks(id);
+                    f.export = m.ck.export(id).cloned();
                     m.w.fns[at] = Some(f);
+                } else {
+                    f.contracts.clear();
+                    back.0 = Some((id, f));
                 }
             }
             Todo::Const(at, id, args) => {
                 let mut c = value.expect("checked");
                 m.body(&mut c, &args);
-                m.w.consts[at] = Some(c);
+                if keeps {
+                    m.w.consts[at] = Some(c);
+                } else {
+                    back.1 = Some((id, c));
+                }
             }
             Todo::Invariant(at, id, args) => {
                 let c = m.contract(m.ck.adts[id].invariant.as_ref().expect("checked"), &args);
@@ -147,6 +160,12 @@ pub fn go_on(ck: &mut Checker, mut w: Work) -> Result<Work, Diagnostic> {
             }
         }
         w = m.w;
+        if let Some((id, f)) = back.0 {
+            ck.fns[id].out = Some(f);
+        }
+        if let Some((id, c)) = back.1 {
+            ck.consts[id].out = Some(c);
+        }
         if let Some(e) = w.error {
             return Err(e);
         }
@@ -236,7 +255,9 @@ pub struct Work {
     only_beside: HashSet<usize>,
     /// The ones that were in there at some time. Their code can be needed twice.
     ever_beside: HashSet<usize>,
-    /// What `ty` gave before, for these arguments.
+    /// What `ty` gave before in functions without type parameters.
+    plain: HashMap<Ty, Ty>,
+    /// The same for these arguments.
     known: HashMap<Ty, Ty>,
     known_for: Vec<Ty>,
     /// What needs a function that was not checked yet.
@@ -615,7 +636,19 @@ impl Mono {
 
     /// Still in terms of the checker's types, so that traits can be looked up.
     fn concrete(&self, ty: &Ty, args: &[Ty]) -> Ty {
-        self.reveal(&self.ck.normalize(&self.reveal(&ty.subst(args))))
+        // Most types are what they are.
+        let open = |t: &Ty| (match t {
+            Ty::Param(..) | Ty::Assoc(..) | Ty::Opaque(..) => true,
+            _ => false,
+        });
+        if !ty.any(open) {
+            return ty.clone();
+        }
+        let ty = ty.subst(args);
+        if !ty.any(open) {
+            return ty;
+        }
+        self.reveal(&self.ck.normalize(&self.reveal(&ty)))
     }
 
     /// Replaces `impl Trait` by the type behind it.
@@ -637,6 +670,15 @@ impl Mono {
             Ty::Tuple(ts) if ts.is_empty() => return ty.clone(),
             _ => {}
         }
+        if args.is_empty() {
+            if let Some(t) = self.w.plain.get(ty) {
+                return t.clone();
+            }
+            let out = self.concrete(ty, args);
+            let out = self.lower(&out);
+            self.w.plain.insert(ty.clone(), out.clone());
+            return out;
+        }
         if self.w.known_for[..] != *args {
             self.w.known.clear();
             self.w.known_for = args.to_vec();
@@ -649,6 +691,53 @@ impl Mono {
             self.w.known.insert(ty.clone(), out.clone());
         }
         out
+    }
+
+    /// The types without type arguments are the ones that are needed most often.
+    fn plain_adt(&mut self, id: AdtId) -> usize {
+        if let Some(Some(at)) = self.w.plain_adts.get(id) {
+            return *at;
+        }
+        let at = self.adt(id, Vec::new());
+        while self.w.plain_adts.len() <= id {
+            self.w.plain_adts.push(None);
+        }
+        self.w.plain_adts[id] = Some(at);
+        at
+    }
+
+    /// Like `make`, when nobody wants the type itself.
+    fn see(&mut self, ty: &Ty, args: &[Ty]) {
+        match ty {
+            Ty::Int(_)
+            | Ty::Float(_)
+            | Ty::Bool
+            | Ty::Char
+            | Ty::Str
+            | Ty::String
+            | Ty::Never
+            | Ty::Num(_) => {}
+            Ty::Ref(_, t) | Ty::Ptr(_, t) => self.see(t, args),
+            Ty::Slice(t)
+            | Ty::Vec(t)
+            | Ty::Box(t)
+            | Ty::Range(t)
+            | Ty::Iter(t) => self.see(t, args),
+            Ty::Tuple(ts) => ts.iter().for_each(|t| self.see(t, args)),
+            Ty::Adt(id, of) if of.is_empty() => {
+                self.plain_adt(*id);
+            }
+            _ => {
+                let known = if args.is_empty() {
+                    self.w.plain.contains_key(ty)
+                } else {
+                    self.w.known_for[..] == *args && self.w.known.contains_key(ty)
+                };
+                if !known {
+                    self.ty(ty, args);
+                }
+            }
+        }
     }
 
     /// Puts what `ty` gives in the place of a type. The usual parts of types need no look at what is
@@ -670,18 +759,7 @@ impl Mono {
             Ty::Tuple(ts) => ts.iter_mut().for_each(|t| self.make(t, args)),
             Ty::Adt(id, of) if of.is_empty() => {
                 let id = *id;
-                let at = match self.w.plain_adts.get(id) {
-                    Some(Some(at)) => *at,
-                    _ => {
-                        let at = self.adt(id, Vec::new());
-                        while self.w.plain_adts.len() <= id {
-                            self.w.plain_adts.push(None);
-                        }
-                        self.w.plain_adts[id] = Some(at);
-                        at
-                    }
-                };
-                *ty = Ty::Adt(at, Vec::new());
+                *ty = Ty::Adt(self.plain_adt(id), Vec::new());
             }
             _ => *ty = self.ty(ty, args),
         }
@@ -831,8 +909,17 @@ impl Mono {
         (id, args)
     }
 
+    /// What happens to each type in the code.
+    fn change(&mut self, ty: &mut Ty, args: &[Ty]) {
+        if self.w.keeps {
+            self.make(ty, args);
+        } else {
+            self.see(ty, args);
+        }
+    }
+
     fn body(&mut self, b: &mut Body, args: &[Ty]) {
-        b.ty = self.ty(&b.ty, args);
+        self.change(&mut b.ty, args);
         self.expr(&mut b.expr, args);
     }
 
@@ -844,7 +931,9 @@ impl Mono {
         }
     }
 
+    /// Goes through an expression. It only changes if somebody wants the code.
     fn expr(&mut self, e: &mut Expr, args: &[Ty]) {
+        let keeps = self.w.keeps;
         if let ExprKind::ToDyn(inner, at) = &mut e.kind
             && let Some(to) = self.leads_to(&e.ty, args)
             && let Some(from) = self.leads_to(&inner.ty, args)
@@ -861,7 +950,7 @@ impl Mono {
                 _ => self.table(&tr, &from),
             };
         }
-        self.make(&mut e.ty, args);
+        self.change(&mut e.ty, args);
         let native = match &e.kind {
             ExprKind::Cast(_) => (match e.ty {
                 Ty::Ptr(..) => true,
@@ -879,32 +968,48 @@ impl Mono {
             }
             ExprKind::FnValue(id, targs) => {
                 let targs = targs.iter().map(|t| self.concrete(t, args)).collect();
-                e.kind = ExprKind::FnValue(self.address(*id, targs), Vec::new());
+                let at = self.address(*id, targs);
+                if keeps {
+                    e.kind = ExprKind::FnValue(at, Vec::new());
+                }
             }
             ExprKind::Closure { id, captures, code } => {
-                let Ty::Closure(at, _) = e.ty else { panic("unreachable") };
                 if let Some(c) = code {
                     let ret = self.ck.closure_ret(*id).unwrap_or(c.body.ty.clone());
-                    c.ret = self.ty(&ret, args);
+                    let ret = self.ty(&ret, args);
+                    if keeps {
+                        c.ret = ret;
+                    }
                 }
-                *id = at;
-                captures.iter_mut().for_each(|c| c.ty = self.ty(&c.ty, args));
+                if let Ty::Closure(at, _) = e.ty && keeps {
+                    *id = at;
+                }
+                captures.iter_mut().for_each(|c| self.change(&mut c.ty, args));
             }
-            ExprKind::Param(i) => {
+            ExprKind::Param(i) if keeps => {
                 let Ty::Num(v) = args[*i] else { panic("unreachable") };
                 e.kind = ExprKind::Int(v);
             }
-            ExprKind::Static(id) => *id = self.constant(*id, Vec::new()),
+            ExprKind::Static(id) => {
+                let at = self.constant(*id, Vec::new());
+                if keeps {
+                    *id = at;
+                }
+            }
             ExprKind::Const(id, targs) => {
                 let targs = targs.iter().map(|t| self.concrete(t, args)).collect();
                 let (c, targs) = self.const_of(*id, targs);
-                e.kind = ExprKind::Const(self.constant(c, targs), Vec::new());
+                let at = self.constant(c, targs);
+                if keeps {
+                    e.kind = ExprKind::Const(at, Vec::new());
+                }
             }
             ExprKind::Adt { adt, base, .. } => {
-                let Ty::Adt(at, _) = e.ty else { panic("unreachable") };
-                *adt = at;
+                if let Ty::Adt(at, _) = e.ty && keeps {
+                    *adt = at;
+                }
                 for f in base.iter_mut().flat_map(|b| &mut b.fields) {
-                    f.1 = self.ty(&f.1, args);
+                    self.change(&mut f.1, args);
                 }
             }
             _ => {}
@@ -923,6 +1028,12 @@ impl Mono {
             },
         );
         self.w.beside = beside;
+        if !keeps {
+            if let Some(Callee::Fn(f, targs)) = call {
+                self.function(f, targs);
+            }
+            return;
+        }
         if let ExprKind::Builtin(Builtin::HostNumber, es) = &e.kind {
             let mut ty = &es[0].ty;
             while let Ty::Ref(_, t) = ty {
@@ -963,9 +1074,7 @@ impl Mono {
             None => {}
         }
         if let ExprKind::Closure { id, code, .. } = &mut e.kind {
-            if self.w.keeps {
-                self.w.closures[*id] = code.take().map(|c| *c);
-            }
+            self.w.closures[*id] = code.take().map(|c| *c);
         }
     }
 
@@ -996,8 +1105,8 @@ impl Mono {
     }
 
     fn pat(&mut self, p: &mut Pat, args: &[Ty]) {
-        self.make(&mut p.ty, args);
-        if let (PatKind::Variant(adt, ..), Ty::Adt(at, _)) = (&mut p.kind, &p.ty) {
+        self.change(&mut p.ty, args);
+        if let (PatKind::Variant(adt, ..), Ty::Adt(at, _)) = (&mut p.kind, &p.ty) && self.w.keeps {
             *adt = *at;
         }
         for c in p.children() {

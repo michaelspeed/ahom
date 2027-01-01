@@ -4052,7 +4052,7 @@ impl Body {
     /// What a closure looks like that has a trait because of `impl<F: Fn(A) -> B> Trait for F`.
     fn closure_for(&self, tr: usize) -> Option<(Vec<Ty>, Ty)> {
         for i in self.ck.impls_by_trait.get(tr)? {
-            let def = &self.ck.trait_impls[*i];
+            let def = &self.ck.trait_impls[i.1];
             let Ty::Param(..) = &def.ty else { continue };
             let call = def.preds.iter().find(|p| p.ty == def.ty && is_call(p.tr.id));
             let Some(p) = call else { continue };

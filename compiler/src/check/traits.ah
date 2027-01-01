@@ -163,6 +163,16 @@ fn kind(ty: &Ty) -> Option<u8> {
     })
 }
 
+/// What stands outermost in a type as a number: two types with different ones cannot fit. It is 0
+/// for a type that may turn out to be something else.
+pub fn head(ty: &Ty) -> usize {
+    match (ty, kind(ty)) {
+        (Ty::Adt(id, _), _) => 32 + id,
+        (_, Some(k)) => k as usize + 1,
+        (_, None) => 0,
+    }
+}
+
 /// Compares lists. Every part is visited, so that every parameter is bound.
 fn all(binds: &mut [Option<Ty>], xs: &[&Ty], ys: &[&Ty]) -> Fit {
     xs.iter().zip(ys).map(|(x, y)| fit(x, y, binds)).fold(Fit::Yes, least)
@@ -303,7 +313,7 @@ impl Checker {
     /// Every `impl` of a trait.
     pub fn with_trait(&self, id: TraitId) -> impl Iterator<Item = &ImplDef> {
         let all = self.impls_by_trait.get(id).into_iter().flatten();
-        all.map(move |i| &self.trait_impls[*i])
+        all.map(move |i| &self.trait_impls[i.1])
     }
 
     /// Like `solve`, but only looks at `impl`s.
@@ -314,7 +324,11 @@ impl Checker {
     fn impls_at(&self, ty: &Ty, tr: &TraitRef, depth: usize) -> Answer {
         let mut maybe = Vec::new();
         let Some(all) = self.impls_by_trait.get(tr.id) else { return Answer::No };
-        for i in all {
+        let wanted = head(ty);
+        for (head, i) in all {
+            if *head != wanted && *head != 0 && wanted != 0 {
+                continue;
+            }
             let (i, def) = (*i, &self.trait_impls[*i]);
             match self.try_impl(def, ty, tr, depth) {
                 (Fit::Yes, args) => return Answer::Yes(Source::Impl(i, args)),
@@ -885,8 +899,8 @@ impl Checker {
         let (tr, ty, span) = (def.of_trait.clone().unwrap(), def.ty.clone(), def.span);
         let (preds, generics) = (def.preds.clone(), def.generics);
         let name = self.show_trait(&tr);
-        for other in self.impls_by_trait[tr.id].iter().take_while(|i| **i < at) {
-            let other = &self.trait_impls[*other];
+        for other in self.impls_by_trait[tr.id].iter().map(|i| i.1).take_while(|i| *i < at) {
+            let other = &self.trait_impls[other];
             let o = other.of_trait.as_ref().unwrap();
             // The parameters of the two are unrelated.
             let mut all = Vec::from([(&other.ty, &ty)]);
