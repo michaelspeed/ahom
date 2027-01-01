@@ -1055,6 +1055,36 @@ impl Flow {
         }
     }
 
+    /// Uses a function as a value. Whoever calls it only knows the types of its parameters, and
+    /// takes every reference in them for one of its own.
+    pub fn fn_value(&mut self, id: FnId, targs: &[Ty], span: Span) {
+        if targs.is_empty() {
+            return;
+        }
+        let ck = self.ck;
+        let f = &ck.fns[id];
+        if f.params.iter().any(|decl| self.late_in(decl, targs)) || self.call_lends(id, targs) {
+            self.short.push(span);
+            return;
+        }
+        let tys: Vec<Ty> = f.params.iter().map(|t| ck.normalize(&t.subst(targs))).collect();
+        let args: Vec<Regs> = tys.iter().map(|t| self.fresh(t)).collect();
+        let ret = ck.normalize(&f.ret.subst(targs));
+        self.call(id, targs, &args, &tys, &ret);
+        // What a type parameter stands for here has one length, wherever it is.
+        let mut own = Vec::new();
+        for (t, regs) in tys.iter().zip(&args) {
+            let long = self.from_params(t);
+            own.extend(regs.iter().zip(long).filter(|r| !r.1).map(|r| *r.0));
+        }
+        if own.len() > 1
+                && own.iter().any(|a| self.reached(*a).iter().any(|r| r != a && own.contains(r))) {
+            let message = "`{f.name}` can put what one parameter gives into another, and a function value does not say that";
+            let d = Diagnostic::error("E0409", span, message).help("pass a closure that calls it");
+            self.diags.push(d);
+        }
+    }
+
     /// Calls a function with `args`, whose types are `tys`. Gives the regions of the result.
     pub fn call(&mut self, id: FnId, targs: &[Ty], args: &[Regs], tys: &[Ty], ret: &Ty) -> Regs {
         let fresh = targs.iter().map(|t| self.fresh(t)).collect();
@@ -1594,6 +1624,11 @@ impl Flow {
                     Ty::Adt(id, args) if !args.is_empty() && puts_in(ck, *id).0 => {
                         found.extend(args.iter().cloned());
                     }
+                    // Whoever has a function can give it something.
+                    Ty::Fn(ps, _) => found.extend(ps.iter().cloned()),
+                    Ty::Dyn(tr, _) if (FN..=FN_ONCE).contains(&tr.id) => {
+                        found.extend(tr.args.iter().cloned());
+                    }
                     Ty::Opaque(..) => {
                         for p in ck.own_bounds(t) {
                             found.extend(p.tr.args.iter().cloned());
@@ -1621,7 +1656,9 @@ impl Flow {
         }
         let preds = f.all_preds();
         preds.iter().any(|p| {
-            p.tr.args.iter().any(|t| self.lends(t, tys))
+            // What other traits do with what they name is not known, such as `Into`.
+            let calls = (FN..=FN_ONCE).contains(&p.tr.id);
+            p.tr.args.iter().any(|t| self.lends(t, tys) || !calls && self.late_in(t, tys))
                 || p.assoc.iter().any(|a| self.late_in(&a.1, tys))
         })
     }
@@ -1643,6 +1680,19 @@ impl Flow {
     pub fn gives_late(&mut self, decl: &Ty, tys: &[Ty], e: &Expr) -> bool {
         if tys.is_empty() || !self.late_in(decl, tys) {
             return false;
+        }
+        // A function that gets other functions could give them one like that.
+        let mut of = decl;
+        while let Ty::Ref(_, t) | Ty::Box(t) = of {
+            of = t;
+        }
+        let gets = match of {
+            Ty::Fn(ps, _) => &ps[..],
+            Ty::Dyn(tr, _) => &tr.args[..],
+            _ => &tys[..0],
+        };
+        if gets.iter().any(|t| self.lends(t, tys)) {
+            return true;
         }
         let mut at = e;
         loop {

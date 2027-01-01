@@ -36,6 +36,21 @@ pub const UNBOX: usize = usize::MAX;
 pub const DEREF: usize = usize::MAX - 1;
 pub const INDEX: usize = usize::MAX - 2;
 
+/// Steps from here on lead to one item that a pattern such as `[a, .., b]` names. The pattern has a
+/// number of its own, as only the items of the same one are known to be different.
+const ITEMS: usize = 1 << 60;
+/// The most items that are told apart.
+const MANY_ITEMS: usize = 1 << 15;
+
+pub fn is_item(step: usize) -> bool {
+    step >> 60 == 1
+}
+
+/// Whether two steps lead to different items of one list.
+pub fn apart_items(a: usize, b: usize) -> bool {
+    is_item(a) && is_item(b) && a != b && a >> 16 == b >> 16
+}
+
 /// Variables from here on hold values that have no name in the source.
 pub const UNNAMED: LocalId = 1 << 32;
 
@@ -118,6 +133,8 @@ pub struct Flow {
     pub ck: &Checker,
     pub shared: &Shared,
     pub blocks: Vec<Block>,
+    /// How many patterns for lists there were so far.
+    patterns: usize,
     at: usize,
     loops: Vec<Loop>,
     /// The variables that end with each block of the source around the current point.
@@ -215,6 +232,7 @@ impl Flow {
             blocks: Vec::from([Block::default()]),
             at: 0,
             loops: Vec::new(),
+            patterns: 0,
             scopes: Vec::from([Vec::new()]),
             fixed: BTreeSet::new(),
             diags: Vec::new(),
@@ -418,7 +436,7 @@ impl Flow {
     fn part(&self, p: &Place, step: usize, regs: Regs) -> Place {
         let mut out = p.clone();
         out.path.push(step);
-        if p.exact == p.path.len() && step != DEREF && step != INDEX {
+        if p.exact == p.path.len() && step != DEREF && step != INDEX && !is_item(step) {
             out.exact += 1;
         }
         out.regs = regs;
@@ -653,6 +671,10 @@ impl Flow {
                 }
                 let out = self.call(*id, targs, &vs, &tys, &ty);
                 self.returned(&ty, out)
+            }
+            ExprKind::FnValue(id, targs) => {
+                self.fn_value(*id, targs, span);
+                self.fresh(&ty)
             }
             ExprKind::Builtin(tir::Builtin::SizeOf, _) => Vec::new(),
             ExprKind::Builtin(b, args) => {
@@ -1289,7 +1311,15 @@ impl Flow {
                 let back = back.iter().flat_map(
                     |(middle, back)| middle.iter().map(|m| &**m).chain(back),
                 );
-                front.iter().chain(back).map(|s| (s, self.part(p, INDEX, p.regs.clone()))).collect()
+                let known = !p.path.contains(&INDEX) && front.len() + 1 < MANY_ITEMS;
+                self.patterns += 1;
+                let first = ITEMS | self.patterns << 16;
+                let each = front.iter().chain(back).enumerate();
+                each.map(|(i, s)| {
+                    // After an index, the same pattern can see the same items at another place.
+                    let step = if known && i < MANY_ITEMS { first | i } else { INDEX };
+                    (s, self.part(p, step, p.regs.clone()))
+                }).collect()
             }
             _ => Vec::new(),
         }

@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use crate::check::repeat;
-use crate::check::flow::{Act, DEREF, Flow, INDEX, Kind, UNBOX, UNNAMED};
+use crate::check::flow::{Act, DEREF, Flow, INDEX, Kind, UNBOX, UNNAMED, apart_items, is_item};
 use crate::check::region::Region;
 use crate::diag::Diagnostic;
 use crate::source::Span;
@@ -308,7 +308,7 @@ impl Flow {
                 // The old value is gone, and with it what was borrowed through it.
                 for (l, loan) in self.loans.iter().enumerate() {
                     let same = loan.root == act.root && loan.path.starts_with(&act.path);
-                    if same && !act.path.contains(&INDEX) {
+                    if same && !act.path.iter().any(|s| *s == INDEX || is_item(*s)) {
                         s.unset(l);
                     }
                 }
@@ -371,10 +371,10 @@ impl Flow {
         }
         let special = |s: usize| (match s {
             UNBOX | DEREF | INDEX => true,
-            _ => false,
+            _ => is_item(s),
         });
         for (a, b) in act.path.iter().zip(&loan.path) {
-            if a != b && !special(*a) && !special(*b) {
+            if a != b && !special(*a) && !special(*b) || apart_items(*a, *b) {
                 return false;
             }
         }
