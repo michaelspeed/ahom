@@ -118,3 +118,57 @@ fn main() {
     m.clear();
     println("{first:?}");
 }
+
+//# tree_from_both_ends: run
+use std::collections::BTreeMap;
+
+fn main() {
+    let mut x = 7u64;
+    for n in [0u64, 1, 5, 150, 400] {
+        let mut m: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut all: Vec<u64> = Vec::new();
+        for i in 0..n {
+            m.insert(i * 2, i);
+            all.push(i * 2);
+        }
+        for round in 0..24 {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let (a, b) = ((x >> 33) % (2 * n + 3), (x >> 13) % (2 * n + 3));
+            let want: Vec<u64> = all.iter().filter(|k| a <= **k && **k < b).map(|k| *k).collect();
+            let mut it = if round == 0 { m.iter() } else { m.range(a..b) };
+            let want = if round == 0 { all.clone() } else { want };
+            let (mut low, mut high) = (0, want.len());
+            let mut turn = x;
+            loop {
+                assert(it.len() == high - low);
+                turn = turn.rotate_left(1);
+                let back = match round % 3 {
+                    0 => turn & 1 == 1,
+                    1 => false,
+                    _ => true,
+                };
+                let got = if back { it.next_back() } else { it.next() };
+                if low == high {
+                    assert(got.is_none() && it.next().is_none() && it.next_back().is_none());
+                    break;
+                }
+                let k = if back { high - 1 } else { low };
+                if back {
+                    high -= 1;
+                } else {
+                    low += 1;
+                }
+                assert(*got.unwrap().0 == want[k]);
+            }
+        }
+    }
+    let mut a: Vec<String> = (0..40).map(|i| i.to_string()).collect();
+    let mut b: Vec<String> = (40..90).map(|i| i.to_string()).collect();
+    a.append(&mut b);
+    b.push("x".to_string());
+    a.append(&mut b);
+    assert(b.is_empty() && a.len() == 91 && a[89] == "89" && a[90] == "x");
+    println("same");
+}
+
+//= same

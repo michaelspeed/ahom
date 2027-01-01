@@ -995,7 +995,7 @@ impl<K, V> BTreeMap<K, V> {
 
     /// The keys and values, the smallest key first.
     pub fn iter(&self) -> Sorted<K, V> {
-        Sorted { parts: &self.parts, part: 0, at: 0, to: self.parts.len(), to_at: 0 }
+        between(&self.parts, (0, 0), (self.parts.len(), 0))
     }
 
     pub fn keys(&self) -> SortedKeys<K, V> {
@@ -1215,7 +1215,7 @@ impl<K: Ord, V> BTreeMap<K, V> {
     /// The entries whose keys are not smaller than `key`, in their order.
     pub fn starting_at(&self, key: &K) -> Sorted<K, V> from self {
         let (part, at) = self.place(key, false);
-        Sorted { parts: &self.parts, part, at, to: self.parts.len(), to_at: 0 }
+        between(&self.parts, (part, at), (self.parts.len(), 0))
     }
 
     /// The entry with the largest key that is smaller than `key`.
@@ -1252,7 +1252,7 @@ impl<K: Whole, V> BTreeMap<K, V> {
             Some(key) => self.place(&key, keys.is_inclusive()),
             None => (self.parts.len(), 0),
         };
-        Sorted { parts: &self.parts, part, at, to, to_at }
+        between(&self.parts, (part, at), (to, to_at))
     }
 }
 
@@ -1466,15 +1466,39 @@ impl<K, V> IntoIterator for &mut BTreeMap<K, V> {
 pub struct Sorted<K, V> {
     parts: &Vec<Vec<(K, V)>>,
     part: usize,
+    /// The entries of this part that belong to it, and the place of the next one there.
+    now: Option<&[(K, V)]>,
     at: usize,
     /// The place of the first entry that does not belong to it.
     to: usize,
     to_at: usize,
 }
 
+/// The entries from one place up to another one.
+fn between<
+    K,
+    V,
+>(parts: &Vec<Vec<(K, V)>>, from: (usize, usize), end: (usize, usize)) -> Sorted<K, V> {
+    let ((part, at), (to, to_at)) = (from, end);
+    if part > to || part == to && at >= to_at {
+        return Sorted { parts, part: to, now: None, at: 0, to, to_at: 0 };
+    }
+    let now = if part < to { &parts[part][..] } else { &parts[to][..to_at] };
+    Sorted { parts, part, now: Some(now), at, to, to_at }
+}
+
 impl<K, V> Sorted<K, V> {
-    fn at_end(&self) -> bool {
-        self.part > self.to || self.part == self.to && self.at >= self.to_at
+    /// Goes on to the next part, if there is one.
+    fn go_on(&mut self) -> bool {
+        let parts = self.parts;
+        if self.part >= self.to || self.part + 1 == self.to && self.to_at == 0 {
+            return false;
+        }
+        self.part += 1;
+        self.at = 0;
+        let end = if self.part < self.to { parts[self.part].len() } else { self.to_at };
+        self.now = Some(&parts[self.part][..end]);
+        true
     }
 }
 
@@ -1482,32 +1506,38 @@ impl<K, V> Iterator for Sorted<K, V> {
     type Item = (&K, &V);
 
     fn next(&mut self) -> Option<(&K, &V)> {
-        if self.at_end() {
-            return None;
+        loop {
+            if let Some(now) = self.now {
+                if self.at < now.len() {
+                    let e = &now[self.at];
+                    self.at += 1;
+                    return Some((&e.0, &e.1));
+                }
+            }
+            if !self.go_on() {
+                return None;
+            }
         }
-        let parts = self.parts;
-        let p = &parts[self.part];
-        let e = &p[self.at];
-        self.at += 1;
-        if self.at == p.len() {
-            self.at = 0;
-            self.part += 1;
-        }
-        Some((&e.0, &e.1))
     }
 }
 
 impl<K, V> DoubleEndedIterator for Sorted<K, V> {
     fn next_back(&mut self) -> Option<(&K, &V)> {
-        if self.at_end() {
-            return None;
-        }
         let parts = self.parts;
         if self.to_at == 0 {
+            if self.part >= self.to {
+                return None;
+            }
             self.to -= 1;
             self.to_at = parts[self.to].len();
         }
+        if self.part == self.to && self.at >= self.to_at {
+            return None;
+        }
         self.to_at -= 1;
+        if self.part == self.to {
+            self.now = Some(&parts[self.to][..self.to_at]);
+        }
         let e = &parts[self.to][self.to_at];
         Some((&e.0, &e.1))
     }
@@ -1515,11 +1545,12 @@ impl<K, V> DoubleEndedIterator for Sorted<K, V> {
 
 impl<K, V> ExactSizeIterator for Sorted<K, V> {
     fn len(&self) -> usize {
-        if self.at_end() {
-            return 0;
+        let here = self.now.map_or(0, |now| now.len() - self.at);
+        if self.part >= self.to {
+            return here;
         }
-        let whole: usize = self.parts[self.part..self.to].iter().map(|p| p.len()).sum();
-        whole + self.to_at - self.at
+        let whole: usize = self.parts[self.part + 1..self.to].iter().map(|p| p.len()).sum();
+        here + whole + self.to_at
     }
 }
 
