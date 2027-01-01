@@ -13,7 +13,7 @@ use crate::check::traits::{Answer, Source as From};
 use crate::check::ty::{AdtId, FN, FN_ONCE, ITERATOR, TraitRef, Ty};
 use crate::diag::Diagnostic;
 use crate::source::Span;
-use std::sync::Lock;
+use std::sync::{Atomic, Lock};
 use crate::ast;
 
 pub type Region = usize;
@@ -35,7 +35,9 @@ pub enum Slot {
 pub struct Shared {
     /// For each closure, the slots that its code links.
     pub closures: Lock<HashMap<usize, Vec<(Slot, Slot)>>>,
-    shapes: Lock<HashMap<AdtId, Shape>>,
+    /// The `Shape` of each type as a number, or 0 if nobody asked yet. Many tasks ask at the same
+    /// time, and all find out the same.
+    shapes: Vec<Atomic<u8>>,
     /// The trait function behind each function of a trait's `impl`.
     pub wanted: HashMap<FnId, FnId>,
     /// Whether the program has linear types at all.
@@ -58,6 +60,19 @@ struct Shape {
 }
 
 impl Shape {
+    fn to_bits(self) -> u8 {
+        1
+            | (self.refs as u8) << 1
+            | (self.firm as u8) << 2
+            | (self.holder as u8) << 3
+            | (self.exact as u8) << 4
+    }
+
+    fn from_bits(n: u8) -> Shape {
+        let has = |i: u32| n >> i & 1 == 1;
+        Shape { refs: has(1), firm: has(2), holder: has(3), exact: has(4) }
+    }
+
     /// How many slots its own references have.
     pub fn own(self) -> usize {
         self.refs as usize + self.holder as usize
@@ -362,6 +377,7 @@ impl Shared {
     pub fn new(ck: &Checker) -> Shared {
         let mut out = Shared::default();
         out.has_linear = ck.adts.iter().any(|a| a.linear);
+        out.shapes = (0..ck.adts.len()).map(|_| Atomic::new(0)).collect();
         for i in &ck.trait_impls {
             let Some(tr) = &i.of_trait else { continue };
             for (name, id) in &i.fns {
@@ -374,8 +390,9 @@ impl Shared {
     }
 
     pub fn shape(&self, ck: &Checker, id: AdtId) -> Shape {
-        if let Some(s) = self.shapes.with(|all| all.get(&id).copied()) {
-            return s;
+        let known = self.shapes[id].load();
+        if known > 0 {
+            return Shape::from_bits(known);
         }
         let (exact, firm) = puts_in(ck, id);
         let mut s = Shape { exact, firm, ..Shape::default() };
@@ -390,7 +407,7 @@ impl Shared {
             }
             i += 1;
         }
-        self.shapes.with(|all| all.insert(id, s));
+        self.shapes[id].store(s.to_bits());
         s
     }
 
