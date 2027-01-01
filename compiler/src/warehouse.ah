@@ -1,6 +1,6 @@
 //! Packages from a warehouse, each version of which is once on this computer, for all programs.
 //!
-//! A warehouse holds only plain files, so it can be a folder:
+//! A warehouse holds only plain files. It is a folder, or a server with these paths:
 //! - `index/NAME` has a line for each version: the version, the sum of its archive, what programs
 //!   have to allow, what it uses itself, and whether it was withdrawn. `-` stands for nothing.
 //! - `archives/SUM.tar.gz` is a version, named by the SHA-256 of these bytes.
@@ -8,6 +8,7 @@
 
 use crate::diag::Diagnostic;
 use crate::package::{self, MANIFEST, Manifest, Origin, is_file, is_name};
+use crate::remote::{Place, place};
 use crate::source::SourceMap;
 use crate::version::{self, Chosen, Range, Release, Version, Wanted};
 use std::crypto::{hex, sha256};
@@ -19,25 +20,19 @@ use std::path;
 use std::process::{Command, Programs};
 use std::random::Random;
 use std::tar;
+use std::time::Clock;
 
 /// How large the files of a package can be, packed and not.
 pub const MOST_PACKED: usize = 10 << 20;
 pub const MOST: usize = 50 << 20;
+/// How the folders start that are not whole yet. The day follows.
+pub const NEW: &str = ".new-";
 /// In the folder of a version, the sum of the archive that it came from.
 const SUM: &str = ".sum";
-
-/// Where the warehouse is.
-pub fn place() -> Result<String, String> needs { Env, Files } {
-    let Some(p) = Env::var("AHOM_WAREHOUSE").filter(|p| !p.is_empty()) else {
-        return Err(
-            "there is no public warehouse yet; `AHOM_WAREHOUSE` can name a folder that is one".to_string(),
-        );
-    };
-    if !Files::is_folder(&p) {
-        return Err("there is no folder {p}, which `AHOM_WAREHOUSE` names");
-    }
-    Ok(p)
-}
+/// In the same folder, the day on which a program used it last.
+const USED: &str = ".used";
+/// Versions that no program used for so many days can go.
+const KEEPS: i64 = 90;
 
 /// The folder with all versions that are on this computer.
 pub fn store() -> Result<String, String> needs { Env } {
@@ -84,25 +79,21 @@ fn release(line: &str) -> Option<Release> {
     })
 }
 
-fn line(r: &Release) -> String {
+pub fn line(r: &Release) -> String {
     let needs: Vec<String> = r.needs.iter().map(|n| "{n.0}:{n.1.text()}").collect();
     let state = if r.withdrawn { "withdrawn" } else { "-" };
     "{r.version.text()} {r.sum} {words(&r.asks)} {words(&needs)} {state}\n"
 }
 
 /// All versions of a package in the warehouse, or none if there is no such package.
-pub fn releases(from: &str, name: &str) -> Result<Vec<Release>, String> needs { Files } {
-    let path = path::join(&path::join(from, "index"), name);
-    if !is_name(name) || !is_file(&path) {
+pub fn releases(from: &Place, name: &str) -> Result<Vec<Release>, String> needs { Files } {
+    if !is_name(name) {
         return Ok(Vec::new());
     }
-    let text = match try { read_text(&path)? } {
-        Ok(t) => t,
-        Err(e) => return Err("cannot read {path}: {e}"),
-    };
+    let Some(text) = from.text(&"index/{name}")? else { return Ok(Vec::new()) };
     let mut out = Vec::new();
     for l in text.lines() {
-        out.push(release(l).ok_or("{path} is damaged")?);
+        out.push(release(l).ok_or("{from.name()}/index/{name} is damaged")?);
     }
     Ok(out)
 }
@@ -229,6 +220,9 @@ pub fn folder(
     let version = c.version.text();
     let dir = path::join(&of, &version);
     if has(&dir, &c.sum) {
+        if fetch {
+            note_use(&dir);
+        }
         return Ok(dir);
     }
     if Files::is_folder(&dir) {
@@ -240,24 +234,18 @@ pub fn folder(
         return Err("{c.name} {version} is not here yet; `ahom check` fetches it");
     }
     let from = place()?;
-    let path = path::join(&path::join(&from, "archives"), &"{c.sum}.tar.gz");
     eprintln("fetching {c.name} {version}");
-    let packed = match try { Files::read(&path)? } {
-        Ok(b) => b,
-        Err(e) => return Err("cannot read {path}: {e}"),
-    };
+    let found = from.read(&"archives/{c.sum}.tar.gz", MOST_PACKED)?;
+    let packed = found.ok_or("the warehouse no longer has the archive of {c.name} {version}")?;
     let files = unpack(c, &packed)?;
     // Several programs may do this at the same time, and each one only sees a whole folder.
-    let new = path::join(&of, ".new-{Random::next()}");
+    let new = path::join(&of, &"{NEW}{today()}-{Random::next()}");
+    let laid = lay(&new, &files);
     let made = try {
-        for f in &files {
-            let to = path::join(&new, &f.path);
-            Files::make_folder(path::parent(&to).unwrap_or(&new))?;
-            Files::write(&to, &f.bytes)?;
-        }
         write_text(&path::join(&new, SUM), &c.sum)?;
+        write_text(&path::join(&new, USED), &today().to_string())?;
     };
-    let made = made.map_err(|e| "cannot unpack {c.name} {version}: {e}");
+    let made = laid.and(made.map_err(|e| "cannot unpack {c.name} {version}: {e}"));
     if made.is_ok() {
         keep(&new, &files);
         // If another program was faster, its folder is as good.
@@ -279,6 +267,15 @@ fn unpack(c: &Chosen, packed: &[u8]) -> Result<Vec<tar::Entry>, String> {
     if hex(&sha256(packed)) != c.sum {
         return Err("the archive of {what} is not the one that was published");
     }
+    let (m, files) = opened(packed, &what)?;
+    if m.name != c.name || m.version != c.version.text() {
+        return Err("the archive of {what} holds something else");
+    }
+    Ok(files)
+}
+
+/// What is in the archive of a package.
+pub fn opened(packed: &[u8], what: &str) -> Result<(Manifest, Vec<tar::Entry>), String> {
     if packed.len() > MOST_PACKED {
         return Err("the archive of {what} is too large");
     }
@@ -295,11 +292,89 @@ fn unpack(c: &Chosen, packed: &[u8]) -> Result<Vec<tar::Entry>, String> {
     };
     let text = String::from_utf8(&m.bytes).unwrap_or(String::new());
     let (mut map, mut diags) = (SourceMap::new(), Vec::new());
-    let m = package::read(MANIFEST, text, &mut map, &mut diags);
-    if !m.is_some_and(|m| m.name == c.name && m.version == c.version.text()) {
-        return Err("the archive of {what} holds something else");
+    match package::read(MANIFEST, text, &mut map, &mut diags) {
+        Some(m) => Ok((m, files)),
+        None => Err(said(&diags, &map)),
     }
-    Ok(files)
+}
+
+/// Writes files into a folder.
+pub fn lay(dir: &str, files: &[tar::Entry]) -> Result<(), String> needs { Files } {
+    let made = try {
+        for f in files {
+            let to = f.path.split("/").fold(dir.to_string(), |at, part| path::join(&at, part));
+            Files::make_folder(path::parent(&to).unwrap_or(dir))?;
+            Files::write(&to, &f.bytes)?;
+        }
+    };
+    made.map_err(|e| "cannot write into {dir}: {e}")
+}
+
+/// Lets only this user read a file. On Windows, the folder of a user is private already.
+pub fn make_private(file: &str) needs { Programs } {
+    if system() != "windows" {
+        run(path::parent(file).unwrap_or("."), "chmod", &["600", file]);
+    }
+}
+
+/// The number of this day, counted from 1970.
+pub fn today() -> i64 {
+    provide { Clock::host } {
+        Clock::now() / 86400000
+    }
+}
+
+/// Notes that a program uses a version. That is for `clean` only, so it is fine if it does not work.
+fn note_use(dir: &str) needs { Files } {
+    let (file, day) = (path::join(dir, USED), today().to_string());
+    if (try { read_text(&file)? }.ok()) != Some(day.clone()) {
+        let _ = try { write_text(&file, &day)? };
+    }
+}
+
+/// Removes versions that no program used for a long time, and what was never finished. Gives the
+/// names of the versions.
+pub fn clean() -> Result<Vec<String>, String> needs { Env, Files, Programs } {
+    let (store, day) = (store()?, today());
+    let folders = |dir: &str| (try { Files::list(dir)? }).unwrap_or(Vec::new());
+    let mut out = Vec::new();
+    for name in folders(&store) {
+        let of = path::join(&store, &name);
+        if let Some(rest) = name.strip_prefix(NEW) {
+            if is_old(rest, day) {
+                remove(&of);
+            }
+            continue;
+        }
+        for version in folders(&of) {
+            let dir = path::join(&of, &version);
+            if let Some(rest) = version.strip_prefix(NEW) {
+                if is_old(rest, day) {
+                    remove(&dir);
+                }
+                continue;
+            }
+            let used = try { read_text(&path::join(&dir, USED))? }.ok();
+            let used = used.and_then(|t| t.trim().parse::<i64>());
+            match used {
+                Some(u) if u + KEEPS < day => {
+                    remove(&dir);
+                    if Files::exists(&dir) {
+                        return Err("cannot remove {dir}");
+                    }
+                    out.push("{name} {version}");
+                }
+                Some(_) => {}
+                None => note_use(&dir),
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether an unfinished folder is from before yesterday, so that nobody works on it.
+fn is_old(rest: &str, day: i64) -> bool {
+    rest.split("-").next().and_then(|d| d.parse::<i64>()).is_some_and(|d| d + 1 < day)
 }
 
 /// Makes files read-only, so that nobody changes them for all programs by accident.
@@ -327,6 +402,10 @@ fn run(dir: &str, program: &str, args: &[&str]) needs { Programs } {
     let _ = try { Programs::run(&command)? };
 }
 
-pub fn remove(dir: &str) needs { Files } {
+pub fn remove(dir: &str) needs { Files, Programs } {
+    // Windows does not remove files that are read-only.
+    if system() == "windows" {
+        run(dir, "attrib", &["-R", "/S"]);
+    }
     let _ = try { Files::remove_all(dir)? };
 }

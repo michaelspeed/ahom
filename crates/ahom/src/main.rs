@@ -30,7 +30,7 @@ Commands:
                           although the version does not allow that
   doc [PATH] [-o FILE]    make a page about a library; `ahom doc --std` is about `std`
   fmt [--check] PATH...   rewrite files in the standard layout; --check only lists them
-  update [PATH]           take the newest commits of the packages that a package uses
+  update [PATH]           take the newest versions and commits of the packages that are used
   lsp                     talk to an editor over standard input and output
 
 PATH is a source file, or a folder that holds `src/main.ah`, `main.ah` or `src/lib.ah`.

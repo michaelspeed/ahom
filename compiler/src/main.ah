@@ -15,6 +15,7 @@ mod native;
 mod package;
 mod parallel;
 mod parser;
+mod remote;
 mod source;
 mod tools;
 mod verify;

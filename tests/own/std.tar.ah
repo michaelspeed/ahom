@@ -58,7 +58,17 @@ fn named(path: &str) -> Vec<u8> {
 }
 
 fn main() {
-    for path in ["../up", "/etc/passwd", "a/../../b", "a//b", "C:evil", "a\\b", "nul.txt", "x/", "."] {
+    for path in [
+        "../up",
+        "/etc/passwd",
+        "a/../../b",
+        "a//b",
+        "C:evil",
+        "a\\b",
+        "nul.txt",
+        "x/",
+        ".",
+    ] {
         println("{read(&named(path)).unwrap_err()}");
     }
     println("{read(&named("a/b")).unwrap()[0].path}");

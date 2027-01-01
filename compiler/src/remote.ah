@@ -1,0 +1,167 @@
+//! Talks to a warehouse, which is a folder or a server. Both have the same files at the same paths.
+
+use crate::package::is_file;
+use std::env::Env;
+use std::fs::Files;
+use std::http::{Client, HttpError, Request, Response};
+use std::json::Json;
+use std::net::Net;
+use std::path;
+use std::process::{Command, Programs};
+use std::env::system;
+
+pub enum Place {
+    Folder(String),
+    /// The start of its addresses, without a `/` at the end.
+    Server(String),
+}
+
+/// Whether this is the address of a server that can be trusted with a token: others cannot read
+/// along, or it is on this computer.
+pub fn is_address(text: &str) -> bool {
+    let odd = |c: char| !c.is_ascii_alphanumeric() && !"-._~:/?&=%[]".chars().any(|o| o == c);
+    if text.chars().any(odd) {
+        return false;
+    }
+    if text.strip_prefix("https://").is_some_and(|rest| !rest.is_empty()) {
+        return true;
+    }
+    ["http://127.0.0.1", "http://localhost", "http://[::1]"].iter().any(|own| {
+        let rest = text.strip_prefix(*own);
+        rest.is_some_and(|r| r.is_empty() || r.starts_with(":") || r.starts_with("/"))
+    })
+}
+
+/// Where the warehouse is.
+pub fn place() -> Result<Place, String> needs { Env, Files } {
+    let Some(p) = Env::var("AHOM_WAREHOUSE").filter(|p| !p.is_empty()) else {
+        return Err(
+            "there is no public warehouse yet; `AHOM_WAREHOUSE` can name the folder or the address \
+             of another one".to_string(),
+        );
+    };
+    if p.starts_with("http://") || p.starts_with("https://") {
+        if !is_address(&p) {
+            return Err("{p} is not an address that starts with `https://`");
+        }
+        return Ok(Place::Server(p.trim_end_matches("/").to_string()));
+    }
+    if !Files::is_folder(&p) {
+        return Err("there is no folder {p}, which `AHOM_WAREHOUSE` names");
+    }
+    Ok(Place::Folder(p))
+}
+
+/// A text from somebody else, without what could confuse a terminal.
+pub fn plain(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if !c.is_control() || c == '\n' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+impl Place {
+    pub fn name(&self) -> &str from self {
+        match self {
+            Place::Folder(p) | Place::Server(p) => p.as_str(),
+        }
+    }
+
+    /// The bytes of a file, such as `index/shapes`, or nothing if there is none.
+    pub fn read(&self, file: &str, most: usize) -> Result<Option<Vec<u8>>, String> needs { Files } {
+        let server = match self {
+            Place::Server(s) => s,
+            Place::Folder(dir) => {
+                let path = file.split("/").fold(dir.to_string(), |at, part| path::join(&at, part));
+                if !is_file(&path) {
+                    return Ok(None);
+                }
+                let bytes = try { Files::read(&path)? };
+                return bytes.map(|b| Some(b)).map_err(|e| "cannot read {path}: {e}");
+            }
+        };
+        let address = "{server}/{file}";
+        let got = provide { Net::host } {
+            try { download(&address, most)? }
+        };
+        match got {
+            Ok((200, bytes)) => Ok(Some(bytes)),
+            Ok((404, _)) => Ok(None),
+            Ok((status, _)) => Err("{address} answers with {status}"),
+            Err(e) => Err("cannot read {address}: {e}"),
+        }
+    }
+
+    /// The same for a text.
+    pub fn text(&self, file: &str) -> Result<Option<String>, String> needs { Files } {
+        match self.read(file, 20 << 20)? {
+            None => Ok(None),
+            Some(bytes) => match String::from_utf8(&bytes) {
+                Some(t) => Ok(Some(t)),
+                None => Err("{self.name()}/{file} is no text"),
+            },
+        }
+    }
+}
+
+fn download(address: &str, most: usize) -> (u16, Vec<u8>) needs { Net } fails { HttpError } {
+    let mut answer = Client::new().open(address, &Request::get("/"))?;
+    let mut out = Vec::new();
+    while let Some(part) = answer.part()? {
+        if part.len() > most - out.len() {
+            fail HttpError::TooLarge;
+        }
+        out.extend_from_slice(&part);
+    }
+    (answer.status, out)
+}
+
+/// Asks a server to do something. The token only goes to this address, and never to one that an
+/// answer names.
+pub fn ask(
+    server: &str,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: &[u8],
+) -> Result<(u16, Json), String> {
+    let address = "{server}{path}";
+    let mut request = Request::new(method, "/").with_body(body);
+    if let Some(t) = token {
+        request = request.with_header("Authorization", &"Bearer {t}");
+    }
+    let mut client = Client::new();
+    client.redirects = 0;
+    // A package is checked while this waits.
+    client.patience = 180000;
+    let got: Result<Response, HttpError> = provide { Net::host } {
+        try { client.send(&address, &request)? }
+    };
+    let answer = got.map_err(|e| "cannot reach {server}: {e}")?;
+    let text = answer.body_text().unwrap_or(String::new());
+    let found = (try { Json::parse(&text)? }).unwrap_or(Json::Null);
+    if answer.status < 200 || answer.status > 299 {
+        let message = match found.get("error").as_str() {
+            Some(e) => plain(e),
+            None => "{server} answers with {answer.status}",
+        };
+        return Err(message);
+    }
+    Ok((answer.status, found))
+}
+
+/// Shows a page in the browser. It is fine if that does not work.
+pub fn show(address: &str) needs { Programs } {
+    if !is_address(address) {
+        return;
+    }
+    let command = match system() {
+        "macos" => Command::new("open", &[address]),
+        "windows" => Command::new("rundll32", &["url.dll,FileProtocolHandler", address]),
+        _ => Command::new("xdg-open", &[address]),
+    };
+    let _ = try { Programs::run(&command)? };
+}

@@ -5,6 +5,7 @@ use crate::check::public;
 use crate::command::{VERSION, checked_with, failed, library, loaded, root_file};
 use crate::loader::Loaded;
 use crate::package::{self, LOCK, MANIFEST, Manifest, Origin, is_file, is_name, real};
+use crate::remote::{Place, ask, place, plain, show};
 use crate::source::SourceMap;
 use crate::version::{Range, Release, Version};
 use crate::warehouse;
@@ -13,10 +14,12 @@ use std::env::Env;
 use std::fs::{Files, read_text, write_text};
 use std::gzip;
 use std::io::{Stdin, Stdio};
+use std::json::{Json, ToJson};
 use std::path;
 use std::process::Programs;
 use std::random::Random;
 use std::tar;
+use std::time::sleep;
 
 const HELP: &str = "\
 Usage: awm <command>
@@ -28,13 +31,22 @@ Commands:
   update [NAME]           take the newest versions that fit, of one package or of all
   tree                    show all packages that are used, and by which others
   info NAME               show the versions of a package
+  search WORDS            find packages
+  clean                   remove versions from this computer that no program used for 90 days
+
   publish [PATH] [--dry-run]
                           check a package, pack it and put it into the warehouse; --dry-run only
                           shows what would be in it
+  withdraw NAME VERSION [--undo]
+                          keep new programs from taking a version; those that have it still build
+  owner add|remove PACKAGE PERSON
+                          say who else may publish a package
+  login, logout           sign in through the browser, and out again
 
 They work on the package in the current folder or around it. Every version of a package is once on
 this computer, in `~/.ahom/warehouse`, for all programs. The `ahom.lock` of each program says which
-ones it uses. `AHOM_WAREHOUSE` names the folder that packages come from.
+ones it uses. `AHOM_WAREHOUSE` names the folder or the address of the warehouse, and `AHOM_TOKEN` can
+hold a token instead of `awm login`.
 ";
 
 /// The longest line that says what a package is for.
@@ -50,6 +62,16 @@ pub fn command(args: &[String]) -> u8 needs { Env, Files, Programs, Random, Stdi
         ["tree"] => ended(show_tree()),
         ["info", name] => ended(show_versions(name)),
         ["publish", ..] => publish(&words[1..]),
+        ["search", first, ..] if !first.starts_with("-") => ended(search(&words[1..].join(" "))),
+        ["clean"] => ended(clean()),
+        ["login"] => ended(login()),
+        ["logout"] => ended(logout()),
+        ["withdraw", name, version] => ended(withdraw(name, version, true)),
+        ["withdraw", name, version, "--undo"] => ended(withdraw(name, version, false)),
+        ["owner", "add", name, person] => ended(owner("PUT", name, person)),
+        ["owner", "remove", name, person] => ended(owner("DELETE", name, person)),
+        // A server calls this for what it was sent.
+        ["receive", archive, sum, out] => ended(receive(archive, sum, out)),
         ["--version"] | ["-V"] => {
             println("awm {VERSION}");
             0
@@ -262,7 +284,7 @@ fn add_package(
     let range = match range {
         Some(r) => Range::parse(r).ok_or("`{r}` is not a version; `1.4` and `=1.4.2` are")?,
         None => {
-            let all = warehouse::releases(&warehouse::place()?, name)?;
+            let all = warehouse::releases(&place()?, name)?;
             let free = all.iter().filter(|r| !r.withdrawn).map(|r| r.version);
             let newest = free.max().ok_or("there is no package `{name}` in the warehouse")?;
             Range { least: newest, exact: false }
@@ -385,7 +407,7 @@ fn update_package(name: &str) -> Done<()> needs { Env, Files, Programs, Random, 
 fn newer(here: &Here, chosen: &[crate::version::Chosen]) -> Done<()> needs { Env, Files, Stdio } {
     for d in here.manifest()?.dependencies {
         let Origin::Warehouse(range) = d.origin else { continue };
-        let all = warehouse::releases(&warehouse::place()?, &d.name)?;
+        let all = warehouse::releases(&place()?, &d.name)?;
         let Some(newest) = all.iter().filter(|r| !r.withdrawn).map(|r| r.version).max() else {
             continue;
         };
@@ -419,7 +441,7 @@ fn branch(all: &Loaded, at: usize, depth: usize, seen: &mut Vec<usize>) needs { 
 }
 
 fn show_versions(name: &str) -> Done<()> needs { Env, Files, Stdio } {
-    let all = warehouse::releases(&warehouse::place()?, name)?;
+    let all = warehouse::releases(&place()?, name)?;
     if all.is_empty() {
         return Err("there is no package `{name}` in the warehouse");
     }
@@ -459,22 +481,15 @@ fn publish_package(
     dry: bool,
 ) -> Done<()> needs { Env, Files, Programs, Random, Stdio } {
     let home = real(path).ok_or("there is no folder {path}")?;
-    let to = if dry { String::new() } else { warehouse::place()? };
-    // This also checks it.
-    let (m, offers) = library(path).ok_or(String::new())?;
-    let version = Version::parse(
-        &m.version,
-    ).ok_or("the version `{m.version}` is not made of three numbers")?;
-    for (what, text) in [("about", &m.about), ("license", &m.license)] {
-        if text.trim().is_empty() || text.contains("\n") || text.len() > MOST_ABOUT {
-            return Err("the `[package]` needs `{what}`, with a line of at most 200 characters");
-        }
-    }
-    let Some(needs) = warehouse::needs(&m) else {
-        return Err(
-            "a package in the warehouse can only use others from there, by their versions".to_string(),
-        );
+    // Without a warehouse, there is nothing to compare with.
+    let to = if dry { place().ok() } else { Some(place()?) };
+    let token = match &to {
+        Some(Place::Server(s)) if !dry => Some(token(s)?),
+        _ => None,
     };
+    // This also checks it.
+    described(&warehouse::manifest(&home)?)?;
+    let (m, offers) = library(path).ok_or(String::new())?;
     let files = collect(&home)?;
     let packed = pack(&files)?;
     as_others_see(&m, &files)?;
@@ -486,51 +501,321 @@ fn publish_package(
         println("programs have to allow: {m.asks.join(", ")}");
     }
     let api = public::write(&m.name, &m.version, &offers);
-    // Without a warehouse, there is nothing to compare with.
-    let from = if dry { warehouse::place().unwrap_or(String::new()) } else { to.clone() };
-    let mut all = Vec::new();
-    if !from.is_empty() {
-        all = warehouse::releases(&from, &m.name)?;
-        if all.iter().any(|r| r.version == version) {
-            return Err("{m.name} {m.version} is there already, and a version never changes");
-        }
-        compare(&from, &m, version, &all, &api)?;
+    let sum = hex(&sha256(&packed));
+    let mut ready = None;
+    if let Some(to) = &to {
+        let (r, all, _) = released(to, &m, &sum, &api)?;
+        ready = Some((r, all));
     }
     if dry {
         println("nothing was published");
         return Ok(());
     }
-    let sum = hex(&sha256(&packed));
-    warehouse::put(&path::join(&to, "archives"), &"{sum}.tar.gz", &packed)?;
-    warehouse::put(&path::join(&to, "api"), &"{m.name}-{m.version}", api.as_bytes())?;
-    all.push(Release { version, sum, asks: m.asks.clone(), needs, withdrawn: false });
-    all.sort_by_key(|r| r.version);
-    warehouse::write_releases(&to, &m.name, &all)?;
+    let (to, (r, all)) = (to.expect("it is needed"), ready.expect("it was compared"));
+    match &to {
+        Place::Server(s) => {
+            let path = "/packages/{m.name}/{m.version}";
+            let (_, got) = ask(s, "PUT", &path, token.as_deref(), &packed)?;
+            if got.get("state").as_str() == Some("waiting") {
+                println("{m.name} is a new name, which somebody looks at before others can use it");
+                return Ok(());
+            }
+        }
+        Place::Folder(to) => {
+            warehouse::put(&path::join(to, "archives"), &"{sum}.tar.gz", &packed)?;
+            warehouse::put(&path::join(to, "api"), &"{m.name}-{m.version}", api.as_bytes())?;
+            let mut all = all;
+            all.push(r);
+            all.sort_by_key(|r| r.version);
+            warehouse::write_releases(to, &m.name, &all)?;
+        }
+    }
     println("published {m.name} {m.version}");
     Ok(())
 }
 
+/// Checks what a package says about itself. This comes before anything that reads other packages,
+/// because a `path` could lead anywhere on a server.
+fn described(m: &Manifest) -> Done<()> {
+    if warehouse::needs(m).is_none() {
+        let message = "a package in the warehouse can only use others from there, by their versions";
+        return Err(message.to_string());
+    }
+    let odd = |t: &str| t.len() > MOST_ABOUT || t.chars().any(|c| c.is_control());
+    for (what, text) in [("about", &m.about), ("license", &m.license)] {
+        if text.trim().is_empty() || odd(text) {
+            return Err("the `[package]` needs `{what}`, with a line of at most 200 characters");
+        }
+    }
+    if !m.repository.is_empty()
+            && (odd(&m.repository) || !crate::remote::is_address(&m.repository)) {
+        return Err("`repository` has to be an address that starts with `https://`".to_string());
+    }
+    Ok(())
+}
+
+/// What the index will say about a new version, the versions before it, and what changed.
+fn released(
+    from: &Place,
+    m: &Manifest,
+    sum: &str,
+    api: &str,
+) -> Done<(Release, Vec<Release>, public::Change)> needs { Files, Stdio } {
+    let version = Version::parse(
+        &m.version,
+    ).ok_or("the version `{m.version}` is not made of three numbers")?;
+    let needs = warehouse::needs(m).unwrap_or(Vec::new());
+    let all = warehouse::releases(from, &m.name)?;
+    if all.iter().any(|r| r.version == version) {
+        return Err("{m.name} {m.version} is there already, and a version never changes");
+    }
+    let change = compare(from, m, version, &all, api)?;
+    let asks = m.asks.clone();
+    let new = Release { version, sum: sum.to_string(), asks, needs, withdrawn: false };
+    Ok((new, all, change))
+}
+
 /// Refuses changes that break the code of others, if the version does not say so.
 fn compare(
-    from: &str,
+    from: &Place,
     m: &Manifest,
     version: Version,
     all: &[Release],
     api: &str,
-) -> Done<()> needs { Files, Stdio } {
+) -> Done<public::Change> needs { Files, Stdio } {
     let Some(before) = all.iter().map(|r| r.version).filter(|v| *v < version).max() else {
-        return Ok(());
+        return Ok(public::Change::default());
     };
-    let file = path::join(&path::join(from, "api"), &"{m.name}-{before.text()}");
-    let old = (try { read_text(&file)? }).map_err(|e| "cannot read {file}: {e}")?;
+    let file = "api/{m.name}-{before.text()}";
+    let old = from.text(&file)?.ok_or("the warehouse has no {file}")?;
     let change = public::compare(&public::parse(&old).1, &public::parse(api).1);
     if change.breaks.is_empty() || before.line() != version.line() {
-        return Ok(());
+        return Ok(change);
     }
     for b in &change.breaks {
-        println("BREAKS {b}");
+        eprintln("BREAKS {b}");
     }
     Err("this can break the code of others, and {m.version} after {before.text()} does not say so")
+}
+
+/// Checks an archive that somebody sent to a server, without running anything of it, and writes what
+/// there is to know about it into the folder `out`. The warehouse is a folder here.
+fn receive(
+    archive: &str,
+    sum: &str,
+    out: &str,
+) -> Done<()> needs { Env, Files, Programs, Random, Stdio } {
+    let packed = (try { Files::read(archive)? }).map_err(|e| "cannot read the archive: {e}")?;
+    if hex(&sha256(&packed)) != sum {
+        return Err("the archive has another sum".to_string());
+    }
+    let (m, files) = warehouse::opened(&packed, "the package")?;
+    described(&m)?;
+    let dir = path::join(out, "package");
+    warehouse::lay(&dir, &files)?;
+    let (_, offers) = library(&dir).ok_or(String::new())?;
+    as_others_see(&m, &files)?;
+    let api = public::write(&m.name, &m.version, &offers);
+    let (r, _, change) = released(&place()?, &m, sum, &api)?;
+    let readme = files.iter().find(|f| f.path.to_lowercase() == "readme.md");
+    let readme = readme.and_then(|f| String::from_utf8(&f.bytes)).unwrap_or(String::new());
+    let mut about: HashMap<String, Json> = HashMap::new();
+    for (
+        name,
+        value,
+    ) in [
+        ("name", m.name.to_json()),
+        ("version", m.version.to_json()),
+        ("about", m.about.to_json()),
+        ("license", m.license.to_json()),
+        ("repository", m.repository.to_json()),
+        ("asks", m.asks.to_json()),
+        ("line", warehouse::line(&r).trim().to_json()),
+        ("breaks", change.breaks.to_json()),
+        ("adds", change.adds.to_json()),
+        ("readme", readme.to_json()),
+        ("unpacked", (files.iter().map(|f| f.bytes.len()).sum() as i64).to_json()),
+    ] {
+        about.insert(name.to_string(), value);
+    }
+    let page = crate::doc::page(&m.name, &m.version, &offers);
+    let done = try {
+        write_text(&path::join(out, "about.json"), &Json::Object(about).text())?;
+        write_text(&path::join(out, "api"), &api)?;
+        write_text(&path::join(out, "docs.html"), &page)?;
+    };
+    done.map_err(|e| "cannot write into {out}: {e}")
+}
+
+// A server
+
+/// The file with the tokens of servers, one line for each: the address and the token.
+fn token_file() -> Done<String> needs { Env } {
+    Ok(path::join(&warehouse::store()?, ".tokens"))
+}
+
+fn tokens(file: &str) -> Vec<(String, String)> needs { Files } {
+    let text = (try { read_text(file)? }).unwrap_or(String::new());
+    let mut out = Vec::new();
+    for l in text.lines() {
+        if let Some((server, token)) = l.split_once(" ") {
+            out.push((server.to_string(), token.to_string()));
+        }
+    }
+    out
+}
+
+fn keep_tokens(file: &str, all: &[(String, String)]) -> Done<()> needs { Files, Programs } {
+    let lines: Vec<String> = all.iter().map(|t| "{t.0} {t.1}\n").collect();
+    let done = try {
+        let dir = path::parent(file).unwrap_or("");
+        Files::make_folder(dir)?;
+        // Nobody else may read the file, before there is something in it.
+        write_text(file, "")?;
+        warehouse::make_private(file);
+        write_text(file, &lines.join(""))?;
+    };
+    done.map_err(|e| "cannot write {file}: {e}")
+}
+
+/// What shows a server who this is.
+fn token(server: &str) -> Done<String> needs { Env, Files } {
+    if let Some(t) = Env::var("AHOM_TOKEN").filter(|t| !t.is_empty()) {
+        return Ok(t);
+    }
+    let found = tokens(&token_file()?).into_iter().find(|t| t.0 == server);
+    found.map(|t| t.1).ok_or("you are not signed in at {server}; `awm login` does that")
+}
+
+fn server() -> Done<String> needs { Env, Files } {
+    match place()? {
+        Place::Server(s) => Ok(s),
+        Place::Folder(p) => Err("{p} is a folder, which knows no people"),
+    }
+}
+
+fn login() -> Done<()> needs { Env, Files, Programs, Stdio } {
+    let server = server()?;
+    let (_, begun) = ask(&server, "POST", "/login", None, &[])?;
+    let word = |name: &str| (match begun.get(name).as_str() {
+        Some(t) => Ok(plain(t)),
+        None => Err("{server} does not answer like a warehouse"),
+    });
+    let (id, code, address) = (word("id")?, word("code")?, word("address")?);
+    println("Open {address} and enter the code {code}");
+    show(&address);
+    let most = begun.get("seconds").as_i64().unwrap_or(900).clamp(1, 1800);
+    let mut every = begun.get("every").as_i64().unwrap_or(5).clamp(1, 60);
+    let mut waited = 0;
+    while waited < most {
+        sleep((every * 1000) as u64);
+        waited += every;
+        let (_, got) = ask(&server, "POST", "/login/done", None, id.as_bytes())?;
+        if let Some(token) = got.get("token").as_str() {
+            let file = token_file()?;
+            let mut all = tokens(&file);
+            all.retain(|t| t.0 != server);
+            all.push((server.clone(), plain(token)));
+            keep_tokens(&file, &all)?;
+            let name = plain(got.get("name").as_str().unwrap_or(""));
+            println("signed in at {server} as {name}");
+            return Ok(());
+        }
+        every = got.get("every").as_i64().unwrap_or(every).clamp(1, 60);
+    }
+    Err("nobody entered the code in time".to_string())
+}
+
+fn logout() -> Done<()> needs { Env, Files, Programs, Stdio } {
+    let (server, file) = (server()?, token_file()?);
+    let mut all = tokens(&file);
+    let Some(at) = all.iter().position(|t| t.0 == server) else {
+        return Err("you are not signed in at {server}");
+    };
+    let old = all.remove(at).1;
+    // It goes from here even if the server cannot be reached.
+    keep_tokens(&file, &all)?;
+    ask(
+        &server,
+        "DELETE",
+        "/token",
+        Some(&old),
+        &[],
+    ).map_err(|e| "the token is gone from here, but still works for a while: {e}")?;
+    println("signed out at {server}");
+    Ok(())
+}
+
+fn withdraw(name: &str, version: &str, gone: bool) -> Done<()> needs { Env, Files, Random, Stdio } {
+    let wanted = Version::parse(version).ok_or("`{version}` is not made of three numbers")?;
+    if !is_name(name) {
+        return Err("`{name}` is not the name of a package".to_string());
+    }
+    match place()? {
+        Place::Server(s) => {
+            let path = "/packages/{name}/{version}/withdrawn";
+            let method = if gone { "PUT" } else { "DELETE" };
+            ask(&s, method, &path, Some(&token(&s)?), &[])?;
+        }
+        Place::Folder(dir) => {
+            let mut all = warehouse::releases(&Place::Folder(dir.clone()), name)?;
+            let Some(r) = all.iter_mut().find(|r| r.version == wanted) else {
+                return Err("there is no {name} {version} in the warehouse");
+            };
+            r.withdrawn = gone;
+            warehouse::write_releases(&dir, name, &all)?;
+        }
+    }
+    println("{name} {version} is {if gone { "withdrawn" } else { "there again" }}");
+    Ok(())
+}
+
+fn owner(method: &str, name: &str, person: &str) -> Done<()> needs { Env, Files, Stdio } {
+    let fine = |c: char| c.is_ascii_alphanumeric() || c == '-';
+    if !is_name(name) || person.is_empty() || !person.chars().all(fine) {
+        return Err("this needs the name of a package, and the name of a person".to_string());
+    }
+    let s = server()?;
+    ask(&s, method, &"/packages/{name}/owners/{person}", Some(&token(&s)?), &[])?;
+    let what = if method == "PUT" { "may publish" } else { "no longer publishes" };
+    println("{person} {what} {name}");
+    Ok(())
+}
+
+fn search(words: &str) -> Done<()> needs { Env, Files, Stdio } {
+    let mut out = Vec::new();
+    match place()? {
+        Place::Folder(dir) => {
+            for name in warehouse::names(&dir) {
+                if words.split(" ").all(|w| name.contains(w)) {
+                    out.push(name);
+                }
+            }
+        }
+        Place::Server(s) => {
+            let (_, got) = ask(&s, "GET", &"/search?q={std::url::encode(words)}", None, &[])?;
+            for p in got.get("packages").as_list().unwrap_or(&[]) {
+                let word = |name: &str| plain(p.get(name).as_str().unwrap_or(""));
+                out.push("{word("name")} {word("version")}  {word("about")}");
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err("no package fits `{words}`");
+    }
+    for line in out {
+        println(&line);
+    }
+    Ok(())
+}
+
+fn clean() -> Done<()> needs { Env, Files, Programs, Stdio } {
+    let gone = warehouse::clean()?;
+    for g in &gone {
+        println("removed {g}");
+    }
+    println("{gone.len()} versions removed; the next build of a program fetches what it needs");
+    Ok(())
 }
 
 /// Whether a file could hold a secret, going by its name.
@@ -622,23 +907,23 @@ fn as_others_see(
     m: &Manifest,
     files: &[tar::Entry],
 ) -> Done<()> needs { Env, Files, Programs, Random, Stdio } {
-    let dir = path::join(&warehouse::store()?, &".check-{Random::next()}");
+    let dir = path::join(
+        &warehouse::store()?,
+        &"{warehouse::NEW}{warehouse::today()}-{Random::next()}",
+    );
     let program = path::join(&dir, "program");
     let rights: Vec<String> = m.asks.iter().map(|a| "\"{a}\"").collect();
     let uses = "{m.name} = {{ path = \"../package\", allow = [{rights.join(", ")}] }}";
+    let laid = warehouse::lay(&path::join(&dir, "package"), files);
     let made = try {
-        for f in files {
-            let to = path::join(&path::join(&dir, "package"), &f.path);
-            Files::make_folder(path::parent(&to).unwrap_or(&dir))?;
-            Files::write(&to, &f.bytes)?;
-        }
         Files::make_folder(&path::join(&program, "src"))?;
         let text = "[package]\nname = \"program\"\n\n[dependencies]\n{uses}\n";
         write_text(&path::join(&program, MANIFEST), &text)?;
         write_text(&path::join(&program, "src/main.ah"), "fn main() {{}}\n")?;
     };
-    let fine = made.is_ok() && checked_with(&program, Options::new()).is_some();
+    let fine = laid.is_ok() && made.is_ok() && checked_with(&program, Options::new()).is_some();
     warehouse::remove(&dir);
+    laid?;
     made.map_err(|e| "cannot write into {dir}: {e}")?;
     if !fine {
         return Err(
