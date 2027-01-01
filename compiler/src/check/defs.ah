@@ -234,38 +234,6 @@ impl FnDef {
         self.outer_preds.iter().chain(&self.preds).cloned().collect()
     }
 
-    /// All of it but the body, if that was checked.
-    fn without_body(&self) -> FnDef {
-        FnDef {
-            name: self.name.clone(),
-            module: self.module,
-            ast: self.ast,
-            generics: self.generics.clone(),
-            foreign: self.foreign.clone(),
-            outer_preds: self.outer_preds.clone(),
-            preds: self.preds.clone(),
-            assoc: self.assoc.clone(),
-            in_trait: self.in_trait,
-            unnamed: self.unnamed,
-            opaque: self.opaque.clone(),
-            hidden: self.hidden.clone(),
-            self_ty: self.self_ty.clone(),
-            self_kind: self.self_kind,
-            params: self.params.clone(),
-            ret: self.ret.clone(),
-            fails: self.fails.clone(),
-            needs: self.needs.clone(),
-            visible: self.visible,
-            span: self.span,
-            derived: self.derived,
-            layer: self.layer,
-            out: None,
-            uses: Vec::new(),
-            contract: None,
-            refined: self.refined.clone(),
-        }
-    }
-
     /// What the header says about an associated type of its `impl Trait`.
     pub fn told(&self, name: &str) -> Option<Ty> {
         let mut all = self.opaque.iter().flat_map(|p| &p.assoc);
@@ -295,26 +263,6 @@ pub struct ConstDef {
     /// Constants and functions that its value uses.
     pub uses: Vec<Dep>,
     pub out: Option<tir::Body>,
-}
-
-impl ConstDef {
-    /// All of it but the value, if that was checked.
-    fn without_value(&self) -> ConstDef {
-        ConstDef {
-            ast: self.ast,
-            module: self.module,
-            generics: self.generics.clone(),
-            preds: self.preds.clone(),
-            assoc: self.assoc.clone(),
-            in_trait: self.in_trait,
-            self_ty: self.self_ty.clone(),
-            ty: self.ty.clone(),
-            visible: self.visible,
-            is_static: self.is_static,
-            uses: Vec::new(),
-            out: None,
-        }
-    }
 }
 
 /// Types may stay open until the function around the closure is checked.
@@ -378,13 +326,75 @@ impl Closures {
     }
 }
 
-/// All that checking the body of a function finds out.
-struct Done {
-    out: Option<tir::Fn>,
-    hidden: Option<Ty>,
+/// What becomes part of a function when its body is checked.
+struct Found {
+    out: tir::Fn,
+    hidden: Ty,
     uses: Vec<Dep>,
     contract: Option<tir::Contract>,
     examples: Vec<tir::Example>,
+}
+
+/// The same value without a copy of what it refers to. Only one of both may change or end.
+fn lend<T>(x: &T) -> T {
+    unsafe { (x as *const T).read() }
+}
+
+extern "C" {
+    // The runtime has these on every system.
+    fn ahom_sync_new(size: usize) -> *mut u8;
+    fn ahom_sync_delete(at: *mut u8, size: usize);
+}
+
+/// A checker that works on bodies while the one that it was made from stays as it is. It shares the
+/// large tables of that one, which no body changes. `Checker::sizes` watches over this.
+struct Copied {
+    at: *mut Checker,
+}
+
+impl Copied {
+    fn new(ck: Checker) -> Copied {
+        // At the end of a `Checker`, all in it would end, also what is not its own.
+        let at = unsafe { ahom_sync_new(size_of::<Checker>()) } as *mut Checker;
+        unsafe { at.write(ck) };
+        Copied { at }
+    }
+
+    fn get(&mut self) -> &mut Checker {
+        unsafe { &mut *self.at }
+    }
+}
+
+/// A copy that shares the closures as well.
+struct Lent(Copied);
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        // They belong to the other one.
+        let closures = replace(&mut self.0.get().closures, Closures::default());
+        let room = unsafe { ahom_sync_new(size_of::<Closures>()) };
+        unsafe { (room as *mut Closures).write(closures) };
+        unsafe { ahom_sync_delete(room, size_of::<Closures>()) };
+    }
+}
+
+impl Drop for Copied {
+    fn drop(&mut self) {
+        let ck = self.get();
+        ck.diags = Vec::new();
+        ck.shapes = None;
+        ck.aliases = Vec::new();
+        ck.closures = Closures::default();
+        ck.met = Vec::new();
+        ck.env = Vec::new();
+        ck.notes = None;
+        unsafe { ahom_sync_delete(self.at as *mut u8, size_of::<Checker>()) };
+    }
+}
+
+/// All that checking the body of a function finds out.
+struct Done {
+    found: Found,
     diags: Vec<Diagnostic>,
     closures: Vec<ClosureDef>,
     notes: Notes,
@@ -996,8 +1006,8 @@ impl Checker {
         if ids.len() < MANY || crate::parallel::tasks() < 2 {
             return out;
         }
-        let copy = || self.copy(Closures::default());
-        let one = |ck: &mut Checker, id: FnId| (id, ck.check_early(id));
+        let copy = || self.copy();
+        let one = |ck: &mut Copied, id: FnId| (id, ck.get().check_early(id));
         for (id, done) in crate::parallel::each_with(ids, 8, copy, one) {
             if let Some(d) = done {
                 out.done.insert(id, d);
@@ -1010,14 +1020,9 @@ impl Checker {
     fn check_early(&mut self, id: FnId) -> Option<Done> {
         let diags = self.diags.len();
         let sizes = self.sizes();
-        self.check_fn(id);
-        let f = &mut self.fns[id];
+        let found = self.look_at(id);
         let done = Done {
-            out: f.out.take(),
-            hidden: f.hidden.take(),
-            uses: take(&mut f.uses),
-            contract: f.contract.take(),
-            examples: take(&mut self.examples),
+            found,
             diags: self.diags.split_off(diags),
             closures: self.closures.take_from(id),
             notes: self.take_notes(),
@@ -1042,93 +1047,99 @@ impl Checker {
     }
 
     fn adopt(&mut self, id: FnId, d: Done) {
-        let f = &mut self.fns[id];
-        f.out = d.out;
-        f.hidden = d.hidden;
-        f.uses = d.uses;
-        f.contract = d.contract;
-        self.examples.extend(d.examples);
+        self.keep(id, d.found);
         self.diags.extend(d.diags);
         self.closures.put(id, d.closures);
     }
 
-    /// What is needed to check more bodies, without the ones that were checked.
-    fn copy(&self, closures: Closures) -> Checker {
-        Checker {
+    /// A checker for bodies, which shares with this one all that no body changes.
+    fn copy(&self) -> Copied {
+        let ck = Checker {
             map: self.map,
             diags: self.diags.clone(),
-            mods: self.mods.clone(),
-            adts: self.adts.clone(),
+            mods: lend(&self.mods),
+            adts: lend(&self.adts),
             shapes: None,
-            fns: self.fns.iter().map(FnDef::without_body).collect(),
-            consts: self.consts.iter().map(ConstDef::without_value).collect(),
+            fns: lend(&self.fns),
+            consts: lend(&self.consts),
             aliases: self.aliases.clone(),
             alias_lasts: self.alias_lasts,
-            impls: self.impls.clone(),
-            traits: self.traits.clone(),
-            trait_impls: self.trait_impls.clone(),
-            impls_by_trait: self.impls_by_trait.clone(),
-            closures,
+            impls: lend(&self.impls),
+            traits: lend(&self.traits),
+            trait_impls: lend(&self.trait_impls),
+            impls_by_trait: lend(&self.impls_by_trait),
+            closures: Closures::default(),
             allow: self.allow,
             whole: self.whole,
             prove: self.prove,
             offer: self.offer,
             code: self.code,
-            marks: self.marks.clone(),
-            exports: self.exports.clone(),
+            marks: lend(&self.marks),
+            exports: lend(&self.exports),
             met: self.met.clone(),
             tests: Vec::new(),
-            packages: self.packages.clone(),
+            packages: lend(&self.packages),
             examples: Vec::new(),
-            orders: self.orders.clone(),
-            benches: self.benches.clone(),
+            orders: lend(&self.orders),
+            benches: lend(&self.benches),
             libraries: Vec::new(),
             dyn_checks: Vec::new(),
             env: self.env.clone(),
             headers: Vec::new(),
-            services: self.services.clone(),
-            layers: self.layers.clone(),
-            new_layers: self.new_layers.clone(),
-            groups: self.groups.clone(),
-            new_groups: self.new_groups.clone(),
-            attributes: self.attributes.clone(),
-            described: self.described.clone(),
-            new_described: self.new_described.clone(),
-            tasks: self.tasks.clone(),
+            services: lend(&self.services),
+            layers: lend(&self.layers),
+            new_layers: Vec::new(),
+            groups: lend(&self.groups),
+            new_groups: Vec::new(),
+            attributes: lend(&self.attributes),
+            described: lend(&self.described),
+            new_described: Vec::new(),
+            tasks: lend(&self.tasks),
             notes: self.notes.as_ref().map(|_| Lock::new(Notes::default())),
             std: self.std,
             derives: Vec::new(),
             marked: self.marked,
-            contained: self.contained.clone(),
+            contained: lend(&self.contained),
             is_copy: true,
             gave_up: false,
             headed: self.headed,
             begun: self.begun,
             broken: self.broken,
             swayed: false,
-        }
+        };
+        Copied::new(ck)
     }
 
     fn check_fn(&mut self, id: FnId) {
+        let found = self.look_at(id);
+        self.keep(id, found);
+    }
+
+    fn keep(&mut self, id: FnId, found: Found) {
+        let f = &mut self.fns[id];
+        f.out = Some(found.out);
+        f.hidden = Some(found.hidden);
+        f.uses = found.uses;
+        f.contract = found.contract;
+        self.examples.extend(found.examples);
+    }
+
+    /// Checks a function. This works in a copy as well.
+    fn look_at(&mut self, id: FnId) -> Found {
         let outer = replace(&mut self.closures.at, id + 1);
         self.begun = self.diags.len();
         self.swayed = false;
-        self.check_body(id);
-        self.closures.at = outer;
-    }
-
-    fn check_body(&mut self, id: FnId) {
-        let before = self.diags.len();
-        let out = body::check_fn(self, id);
+        let (out, uses, hidden) = body::check_fn(self, id);
         self.check_dyns();
         let derived = self.fns[id].derived;
-        Self::explain(&mut self.diags[before..], derived);
-        self.fns[id].out = Some(out);
-        self.fns[id].contract = contract::check_contract(self, id);
-        let examples = contract::check_examples(self, id);
-        if self.is_own(self.fns[id].module) {
-            self.examples.extend(examples);
+        Self::explain(&mut self.diags[self.begun..], derived);
+        let contract = contract::check_contract(self, id);
+        let mut examples = contract::check_examples(self, id);
+        if !self.is_own(self.fns[id].module) {
+            examples.clear();
         }
+        self.closures.at = outer;
+        Found { out, hidden, uses, contract, examples }
     }
 
     fn flow(
@@ -1147,8 +1158,7 @@ impl Checker {
     }
 
     /// The same as `flow` for many functions, which are looked at at the same time. Those that
-    /// demand something of types need a `Checker` that knows this, so each task makes a copy for
-    /// them, unless there are too few to be worth it.
+    /// demand something of types need a `Checker` that knows this, so each task has a copy for them.
     fn flows_of(
         &mut self,
         shared: &crate::check::region::Shared,
@@ -1157,29 +1167,26 @@ impl Checker {
     ) {
         self.enter(&[]);
         let demands = |f: &FnDef| !f.outer_preds.is_empty() || !f.preds.is_empty();
-        let bounded = ids.iter().filter(|id| demands(&self.fns[**id])).count();
-        let copies = bounded >= MANY && crate::parallel::tasks() > 1;
         let mut early = Vec::new();
         for id in &ids {
-            let f = &mut self.fns[*id];
-            if copies || !demands(f) {
-                if let Some(out) = f.out.take() {
-                    early.push((*id, out));
-                }
+            if let Some(out) = self.fns[*id].out.take() {
+                early.push((*id, out));
             }
         }
         let ck = &*self;
-        let start = || copies.then(|| ck.copy(ck.closures.clone()));
-        let one = |own: &mut Option<Checker>, w: (FnId, tir::Fn)| {
+        let start = || {
+            let mut own = ck.copy();
+            own.get().closures = lend(&ck.closures);
+            Lent(own)
+        };
+        let one = |own: &mut Lent, w: (FnId, tir::Fn)| {
             let (id, mut f) = w;
             let mut out = Vec::new();
-            match own {
-                Some(own) if demands(&ck.fns[id]) => {
-                    own.enter(&ck.fns[id].all_preds());
-                    crate::check::flow::check_fn(own, shared, id, &mut f, &mut out);
-                }
-                _ => crate::check::flow::check_fn(ck, shared, id, &mut f, &mut out),
+            let own = own.0.get();
+            if demands(&ck.fns[id]) || !own.env.is_empty() {
+                own.enter(&ck.fns[id].all_preds());
             }
+            crate::check::flow::check_fn(own, shared, id, &mut f, &mut out);
             (id, f, out)
         };
         let done = crate::parallel::each_with(early, 8, start, one);
