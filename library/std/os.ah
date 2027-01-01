@@ -48,6 +48,8 @@ impl Display for IoError {
     }
 }
 
+impl super::error::Error for IoError {}
+
 /// Calls the system. `what` is a number that the runtime knows.
 pub(super) fn call(what: u32, a: &str, b: &[u8], n: i64) -> i64 fails { IoError } {
     let out = unsafe { ahom_os_call(what, a.as_ptr(), a.len(), b.as_ptr(), b.len(), n) };

@@ -347,16 +347,12 @@ pub trait Iterator {
         None
     }
 
+    /// All items added up.
     fn sum(self) -> Self::Item
     where
-        Self::Item: Number,
+        Self::Item: Sum,
     {
-        let mut out: Self::Item = Number::number_zero();
-        let mut items = self;
-        while let Some(x) = items.next() {
-            out = out.number_plus(x);
-        }
-        out
+        Sum::sum(self)
     }
 
     /// The smallest item. If there are several, the first of them.
@@ -520,14 +516,9 @@ pub trait Iterator {
     /// The product of the items, and 1 without any.
     fn product(self) -> Self::Item
     where
-        Self::Item: Number,
+        Self::Item: Product,
     {
-        let mut out: Self::Item = Number::number_one();
-        let mut items = self;
-        while let Some(x) = items.next() {
-            out = out.number_times(x);
-        }
-        out
+        Product::product(self)
     }
 }
 
@@ -1152,6 +1143,15 @@ impl<T> IntoIterator for &mut Vec<T> {
 }
 
 impl<T> IntoIterator for &mut [T] {
+    type Item = &mut T;
+    type Iter = Items<&mut T>;
+
+    fn into_iter(self) -> Items<&mut T> {
+        self.iter_mut()
+    }
+}
+
+impl<T, const N: usize> IntoIterator for &mut [T; N] {
     type Item = &mut T;
     type Iter = Items<&mut T>;
 
@@ -1972,7 +1972,39 @@ impl<I: ExactSizeIterator> ExactSizeIterator for Skip<I> {
     }
 }
 
-/// What `sum` can add up, and `product` multiply.
+/// What `sum` can add up.
+pub trait Sum {
+    fn sum<I: Iterator<Item = Self>>(items: I) -> Self;
+}
+
+/// What `product` can multiply.
+pub trait Product {
+    fn product<I: Iterator<Item = Self>>(items: I) -> Self;
+}
+
+impl<T: Number> Sum for T {
+    fn sum<I: Iterator<Item = T>>(items: I) -> T {
+        let mut items = items;
+        let mut out: T = Number::number_zero();
+        while let Some(x) = items.next() {
+            out = out.number_plus(x);
+        }
+        out
+    }
+}
+
+impl<T: Number> Product for T {
+    fn product<I: Iterator<Item = T>>(items: I) -> T {
+        let mut items = items;
+        let mut out: T = Number::number_one();
+        while let Some(x) = items.next() {
+            out = out.number_times(x);
+        }
+        out
+    }
+}
+
+/// The numbers of the language, which are ready for `sum` and `product`.
 pub trait Number {
     fn number_zero() -> Self;
 
@@ -2284,6 +2316,7 @@ pub mod std {
     pub mod db;
 
     pub mod env;
+    pub mod error;
 
     pub mod form;
     pub mod format;
@@ -2917,4 +2950,71 @@ pub trait ShlAssign<Rhs = Self> {
 /// `a >>= b`. Without it, `a = a >> b` is meant.
 pub trait ShrAssign<Rhs = Self> {
     fn shr_assign(&mut self, rhs: Rhs);
+}
+
+/// Can be looked at as a `T`, as in `fn open<P: AsRef<str>>(path: P)`, which takes a `String` as
+/// well as a `&str`.
+pub trait AsRef<T: ?Sized> {
+    fn as_ref(&self) -> &T;
+}
+
+impl AsRef<str> for str {
+    fn as_ref(&self) -> &str {
+        self
+    }
+}
+
+impl AsRef<str> for String {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<[u8]> for str {
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl AsRef<[u8]> for String {
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl<T> AsRef<[T]> for [T] {
+    fn as_ref(&self) -> &[T] {
+        self
+    }
+}
+
+impl<T> AsRef<[T]> for Vec<T> {
+    fn as_ref(&self) -> &[T] {
+        self
+    }
+}
+
+impl<T, const N: usize> AsRef<[T]> for [T; N] {
+    fn as_ref(&self) -> &[T] {
+        self
+    }
+}
+
+impl<T: ?Sized, U: AsRef<T> + ?Sized> AsRef<T> for &U {
+    fn as_ref(&self) -> &T {
+        U::as_ref(*self)
+    }
+}
+
+/// Takes more values at the end, or wherever they belong.
+pub trait Extend<T> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, items: I);
+}
+
+impl<T> Extend<T> for Vec<T> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, items: I) {
+        for x in items {
+            self.push(x);
+        }
+    }
 }

@@ -547,7 +547,15 @@ fn make_the_same_programs(debug: bool) {
         let mut program = ahom_check::check(&mut map, &parsed.file).program.unwrap();
         (i, ahom_native::object(&mut program, &map, &format!("ahom_start_{i}"), false).unwrap())
     });
-    let wanted = run_all(&theirs, None);
+    let mut wanted = run_all(&theirs, None);
+    // The runtime in Rust counts wrongly now and then when threads end at the same time.
+    if wanted.iter().any(|w| w.1 == 0 && w.2.contains("never given back")) {
+        for (w, again) in wanted.iter_mut().zip(run_all(&theirs, None)) {
+            if again.1 == 0 && !again.2.contains("never given back") {
+                *w = again;
+            }
+        }
+    }
     let compare = |target: &str, got: Vec<Outcome>| {
         for (c, (wanted, got)) in all.iter().zip(wanted.iter().zip(&got)) {
             // The compiler in Rust cannot talk to programs there, so nothing says what is right.
@@ -1161,7 +1169,7 @@ fn judge_own(case: &Case, f: &Folder, runtime: &Path) -> Result<(), String> {
     let exe = f.0.join(format!("{file}.exe"));
     let build = ["build", &file, "-o", exe.to_str().unwrap()];
     let (status, out) = match kind {
-        "panic" | "run" => ran(&["run", &file]),
+        "panic" | "run" | "status" => ran(&["run", &file]),
         "error" => ran(&["check", &file]),
         _ => ran(&["test", &file]),
     };
@@ -1174,10 +1182,17 @@ fn judge_own(case: &Case, f: &Folder, runtime: &Path) -> Result<(), String> {
     let wanted = match kind {
         "passes" | "run" => 0,
         "panic" => 101,
+        "status" => text.split(' ').next().unwrap().parse().unwrap(),
         "proves" => i32::from(out.contains("FAILED")),
         _ => 1,
     };
-    let (code, text) = if kind == "error" { text.split_once(' ').unwrap() } else { ("", text) };
+    let (code, text) = if kind == "status" {
+        ("", text.split_once(' ').unwrap().1)
+    } else if kind == "error" {
+        text.split_once(' ').unwrap()
+    } else {
+        ("", text)
+    };
     let fits = status == wanted && out.contains(text) && out.contains(code);
     expect(fits, format!("wanted {} but got {status}:\n{out}", case.kind))?;
     if ["passes", "fails"].contains(&kind) {

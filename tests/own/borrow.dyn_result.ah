@@ -1,0 +1,139 @@
+//# from_the_borrow: run
+use std::collections::BTreeMap;
+
+struct Item {
+    n: i32,
+}
+
+struct Memory {
+    items: BTreeMap<String, Item>,
+    list: Vec<Item>,
+}
+
+impl Memory {
+    fn a(&self) -> Box<dyn Iterator<Item = &Item>> {
+        Box::new(self.list.iter())
+    }
+
+    fn b(&self) -> Box<dyn Iterator<Item = &Item>> {
+        Box::new(self.items.values())
+    }
+
+    fn c(&self) -> Box<dyn Iterator<Item = (&String, i32)>> {
+        Box::new(self.items.iter().map(|(k, v)| (k, v.n)))
+    }
+
+    fn d(&self, all: bool) -> Box<dyn Iterator<Item = &Item>> {
+        if all {
+            Box::new(self.list.iter())
+        } else {
+            Box::new(self.list.iter().filter(|i| i.n > 1))
+        }
+    }
+}
+
+struct Stack<T> {
+    list: Vec<T>,
+}
+
+impl<T> Stack<T> {
+    fn iter(&self) -> Box<dyn Iterator<Item = &T>> {
+        Box::new(self.list.iter().rev())
+    }
+}
+
+fn words(text: &str) -> Box<dyn Iterator<Item = &str>> {
+    Box::new(text.split(' ').filter(|w| w.len() > 1))
+}
+
+fn main() {
+    let m = Memory {
+        items: BTreeMap::from([("a".to_string(), Item { n: 4 })]),
+        list: Vec::from([Item { n: 1 }, Item { n: 2 }]),
+    };
+    let first = m.b().next().map(|i| i.n);
+    println("{m.a().count()} {first:?} {m.c().next():?} {m.d(false).count()}");
+    let last = {
+        let s = Stack { list: Vec::from([1, 2, 3]) };
+        let n = *s.iter().next().unwrap();
+        n
+    };
+    println("{last}");
+    let w = {
+        let t = "a bc de".to_string();
+        words(&t).count()
+    };
+    println("{w}");
+    let text = String::from("one two");
+    let word = words(&text).last();
+    println("{word:?}");
+}
+
+//= 2 Some(4) Some(("a", 4)) 1
+//= 3
+//= 2
+//= Some("two")
+
+//# ends_too_early: error E0408 `t` does not live long enough
+fn words(s: &String) -> Box<dyn Iterator<Item = &str>> {
+    Box::new(s.split(' '))
+}
+
+fn main() {
+    let w = {
+        let t = String::from("a b");
+        words(&t)
+    };
+    w.count();
+}
+
+//# changed_meanwhile: error E0407 `t` cannot be borrowed as `&mut` while it is borrowed
+fn words(s: &String) -> Box<dyn Iterator<Item = &str>> {
+    Box::new(s.split(' '))
+}
+
+fn main() {
+    let mut t = String::from("a b");
+    let mut w = words(&t);
+    t.push('c');
+    w.next();
+}
+
+//# from_another: error E0409 this result borrows from something that the header does not name
+fn words(s: &str, o: &str) -> Box<dyn Iterator<Item = &str>> from s {
+    Box::new(o.split(' '))
+}
+
+fn main() {}
+
+//# put_in_through_it: error E0408 `s` does not live long enough
+trait Sink {
+    type Item;
+
+    fn put(&mut self, x: Self::Item);
+}
+
+impl<T> Sink for &mut Vec<T> {
+    type Item = T;
+
+    fn put(&mut self, x: T) {
+        self.push(x);
+    }
+}
+
+struct Keep {
+    all: Vec<&str>,
+}
+
+fn sink(k: &mut Keep) -> Box<dyn Sink<Item = &str>> {
+    Box::new(&mut k.all)
+}
+
+fn main() {
+    let mut k = Keep { all: Vec::new() };
+    {
+        let s = String::from("x");
+        sink(&mut k).put(&s);
+    }
+    k.all.len();
+}

@@ -1,0 +1,218 @@
+//# kept_and_given: run
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Eq)]
+enum ParseError {
+    Wanted { got: char, wanted: &static str },
+    Invalid(&static str),
+    Other(String),
+}
+
+type Res<T> = Result<T, ParseError>;
+
+struct Parser {
+    chars: Vec<char>,
+    at: usize,
+}
+
+impl Parser {
+    fn expect(&mut self, c: char, wanted: &static str) -> Res<char> {
+        let got = self.chars[self.at];
+        self.at += 1;
+        if got == c { Ok(got) } else { Err(ParseError::Wanted { got, wanted }) }
+    }
+}
+
+fn name(n: u32) -> &static str {
+    match n {
+        0 => "zero",
+        1 => "one",
+        _ => "many",
+    }
+}
+
+trait Named {
+    fn kind(&self) -> &static str;
+}
+
+impl Named for Parser {
+    fn kind(&self) -> &static str {
+        "parser"
+    }
+}
+
+struct Table {
+    names: HashMap<&static str, u32>,
+    list: Vec<&static str>,
+    all: &static [u8],
+}
+
+fn known(t: &mut Table, n: u32) {
+    t.list.push(name(n));
+    t.names.insert(name(n), n);
+}
+
+fn owned<T: Owned>(x: T) -> T {
+    x
+}
+
+fn lazy(n: Option<u32>, why: &static str) -> Res<u32> {
+    n.ok_or_else(|| ParseError::Invalid(why))
+}
+
+const WORD: &[u8] = b"abc";
+
+fn main() {
+    let e = {
+        let mut p = Parser { chars: "ab".chars().collect(), at: 0 };
+        let _ = p.expect('a', "an a");
+        println("{p.kind()}");
+        p.expect('a', "another")
+    };
+    println("{e:?}");
+    let word = {
+        let text = String::from("x");
+        name(text.len() as u32)
+    };
+    println("{word}");
+    let mut t = Table { names: HashMap::new(), list: Vec::new(), all: WORD };
+    known(&mut t, 0);
+    known(&mut t, 7);
+    t.list.push("end");
+    println("{t.list:?} {t.names["zero"]} {t.all.len()}");
+    println("{owned(lazy(None, "no number")):?} {lazy(Some(3), ""):?}");
+    let message = match e {
+        Err(ParseError::Wanted { wanted, .. }) => wanted,
+        _ => "",
+    };
+    println("{message}");
+}
+
+//= parser
+//= Err(Wanted { got: 'b', wanted: "another" })
+//= one
+//= ["zero", "many", "end"] 0 3
+//= Err(Invalid("no number")) Ok(3)
+//= another
+
+//# from_a_parameter: error E0409 this has to last until the program ends, and may end earlier
+struct Bad(&static str);
+
+fn a(s: &str) -> Bad {
+    Bad(s)
+}
+
+fn main() {}
+
+//# from_a_variable: error E0408 `s` does not live long enough
+struct Bad(&static str);
+
+fn a() -> Bad {
+    let s = String::from("a");
+    Bad(&s)
+}
+
+fn main() {}
+
+//# as_an_argument: error E0409 this has to last until the program ends, and may end earlier
+fn take(s: &static str) {}
+
+fn a(s: &str) {
+    take(s);
+}
+
+fn main() {}
+
+//# as_a_result: error E0409 this has to last until the program ends, and may end earlier
+fn a(s: &String) -> &static str {
+    s.as_str()
+}
+
+fn main() {}
+
+//# into_a_list: error E0409 this has to last until the program ends, and may end earlier
+struct Names {
+    all: Vec<&static str>,
+}
+
+fn add(n: &mut Names, s: &str) {
+    let all = &mut n.all;
+    all.push(s);
+}
+
+fn main() {}
+
+//# in_a_closure: error E0409 this has to last until the program ends, and may end earlier
+struct Bad(&static str);
+
+fn a(v: &[&str]) -> Vec<Bad> {
+    v.iter().map(|s| Bad(s)).collect()
+}
+
+fn main() {}
+
+//# in_a_trait: error E0409 this has to last until the program ends, and may end earlier
+trait Named {
+    fn name(&self) -> &static str;
+}
+
+struct User {
+    name: String,
+}
+
+impl Named for User {
+    fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+fn main() {}
+
+//# more_than_the_trait: error E0208 the trait does not promise a `&static` reference here
+trait Takes {
+    fn take(&self, s: &str);
+}
+
+impl Takes for i32 {
+    fn take(&self, s: &static str) {}
+}
+
+fn main() {}
+
+//# as_a_value: error E0409 `take` needs a `&static` reference, so it cannot be a value
+fn take(s: &static str) {}
+
+fn main() {
+    let f: fn(&str) = take;
+}
+
+//# with_what_does_not_last: error E0205 `Two<&str>` does not have `Owned`
+struct Two<T> {
+    one: T,
+    two: &static str,
+}
+
+fn keep<T: Owned>(x: T) {}
+
+fn a(s: &str) {
+    keep(Two { one: s, two: "" });
+}
+
+fn main() {}
+
+//# next_to_others: error E0002 this reference would have to last as well
+struct Two {
+    both: (&static str, &str),
+}
+
+fn main() {}
+
+//# elsewhere: error E0002 `static` has no meaning here
+type Name = &static str;
+
+fn main() {}
+
+//# like_in_rust: error E0002 `'static` has no meaning here
+struct Bad(&'static str);
+
+fn main() {}

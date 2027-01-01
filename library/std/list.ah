@@ -474,6 +474,14 @@ fn array_of<T, const N: usize>(items: Vec<T>) -> [T; N] {
 }
 
 impl<T> Vec<T> {
+    pub fn as_slice(&self) -> &[T] {
+        self
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        self
+    }
+
     /// The items as an array, or the list again if it has another length.
     pub fn into_array<const N: usize>(self) -> Result<[T; N], Vec<T>> {
         if self.len() == N { Ok(array_of(self)) } else { Err(self) }

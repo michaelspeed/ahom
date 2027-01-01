@@ -1,0 +1,59 @@
+//# chosen_by_bound: run
+trait Shape {
+    fn area(&self) -> i32;
+}
+
+trait Show {
+    fn show(&self) -> String;
+}
+
+struct Square(i32);
+
+impl Shape for Square {
+    fn area(&self) -> i32 {
+        self.0 * self.0
+    }
+}
+
+struct Name(String);
+
+impl<T: Shape> Show for T {
+    fn show(&self) -> String {
+        "area {self.area()}"
+    }
+}
+
+impl Show for Name {
+    fn show(&self) -> String {
+        self.0.clone()
+    }
+}
+
+struct Holder<T>(T);
+
+impl<T: Show> Show for Holder<T> {
+    fn show(&self) -> String {
+        "[{self.0.show()}]"
+    }
+}
+
+fn main() {
+    println("{Square(3).show()} {Name("x".to_string()).show()} {Holder(Square(2)).show()}");
+}
+
+//= area 9 x [area 4]
+
+//# some_have_both: error E0102 `Show` is implemented twice
+trait Shape {}
+
+trait Show {}
+
+trait Small {}
+
+impl<T: Shape> Show for T {}
+
+impl<T> Show for Vec<T> {}
+
+impl<T: Small> Shape for Vec<T> {}
+
+fn main() {}

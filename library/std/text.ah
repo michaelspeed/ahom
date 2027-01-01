@@ -530,6 +530,16 @@ impl String {
         }
     }
 
+    /// Makes the letters `a` to `z` large.
+    pub fn make_ascii_uppercase(&mut self) {
+        *self = self.to_ascii_uppercase();
+    }
+
+    /// Makes the letters `A` to `Z` small.
+    pub fn make_ascii_lowercase(&mut self) {
+        *self = self.to_ascii_lowercase();
+    }
+
     /// Adds characters or texts at the end.
     pub fn extend<I: IntoIterator>(&mut self, items: I)
     where

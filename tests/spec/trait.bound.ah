@@ -65,6 +65,17 @@ fn main() {
     f(Vec::from([1]));
 }
 
+//# parameter_with_another_name: error E0202
+trait Area {}
+
+impl<T, U: Area> Area for Vec<T> {}
+
+fn f<T: Area>(x: T) {}
+
+fn main() {
+    f(Vec::from([1]));
+}
+
 //# not_promised: error E0205
 fn f<T>(x: T) -> T {
     x.clone()

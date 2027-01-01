@@ -1029,6 +1029,21 @@ impl isize {
 }
 
 impl u8 {
+    /// Adds a number with a sign, or gives `None` if the result does not fit.
+    pub fn checked_add_signed(self, by: i8) -> Option<u8> {
+        if by < 0 { self.checked_sub(by.unsigned_abs()) } else { self.checked_add(by.unsigned_abs()) }
+    }
+
+    /// The same with the closest number if the result does not fit.
+    pub fn saturating_add_signed(self, by: i8) -> u8 {
+        self.checked_add_signed(by).unwrap_or(if by < 0 { 0 } else { u8::MAX })
+    }
+
+    /// Adds a number with a sign, without what does not fit.
+    pub fn wrapping_add_signed(self, by: i8) -> u8 {
+        self.wrapping_add(by.wrapping_to())
+    }
+
     /// The number with the other sign, or the one that is left when it does not fit.
     pub fn wrapping_neg(self) -> u8 {
         (0 as u8).wrapping_sub(self)
@@ -1234,6 +1249,21 @@ impl u8 {
 }
 
 impl u16 {
+    /// Adds a number with a sign, or gives `None` if the result does not fit.
+    pub fn checked_add_signed(self, by: i16) -> Option<u16> {
+        if by < 0 { self.checked_sub(by.unsigned_abs()) } else { self.checked_add(by.unsigned_abs()) }
+    }
+
+    /// The same with the closest number if the result does not fit.
+    pub fn saturating_add_signed(self, by: i16) -> u16 {
+        self.checked_add_signed(by).unwrap_or(if by < 0 { 0 } else { u16::MAX })
+    }
+
+    /// Adds a number with a sign, without what does not fit.
+    pub fn wrapping_add_signed(self, by: i16) -> u16 {
+        self.wrapping_add(by.wrapping_to())
+    }
+
     /// The number with the other sign, or the one that is left when it does not fit.
     pub fn wrapping_neg(self) -> u16 {
         (0 as u16).wrapping_sub(self)
@@ -1439,6 +1469,21 @@ impl u16 {
 }
 
 impl u32 {
+    /// Adds a number with a sign, or gives `None` if the result does not fit.
+    pub fn checked_add_signed(self, by: i32) -> Option<u32> {
+        if by < 0 { self.checked_sub(by.unsigned_abs()) } else { self.checked_add(by.unsigned_abs()) }
+    }
+
+    /// The same with the closest number if the result does not fit.
+    pub fn saturating_add_signed(self, by: i32) -> u32 {
+        self.checked_add_signed(by).unwrap_or(if by < 0 { 0 } else { u32::MAX })
+    }
+
+    /// Adds a number with a sign, without what does not fit.
+    pub fn wrapping_add_signed(self, by: i32) -> u32 {
+        self.wrapping_add(by.wrapping_to())
+    }
+
     /// The number with the other sign, or the one that is left when it does not fit.
     pub fn wrapping_neg(self) -> u32 {
         (0 as u32).wrapping_sub(self)
@@ -1644,6 +1689,21 @@ impl u32 {
 }
 
 impl u64 {
+    /// Adds a number with a sign, or gives `None` if the result does not fit.
+    pub fn checked_add_signed(self, by: i64) -> Option<u64> {
+        if by < 0 { self.checked_sub(by.unsigned_abs()) } else { self.checked_add(by.unsigned_abs()) }
+    }
+
+    /// The same with the closest number if the result does not fit.
+    pub fn saturating_add_signed(self, by: i64) -> u64 {
+        self.checked_add_signed(by).unwrap_or(if by < 0 { 0 } else { u64::MAX })
+    }
+
+    /// Adds a number with a sign, without what does not fit.
+    pub fn wrapping_add_signed(self, by: i64) -> u64 {
+        self.wrapping_add(by.wrapping_to())
+    }
+
     /// The number with the other sign, or the one that is left when it does not fit.
     pub fn wrapping_neg(self) -> u64 {
         (0 as u64).wrapping_sub(self)
@@ -1849,6 +1909,21 @@ impl u64 {
 }
 
 impl u128 {
+    /// Adds a number with a sign, or gives `None` if the result does not fit.
+    pub fn checked_add_signed(self, by: i128) -> Option<u128> {
+        if by < 0 { self.checked_sub(by.unsigned_abs()) } else { self.checked_add(by.unsigned_abs()) }
+    }
+
+    /// The same with the closest number if the result does not fit.
+    pub fn saturating_add_signed(self, by: i128) -> u128 {
+        self.checked_add_signed(by).unwrap_or(if by < 0 { 0 } else { u128::MAX })
+    }
+
+    /// Adds a number with a sign, without what does not fit.
+    pub fn wrapping_add_signed(self, by: i128) -> u128 {
+        self.wrapping_add(by.wrapping_to())
+    }
+
     /// The number with the other sign, or the one that is left when it does not fit.
     pub fn wrapping_neg(self) -> u128 {
         (0 as u128).wrapping_sub(self)
@@ -2054,6 +2129,21 @@ impl u128 {
 }
 
 impl usize {
+    /// Adds a number with a sign, or gives `None` if the result does not fit.
+    pub fn checked_add_signed(self, by: isize) -> Option<usize> {
+        if by < 0 { self.checked_sub(by.unsigned_abs()) } else { self.checked_add(by.unsigned_abs()) }
+    }
+
+    /// The same with the closest number if the result does not fit.
+    pub fn saturating_add_signed(self, by: isize) -> usize {
+        self.checked_add_signed(by).unwrap_or(if by < 0 { 0 } else { usize::MAX })
+    }
+
+    /// Adds a number with a sign, without what does not fit.
+    pub fn wrapping_add_signed(self, by: isize) -> usize {
+        self.wrapping_add(by.wrapping_to())
+    }
+
     /// The number with the other sign, or the one that is left when it does not fit.
     pub fn wrapping_neg(self) -> usize {
         (0 as usize).wrapping_sub(self)

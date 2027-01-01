@@ -52,6 +52,27 @@ fn unit(span: Span) -> Expr {
     mk(ExprKind::Tuple(Vec::new()), Ty::unit(), span)
 }
 
+pub fn calls(e: &ast::Expr) -> bool {
+    match &e.kind {
+        ast::ExprKind::Call(..) | ast::ExprKind::MethodCall { .. } => true,
+        ast::ExprKind::Paren(e) => calls(e),
+        _ => false,
+    }
+}
+
+/// Whether a pattern is about `Ok` or `Err`.
+fn of_result(p: &ast::Pat) -> bool {
+    match &p.kind {
+        ast::PatKind::TupleStruct(path, _) => match path.segments.last() {
+            Some(s) => s.ident.name == "Ok" || s.ident.name == "Err",
+            None => false,
+        },
+        ast::PatKind::Or(ps) => ps.iter().any(of_result),
+        ast::PatKind::Bind { sub: Some(p), .. } => of_result(p),
+        _ => false,
+    }
+}
+
 impl Body {
     /// Leaves the function with a value.
     pub fn give_back(&mut self, value: Option<Expr>, span: Span) -> Expr {
@@ -159,6 +180,47 @@ impl Body {
         self.err(e.span)
     }
 
+    /// The `Result` of a call that can fail, for places that only make sense with one.
+    pub fn as_result(&mut self, e: Expr) -> Expr {
+        let ty = self.full(&e.ty);
+        let (Some((good, row)), Ty::Adt(_, args)) = (parts(&ty), &ty) else { return e };
+        let [bad] = &row[..] else { return self.handled(e) };
+        let place = args.iter().skip(1).position(|t| t == bad).unwrap() + 1;
+        let span = e.span;
+        let out = Ty::Adt(RESULT, Vec::from([good.clone(), bad.clone()]));
+        let mut arms = Vec::new();
+        for (from, to, of) in [(0, 0, &good), (place, 1, bad)] {
+            let (pat, value) = self.bound(of, span);
+            let kind = PatKind::Variant(TRIED, from, Vec::from([pat]));
+            let pat = Pat { kind, ty: ty.clone(), span };
+            let body = variant(RESULT, to, value, out.clone());
+            arms.push(tir::Arm { pat, guard: None, body });
+        }
+        mk(ExprKind::Match(Box::new(e), arms), out, span)
+    }
+
+    /// A call where `wanted` belongs. It becomes a `Result` if that is what belongs there.
+    pub fn handled_as(&mut self, e: Expr, wanted: Option<&Ty>) -> Expr {
+        let result = (match wanted.map(|t| self.at(t)) {
+            Some(Ty::Adt(RESULT, _)) => true,
+            _ => false,
+        });
+        let plain = parts(&self.full(&e.ty)).is_some_and(|(good, _)| match good {
+            Ty::Adt(RESULT, _) | Ty::Infer(_) => false,
+            _ => true,
+        });
+        if result && plain { self.as_result(e) } else { self.handled(e) }
+    }
+
+    /// What patterns are held against. A call that can fail is a `Result` for `Ok` and `Err`.
+    pub fn subject(&mut self, e: &ast::Expr, pats: &[&ast::Pat]) -> Expr {
+        if pats.iter().any(|p| of_result(p)) && calls(e) {
+            let e = self.fallible(e);
+            return self.as_result(e);
+        }
+        self.expr(e, None)
+    }
+
     fn list(&self, row: &[Ty]) -> String {
         let names: Vec<String> = row.iter().map(|t| "`{self.show(t)}`").collect();
         match names.split_last() {
@@ -169,7 +231,7 @@ impl Body {
     }
 
     /// An operand of `?` or `catch`, which can be a call that fails.
-    fn fallible(&mut self, e: &ast::Expr) -> Expr {
+    pub fn fallible(&mut self, e: &ast::Expr) -> Expr {
         match &e.kind {
             ast::ExprKind::Call(f, args) => self.call(f, args, None, e.span),
             ast::ExprKind::MethodCall {
@@ -177,7 +239,7 @@ impl Body {
                 name,
                 targs,
                 args,
-            } => { self.method(recv, name, targs, args, e.span) }
+            } => { self.method_for(recv, name, targs, args, None, e.span) }
             ast::ExprKind::Paren(e) => self.fallible(e),
             _ => self.expr(e, None),
         }

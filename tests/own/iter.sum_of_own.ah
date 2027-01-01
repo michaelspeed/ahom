@@ -1,0 +1,32 @@
+//# sum_and_product: run
+#[derive(Clone, Copy, Debug)]
+struct Money(i64);
+
+impl Sum for Money {
+    fn sum<I: Iterator<Item = Money>>(items: I) -> Money {
+        Money(items.map(|m| m.0).sum())
+    }
+}
+
+fn all<T: Sum>(v: Vec<T>) -> T {
+    v.into_iter().sum()
+}
+
+fn main() {
+    let v = [Money(3), Money(4)];
+    println(
+        "{v.iter().copied().sum():?} {all(Vec::from([1.5, 2.0]))} {[1, 2, 3].iter().sum()} {(1..6).product::<u64>()}",
+    );
+    let t: u8 = [1u8, 2].iter().sum();
+    println("{t} {v.iter().map(|m| m.0).sum::<i64>()}");
+}
+
+//= Money(7) 3.5 6 120
+//= 3 7
+
+//# without_it: error E0205 does not have `Sum`
+struct Money(i64);
+
+fn main() {
+    let _ = [Money(3)].into_iter().sum();
+}

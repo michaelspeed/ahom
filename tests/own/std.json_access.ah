@@ -1,0 +1,46 @@
+//# parts_by_name_and_place: run
+use std::json::{Json, ToJson};
+
+fn main() {
+    let mut v = Json::parse(
+        "{{\"a\": {{\"b\": [1, 2.5, \"x\", true, []]}}, \"n\": null}}",
+    ).unwrap();
+    println(
+        "{v["a"]["b"][0].as_i64():?} {v["a"]["b"][1].as_f64():?} {v["a"]["b"][2].as_str():?} {v["q"]["z"][4].is_null()}",
+    );
+    println(
+        "{v["a"]["b"].as_list().map(|l| l.len()):?} {v["a"]["b"][3].as_bool():?} {v["a"].as_object().unwrap().len()}",
+    );
+    v["a"]["c"] = 5.to_json();
+    v["n"]["deep"] = "t".to_json();
+    v["a"]["b"][0] = Json::Null;
+    println("{v.pretty()}");
+    println("{v.text()}");
+}
+
+//= Some(1) Some(2.5) Some("x") true
+//= Some(5) Some(true) 1
+//= {
+//=   "a": {
+//=     "b": [
+//=       null,
+//=       2.5,
+//=       "x",
+//=       true,
+//=       []
+//=     ],
+//=     "c": 5
+//=   },
+//=   "n": {
+//=     "deep": "t"
+//=   }
+//= }
+//= {"a":{"b":[null,2.5,"x",true,[]],"c":5},"n":{"deep":"t"}}
+
+//# only_lists_have_items: panic only a list has items
+use std::json::Json;
+
+fn main() {
+    let mut v = Json::Int(3);
+    v[0] = Json::Null;
+}

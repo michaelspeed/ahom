@@ -53,6 +53,10 @@ struct Parser {
     in_gen: bool,
     as_written: bool,
     depth: usize,
+    /// Set in types where `&static` says something.
+    may_last: bool,
+    /// The other references in such a type.
+    short: Option<Span>,
 }
 
 static ITEM_START: [&str; 12] = [
@@ -143,6 +147,8 @@ impl Parser {
             no_fields: false,
             in_gen: false,
             as_written: false,
+            may_last: false,
+            short: None,
             depth: 0,
         }
     }
@@ -223,7 +229,13 @@ impl Parser {
     fn unexpected<T>(&mut self, wanted: &str) -> Res<T> {
         if let Tok::Label(name) = self.tok() {
             let message = "`'{name}` has no meaning here";
-            let help = if name == "static" {
+            let after = self.pos > 0 && (match self.toks[self.pos - 1].tok {
+                Tok::P(p) => p.text() == "&",
+                _ => false,
+            });
+            let help = if name == "static" && after {
+                "write `&static str` in a field, a parameter or a result, and `&str` elsewhere"
+            } else if name == "static" {
                 "there are no lifetimes to write; what may not refer to anything that ends has the bound `Owned`"
             } else {
                 "there are no lifetimes to write: `fn f(a: &str, b: &str) -> &str from a` says what a result refers to, where that is not clear"
@@ -647,7 +659,7 @@ impl Parser {
         let mut generics = self.generics()?;
         self.expect("(")?;
         let params = self.list(")", Self::param)?;
-        let mut ret = if self.eat("->") { Some(self.ty()?) } else { None };
+        let mut ret = if self.eat("->") { Some(self.lasting_ty()?) } else { None };
         if is_gen && ret.is_none() {
             let _: Res<
                 (),
@@ -728,7 +740,7 @@ impl Parser {
         } else {
             let pat = self.pat_single()?;
             self.expect(":")?;
-            ParamKind::Typed(pat, self.ty()?)
+            ParamKind::Typed(pat, self.lasting_ty()?)
         };
         Ok(Param { kind, span: self.from(lo), attrs })
     }
@@ -790,12 +802,32 @@ impl Parser {
                     let name = p.ident()?;
                     p.expect(":")?;
                     let const_ty = Some(p.ty()?);
-                    return Ok(GenericParam { name, bounds: Vec::new(), default: None, const_ty });
+                    return Ok(GenericParam {
+                        name,
+                        bounds: Vec::new(),
+                        default: None,
+                        const_ty,
+                        unsized: false,
+                    });
                 }
                 let name = p.ident()?;
-                let bounds = if p.eat(":") { p.bounds()? } else { Vec::new() };
+                let mut unsized = false;
+                let mut bounds = Vec::new();
+                if p.eat(":") {
+                    loop {
+                        if p.eat("?") {
+                            p.expect_word("Sized")?;
+                            unsized = true;
+                        } else {
+                            bounds.push(p.ty()?);
+                        }
+                        if !p.eat("+") {
+                            break;
+                        }
+                    }
+                }
                 let default = if p.eat("=") { Some(p.ty()?) } else { None };
-                Ok(GenericParam { name, bounds, default, const_ty: None })
+                Ok(GenericParam { name, bounds, default, const_ty: None, unsized })
             })?;
         }
         Ok(generics)
@@ -866,7 +898,7 @@ impl Parser {
         let vis = self.vis();
         let name = self.ident()?;
         self.expect(":")?;
-        let ty = self.ty()?;
+        let ty = self.lasting_ty()?;
         Ok(Field { attrs, vis, name, ty, span: self.from(lo) })
     }
 
@@ -876,7 +908,7 @@ impl Parser {
             let lo = p.span();
             let attrs = p.attrs()?;
             let vis = p.vis();
-            let ty = p.ty()?;
+            let ty = p.lasting_ty()?;
             let name = Ident { name: n.to_string(), span: ty.span };
             n += 1;
             Ok(Field { attrs, vis, name, ty, span: p.from(lo) })
@@ -926,7 +958,7 @@ impl Parser {
         self.bump();
         let name = self.ident()?;
         self.expect(":")?;
-        let ty = self.ty()?;
+        let ty = self.lasting_ty()?;
         let value = if self.eat("=") { Some(self.expr()?) } else { None };
         self.expect(";")?;
         Ok(ConstItem { name, ty, value })
@@ -1076,9 +1108,28 @@ impl Parser {
         self.nested(Self::ty_inner)
     }
 
+    /// The type of a field, a parameter or a result, which can have a `&static T`.
+    fn lasting_ty(&mut self) -> Res<Type> {
+        self.short = None;
+        self.may_last = true;
+        let ty = self.ty();
+        self.may_last = false;
+        let ty = ty?;
+        if let Some(span) = self.short.take() && ty.lasting() {
+            let message = "this reference would have to last as well";
+            let help = "next to a `&static`, every reference needs a `static`; the others can also be values, such as a `String`";
+            self.diags.push(Diagnostic::error("E0002", span, message).help(help));
+        }
+        Ok(ty)
+    }
+
     fn fn_type_rest(&mut self) -> Res<(Vec<Type>, Option<Box<Type>>)> {
         self.expect("(")?;
-        let params = self.list(")", Self::ty)?;
+        // What a function is given only has to last for the call.
+        let (short, may_last) = (self.short, replace(&mut self.may_last, false));
+        let params = self.list(")", Self::ty);
+        (self.short, self.may_last) = (short, may_last);
+        let params = params?;
         let ret = if self.eat("->") { Some(Box::new(self.ty()?)) } else { None };
         Ok((params, ret))
     }
@@ -1086,7 +1137,19 @@ impl Parser {
     fn ty_inner(&mut self) -> Res<Type> {
         let lo = self.span();
         let kind = if self.eat_split("&") {
+            if self.at_word("static") {
+                let span = self.span();
+                self.bump();
+                if !self.may_last {
+                    let message = "`static` has no meaning here";
+                    let help = "it belongs to a reference in the type of a field, a parameter or a result";
+                    self.diags.push(Diagnostic::error("E0002", span, message).help(help));
+                }
+                let of = Box::new(self.ty()?);
+                return Ok(Type { kind: TypeKind::Lasting(of), span: self.from(lo) });
+            }
             let mutable = self.eat_word("mut");
+            self.short = Some(lo);
             TypeKind::Ref(mutable, Box::new(self.ty()?))
         } else if self.eat("*") {
             let mutable = self.eat_word("mut");
@@ -2150,9 +2213,13 @@ fn formed(value: Expr, form: &Form) -> Expr {
     // No source can have this name.
     let shown = || path(&["the value"], None);
     let mut out = match (form.kind, &form.digits) {
-        ('?', _) => {
+        ('?', digits) => {
             let text = StrPart::Expr { expr: shown(), debug: true };
-            let text = at(ExprKind::Text(Vec::from([text])));
+            let mut text = at(ExprKind::Text(Vec::from([text])));
+            if let Some(n) = digits {
+                let whole = at(ExprKind::Ref(false, Box::new(text)));
+                text = call("rounded", Vec::from([whole, count(n)]));
+            }
             if form.long {
                 call("tall", Vec::from([at(ExprKind::Ref(false, Box::new(text)))]))
             } else {
@@ -2210,4 +2277,34 @@ fn rust_attr(name: &str) -> Option<&str> {
         "tokio" | "async_trait" => "no function has to be `async`; tasks wait by themselves",
         _ => return None,
     })
+}
+
+/// Makes `fn main() -> Result<(), E> { .. }` one that gives an exit status:
+/// `fn main() -> u8 { ended((|| -> Result<(), E> { .. })()) }`.
+pub fn with_status(f: &mut FnItem) {
+    let is_result = (match f.ret.as_ref().map(|t| &t.kind) {
+        Some(TypeKind::Path(p)) => p.segments.last().is_some_and(|s| s.ident.name == "Result"),
+        _ => false,
+    });
+    if !is_result || f.body.is_none() {
+        return;
+    }
+    let (body, ret) = (f.body.take().unwrap(), f.ret.take());
+    let (span, at) = (body.span, ret.as_ref().map_or(body.span, |t| t.span));
+    let expr = |kind: ExprKind, span: Span| Expr { kind, span };
+    let path = |names: &[&str]| {
+        let segments = names
+            .iter()
+            .map(|n| Segment { ident: name_at(n, at), args: Vec::new() })
+            .collect();
+        Path { global: false, segments, span: at, within: Some(PRELUDE) }
+    };
+    let body = Box::new(expr(ExprKind::Block(body), span));
+    let code = ExprKind::Closure { is_move: false, params: Vec::new(), ret, body };
+    let made = expr(ExprKind::Call(Box::new(expr(code, span)), Vec::new()), at);
+    let callee = expr(ExprKind::Path(path(&["std", "io", "ended"])), at);
+    let tail = Some(Box::new(expr(ExprKind::Call(Box::new(callee), Vec::from([made])), at)));
+    f.body = Some(Block { stmts: Vec::new(), tail, span });
+    let status = path(&["u8"]);
+    f.ret = Some(Type { kind: TypeKind::Path(status), span: at });
 }

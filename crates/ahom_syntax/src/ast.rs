@@ -118,6 +118,8 @@ pub struct GenericParam {
     pub bounds: Vec<Type>,
     pub default: Option<Type>,
     pub const_ty: Option<Type>,
+    /// `?Sized`: it can also be a type such as `str`, which is only used behind references.
+    pub r#unsized: bool,
 }
 
 #[derive(Clone, Debug)]

@@ -94,6 +94,42 @@ impl<A> T for Vec<A> {}
 
 fn main() {}
 
+//# holds_itself: run
+trait Makes<T> {
+    fn make(x: T) -> Self;
+}
+
+struct Wrap<T>(T);
+
+impl<T> Makes<T> for T {
+    fn make(x: T) -> T {
+        x
+    }
+}
+
+impl<T> Makes<T> for Wrap<T> {
+    fn make(x: T) -> Wrap<T> {
+        Wrap(x)
+    }
+}
+
+fn main() {
+    let w: Wrap<i32> = Makes::make(3);
+    println("{w.0}");
+}
+
+//= 3
+
+//# twice_by_argument: error E0102
+trait Makes<T> {}
+
+struct Wrap<T>(T);
+
+impl<T> Makes<T> for Wrap<i32> {}
+impl<T> Makes<i32> for Wrap<T> {}
+
+fn main() {}
+
 //# by_argument: run
 trait From2<A> {
     fn make(a: A) -> Self;

@@ -123,6 +123,17 @@ impl Flow {
             allowed.insert(u, seen);
         }
         for u in self.universals.clone() {
+            if self.lasting == Some(u) {
+                continue;
+            }
+            let reached = self.reached(u);
+            if let Some(last) = self.lasting
+                && reached.contains(&last) && !allowed.get(&u).unwrap().contains(&last) {
+                let message = "this has to last until the program ends, and may end earlier";
+                let help = "take it as a `&static` reference, or keep a value, such as a `String`";
+                self.push(Diagnostic::error("E0409", self.blame(u, last), message).help(help));
+                continue;
+            }
             let bad = self
                 .reached(u)
                 .into_iter()
@@ -134,7 +145,11 @@ impl Flow {
                     "E0409",
                     span,
                     "this result borrows from something that the header does not name",
-                ).help("name every parameter that it can come from: `-> &str from {{a, b}}`")
+                ).help(if self.general == Some(u) {
+                    "what a type parameter stands for can hold references; `T: Owned` rules that out, and `from {{a, b}}` after the result names every parameter that it can come from"
+                } else {
+                    "name every parameter that it can come from: `-> &str from {{a, b}}`"
+                })
             } else if self.general.is_none() {
                 // Only closures have regions without a header.
                 Diagnostic::error(

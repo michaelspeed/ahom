@@ -32,6 +32,15 @@ impl Display for HttpError {
     }
 }
 
+impl super::error::Error for HttpError {
+    fn source(&self) -> Option<&dyn super::error::Error> {
+        match self {
+            HttpError::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
 /// Names and values. Upper and lower case are the same in a name.
 #[derive(Clone, Eq, Debug)]
 pub struct Headers {
@@ -159,6 +168,11 @@ impl Request {
         out.body = json::write(value).bytes().collect();
         out.headers.set("Content-Type", "application/json");
         out
+    }
+
+    /// The same request with these bytes as its body, or this text.
+    pub fn with_body<B: AsRef<[u8]>>(self, body: B) -> Request {
+        Request { body: body.as_ref().to_vec(), ..self }
     }
 
     pub fn with_header(self, name: &str, value: &str) -> Request {

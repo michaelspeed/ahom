@@ -282,6 +282,7 @@ impl Checker {
         let field = |name: &str, ty: Ty| FieldDef {
             name: name.to_string(),
             ty,
+            lasting: false,
             visible: None,
             span,
             name_span: span,

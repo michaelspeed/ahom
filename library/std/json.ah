@@ -12,6 +12,51 @@ pub enum Json {
     Object(HashMap<String, Json>),
 }
 
+/// `value["name"]` is the member of an object, or `Null` if there is none.
+impl Index<&str> for Json {
+    type Output = Json;
+
+    fn index(&self, name: &str) -> &Json {
+        self.get(name)
+    }
+}
+
+/// `value["name"] = x` adds the member if there is none. `Null` becomes an object.
+impl IndexMut<&str> for Json {
+    fn index_mut(&mut self, name: &str) -> &mut Json {
+        if self.is_null() {
+            *self = Json::Object(HashMap::new());
+        }
+        match self {
+            Json::Object(members) => {
+                members.get_or_insert_with(name.to_string(), || Json::Null)
+            }
+            _ => panic("only an object has members, such as `{name}`"),
+        }
+    }
+}
+
+/// `value[i]` is the item of a list, or `Null` if there is none.
+impl Index<usize> for Json {
+    type Output = Json;
+
+    fn index(&self, i: usize) -> &Json {
+        match self {
+            Json::List(items) => items.get(i).unwrap_or(&NOTHING),
+            _ => &NOTHING,
+        }
+    }
+}
+
+impl IndexMut<usize> for Json {
+    fn index_mut(&mut self, i: usize) -> &mut Json {
+        match self {
+            Json::List(items) => &mut items[i],
+            _ => panic("only a list has items"),
+        }
+    }
+}
+
 /// What is wrong with a text or a value, and where.
 #[derive(Clone, Eq, Debug)]
 pub struct JsonError {
@@ -25,6 +70,8 @@ impl Display for JsonError {
         if self.path.is_empty() { self.message.clone() } else { "{self.path}: {self.message}" }
     }
 }
+
+impl super::error::Error for JsonError {}
 
 fn wrong(message: &str) -> JsonError {
     JsonError { path: String::new(), message: message.to_string() }
@@ -436,6 +483,105 @@ impl Json {
                 }
                 out.push('}');
             }
+        }
+    }
+
+    /// The value as a text with a line for each part, for people.
+    pub fn pretty(&self) -> String {
+        let mut out = String::new();
+        self.write_tall(&mut out, 0);
+        out
+    }
+
+    fn write_tall(&self, out: &mut String, deep: usize) {
+        let line = |out: &mut String, deep: usize| {
+            out.push('\n');
+            out.push_str(&"  ".repeat(deep));
+        };
+        match self {
+            Json::List(items) if !items.is_empty() => {
+                out.push('[');
+                for (i, x) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    line(out, deep + 1);
+                    x.write_tall(out, deep + 1);
+                }
+                line(out, deep);
+                out.push(']');
+            }
+            Json::Object(members) if !members.is_empty() => {
+                out.push('{');
+                for (i, (k, v)) in members.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    line(out, deep + 1);
+                    write_text(k, out);
+                    out.push_str(": ");
+                    v.write_tall(out, deep + 1);
+                }
+                line(out, deep);
+                out.push('}');
+            }
+            _ => self.write(out),
+        }
+    }
+
+    pub fn is_null(&self) -> bool {
+        match self {
+            Json::Null => true,
+            _ => false,
+        }
+    }
+
+    /// The value, if it is `true` or `false`.
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Json::Bool(x) => Some(*x),
+            _ => None,
+        }
+    }
+
+    /// The number, if it is a whole one.
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Json::Int(x) => Some(*x),
+            _ => None,
+        }
+    }
+
+    /// The number, with or without a fraction.
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Json::Int(n) => Some(*n as f64),
+            Json::Float(x) => Some(*x),
+            _ => None,
+        }
+    }
+
+    /// The text, if it is one.
+    pub fn as_str(&self) -> Option<&str> from self {
+        match self {
+            Json::Text(x) => Some(x),
+            _ => None,
+        }
+    }
+
+    /// The items, if it is a list.
+    pub fn as_list(&self) -> Option<&[Json]> from self {
+        match self {
+            Json::List(x) => Some(x),
+            _ => None,
+        }
+    }
+
+    /// The members, if it is an object.
+    pub fn as_object(&self) -> Option<&HashMap<String, Json>> from self {
+        match self {
+            Json::Object(x) => Some(x),
+            _ => None,
         }
     }
 

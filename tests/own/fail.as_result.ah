@@ -1,0 +1,70 @@
+//# where_only_a_result_fits: run
+#[derive(Debug, Clone)]
+struct Bad(i32);
+
+#[derive(Debug)]
+struct Other(String);
+
+fn half(n: i32) -> i32 fails { Bad } {
+    if n % 2 != 0 {
+        fail Bad(n);
+    }
+    n / 2
+}
+
+struct Halver;
+
+impl Halver {
+    fn text(&self, n: i32) -> String fails { Bad } {
+        "{half(n)?}"
+    }
+}
+
+fn wrapped(n: i32) -> Result<i32, Bad> {
+    half(n)
+}
+
+fn other(n: i32) -> i32 fails { Other } {
+    half(n).map_err(|e| Other("not even: {e.0}"))?
+}
+
+fn main() {
+    println("{half(4).unwrap_or(0)} {half(5).unwrap_or(0)} {half(5).is_err()} {half(6).ok():?}");
+    if let Err(e) = half(3) {
+        println("{e:?}");
+    }
+    match Halver.text(8) {
+        Ok(s) => println("{s}"),
+        Err(Bad(n)) => println("bad {n}"),
+    }
+    let Ok(n) = half(10) else { return };
+    let r: Result<i32, Bad> = half(7);
+    println("{n} {r:?} {wrapped(2):?} {wrapped(3):?}");
+    println("{other(2).is_ok()} {(other(3)).unwrap_err():?} {half(2) is Ok(1)}");
+    let all: [Result<i32, Bad>; 2] = [half(1), half(2)];
+    println("{all:?} {(1..5).filter_map(|n| half(n).ok()).sum::<i32>()}");
+    while let Ok(_) = half(1) {}
+}
+
+//= 2 0 true Some(3)
+//= Bad(3)
+//= 4
+//= 5 Err(Bad(7)) Ok(1) Err(Bad(3))
+//= true Other("not even: 3") true
+//= [Err(Bad(1)), Ok(1)] 3
+
+//# not_with_several_types: error E0502 this call can fail with `A` or `B`
+struct A;
+
+struct B;
+
+fn f(n: i32) fails { A, B } {
+    if n == 0 {
+        fail A;
+    }
+    fail B;
+}
+
+fn main() {
+    let x = f(1).is_ok();
+}

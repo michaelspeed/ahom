@@ -3041,7 +3041,8 @@ impl<'c, 'a> Body<'c, 'a> {
             (None, None) => self.any(body.span),
         };
         let first = self.locals.len();
-        let outer = self.outside(Outside { ret: Some(ret.clone()), ..Outside::default() });
+        let tasks = self.tasks.clone();
+        let outer = self.outside(Outside { ret: Some(ret.clone()), tasks, ..Outside::default() });
         let (pats, body) = self.scoped(|s| {
             let mut names = Vec::new();
             let pats =
@@ -3115,7 +3116,11 @@ impl<'c, 'a> Body<'c, 'a> {
         self.require(&preds, targs, span);
         // A trait's function also works on a `dyn` value, which is always behind a reference.
         let first = self.ck.fns[id].in_trait.is_some() as usize;
-        self.later.extend(targs[first..].iter().map(|t| Later::Sized(t.clone(), span)));
+        for (i, t) in targs.iter().enumerate().skip(first) {
+            if !self.ck.fns[id].generics.get(i).is_some_and(|g| g.r#unsized) {
+                self.later.push(Later::Sized(t.clone(), span));
+            }
+        }
         // Whoever writes a call does not see the services that it passes on.
         let own = self.ck.fns[id].ast.params.len();
         let params = params[..own].iter().map(|t| self.inst(t, targs, span)).collect();
@@ -3211,6 +3216,12 @@ impl<'c, 'a> Body<'c, 'a> {
                 self.close_number(inner);
                 let by_ref = matches!(self.ck.fns[id].self_kind, Some(SelfKind::Ref(_)));
                 if by_ref && !self.find_trait(inner, &name.name, true, span).is_empty() {
+                    // Nobody will find out what these were.
+                    for a in &tr.args {
+                        if let Ty::Infer(v) = a {
+                            self.vars[*v].value = Some(Ty::Error);
+                        }
+                    }
                     found.clear();
                 }
             }

@@ -100,3 +100,14 @@ pub layer Stdin::text(mut rest: &str) {
         all
     }
 }
+
+/// The exit status of a `main` that gives a `Result`. What went wrong goes to the standard error.
+pub fn ended<E: Debug>(r: Result<(), E>) -> u8 needs { Stdio } {
+    match r {
+        Ok(_) => 0,
+        Err(e) => {
+            eprintln("error: {e:?}");
+            1
+        }
+    }
+}

@@ -123,6 +123,8 @@ pub struct GenericParam {
     pub bounds: Vec<Type>,
     pub default: Option<Type>,
     pub const_ty: Option<Type>,
+    /// `?Sized`: it can also be a type such as `str`, which is only used behind references.
+    pub unsized: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -379,6 +381,34 @@ pub enum TypeKind {
     FieldOf(usize, usize, usize),
     /// The type of a parameter of a function, or of its result.
     PartOf(usize, Option<usize>),
+    /// `&static T`: a reference to something that never ends.
+    Lasting(Box<Type>),
+}
+
+impl Type {
+    /// Whether there is a `&static T` in this type.
+    pub fn lasting(&self) -> bool {
+        let of = |ts: &[Type]| ts.iter().any(|t| t.lasting());
+        let path = |p: &Path| {
+            p.segments.iter().flat_map(|s| &s.args).any(|a| match a {
+                GenericArg::Type(t) | GenericArg::Assoc(_, t) => t.lasting(),
+                _ => false,
+            })
+        };
+        match &self.kind {
+            TypeKind::Lasting(_) => true,
+            TypeKind::Path(p) => path(p),
+            TypeKind::Ref(_, t)
+            | TypeKind::Ptr(_, t)
+            | TypeKind::Slice(t)
+            | TypeKind::Array(t, _) => t.lasting(),
+            TypeKind::Tuple(ts) | TypeKind::Dyn(ts) | TypeKind::Impl(ts) => of(ts),
+            TypeKind::Fn(ts, ret) | TypeKind::FnTrait(_, ts, ret) => {
+                of(ts) || ret.as_ref().is_some_and(|t| t.lasting())
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

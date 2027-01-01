@@ -46,6 +46,11 @@ fn load_all(
     let dir = path::parent(path).unwrap_or("").to_string();
     let mut items = take(&mut loaded.root.items);
     loaded.modules(&mut items, &dir, read);
+    for i in items.iter_mut() {
+        if let ItemKind::Fn(f) = &mut i.kind && f.name.name == "main" && f.params.is_empty() {
+            crate::parser::with_status(f);
+        }
+    }
     if is_library(path) {
         // A library has nothing to run, and everything that is checked needs a `main`.
         loaded.main(&mut items);

@@ -1,0 +1,85 @@
+//# of_any_kind: run
+use std::error::Error;
+use std::fs::Files;
+use std::json::Json;
+
+#[derive(Debug)]
+struct TooLarge {
+    n: i64,
+    why: Option<TryFromError>,
+}
+
+impl Display for TooLarge {
+    fn to_string(&self) -> String {
+        "{self.n} is too large"
+    }
+}
+
+impl Error for TooLarge {
+    fn source(&self) -> Option<&dyn Error> {
+        match &self.why {
+            Some(e) => Some(e),
+            None => None,
+        }
+    }
+}
+
+fn size(text: &str) -> Result<u8, Box<dyn Error>> {
+    if text.is_empty() {
+        return Err("nothing there".into());
+    }
+    let n = Json::parse(text)?["size"].as_i64().ok_or("no size")?;
+    if n == 0 {
+        Err("size is {n}")?;
+    }
+    Ok(u8::try_from(n).map_err(|e| TooLarge { n, why: Some(e) })?)
+}
+
+fn file() -> usize needs { Files } fails { Box<dyn Error> } {
+    std::fs::read_text("/is/not/there")?.len()
+}
+
+fn main() {
+    let all = [
+        "",
+        "{{",
+        "{{\"a\": 1}}",
+        "{{\"size\": 0}}",
+        "{{\"size\": 300}}",
+        "{{\"size\": 30}}",
+    ];
+    for text in all {
+        match size(text) {
+            Ok(n) => println("{n}"),
+            Err(e) => println("{e}, from {e.source().map(|e| e.to_string()):?}"),
+        }
+    }
+    let n = file() catch {
+        e => {
+            println("{e} / {e:?}");
+            0
+        }
+    };
+    println("{n}");
+}
+
+//= nothing there, from None
+//= expected the name of a member at line 1, column 2, from None
+//= no size, from None
+//= size is 0, from None
+//= 300 is too large, from Some("the value does not fit")
+//= 30
+//= not found / NotFound
+//= 0
+
+//# own_type_without_it: error E0201 expected `Box<dyn Error>`, found `Mine`
+use std::error::Error;
+
+struct Mine;
+
+fn f() -> Result<i32, Box<dyn Error>> {
+    let r: Result<i32, Mine> = Err(Mine);
+    Ok(r?)
+}
+
+fn main() {}

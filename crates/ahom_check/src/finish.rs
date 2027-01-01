@@ -105,6 +105,13 @@ impl Body<'_, '_> {
         match l {
             Later::Sized(ty, span) => {
                 let ty = self.full(&ty);
+                if let Ty::Param(i, name) = &ty
+                    && self.generics.get(*i).is_some_and(|g| g.r#unsized)
+                {
+                    let message = format!("`{name}` may have no fixed size");
+                    let help = format!("use a reference, `&{name}`, or leave out `?Sized`");
+                    self.ck.diags.push(Diagnostic::error("E0201", span, message).help(help));
+                }
                 self.ck.sized(&ty, span);
             }
             Later::Has(ty, cap, span, why) => {

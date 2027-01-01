@@ -670,15 +670,16 @@ impl<'a> Checker<'a> {
         self.error("E0102", name.span, format!("`{}` is defined twice", name.name));
     }
 
-    /// Whether an `impl` for every type with some trait leaves out `ty`, which lacks that trait.
-    fn apart(&self, def: &ImplDef, ty: &Ty) -> bool {
-        let Ty::Param(i, _) = &def.ty else { return false };
-        let lacks = |p: &Pred| {
-            let on = matches!(&p.ty, Ty::Param(j, _) if i == j);
-            on && !p.tr.args.iter().any(|t| t.any(|t| matches!(t, Ty::Param(..))))
-                && matches!(self.solve(ty, &p.tr), Answer::No)
-        };
-        !matches!(ty, Ty::Param(..)) && def.preds.iter().any(lacks)
+    /// Whether one of the bounds of an `impl` leaves out the types that it would share with another
+    /// one. `known` says what the parameters stand for there, as `meeting` found it.
+    fn left_out(&self, def: &ImplDef, side: usize, known: &HashMap<usize, Ty>) -> bool {
+        def.preds.iter().any(|p| {
+            let ty = crate::defs::met(&p.ty, side, known);
+            let args = p.tr.args.iter().map(|t| crate::defs::met(t, side, known)).collect();
+            !matches!(ty, Ty::Infer(_))
+                && !ty.any(|t| matches!(t, Ty::Assoc(..)))
+                && self.solve(&ty, &TraitRef { id: p.tr.id, args }) == Answer::No
+        })
     }
 
     /// Checks an `impl` of a trait once every header is known.
@@ -689,14 +690,14 @@ impl<'a> Checker<'a> {
         let name = self.show_trait(&tr);
         for other in &self.trait_impls[..at] {
             let o = other.of_trait.as_ref().unwrap();
-            // The parameters of the two are unrelated.
-            let same = o.id == tr.id
-                && crate::defs::overlaps(&other.ty, &ty)
-                && !self.apart(other, &ty)
-                && !self.apart(def, &other.ty)
-                && o.args.iter().zip(&tr.args).all(|(a, b)| crate::defs::overlaps(a, b));
+            if o.id != tr.id {
+                continue;
+            }
             let all = [(&other.ty, &ty)].into_iter().chain(o.args.iter().zip(&tr.args));
-            if same && !crate::defs::conflict(&all.collect::<Vec<_>>()) {
+            if let Some(known) = crate::defs::meeting(&all.collect::<Vec<_>>())
+                && !self.left_out(other, 0, &known)
+                && !self.left_out(def, 1, &known)
+            {
                 let message = format!("`{name}` is implemented twice for `{}`", self.show(&ty));
                 let d = Diagnostic::error("E0102", span, message).see(other.span, "also here");
                 self.diags.push(d);

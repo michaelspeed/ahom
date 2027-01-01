@@ -820,6 +820,12 @@ fn sync_add(p: *mut usize, n: usize) -> usize {
     unsafe { add(&mut *p, n).wrapping_add(n) }
 }
 
+/// Sets a number if it is `from`, and tells whether it was.
+#[export_name = "ahom_sync_change"]
+fn sync_change(p: *mut usize, from: usize, to: usize) -> bool {
+    change(p, from, to) == from
+}
+
 #[export_name = "ahom_sync_load"]
 fn sync_load(p: *const usize) -> usize {
     if order::on() {

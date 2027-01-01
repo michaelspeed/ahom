@@ -1,0 +1,28 @@
+//# inside_of_values: run
+#[derive(Debug)]
+struct Point {
+    x1: f64,
+    name: String,
+    t: (f32, i32),
+    c: char,
+}
+
+fn main() {
+    let p = Point { x1: 1.23456, name: "1.23456".into(), t: (-0.5, 7), c: '1' };
+    println("{p:.2?} {[1.0, 2.25, 10.0 / 3.0]:.1?}");
+    let digits = 3;
+    println("{Some(2.0f64.sqrt()):.digits$?}");
+    println("{p:#.1?}");
+}
+
+//= Point { x1: 1.23, name: "1.23456", t: (-0.50, 7), c: '1' } [1.0, 2.2, 3.3]
+//= Some(1.414)
+//= Point {
+//=     x1: 1.2,
+//=     name: "1.23456",
+//=     t: (
+//=         -0.5,
+//=         7,
+//=     ),
+//=     c: '1',
+//= }

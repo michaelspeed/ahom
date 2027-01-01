@@ -70,6 +70,9 @@ impl Body {
         let mut stmts = Vec::new();
         let made = self.std_call(0, Vec::new(), None, span);
         let id = self.put("scope", made, &mut stmts);
+        // Closures take this reference with them, also those with `move`.
+        let lent = self.lent(id, span);
+        let id = self.put("tasks", lent, &mut stmts);
         self.tasks.push(id);
         let body = self.block(b, wanted);
         self.tasks.pop();
@@ -91,8 +94,17 @@ impl Body {
         };
         let id = self.ck.tasks[1];
         let (params, ret) = self.signature(id, &targs, span);
-        let mut all = Vec::from([self.lent(within, span)]);
+        let mut all = Vec::from([
+            mk(ExprKind::Local(within), self.locals[within].ty.clone(), span),
+        ]);
+        // The new task cannot start others for the scope that waits for it.
+        let task = args.first().is_some_and(|a| match a.kind {
+            ast::ExprKind::Closure { .. } => true,
+            _ => false,
+        });
+        let outer = if task { take(&mut self.tasks) } else { self.tasks.clone() };
         all.extend(self.arguments(args, &params[1..], span));
+        self.tasks = outer;
         self.progress();
         mk(ExprKind::Call(id, targs, all), ret, span)
     }

@@ -21,7 +21,8 @@ use crate::check::defs::{
     SelfKind,
     TyScope,
 };
-use crate::check::failure::Handler;
+use crate::check::failure::{Handler, calls};
+use crate::check::ty::RESULT;
 use crate::check::tir::{self, Builtin, Expr, ExprKind, FnId, FnKind, LocalId, LoopId, Shape};
 use crate::check::traits::{Answer, Source};
 use crate::check::ty::{
@@ -863,8 +864,9 @@ impl Body {
             self.unify(&a.subst(&vars), b);
         }
         for v in &vars {
-            if self.at(v) == *v {
-                self.unify(v, &Ty::Error);
+            // An `impl` with a mistake can have parameters that are not in its header.
+            if self.at(v) == *v && let Ty::Infer(v) = v {
+                self.vars[*v].value = Some(Ty::Error);
             }
         }
         for p in preds {
@@ -1245,7 +1247,7 @@ impl Body {
                 };
                 let init = match &ty {
                     Some(t) => self.check(init, t),
-                    None => self.expr(init, None),
+                    None => self.subject(init, &[pat]),
                 };
                 let init = self.refine(init, &refined);
                 let ty = ty.unwrap_or_else(|| init.ty.clone());
@@ -1275,6 +1277,14 @@ impl Body {
             StmtKind::Item(_) => None,
             StmtKind::Expr { expr, semi } => {
                 let e = if *semi { self.expr(expr, None) } else { self.check(expr, &Ty::unit()) };
+                // `Err(x)?;` never has a value.
+                if let ast::ExprKind::Question(of) = &expr.kind
+                    && let ast::ExprKind::Call(callee, _) = &of.kind
+                    && let ast::ExprKind::Path(p) = &callee.kind
+                    && p.segments[p.segments.len() - 1].ident.name == "Err"
+                    && let Ty::Infer(_) = self.at(&e.ty) {
+                    self.unify(&e.ty, &Ty::unit());
+                }
                 Some(tir::Stmt::Expr(e))
             }
             StmtKind::Defer {
@@ -1498,6 +1508,7 @@ impl Body {
                     Def::Builtin(Builtin::SizeOf) => match &args[..] {
                         [ast::GenericArg::Type(t)] => {
                             let ty = self.ty(t);
+                            self.has_size(&ty, t.span);
                             self.ck.sized(&ty, t.span);
                             Value::Builtin(Builtin::SizeOf, ty)
                         }
@@ -1940,19 +1951,11 @@ impl Body {
             }
             A::Call(f, args) => {
                 let e = self.call(f, args, wanted, span);
-                self.handled(e)
+                self.handled_as(e, wanted)
             }
             A::MethodCall { recv, name, targs, args } => {
-                let e = match self.gathered(recv, name, targs, args, wanted, span) {
-                    Some(e) => {
-                        if let ExprKind::Call(id, ..) = &e.kind {
-                            self.ck.note_def(name.span, Def::Fn(*id));
-                        }
-                        e
-                    }
-                    None => self.method(recv, name, targs, args, span),
-                };
-                self.handled(e)
+                let e = self.method_for(recv, name, targs, args, wanted, span);
+                self.handled_as(e, wanted)
             }
             A::Field(e, name) => self.field(e, name, span),
             A::Index(e, i) => self.index(e, i, span),
@@ -2220,7 +2223,7 @@ impl Body {
             let e = match pat {
                 None => self.check(e, &Ty::Bool),
                 Some(p) => {
-                    let e = self.expr(e, None);
+                    let e = self.subject(e, &[p]);
                     let ty = e.ty.clone();
                     let mut names = Vec::new();
                     let p = self.pattern(p, &ty, &mut names);
@@ -2293,7 +2296,8 @@ impl Body {
         wanted: Option<&Ty>,
         span: Span,
     ) -> Expr {
-        let subject = self.expr(subject, None);
+        let pats: Vec<&ast::Pat> = arms.iter().map(|a| &a.pat).collect();
+        let subject = self.subject(subject, &pats);
         let ty = subject.ty.clone();
         let bodies: Vec<&ast::Expr> = arms.iter().map(|a| &a.body).collect();
         let mut result = self.same_closures(&bodies, wanted, span).or(wanted.cloned());
@@ -3203,6 +3207,11 @@ impl Body {
                     ).help("write a function or closure that calls it in an `unsafe` block");
                     self.ck.diags.push(d);
                 }
+                if self.ck.fns[id].ast.params.iter().any(crate::check::traits::lasts) {
+                    let message = "`{name}` needs a `&static` reference, so it cannot be a value";
+                    self.error("E0409", span, message);
+                    return self.err(span);
+                }
                 if !needs.is_empty() {
                     let message = "`{name}` needs services, so it cannot be a value";
                     let d = Diagnostic::error(
@@ -3630,6 +3639,7 @@ impl Body {
 
     fn index_or_not(&mut self, base: Expr, index: Expr, span: Span) -> Expr {
         let ty = self.ck.normalize(&self.full(&base.ty));
+        self.index_number(&ty, &index);
         if self.indexed(&ty, &index) {
             return self.index_call(base, index, span);
         }
@@ -3653,6 +3663,25 @@ impl Body {
             Answer::No => true,
             _ => false,
         })
+    }
+
+    /// A number without a type gets the only one that `ty` can be indexed by.
+    fn index_number(&mut self, ty: &Ty, index: &Expr) {
+        let Ty::Infer(v) = self.at(&index.ty) else { return };
+        if self.vars[v].kind != VarKind::Int {
+            return;
+        }
+        let id = self.ck.known("Index");
+        let mut fit = Vec::new();
+        for (_, t, ..) in &IntTy::ALL {
+            let args = Vec::from([Ty::Int(*t)]);
+            if let Answer::Yes(_) = self.ck.solve(ty, &TraitRef { id, args }) {
+                fit.push(*t);
+            }
+        }
+        if let [t] = &fit[..] {
+            self.unify(&index.ty, &Ty::Int(*t));
+        }
     }
 
     fn indexed(&self, ty: &Ty, index: &Expr) -> bool {
@@ -3928,7 +3957,8 @@ impl Body {
             (None, None) => self.any(body.span),
         };
         let first = self.locals.len();
-        let outer = self.outside(Outside { ret: Some(ret.clone()), ..Outside::default() });
+        let tasks = self.tasks.clone();
+        let outer = self.outside(Outside { ret: Some(ret.clone()), tasks, ..Outside::default() });
         let (pats, body) = self.scoped(|s| {
             let mut names = Vec::new();
             let pats = params
@@ -4004,7 +4034,16 @@ impl Body {
         self.require(&preds, targs, span);
         // A trait's function also works on a `dyn` value, which is always behind a reference.
         let first = self.ck.fns[id].in_trait.is_some() as usize;
-        self.later.extend(targs[first..].iter().map(|t| Later::Sized(t.clone(), span)));
+        let sized: Vec<
+            Ty,
+        > = targs
+            .iter()
+            .enumerate()
+            .skip(first)
+            .filter(|(i, _)| !self.ck.fns[id].generics.get(*i).is_some_and(|g| g.unsized))
+            .map(|(_, t)| t.clone())
+            .collect();
+        self.later.extend(sized.into_iter().map(|t| Later::Sized(t, span)));
         // Whoever writes a call does not see the services that it passes on.
         let own = self.ck.fns[id].ast.params.len();
         let params = params[..own].iter().map(|t| self.inst(t, targs, span)).collect();
@@ -4024,6 +4063,27 @@ impl Body {
             self.ck.note_def(name.span, Def::Fn(*id));
         }
         out
+    }
+
+    /// A call of a method where `wanted` belongs, which can decide what it gives.
+    pub fn method_for(
+        &mut self,
+        recv: &ast::Expr,
+        name: &Ident,
+        targs: &[ast::GenericArg],
+        args: &[ast::Expr],
+        wanted: Option<&Ty>,
+        span: Span,
+    ) -> Expr {
+        match self.gathered(recv, name, targs, args, wanted, span) {
+            Some(e) => {
+                if let ExprKind::Call(id, ..) = &e.kind {
+                    self.ck.note_def(name.span, Def::Fn(*id));
+                }
+                e
+            }
+            None => self.method(recv, name, targs, args, span),
+        }
     }
 
     /// `collect` for something else than a `Vec`, and `sum` and `product` with a type or over
@@ -4124,8 +4184,20 @@ impl Body {
         args: &[ast::Expr],
         span: Span,
     ) -> Expr {
-        let recv = self.expr(recv, None);
+        let recv = if calls(recv) && self.of_result(&name.name) {
+            let e = self.fallible(recv);
+            self.as_result(e)
+        } else {
+            self.expr(recv, None)
+        };
         self.method_on(recv, name, targs, args, span)
+    }
+
+    /// Whether `Result` has such a method.
+    fn of_result(&self, name: &str) -> bool {
+        let Some(home) = home(&Ty::Adt(RESULT, Vec::new())) else { return false };
+        let name = name.to_string();
+        self.ck.impls.get(&home).is_some_and(|all| all.iter().any(|i| i.fns.contains_key(&name)))
     }
 
     /// Whether a type behind references has a method of its own that takes a reference. It comes
@@ -4216,6 +4288,12 @@ impl Body {
                     _ => false,
                 });
                 if by_ref && !self.find_trait(inner, &name.name, true, span).is_empty() {
+                    // Nobody will find out what these were.
+                    for a in &tr.args {
+                        if let Ty::Infer(v) = a {
+                            self.vars[*v].value = Some(Ty::Error);
+                        }
+                    }
                     found.clear();
                 }
             }
@@ -4313,7 +4391,13 @@ impl Body {
             > = all.iter().filter(|c| c.kind != Kind::Field).map(|c| c.name.as_str()).collect();
             names.sort();
             names.dedup();
-            if let Some(help) = crate::check::choices::from_rust(&name.name) {
+            let of_option = (match &place.ty {
+                Ty::Adt(OPTION, _) => true,
+                _ => false,
+            });
+            if of_option && ["ok", "map_err", "unwrap_err", "is_err"].contains(&name.name.as_str()) {
+                d = d.help("an `Option` has no error; `ok_or(..)` gives it one, and `parse` has none");
+            } else if let Some(help) = crate::check::choices::from_rust(&name.name) {
                 d = d.help(help);
             } else if let Some(near) = similar(&name.name, names.iter().copied()) {
                 d = d.help("did you mean `{near}`?");

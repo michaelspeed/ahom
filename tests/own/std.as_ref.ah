@@ -1,0 +1,51 @@
+//# texts_and_lists: run
+fn words<S: AsRef<str>>(s: S) -> usize {
+    s.as_ref().split(' ').count()
+}
+
+fn sum<B: AsRef<[u8]>>(b: B) -> u32 {
+    b.as_ref().iter().map(|x| *x as u32).sum()
+}
+
+fn join(parts: &[impl AsRef<str>]) -> String {
+    let mut out = String::new();
+    for p in parts {
+        out.push_str(p.as_ref());
+    }
+    out
+}
+
+fn main() {
+    let owned = "a b c".to_string();
+    println("{words("a b")} {words(&owned)} {words(owned)}");
+    println("{sum("ab")} {sum(&[1, 2])} {sum(Vec::from([3u8]))} {sum([1u8, 2])}");
+    println("{join(&["a", "b"])} {join(&["c".to_string()])}");
+    println("{Some("x".to_string()).as_ref().map(|s| s.len()):?}");
+}
+
+//= 2 3 3
+//= 195 3 3 3
+//= ab c
+//= Some(1)
+
+//# through_references: run
+fn a<S: AsRef<str>>(s: S) -> String {
+    let mut out = String::new();
+    out.push_str(s.as_ref());
+    out
+}
+
+fn b<S: AsRef<str>>(s: &S) -> String {
+    let t = s.as_ref();
+    t.to_string()
+}
+
+fn c<S: AsRef<str>>(s: S) -> bool {
+    s.as_ref() == "a"
+}
+
+fn main() {
+    println("{a("x")} {b(&"y")} {c("a".to_string())} {b(&"z".to_string())}");
+}
+
+//= x y true z

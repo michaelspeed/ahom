@@ -1,0 +1,33 @@
+//# with_open_numbers: run
+struct Pairs<I: Iterator> {
+    inner: I,
+}
+
+impl<I: Iterator> Iterator for Pairs<I>
+where
+    I::Item: Clone,
+{
+    type Item = (I::Item, I::Item);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let a = self.inner.next()?;
+        Some((a.clone(), a))
+    }
+}
+
+fn main() {
+    let a = Pairs { inner: [1, 2].into_iter() };
+    println("{a.count()}");
+    let b = Pairs { inner: [1, 2].into_iter() };
+    println("{b.map(|(a, b)| b - a).count()}");
+    let b = Pairs { inner: [1i32, 2].into_iter() };
+    println("{b.map(|(a, b)| b - a).collect::<Vec<i32>>():?}");
+    let b = Pairs { inner: [1, 2].into_iter() };
+    let c = b.map(|(a, b)| b - a);
+    println("{c.collect::<Vec<i32>>():?}");
+}
+
+//= 2
+//= 2
+//= [0, 0]
+//= [0, 0]

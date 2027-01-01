@@ -1,0 +1,85 @@
+//# owners_and_others: run
+use std::sync::{Lock, Shared, Weak, spawn};
+
+struct Loud(i32, Shared<Lock<Vec<i32>>>);
+
+impl Drop for Loud {
+    fn drop(&mut self) {
+        self.1.with(|l| l.push(self.0));
+    }
+}
+
+struct Node {
+    name: String,
+    parent: Lock<Weak<Node>>,
+    children: Lock<Vec<Shared<Node>>>,
+}
+
+impl Node {
+    fn new(name: &str) -> Shared<Node> {
+        Shared::new(Node { name: name.into(), parent: Lock::default(), children: Lock::default() })
+    }
+}
+
+fn add(parent: &Shared<Node>, child: Shared<Node>) {
+    child.parent.with(|p| *p = parent.downgrade());
+    parent.children.with(|c| c.push(child));
+}
+
+fn path(n: &Shared<Node>) -> String {
+    match n.parent.with(|p| p.upgrade()) {
+        Some(p) => "{path(&p)}/{n.name}",
+        None => n.name.clone(),
+    }
+}
+
+fn main() {
+    let log: Shared<Lock<Vec<i32>>> = Shared::default();
+    let a = Shared::new(Loud(1, log.clone()));
+    let w = a.downgrade();
+    println("{w.upgrade().is_some()} {a.strong_count()}");
+    drop(a);
+    println("{w.upgrade().is_none()} {Weak::<i32>::new().upgrade().is_none()}");
+
+    let mut n = Shared::new(5);
+    *n.get_mut().unwrap() += 1;
+    let other = n.clone();
+    println("{n.get_mut().is_none()} {n.ptr_eq(&other)} {n == other}");
+    *n.make_mut() += 10;
+    println("{n} {other} {n.ptr_eq(&other)}");
+    let watch = n.downgrade();
+    println("{n.get_mut().is_none()}");
+    println("{n.try_unwrap().unwrap_or(0)} {watch.upgrade().is_none()}");
+    println("{Shared::new(Loud(2, log.clone())).try_unwrap().is_ok()} {log.with(|l| l.clone()):?}");
+
+    let root = Node::new("root");
+    let leaf = Node::new("leaf");
+    add(&root, leaf.clone());
+    println("{path(&leaf)} {root.strong_count()} {leaf.strong_count()}");
+    drop(root);
+    println("{path(&leaf)}");
+
+    let shared = Shared::new(Lock::new(0));
+    let weak = shared.downgrade();
+    scope {
+        for _ in 0..4 {
+            spawn(|| for _ in 0..1000 {
+                if let Some(s) = weak.upgrade() {
+                    s.with(|n| *n += 1);
+                }
+            });
+        }
+    }
+    println("{shared.with(|n| *n)} {shared.strong_count()}");
+}
+
+//= true 2
+//= false true
+//= true true true
+//= 16 6 false
+//= true
+//= 16 true
+//= true []
+//= root/leaf 1 2
+//= leaf
+//= 4000 1

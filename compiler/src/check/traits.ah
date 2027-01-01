@@ -112,6 +112,9 @@ fn fit(pat: &Ty, ty: &Ty, binds: &mut [Option<Ty>]) -> Fit {
             all(binds, &xs, &ys)
         }
         _ if pat == ty => Fit::Yes,
+        // What this is will only be known once the types in it are.
+        (Ty::Assoc(..), _) if pat.is_open() => Fit::Maybe,
+        (_, Ty::Assoc(..)) if ty.is_open() => Fit::Maybe,
         _ => Fit::No,
     }
 }
@@ -369,7 +372,12 @@ impl Checker {
                 }
                 seen.push(ty.clone());
                 let mut fields = self.adts[*id].variants.iter().flat_map(|v| &v.fields);
-                fields.all(|f| self.is_owned(&self.normalize(&f.ty.subst(args)), lent, seen))
+                fields.all(|f| {
+                    if f.lasting {
+                        return args.iter().all(|t| self.is_owned(t, lent, seen));
+                    }
+                    self.is_owned(&self.normalize(&f.ty.subst(args)), lent, seen)
+                })
             }
             _ => true,
         }
@@ -792,30 +800,19 @@ impl Checker {
         self.error("E0102", name.span, "`{name.name}` is defined twice");
     }
 
-    /// Whether an `impl` for every type with some trait leaves out `ty`, which lacks that trait.
-    fn apart(&self, def: &ImplDef, ty: &Ty) -> bool {
-        let Ty::Param(i, _) = &def.ty else { return false };
-        let param = |t: &Ty| (match t {
-            Ty::Param(..) => true,
-            _ => false,
-        });
-        let lacks = |p: &Pred| {
-            let on = (match &p.ty {
-                Ty::Param(j, _) if i == j => true,
+    /// Whether one of the bounds of an `impl` leaves out the types that it would share with another
+    /// one. `known` says what the parameters stand for there, as `meeting` found it.
+    fn left_out(&self, def: &ImplDef, side: usize, known: &HashMap<usize, Ty>) -> bool {
+        def.preds.iter().any(|p| {
+            let ty = crate::check::defs::met(&p.ty, side, known);
+            let open = (match ty {
+                Ty::Infer(_) => true,
                 _ => false,
             });
-            on
-                && !p.tr.args.iter().any(|t| t.any(param))
-                && (match self.solve(ty, &p.tr) {
-                    Answer::No => true,
-                    _ => false,
-                })
-        };
-        !(match ty {
-            Ty::Param(..) => true,
-            _ => false,
+            let args = p.tr.args.iter().map(|t| crate::check::defs::met(t, side, known)).collect();
+            !open && !ty.has_assoc()
+                && self.solve(&ty, &TraitRef { id: p.tr.id, args }) == Answer::No
         })
-            && def.preds.iter().any(lacks)
     }
 
     /// Checks an `impl` of a trait once every header is known.
@@ -827,14 +824,14 @@ impl Checker {
         for other in &self.trait_impls[..at] {
             let o = other.of_trait.as_ref().unwrap();
             // The parameters of the two are unrelated.
-            let same = o.id == tr.id
-                && crate::check::defs::overlaps(&other.ty, &ty)
-                && !self.apart(other, &ty)
-                && !self.apart(def, &other.ty)
-                && o.args.iter().zip(&tr.args).all(|(a, b)| crate::check::defs::overlaps(a, b));
+            if o.id != tr.id {
+                continue;
+            }
             let mut all = Vec::from([(&other.ty, &ty)]);
             all.extend(o.args.iter().zip(&tr.args));
-            if same && !crate::check::defs::conflict(&all) {
+            if let Some(known) = crate::check::defs::meeting(&all)
+                && !self.left_out(other, 0, &known)
+                && !self.left_out(def, 1, &known) {
                 let message = "`{name}` is implemented twice for `{self.show(&ty)}`";
                 let d = Diagnostic::error("E0102", span, message).see(other.span, "also here");
                 self.diags.push(d);
@@ -1037,6 +1034,13 @@ impl Checker {
             self.diags.push(d);
             return;
         }
+        let shorter = f.ast.params.iter().zip(&w.ast.params).find(|(a, b)| lasts(a) && !lasts(b));
+        if let Some((p, _)) = shorter {
+            let message = "the trait does not promise a `&static` reference here";
+            let d = Diagnostic::error("E0208", p.span, message).see(w.span, "declared here");
+            self.diags.push(d);
+            return;
+        }
         let mut args = full.to_vec();
         args.extend((0..own).map(|i| f.generics[outer + i].param(outer + i)));
         // Whoever calls it has to be ready for everything that the trait lists.
@@ -1059,7 +1063,11 @@ impl Checker {
         if let Some(n) = f.needs.iter().find(|n| !w.needs.contains(n)) {
             let service = &self.services[*n].name;
             let message = "the trait's function does not need `{service}`";
-            self.diags.push(Diagnostic::error("E0501", span, message));
+            let mut d = Diagnostic::error("E0501", span, message);
+            if f.name == "drop" {
+                d = d.help("a value can end anywhere, so `drop` only has what the value holds");
+            }
+            self.diags.push(d);
             return;
         }
         // Callers through the trait give every service that it lists.
@@ -1148,7 +1156,19 @@ fn not_in_table(ck: &Checker, name: &str, f: FnId) -> Option<String> {
 impl Checker {
     pub fn dyn_ty(&mut self, bounds: &[Type], span: Span, within: &mut TyScope) -> Ty {
         let [one] = bounds else {
-            self.error("E0002", span, "`dyn` takes one trait; combine several in a new trait");
+            let message = "`dyn` takes one trait; combine several in a new trait";
+            let mut d = Diagnostic::error("E0002", span, message);
+            let marks = bounds.iter().any(|b| match &b.kind {
+                TypeKind::Path(p) => {
+                    let last = p.segments.last().unwrap();
+                    last.ident.name == "Send" || last.ident.name == "Sync"
+                }
+                _ => false,
+            });
+            if marks {
+                d = d.help("the compiler finds out what tasks can share, so leave those out");
+            }
+            self.diags.push(d);
             return Ty::Error;
         };
         // The type itself is not known, so no bound can depend on it.
@@ -1250,5 +1270,13 @@ pub fn header_span(i: &ImplItem) -> Span {
     match &i.of_trait {
         Some(t) => t.span.to(i.ty.span),
         None => i.ty.span,
+    }
+}
+
+/// Whether a parameter needs a reference to something that never ends.
+pub fn lasts(p: &crate::ast::Param) -> bool {
+    match &p.kind {
+        ParamKind::Typed(_, t) => t.lasting(),
+        _ => false,
     }
 }

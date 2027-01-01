@@ -1,0 +1,86 @@
+//# belongs_to_the_scope_around: run
+use std::sync::{Task, spawn};
+
+fn main() {
+    let words = ["a", "bb", "ccc"];
+    let total: usize = scope {
+        let all: Vec<_> = words.iter().map(|w| spawn(move || w.len())).collect();
+        all.into_iter().map(|t| t.join()).sum()
+    };
+    println("{total}");
+    let names = Vec::from(["x".to_string(), "y".to_string()]);
+    let loud = scope {
+        let start = |n: &String| spawn(move || n.to_uppercase());
+        let (a, b) = (start(&names[0]), start(&names[1]));
+        scope {
+            // The inner scope is the closest one.
+            names.iter().for_each(|n| drop(spawn(move || drop(n.len()))));
+        }
+        "{b.join()}{a.join()}"
+    };
+    println("{loud}");
+    let taken: Vec<usize> = scope {
+        let all: Vec<
+            Task<usize>,
+        > = names.into_iter().map(move |n| spawn(move || n.len())).collect();
+        all.into_iter().map(|t| t.join()).collect()
+    };
+    println("{taken:?}");
+}
+
+//= 6
+//= YX
+//= [1, 1]
+
+//# what_a_closure_is_given_has_to_last: error E0408 `text` does not live long enough
+use std::sync::spawn;
+
+fn main() {
+    scope {
+        let one = |s: &str| drop(spawn(move || println("{s}")));
+        {
+            let text = "a".to_string();
+            one(text.as_str());
+        }
+    }
+}
+
+//# what_a_closure_has_ends_too_early: error E0408 `double` does not live long enough
+use std::sync::spawn;
+
+fn main() {
+    scope {
+        [1, 2].iter().for_each(|n| {
+            let double = n * 2;
+            drop(spawn(|| println("{double}")));
+        });
+    }
+}
+
+//# two_tasks_cannot_change_the_same: error E0409 this would let a borrow out of the closure
+use std::sync::spawn;
+
+fn main() {
+    let mut n = 0;
+    scope {
+        (0..2).for_each(|_| drop(spawn(|| n += 1)));
+    }
+}
+
+//# the_closure_stays_in_the_scope: error E0408 does not live long enough
+use std::sync::spawn;
+
+fn later() -> Box<dyn Fn()> {
+    scope { Box::new(|| drop(spawn(|| {}))) }
+}
+
+fn main() {}
+
+//# a_task_does_not_start_others: error E0503 `spawn` belongs in a `scope`
+use std::sync::spawn;
+
+fn main() {
+    scope {
+        spawn(|| drop(spawn(|| {})));
+    }
+}

@@ -103,6 +103,8 @@ struct Use {
 pub struct FieldDef {
     pub name: String,
     pub ty: Ty,
+    /// Whether what it refers to never ends.
+    pub lasting: bool,
     pub visible: Visible,
     /// Its type.
     pub span: Span,
@@ -121,11 +123,13 @@ pub struct Generic {
     pub name: String,
     /// The type of a constant parameter.
     pub of: Option<IntTy>,
+    /// Whether it can be a type without a fixed size.
+    pub unsized: bool,
 }
 
 impl Generic {
     pub fn of_type(name: &str) -> Generic {
-        Generic { name: name.to_string(), of: None }
+        Generic { name: name.to_string(), of: None, unsized: false }
     }
 
     /// The parameter as a type, if it stands at position `i`.
@@ -136,7 +140,7 @@ impl Generic {
 
 fn generic(p: &GenericParam) -> Generic {
     let of = p.const_ty.as_ref().map(|t| number(t).unwrap_or(IntTy::Usize));
-    Generic { name: p.name.name.clone(), of }
+    Generic { name: p.name.name.clone(), of, unsized: p.unsized }
 }
 
 /// The type of whole numbers that a type names.
@@ -211,6 +215,14 @@ pub struct FnDef {
     pub contract: Option<tir::Contract>,
     /// Parameters of refined types, and with `None` the result.
     pub refined: Vec<(Option<usize>, usize)>,
+}
+
+impl FnDef {
+    /// What the header says about an associated type of its `impl Trait`.
+    pub fn told(&self, name: &str) -> Option<Ty> {
+        let mut all = self.opaque.iter().flat_map(|p| &p.assoc);
+        all.find(|a| a.0 == name).map(|a| a.1.clone())
+    }
 }
 
 /// What the value of a constant can depend on.
@@ -531,6 +543,9 @@ impl Checker {
         let failed = self.diags.iter().any(Diagnostic::is_error);
         self.env.clear();
         let mut program = None;
+        if !failed {
+            self.check_opaque();
+        }
         while let Some(main) = main.filter(|_| !failed) {
             match crate::check::mono::build(&self, main) {
                 Ok((p, missing)) if missing.is_empty() => program = Some(p),
@@ -682,6 +697,25 @@ impl Checker {
                 },
             )
             .collect()
+    }
+
+    /// Checks the functions of `std` whose result is an `impl Trait`: whoever calls one needs to know
+    /// the type behind it.
+    fn check_opaque(&mut self) {
+        let open = |f: &FnDef| f.hidden.is_none() && !f.opaque.is_empty() && f.ast.body.is_some();
+        let all: Vec<FnId> = (0..self.fns.len()).filter(|i| open(&self.fns[*i])).collect();
+        if all.is_empty() {
+            return;
+        }
+        let shared = crate::check::region::Shared::new(&self);
+        let mut found = Vec::new();
+        for id in all {
+            self.check_fn(id);
+            self.flow(&shared, id, &mut found);
+        }
+        self.enter(&[]);
+        self.env.clear();
+        self.diags.extend(found);
     }
 
     fn find_main(&mut self, root: &File) -> Option<FnId> {
@@ -1323,8 +1357,6 @@ impl Checker {
         }
         let in_rust = match (i, name.name.as_str()) {
             (0, _) => None,
-            (i, "args") if path[i - 1].name == "env" => Some("write `std::env::Env::args()`"),
-            (i, "var") if path[i - 1].name == "env" => Some("write `std::env::Env::var(name)`"),
             (
                 i,
                 "exit",
@@ -1332,8 +1364,21 @@ impl Checker {
                 == "process" => { Some("`main` can return a `u8`, which is the exit status") }
             _ => None,
         };
+        let last = &path[path.len() - 1].name;
+        let missing = (match error {
+            PathError::Missing(1 | 2) => path.len() > 2 && path[0].name == "std",
+            _ => false,
+        });
+        let places = crate::check::choices::in_std(self.std, last);
+        let known = missing
+            && (Self::builtin(last, Ns::Type).is_some()
+                || self.mods[PRELUDE].items.keys().any(|k| k.1 == *last));
         // Whoever knows more names adds what they suggest.
-        if let Some(text) = in_rust {
+        if known {
+            d = d.help("`{last}` is there by itself, without a `use`");
+        } else if missing && let Some(m) = places.first() {
+            d = d.help("`{last}` comes from `std::{m}`");
+        } else if let Some(text) = in_rust {
             d = d.help(text);
         } else if let PathError::Missing(0) = error
             && let Some(text) = self.suggest(&name.name, &[]) {
@@ -2208,7 +2253,8 @@ impl Checker {
                 let is_enum = self.adts[id].is_enum;
                 let visible = if is_enum { None } else { self.visible(f.vis, module) };
                 let (name, name_span) = (f.name.name.clone(), f.name.span);
-                defs.push(FieldDef { name, ty, visible, span: f.ty.span, name_span });
+                let lasting = f.ty.lasting();
+                defs.push(FieldDef { name, ty, lasting, visible, span: f.ty.span, name_span });
             }
             out.push(VariantDef { name: name.name.clone(), shape: shape(fields), fields: defs });
         }
@@ -2423,7 +2469,7 @@ impl Checker {
                     let (ty, met) = self.refined_ty(t, &mut within);
                     params.push(ty);
                     refined.extend(met.into_iter().map(|a| (Some(i), a)));
-                    self.sized(&params[i], t.span);
+                    self.sized_in(&params[i], &within, t.span);
                     continue;
                 }
                 ParamKind::SelfValue { .. } => (SelfKind::Value, self_ty.clone()),
@@ -2455,7 +2501,7 @@ impl Checker {
             Some(t) => {
                 let (ty, met) = self.refined_ty(t, &mut within);
                 refined.extend(met.into_iter().map(|a| (None, a)));
-                self.sized(&ty, t.span);
+                self.sized_in(&ty, &within, t.span);
                 ty
             }
             None => Ty::unit(),
@@ -2466,7 +2512,7 @@ impl Checker {
                 ClauseKind::Fails(ts) => {
                     for t in ts {
                         let ty = self.ty(t, &mut within);
-                        self.sized(&ty, t.span);
+                        self.sized_in(&ty, &within, t.span);
                         if ty == Ty::Never || fails.contains(&ty) {
                             let message = "`{self.show(&ty)}` does not belong here";
                             self.error("E0502", t.span, message);
@@ -2730,13 +2776,36 @@ impl Checker {
 
     // Types
 
+    /// Refuses a type without a fixed size, or one that may have none.
+    fn sized_in(&mut self, ty: &Ty, within: &TyScope, span: Span) {
+        if !self.param_size(ty, within.generics, span) {
+            self.sized(ty, span);
+        }
+    }
+
+    /// Refuses a type parameter with `?Sized`, and tells whether it is one.
+    pub fn param_size(&mut self, ty: &Ty, generics: &[Generic], span: Span) -> bool {
+        let Ty::Param(i, name) = ty else { return false };
+        if !generics.get(*i).is_some_and(|g| g.unsized) {
+            return false;
+        }
+        let message = "`{name}` may have no fixed size";
+        let help = "use a reference, `&{name}`, or leave out `?Sized`";
+        self.diags.push(Diagnostic::error("E0201", span, message).help(help));
+        true
+    }
+
     pub fn sized(&mut self, ty: &Ty, span: Span) {
         if (match ty {
                 Ty::Str | Ty::Slice(_) | Ty::Dyn(..) => true,
                 _ => false,
             }) {
             let message = "`{self.show(ty)}` has no fixed size";
-            let help = "use a reference, `&{self.show(ty)}`";
+            let boxed = (match ty {
+                Ty::Dyn(..) => " or a `Box<{self.show(ty)}>`",
+                _ => String::new(),
+            });
+            let help = "use a reference, `&{self.show(ty)}`{boxed}";
             self.diags.push(Diagnostic::error("E0201", span, message).help(help));
         }
     }
@@ -2757,6 +2826,7 @@ impl Checker {
         match &t.kind {
             TypeKind::Path(p) => self.path_ty(p, within),
             TypeKind::Ref(m, t) => Ty::Ref(*m, Box::new(self.ty(t, within))),
+            TypeKind::Lasting(t) => Ty::Ref(false, Box::new(self.ty(t, within))),
             TypeKind::Slice(t) => {
                 let ty = self.sized_ty(t, within);
                 Ty::Slice(Box::new(ty))
@@ -2860,7 +2930,7 @@ impl Checker {
 
     fn sized_ty(&mut self, t: &Type, within: &mut TyScope) -> Ty {
         let ty = self.ty(t, within);
-        self.sized(&ty, t.span);
+        self.sized_in(&ty, within, t.span);
         ty
     }
 
@@ -3010,7 +3080,7 @@ impl Checker {
             let ty = self.generic_arg(a, kinds.get(tys.len()).and_then(|k| *k), within);
             // What a box holds can have any size.
             if let GenericArg::Type(t) = a && def != Def::Box {
-                self.sized(&ty, t.span);
+                self.sized_in(&ty, within, t.span);
             }
             tys.push(ty);
         }
@@ -3150,44 +3220,66 @@ pub fn overlaps(a: &Ty, b: &Ty) -> bool {
     }
 }
 
-/// Whether no type can be both of these, although each of their parts `overlaps`: one parameter would
-/// have to be two things, as `T` in `From<T> for T` next to `From<char> for String`.
-pub fn conflict(all: &[(&Ty, &Ty)]) -> bool {
-    let mut met = Vec::new();
-    for (a, b) in all {
-        met.append(&mut params_met(a, b));
-    }
-    met
-        .iter()
-        .enumerate()
-        .any(|(
-            i,
-            x,
-        )| { met[..i].iter().any(|y| x.0 == y.0 && x.1 == y.1 && !overlaps(&x.2, &y.2)) })
+/// The parameters of two unrelated headers get different numbers.
+fn apart(t: &Ty, side: usize) -> Ty {
+    t.map(
+        &mut |t| match t {
+            Ty::Param(i, name) => Some(Ty::Param(i * 2 + side, name.clone())),
+            _ => None,
+        },
+    )
 }
 
-/// What stands on the other side of each parameter: whether it is one of `a`, its number, and that.
-fn params_met(a: &Ty, b: &Ty) -> Vec<(bool, usize, Ty)> {
-    let all = |xs: &Vec<Ty>, ys: &Vec<Ty>| {
-        let mut out = Vec::new();
-        for (a, b) in xs.iter().zip(ys) {
-            out.append(&mut params_met(a, b));
+/// What the parameters have to be for each pair to be the same type, or `None` if that cannot be:
+/// one parameter would have to be two things, as `T` in `From<T> for T` next to
+/// `From<char> for String`, or hold itself.
+pub fn meeting(all: &[(&Ty, &Ty)]) -> Option<HashMap<usize, Ty>> {
+    let mut known = HashMap::new();
+    let met = all.iter().all(|(a, b)| fits(&apart(a, 0), &apart(b, 1), &mut known));
+    if met { Some(known) } else { None }
+}
+
+/// A type of the header on that side, where both are the same. What is still open can be anything.
+pub fn met(t: &Ty, side: usize, known: &HashMap<usize, Ty>) -> Ty {
+    filled(&apart(t, side), known).map(
+        &mut |t| match t {
+            Ty::Param(i, _) => Some(Ty::Infer(*i)),
+            _ => None,
+        },
+    )
+}
+
+/// Puts what is known about parameters in their place.
+fn filled(t: &Ty, known: &HashMap<usize, Ty>) -> Ty {
+    t.map(&mut |t| match t {
+        Ty::Param(i, _) => known.get(i).map(|t| filled(t, known)),
+        _ => None,
+    })
+}
+
+/// Whether two types can be the same one, and what that says about their parameters.
+fn fits(a: &Ty, b: &Ty, known: &mut HashMap<usize, Ty>) -> bool {
+    let (a, b) = (filled(a, known), filled(b, known));
+    match (&a, &b) {
+        (Ty::Param(i, _), Ty::Param(j, _)) if i == j => true,
+        (Ty::Param(i, _), t) | (t, Ty::Param(i, _)) => {
+            let itself = t.any(|t| match t {
+                Ty::Param(j, _) => i == j,
+                _ => false,
+            });
+            if !itself {
+                known.insert(*i, t.clone());
+            }
+            !itself
         }
-        out
-    };
-    match (a, b) {
-        (Ty::Param(i, _), _) => Vec::from([(true, *i, b.clone())]),
-        (_, Ty::Param(i, _)) => Vec::from([(false, *i, a.clone())]),
-        (Ty::Adt(_, xs), Ty::Adt(_, ys)) | (Ty::Tuple(xs), Ty::Tuple(ys)) => all(xs, ys),
-        (Ty::Vec(a), Ty::Vec(b))
-        | (Ty::Box(a), Ty::Box(b))
-        | (Ty::Slice(a), Ty::Slice(b))
-        | (Ty::Ref(_, a), Ty::Ref(_, b)) => params_met(a, b),
-        (Ty::Array(a, n), Ty::Array(b, m)) => {
-            let mut out = params_met(a, b);
-            out.append(&mut params_met(n, m));
-            out
+        (Ty::Adt(_, xs), Ty::Adt(_, ys)) | (Ty::Tuple(xs), Ty::Tuple(ys)) => {
+            overlaps(&a, &b) && xs.iter().zip(ys).all(|(a, b)| fits(a, b, known))
         }
-        _ => Vec::new(),
+        (Ty::Vec(x), Ty::Vec(y))
+        | (Ty::Box(x), Ty::Box(y))
+        | (Ty::Slice(x), Ty::Slice(y))
+        | (Ty::Ref(_, x), Ty::Ref(_, y)) => overlaps(&a, &b) && fits(x, y, known),
+        (Ty::Array(x, n), Ty::Array(y, m)) => fits(x, y, known) && fits(n, m, known),
+        _ => overlaps(&a, &b),
     }
 }

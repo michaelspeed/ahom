@@ -573,6 +573,9 @@ impl<'a> Formatter<'a> {
                     d.push(text(": "));
                     d.push(self.bounds(&p.bounds));
                 }
+                if p.r#unsized {
+                    d.push(text(if p.bounds.is_empty() { ": ?Sized" } else { " + ?Sized" }));
+                }
                 if let Some(t) = &p.default {
                     d.push(text(" = "));
                     d.push(self.ty(t));

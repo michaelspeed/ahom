@@ -51,6 +51,15 @@ impl Display for DbError {
     }
 }
 
+impl super::error::Error for DbError {
+    fn source(&self) -> Option<&dyn super::error::Error> {
+        match self {
+            DbError::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
 /// What goes into a statement in the place of `$1`, `$2` and so on.
 #[derive(Clone, Eq, Debug)]
 pub enum Value {

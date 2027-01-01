@@ -109,11 +109,13 @@ pub struct Generic {
     pub name: String,
     /// The type of a constant parameter.
     pub of: Option<IntTy>,
+    /// Whether it can be a type without a fixed size.
+    pub r#unsized: bool,
 }
 
 impl Generic {
     pub fn of_type(name: &str) -> Generic {
-        Generic { name: name.to_string(), of: None }
+        Generic { name: name.to_string(), of: None, r#unsized: false }
     }
 
     /// The parameter as a type, if it stands at position `i`.
@@ -124,7 +126,7 @@ impl Generic {
 
 fn generic(p: &GenericParam) -> Generic {
     let of = p.const_ty.as_ref().map(|t| number(t).unwrap_or(IntTy::Usize));
-    Generic { name: p.name.name.clone(), of }
+    Generic { name: p.name.name.clone(), of, r#unsized: p.r#unsized }
 }
 
 /// The type of whole numbers that a type names.
@@ -2324,7 +2326,11 @@ impl<'a> Checker<'a> {
     pub fn sized(&mut self, ty: &Ty, span: Span) {
         if matches!(ty, Ty::Str | Ty::Slice(_) | Ty::Dyn(..)) {
             let message = format!("`{}` has no fixed size", self.show(ty));
-            let help = format!("use a reference, `&{}`", self.show(ty));
+            let boxed = match ty {
+                Ty::Dyn(..) => format!(" or a `Box<{}>`", self.show(ty)),
+                _ => String::new(),
+            };
+            let help = format!("use a reference, `&{}`{boxed}", self.show(ty));
             self.diags.push(Diagnostic::error("E0201", span, message).help(help));
         }
     }
@@ -2701,32 +2707,58 @@ pub fn overlaps(a: &Ty, b: &Ty) -> bool {
     }
 }
 
-/// Whether no type can be both of these, although each of their parts `overlaps`: one parameter would
-/// have to be two things, as `T` in `From<T> for T` next to `From<char> for String`.
-pub fn conflict(all: &[(&Ty, &Ty)]) -> bool {
-    let met: Vec<_> = all.iter().flat_map(|(a, b)| params_met(a, b)).collect();
-    met.iter()
-        .enumerate()
-        .any(|(i, x)| met[..i].iter().any(|y| x.0 == y.0 && x.1 == y.1 && !overlaps(&x.2, &y.2)))
+/// The parameters of two unrelated headers get different numbers.
+fn apart(t: &Ty, side: usize) -> Ty {
+    t.map(&mut |t| match t {
+        Ty::Param(i, name) => Some(Ty::Param(i * 2 + side, name.clone())),
+        _ => None,
+    })
 }
 
-/// What stands on the other side of each parameter: whether it is one of `a`, its number, and that.
-fn params_met(a: &Ty, b: &Ty) -> Vec<(bool, usize, Ty)> {
-    match (a, b) {
-        (Ty::Param(i, _), _) => vec![(true, *i as usize, b.clone())],
-        (_, Ty::Param(i, _)) => vec![(false, *i as usize, a.clone())],
+/// What the parameters have to be for each pair to be the same type, or `None` if that cannot be:
+/// one parameter would have to be two things, as `T` in `From<T> for T` next to
+/// `From<char> for String`, or hold itself.
+pub fn meeting(all: &[(&Ty, &Ty)]) -> Option<HashMap<usize, Ty>> {
+    let mut known = HashMap::new();
+    all.iter().all(|(a, b)| fits(&apart(a, 0), &apart(b, 1), &mut known)).then_some(known)
+}
+
+/// A type of the header on that side, where both are the same. What is still open can be anything.
+pub fn met(t: &Ty, side: usize, known: &HashMap<usize, Ty>) -> Ty {
+    filled(&apart(t, side), known).map(&mut |t| match t {
+        Ty::Param(i, _) => Some(Ty::Infer(*i)),
+        _ => None,
+    })
+}
+
+/// Puts what is known about parameters in their place.
+fn filled(t: &Ty, known: &HashMap<usize, Ty>) -> Ty {
+    t.map(&mut |t| match t {
+        Ty::Param(i, _) => known.get(i).map(|t| filled(t, known)),
+        _ => None,
+    })
+}
+
+/// Whether two types can be the same one, and what that says about their parameters.
+fn fits(a: &Ty, b: &Ty, known: &mut HashMap<usize, Ty>) -> bool {
+    let (a, b) = (filled(a, known), filled(b, known));
+    match (&a, &b) {
+        (Ty::Param(i, _), Ty::Param(j, _)) if i == j => true,
+        (Ty::Param(i, _), t) | (t, Ty::Param(i, _)) => {
+            let itself = t.any(|t| matches!(t, Ty::Param(j, _) if i == j));
+            if !itself {
+                known.insert(*i, t.clone());
+            }
+            !itself
+        }
         (Ty::Adt(_, xs), Ty::Adt(_, ys)) | (Ty::Tuple(xs), Ty::Tuple(ys)) => {
-            xs.iter().zip(ys).flat_map(|(a, b)| params_met(a, b)).collect()
+            overlaps(&a, &b) && xs.iter().zip(ys).all(|(a, b)| fits(a, b, known))
         }
-        (Ty::Vec(a), Ty::Vec(b))
-        | (Ty::Box(a), Ty::Box(b))
-        | (Ty::Slice(a), Ty::Slice(b))
-        | (Ty::Ref(_, a), Ty::Ref(_, b)) => params_met(a, b),
-        (Ty::Array(a, n), Ty::Array(b, m)) => {
-            let mut out = params_met(a, b);
-            out.extend(params_met(n, m));
-            out
-        }
-        _ => vec![],
+        (Ty::Vec(x), Ty::Vec(y))
+        | (Ty::Box(x), Ty::Box(y))
+        | (Ty::Slice(x), Ty::Slice(y))
+        | (Ty::Ref(_, x), Ty::Ref(_, y)) => overlaps(&a, &b) && fits(x, y, known),
+        (Ty::Array(x, n), Ty::Array(y, m)) => fits(x, y, known) && fits(n, m, known),
+        _ => overlaps(&a, &b),
     }
 }

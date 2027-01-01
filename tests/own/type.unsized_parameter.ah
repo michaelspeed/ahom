@@ -1,0 +1,53 @@
+//# takes_texts_and_slices: run
+trait Show<T: ?Sized> {
+    fn show(&self, x: &T) -> usize;
+}
+
+struct A;
+
+impl Show<str> for A {
+    fn show(&self, x: &str) -> usize {
+        x.len()
+    }
+}
+
+impl Show<[i32]> for A {
+    fn show(&self, x: &[i32]) -> usize {
+        x.len()
+    }
+}
+
+fn len<T: Debug + ?Sized>(x: &T) -> String {
+    "{x:?}"
+}
+
+fn both<T: ?Sized>(a: &T, s: &dyn Show<T>) -> usize {
+    s.show(a)
+}
+
+fn main() {
+    println("{A.show("abc")} {len("a")} {len(&[1, 2][..])} {len(&5)} {both("ab", &A)}");
+}
+
+//= 3 "a" [1, 2] 5 2
+
+//# no_value: error E0201 `T` may have no fixed size
+fn i<T: ?Sized>(x: T) {}
+
+fn main() {}
+
+//# not_in_a_list: error E0201 `T` may have no fixed size
+fn g<T: ?Sized>(x: &T) {
+    let v: Vec<T> = Vec::new();
+}
+
+fn main() {}
+
+//# not_passed_on: error E0201 `T` may have no fixed size
+fn h<T>(x: &T) {}
+
+fn f<T: ?Sized>(x: &T) {
+    h(x);
+}
+
+fn main() {}

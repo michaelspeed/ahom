@@ -2271,6 +2271,11 @@ mod task {
     }
 
     #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ahom_sync_change(p: *mut usize, from: usize, to: usize) -> bool {
+        unsafe { atomic(p) }.compare_exchange(from, to, SeqCst, SeqCst).is_ok()
+    }
+
+    #[unsafe(no_mangle)]
     pub unsafe extern "C" fn ahom_sync_load(p: *const usize) -> usize {
         order::step(Op::read(p as usize, "looks whether a task is done"), None, &|| true);
         unsafe { atomic(p as *mut usize) }.load(SeqCst)

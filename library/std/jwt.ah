@@ -31,6 +31,8 @@ impl Display for JwtError {
     }
 }
 
+impl super::error::Error for JwtError {}
+
 const HEAD: &str = "{{\"alg\":\"HS256\",\"typ\":\"JWT\"}}";
 
 fn packed(bytes: &[u8]) -> String {

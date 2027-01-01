@@ -55,6 +55,12 @@ impl Body {
         for l in take(&mut self.later) {
             self.settle(l);
         }
+        if self.generics.iter().any(|g| g.unsized) {
+            let all: Vec<(Ty, Span)> = self.locals.iter().map(|l| (l.ty.clone(), l.span)).collect();
+            for (ty, span) in all {
+                self.has_size(&ty, span);
+            }
+        }
         self.sync_closures();
     }
 
@@ -122,10 +128,17 @@ impl Body {
         }
     }
 
+    /// Refuses a value of a type parameter with `?Sized`.
+    pub fn has_size(&mut self, ty: &Ty, span: Span) {
+        let ty = self.full(ty);
+        self.ck.param_size(&ty, &self.generics, span);
+    }
+
     fn settle(&mut self, l: Later) {
         match l {
             Later::Sized(ty, span) => {
                 let ty = self.full(&ty);
+                self.has_size(&ty, span);
                 self.ck.sized(&ty, span);
             }
             Later::Has(ty, cap, span, why) => {

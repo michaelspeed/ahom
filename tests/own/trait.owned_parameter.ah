@@ -1,0 +1,51 @@
+//# kept_in_a_result: run
+struct Router {
+    all: Vec<(String, Box<dyn Fn(i32) -> String>)>,
+}
+
+impl Router {
+    fn add<R: Display, F: Fn(i32) -> R + Owned>(mut self, name: &str, f: F) -> Self {
+        self.all.push((name.to_string(), Box::new(move |n| f(n).to_string())));
+        self
+    }
+}
+
+fn keep<F: Fn(i32) -> i32 + Owned>(f: F) -> Box<dyn Fn(i32) -> i32> {
+    Box::new(f)
+}
+
+fn main() {
+    let r = Router { all: Vec::new() }.add("double", |n| n * 2).add("text", |n| "<{n}>");
+    for (name, f) in &r.all {
+        println("{name} {f(4)}");
+    }
+    let by = 3;
+    println("{keep(move |n| n * by)(5)}");
+}
+
+//= double 8
+//= text <4>
+//= 15
+
+//# without_the_bound: error E0409 this result borrows from something that the header does not name
+struct Router {
+    all: Vec<Box<dyn Fn(i32) -> i32>>,
+}
+
+fn add<F: Fn(i32) -> i32>(mut r: Router, f: F) -> Router {
+    r.all.push(Box::new(f));
+    r
+}
+
+fn main() {}
+
+//# a_borrowing_closure: error E0205 does not have `Owned`
+fn keep<F: Fn(i32) -> i32 + Owned>(f: F) -> Box<dyn Fn(i32) -> i32> {
+    Box::new(f)
+}
+
+fn main() {
+    let n = 3;
+    let f = keep(|x| x + n);
+    println("{f(1)}");
+}

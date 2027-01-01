@@ -52,6 +52,15 @@ impl Display for ConfigError {
     }
 }
 
+impl super::error::Error for ConfigError {
+    fn source(&self) -> Option<&dyn super::error::Error> {
+        match self {
+            ConfigError::File(e) => Some(e),
+            ConfigError::Content(e) => Some(e),
+        }
+    }
+}
+
 /// Reads the settings of a program from a JSON file. An environment variable such as `SHOP_PORT`
 /// replaces the member `port` of the file, if `prefix` is `SHOP`.
 pub fn config<

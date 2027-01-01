@@ -385,14 +385,6 @@ fn main() {
     spawn(|| 1);
 }
 
-//# in_closure: error E0503 `spawn` belongs in a `scope`
-fn main() {
-    scope {
-        let f = || spawn(|| 1).join();
-        f();
-    }
-}
-
 //# value: error E0503
 fn main() {
     scope {

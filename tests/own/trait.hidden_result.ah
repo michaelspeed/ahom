@@ -1,0 +1,45 @@
+//# hides_what_could_take: run
+use std::sync::{Receiver, channel};
+
+fn all<T>(from: Receiver<T>) -> impl Iterator<Item = T> {
+    from
+}
+
+fn copies<T: Clone>(v: &Vec<T>) -> impl Iterator<Item = T> {
+    v.iter().cloned()
+}
+
+fn main() {
+    let (tx, rx) = channel(4);
+    for x in copies(&Vec::from(["a", "b"])) {
+        tx.send(x).unwrap();
+    }
+    drop(tx);
+    println("{all(rx).collect::<Vec<_>>():?}");
+}
+
+//= ["a", "b"]
+
+//# items_that_can_be_changed: error E0409 this reference may end too early to be kept here
+fn each<T>(v: &mut Vec<T>) -> impl Iterator<Item = &mut T> {
+    v.iter_mut()
+}
+
+fn main() {}
+
+//# a_trait_that_takes: error E0409 this reference may end too early to be kept here
+trait Sink<T> {
+    fn put(&mut self, x: T);
+}
+
+impl<T> Sink<T> for &mut Vec<T> {
+    fn put(&mut self, x: T) {
+        self.push(x);
+    }
+}
+
+fn sink<T>(v: &mut Vec<T>) -> impl Sink<T> {
+    v
+}
+
+fn main() {}

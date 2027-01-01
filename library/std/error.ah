@@ -1,0 +1,48 @@
+//! What went wrong, of any kind.
+
+/// An error that can stand beside others in a `Box<dyn Error>`. `?` turns each of them into one.
+pub trait Error: Display + Debug {
+    /// The error behind this one, if there is one.
+    fn source(&self) -> Option<&dyn Error> {
+        None
+    }
+}
+
+/// An error that is only a text.
+struct Message {
+    text: String,
+}
+
+impl Display for Message {
+    fn to_string(&self) -> String {
+        self.text.clone()
+    }
+}
+
+impl Debug for Message {
+    fn debug(&self) -> String {
+        "{self.text:?}"
+    }
+}
+
+impl Error for Message {}
+
+impl Error for TryFromError {}
+
+impl<E: Error> From<E> for Box<dyn Error> {
+    fn from(e: E) -> Box<dyn Error> {
+        Box::new(e)
+    }
+}
+
+impl From<String> for Box<dyn Error> {
+    fn from(text: String) -> Box<dyn Error> {
+        Box::new(Message { text })
+    }
+}
+
+impl From<&str> for Box<dyn Error> {
+    fn from(text: &str) -> Box<dyn Error> {
+        Box::new(Message { text: text.to_string() })
+    }
+}

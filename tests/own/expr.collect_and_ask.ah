@@ -1,0 +1,26 @@
+//# with_a_type: run
+fn half(n: i32) -> Option<i32> {
+    if n % 2 == 0 { Some(n / 2) } else { None }
+}
+
+fn a(v: &[i32]) -> Option<i32> {
+    let r = v.iter().map(|x| half(*x)).collect::<Option<Vec<_>>>()?;
+    Some(r.iter().sum())
+}
+
+fn b(v: &[i32]) -> Option<i32> {
+    let r: Vec<i32> = v.iter().map(|x| half(*x)).collect::<Option<Vec<i32>>>()?;
+    Some(r.len() as i32)
+}
+
+fn main() {
+    println("{a(&[2, 4]):?} {a(&[1]):?} {b(&[2]):?}");
+    println("{[4, 6].iter().map(|x| half(*x)).collect::<Option<Vec<_>>>().unwrap_or_default():?}");
+    if let Some(v) = [4, 6].iter().map(|x| half(*x)).collect::<Option<Vec<_>>>() {
+        println("{v:?}");
+    }
+}
+
+//= Some(3) None Some(1)
+//= [2, 3]
+//= [2, 3]

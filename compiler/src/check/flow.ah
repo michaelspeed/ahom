@@ -141,6 +141,10 @@ pub struct Flow {
     outer: HashMap<LocalId, Vec<(bool, Region)>>,
     /// Regions that go on after the end of the body, and which may be linked to which.
     pub universals: Vec<Region>,
+    /// Set while the types of a `dyn Trait` are looked at.
+    pub in_dyn: bool,
+    /// One of them: what lasts until the program ends, once something asks for it.
+    pub lasting: Option<Region>,
     pub allowed: Vec<(Region, Region)>,
     /// The ones of the result, and the one that stands for all type parameters.
     pub results: Vec<Region>,
@@ -217,6 +221,8 @@ impl Flow {
             linear: BTreeMap::new(),
             outer: HashMap::new(),
             universals: Vec::new(),
+            in_dyn: false,
+            lasting: None,
             allowed: Vec::new(),
             results: Vec::new(),
             general: None,
@@ -854,8 +860,54 @@ impl Flow {
         }
         let outer = self.at(span);
         let (to, ty) = self.ret.clone();
-        self.pass(regs, &to, &ty);
+        self.conceal(regs, from, &to, &ty);
         self.at(outer);
+    }
+
+    /// Hands a value to a type that can have an `impl Trait` in it, and hides what stands there.
+    fn conceal(&mut self, from: &[Region], had: &Ty, to: &[Region], ty: &Ty) {
+        let hides = |t: &Ty| match t {
+            Ty::Opaque(..) => true,
+            _ => false,
+        };
+        if !ty.any(hides) || had == ty {
+            return self.pass(from, to, ty);
+        }
+        match (had, ty) {
+            (Ty::Tuple(a), Ty::Tuple(b)) => {
+                let (froms, tos) = (self.split(a, from), self.split(b, to));
+                for i in 0..a.len().min(b.len()) {
+                    self.conceal(&froms[i], &a[i], &tos[i], &b[i]);
+                }
+            }
+            (Ty::Vec(a), Ty::Vec(b)) | (Ty::Box(a), Ty::Box(b)) => self.conceal(from, a, to, b),
+            (Ty::Adt(x, a), Ty::Adt(y, b)) if x == y && self.shared.shape(self.ck, *x).own() == 0 => {
+                let (froms, tos) = (self.split(a, from), self.split(b, to));
+                for i in 0..a.len() {
+                    self.conceal(&froms[i], &a[i], &tos[i], &b[i]);
+                }
+            }
+            (_, Ty::Opaque(f, args)) if self.shared.only_gives(self.ck, *f, args) => {
+                from.iter().for_each(|r| self.link(*r, to[0]));
+                let on = Ty::Param(0, "T".to_string());
+                for p in &self.ck.fns[*f].opaque {
+                    for (name, decl) in &p.assoc {
+                        let mut held = self.inst(&[had.clone()], Vec::from([from.to_vec()]));
+                        let given = self.projected(&on, &p.tr, name, &mut held, false);
+                        let parts = self.split(args, &to[1..]);
+                        let mut inst = self.inst(args, parts);
+                        let goal = self.walk(decl, &mut inst, &mut |_, _| to[0]);
+                        let known = self.ck.normalize(&decl.subst(args));
+                        self.pass(&given, &goal, &known);
+                    }
+                }
+            }
+            _ => {
+                for a in from {
+                    to.iter().for_each(|b| self.same(*a, *b));
+                }
+            }
+        }
     }
 
     fn to_dyn(&mut self, regs: &[Region], from: &Ty, to: &Ty) -> Regs {
@@ -869,6 +921,9 @@ impl Flow {
             _ => return out,
         };
         let (held, slots) = (&regs[skip..], &out[skip..]);
+        if self.parts_fit(inner, held, goal, slots) {
+            return out;
+        }
         for h in held {
             for (i, s) in slots.iter().enumerate() {
                 self.link(*h, *s);
@@ -885,6 +940,35 @@ impl Flow {
             self.used_as(inner, held, &tr.args[0], &ret, &mut inst);
         }
         out
+    }
+
+    /// Links what a value holds to what its `dyn` type says about its associated types, if the
+    /// `impl` tells which belongs to which.
+    fn parts_fit(&mut self, ty: &Ty, held: &[Region], goal: &Ty, slots: &[Region]) -> bool {
+        let Ty::Dyn(tr, assoc) = goal else { return false };
+        if !tr.args.is_empty() || crate::check::ty::is_call(tr.id) {
+            return false;
+        }
+        let names = &self.ck.traits[tr.id].assoc;
+        if assoc.is_empty() || !assoc.iter().all(|a| names.iter().any(|n| n.0 == a.0)) {
+            return false;
+        }
+        let on = Ty::Param(0, "T".to_string());
+        let mut inst = self.inst(&[ty.clone()], Vec::from([held.to_vec()]));
+        let mut all = Vec::new();
+        for (name, _) in assoc {
+            all.extend(self.projected(&on, tr, name, &mut inst, true));
+        }
+        if all.len() + 1 != slots.len() {
+            return false;
+        }
+        for h in held {
+            self.link(*h, slots[0]);
+        }
+        for (a, b) in all.iter().zip(&slots[1..]) {
+            self.same(*a, *b);
+        }
+        true
     }
 
     // Closures
@@ -948,8 +1032,9 @@ impl Flow {
         slots.extend(regs.iter().enumerate().map(|(i, r)| (*r, Slot::Result(i))));
         inner.ret = (regs, ret);
         inner.body(&mut code.params, params, &mut code.body);
-        let links = inner.links_between(this, &slots);
         inner.allowed.extend(slots.iter().map(|s| (around, s.0)));
+        slots.extend(inner.lasting.map(|r| (r, Slot::Forever)));
+        let links = inner.links_between(this, &slots);
         self.shared.closures.with(|all| all.insert(id, links));
         let set = self.fixed.clone();
         inner.finish(set, &mut self.diags);

@@ -26,6 +26,8 @@ pub enum Slot {
     Param(usize),
     Capture(usize),
     Result(usize),
+    /// What never ends.
+    Forever,
 }
 
 /// What the check of one body tells the others.
@@ -57,7 +59,7 @@ struct Shape {
 
 impl Shape {
     /// How many slots its own references have.
-    fn own(self) -> usize {
+    pub fn own(self) -> usize {
         self.refs as usize + self.holder as usize
     }
 }
@@ -74,6 +76,8 @@ pub enum Own {
     Firm,
     /// The hidden type of an `impl Trait`.
     Hidden,
+    /// In what a `dyn Trait` says about its types, as in `dyn Iterator<Item = &T>`.
+    Part,
 }
 
 /// The type arguments of something generic, with their regions.
@@ -112,6 +116,7 @@ fn can_hold(ck: &Checker, ty: &Ty, seen: &mut Vec<AdtId>) -> bool {
             ck.adts[*id].variants
                 .iter()
                 .flat_map(|v| &v.fields)
+                .filter(|f| !f.lasting)
                 .any(|f| {
                     let ty = f.ty.map(
                         &mut |t| match t {
@@ -251,7 +256,7 @@ impl Shared {
         out
     }
 
-    fn shape(&self, ck: &Checker, id: AdtId) -> Shape {
+    pub fn shape(&self, ck: &Checker, id: AdtId) -> Shape {
         if let Some(s) = self.shapes.with(|all| all.get(&id).copied()) {
             return s;
         }
@@ -262,7 +267,8 @@ impl Shared {
         let mut i = 0;
         while i < seen.len() {
             let (id, deep) = seen[i];
-            for f in ck.adts[id].variants.iter().flat_map(|v| &v.fields) {
+            let fields = ck.adts[id].variants.iter().flat_map(|v| &v.fields);
+            for f in fields.filter(|f| !f.lasting) {
                 find_refs(ck, &f.ty, deep, &mut s, &mut seen);
             }
             i += 1;
@@ -325,10 +331,38 @@ impl Shared {
                     parts.for_each(|t| self.add_slots(ck, t, true, out));
                 }
             }
-            Ty::Opaque(..) => out.push(true),
+            Ty::Opaque(f, args) => {
+                // What it hides, and then the types that its items can be made of.
+                let gives = self.only_gives(ck, *f, args);
+                out.push(exact || !gives);
+                if gives {
+                    args.iter().for_each(|t| self.add_slots(ck, t, exact, out));
+                }
+            }
             Ty::Param(..) | Ty::Assoc(..) => out.push(exact),
             _ => {}
         }
+    }
+
+    /// Whether nothing can be put into the hidden result of a function or into what it gives: its
+    /// traits have nothing that takes a value, as with an `impl Iterator<Item = T>`.
+    pub fn only_gives(&self, ck: &Checker, id: FnId, args: &[Ty]) -> bool {
+        const GIVE: [&str; 6] = [
+            "Iterator",
+            "DoubleEndedIterator",
+            "Clone",
+            "Debug",
+            "Display",
+            "Owned",
+        ];
+        let firm = |t: &Ty| self.slots(ck, t).contains(&true);
+        !args.iter().any(firm)
+            && ck.fns[id].opaque.iter().all(|p| {
+                let t = &ck.traits[p.tr.id];
+                ck.is_std(t.module)
+                    && GIVE.contains(&t.name.as_str())
+                    && !p.assoc.iter().any(|(_, t)| firm(&ck.normalize(&t.subst(args))))
+            })
     }
 
     /// Whether a type from a header has references that it does not get from a type parameter.
@@ -345,6 +379,9 @@ impl Shared {
     pub fn source(&self, ck: &Checker, id: FnId) -> Source {
         let f = &ck.fns[id];
         if !self.has_own(ck, &f.ret) {
+            return Source::Params(Vec::new());
+        }
+        if f.ast.ret.as_ref().is_some_and(|t| t.lasting()) {
             return Source::Params(Vec::new());
         }
         if !f.ast.origin.is_empty() {
@@ -398,7 +435,7 @@ impl Flow {
         }
     }
 
-    fn same(&mut self, a: Region, b: Region) {
+    pub fn same(&mut self, a: Region, b: Region) {
         self.link(a, b);
         self.link(b, a);
     }
@@ -474,8 +511,9 @@ impl Flow {
         own: &mut dyn FnMut(&mut Self, Own) -> Region,
         out: &mut Regs,
     ) {
-        let kind = if exact { Own::Exact } else { Own::Plain };
-        let holder = if exact { Own::Exact } else { Own::Holder };
+        let firmly = if self.in_dyn { Own::Part } else { Own::Exact };
+        let kind = if exact { firmly } else { Own::Plain };
+        let holder = if exact { firmly } else { Own::Holder };
         match ty {
             Ty::Ref(m, t) => {
                 out.push(own(self, if *m { holder } else { kind }));
@@ -507,11 +545,21 @@ impl Flow {
             Ty::Dyn(tr, assoc) => {
                 out.push(own(self, kind));
                 if !(FN..=FN_ONCE).contains(&tr.id) {
+                    let before = self.in_dyn;
+                    self.in_dyn = before || !exact;
                     let parts = tr.args.iter().chain(assoc.iter().map(|a| &a.1));
                     parts.for_each(|t| self.walk_in(t, inst, true, own, out));
+                    self.in_dyn = before;
                 }
             }
-            Ty::Opaque(..) => out.push(own(self, Own::Hidden)),
+            Ty::Opaque(f, args) => {
+                out.push(own(self, Own::Hidden));
+                let known: Vec<Ty> =
+                    args.iter().map(|t| self.ck.normalize(&t.subst(&inst.tys))).collect();
+                if self.shared.only_gives(self.ck, *f, &known) {
+                    args.iter().for_each(|t| self.walk_in(t, inst, exact, own, out));
+                }
+            }
             Ty::Param(i, _) => out.extend(inst.regs.get(*i).into_iter().flatten().copied()),
             Ty::Assoc(on, tr, name) => {
                 let regs = self.projected(on, tr, name, inst, exact);
@@ -530,7 +578,7 @@ impl Flow {
     }
 
     /// The regions of an associated type, found through the `impl` that sets it.
-    fn projected(
+    pub fn projected(
         &mut self,
         on: &Ty,
         tr: &TraitRef,
@@ -553,6 +601,28 @@ impl Flow {
         let mut regs = self.walk(on, inst, &mut |s, _| s.region());
         if let (Ty::Iter(_), ITERATOR) = (&known, tr.id) {
             return regs.split_off(1);
+        }
+        if let Ty::Opaque(f, args) = &known
+            && regs.len() > 1
+            && let Some(decl) = self.ck.fns[*f].told(name) {
+            let hidden = regs[0];
+            let parts = self.split(args, &regs[1..]);
+            let mut inner = self.inst(args, parts);
+            let out = self.walk(
+                &decl,
+                &mut inner,
+                &mut |s, kind| {
+                    let m = s.region();
+                    s.link(hidden, m);
+                    if !gives || kind != Own::Plain && kind != Own::Holder {
+                        s.link(m, hidden);
+                    }
+                    m
+                },
+            );
+            if out.len() == n {
+                return out;
+            }
         }
         for t in &tr.args {
             regs.extend(self.walk(t, inst, &mut |s, _| s.region()));
@@ -697,10 +767,14 @@ impl Flow {
                 let mut inst = self.inst(args, parts);
                 let fields = &self.ck.adts[*id].variants[variant].fields;
                 let Some(decl) = fields.get(i).map(|f| f.ty.clone()) else { return Vec::new() };
+                let lasting = fields[i].lasting;
                 let out = self.walk(
                     &decl,
                     &mut inst,
                     &mut |s, kind| {
+                        if lasting {
+                            return s.forever();
+                        }
                         let own = if kind == Own::Holder {
                             holder.or(refs)
                         } else {
@@ -722,8 +796,13 @@ impl Flow {
         let ck = self.ck;
         let f = &ck.fns[id];
         let mut params = Vec::new();
-        for ((decl, arg), ty) in f.params.iter().zip(args).zip(tys) {
-            let regs = self.walk(decl, &mut inst, &mut |s, _| s.region());
+        for (i, ((decl, arg), ty)) in f.params.iter().zip(args).zip(tys).enumerate() {
+            let lasting = f.ast.params.get(i).is_some_and(crate::check::traits::lasts);
+            let regs = self.walk(
+                decl,
+                &mut inst,
+                &mut |s, _| if lasting { s.forever() } else { s.region() },
+            );
             self.pass(arg, &regs, ty);
             params.push(regs);
         }
@@ -756,7 +835,11 @@ impl Flow {
             firm.extend(rest(regs, skip).iter().copied());
         }
         let every: Regs = params.iter().chain(&inst.regs).flatten().copied().collect();
+        let apart = self.apart(id, &sources);
+        // What a `dyn` type says about its types lasts at least as long as the value.
+        let mut around = None;
         self.gives = true;
+        let exact = self.slots(ret).contains(&true);
         let out = self.walk(
             &f.ret,
             &mut inst,
@@ -764,12 +847,20 @@ impl Flow {
                 let r = s.region();
                 match kind {
                     Own::Plain | Own::Holder => all.iter().for_each(|a| s.link(*a, r)),
-                    Own::Exact => inner.iter().for_each(|a| s.same(*a, r)),
+                    Own::Part if apart => {
+                        all.iter().for_each(|a| s.link(*a, r));
+                        around.into_iter().for_each(|d| s.link(r, d));
+                    }
+                    Own::Exact | Own::Part => inner.iter().for_each(|a| s.same(*a, r)),
                     Own::Firm => {
                         firm.iter().for_each(|a| s.link(*a, r));
                         inner.iter().for_each(|a| s.same(*a, r));
                     }
+                    Own::Hidden if exact => every.iter().for_each(|a| s.same(*a, r)),
                     Own::Hidden => every.iter().for_each(|a| s.link(*a, r)),
+                }
+                if kind != Own::Part {
+                    around = Some(r);
                 }
                 r
             },
@@ -780,6 +871,23 @@ impl Flow {
             self.bound(p, &mut inst);
         }
         out
+    }
+
+    /// Whether nothing that a function's result comes from has references inside that could be meant
+    /// by those of a `dyn` type. Then they come from the borrow itself, as in
+    /// `fn all(&self) -> Box<dyn Iterator<Item = &T>>`.
+    fn apart(&mut self, id: FnId, sources: &[usize]) -> bool {
+        // Those who call the function through its trait only know what stands there.
+        let id = self.shared.wanted.get(&id).copied().unwrap_or(id);
+        let ck = self.ck;
+        sources.iter().all(|&i| {
+            let Some(ty) = ck.fns[id].params.get(i) else { return false };
+            let skip = (match ty {
+                Ty::Ref(..) => 1,
+                _ => 0,
+            });
+            self.from_params(ty).iter().skip(skip).all(|p| *p)
+        })
     }
 
     /// What a bound of a function that is called says about the regions of its arguments.
@@ -906,7 +1014,7 @@ impl Flow {
 
     /// How a function value links its arguments, what it holds, and its result.
     pub fn through(
-        &self,
+        &mut self,
         ty: &Ty,
         on: &[Region],
         params: &[Region],
@@ -923,7 +1031,13 @@ impl Flow {
         let mut out = Vec::new();
         if let Ty::Closure(id, _) = ty
             && let Some(links) = self.shared.closures.with(|all| all.get(id).cloned()) {
+            let forever = if links.iter().any(|l| l.0 == Slot::Forever || l.1 == Slot::Forever) {
+                Some(self.forever())
+            } else {
+                None
+            };
             let get = |s: &Slot| match s {
+                Slot::Forever => forever,
                 Slot::Param(i) => params.get(*i).copied(),
                 Slot::Capture(i) => on.get(*i).copied(),
                 Slot::Result(i) => ret.get(*i).copied(),
@@ -950,10 +1064,21 @@ impl Flow {
         let count = ck.fns[id].generics.len();
         let tys: Vec<Ty> = (0..count).map(|i| ck.fns[id].generics[i].param(i)).collect();
         let mut inst = self.inst(&tys, repeat(&Vec::from([general]), count));
+        for p in ck.fns[id].outer_preds.iter().chain(&ck.fns[id].preds) {
+            // What holds no references can go anywhere.
+            if let Ty::Param(i, _) = p.ty && ck.owned_trait(p.tr.id) {
+                inst.regs[i] = Vec::from([self.forever()]);
+            }
+        }
         inst.mix = Some(general);
         let mut out = Vec::new();
-        for ty in params {
-            let regs = self.walk(ty, &mut inst, &mut |s, _| s.universal());
+        for (i, ty) in params.iter().enumerate() {
+            let lasting = ck.fns[id].ast.params.get(i).is_some_and(crate::check::traits::lasts);
+            let regs = self.walk(
+                ty,
+                &mut inst,
+                &mut |s, _| if lasting { s.forever() } else { s.universal() },
+            );
             self.nested(ty, &regs);
             out.push(regs);
         }
@@ -974,6 +1099,8 @@ impl Flow {
                 (0..out.len()).collect()
             }
         };
+        let apart = !fixed && self.apart(decl, &sources);
+        let mut around = None;
         for i in sources {
             let Some(regs) = out.get(i) else { continue };
             // With `self` by value, the reference is a part of the type and not a borrow of it.
@@ -994,21 +1121,32 @@ impl Flow {
             firm.extend(regs[if outer { 0 } else { skip }..].iter().copied());
         }
         let every: Regs = out.iter().flatten().copied().chain([general]).collect();
+        let says = |id: FnId| ck.fns[id].ast.ret.as_ref().is_some_and(|t| t.lasting());
+        let lasting = says(id) || says(decl);
         let result = self.walk(
             ret,
             &mut inst,
             &mut |s, kind| {
+                if lasting {
+                    return s.forever();
+                }
                 let r = s.universal();
                 s.results.push(r);
                 let from = match kind {
                     Own::Plain | Own::Holder => &all,
+                    Own::Part if apart => &all,
                     Own::Firm => &firm,
-                    Own::Exact => &inner,
+                    Own::Exact | Own::Part => &inner,
                     Own::Hidden => &every,
                 };
                 s.allowed.extend(from.iter().map(|a| (*a, r)));
-                if kind == Own::Exact || kind == Own::Firm {
+                if kind == Own::Exact || kind == Own::Firm || kind == Own::Part && !apart {
                     s.allowed.extend(inner.iter().map(|a| (r, *a)));
+                }
+                if kind != Own::Part {
+                    around = Some(r);
+                } else if apart {
+                    s.allowed.extend(around.map(|d| (r, d)));
                 }
                 r
             },
@@ -1026,6 +1164,16 @@ impl Flow {
             "it is not clear what this result is borrowed from",
         ).help("name the parameter, as in `-> &str from a`, or several: `from {{a, b}}`");
         self.diags.push(d);
+    }
+
+    /// What lasts until the program ends.
+    pub fn forever(&mut self) -> Region {
+        if let Some(r) = self.lasting {
+            return r;
+        }
+        let r = self.universal();
+        self.lasting = Some(r);
+        r
     }
 
     pub fn universal(&mut self) -> Region {

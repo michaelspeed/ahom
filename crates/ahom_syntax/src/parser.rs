@@ -588,12 +588,31 @@ impl Parser {
                     let name = p.ident()?;
                     p.expect(":")?;
                     let const_ty = Some(p.ty()?);
-                    return Ok(GenericParam { name, bounds: Vec::new(), default: None, const_ty });
+                    return Ok(GenericParam {
+                        name,
+                        bounds: Vec::new(),
+                        default: None,
+                        const_ty,
+                        r#unsized: false,
+                    });
                 }
                 let name = p.ident()?;
-                let bounds = if p.eat(":") { p.bounds()? } else { Vec::new() };
+                let (mut bounds, mut unsized_) = (Vec::new(), false);
+                if p.eat(":") {
+                    loop {
+                        if p.eat("?") {
+                            p.expect_word("Sized")?;
+                            unsized_ = true;
+                        } else {
+                            bounds.push(p.ty()?);
+                        }
+                        if !p.eat("+") {
+                            break;
+                        }
+                    }
+                }
                 let default = if p.eat("=") { Some(p.ty()?) } else { None };
-                Ok(GenericParam { name, bounds, default, const_ty: None })
+                Ok(GenericParam { name, bounds, default, const_ty: None, r#unsized: unsized_ })
             })?;
         }
         Ok(generics)

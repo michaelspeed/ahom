@@ -1,0 +1,38 @@
+//# ok: run
+use std::env;
+
+fn half(n: i32) -> Result<i32, String> {
+    if n % 2 == 0 { Ok(n / 2) } else { Err("{n} is odd") }
+}
+
+fn main() -> Result<(), String> {
+    println("{half(4)?} {env::args().skip(1).count()} {env::var("NOT_SET_HERE"):?}");
+    if half(6)? == 3 {
+        return Ok(());
+    }
+    println("never");
+    Ok(())
+}
+
+//= 2 0 None
+
+//# err: status 1 error: "5 is odd"
+fn half(n: i32) -> Result<i32, String> {
+    if n % 2 == 0 { Ok(n / 2) } else { Err("{n} is odd") }
+}
+
+fn main() -> Result<(), String> {
+    half(5)?;
+    Ok(())
+}
+
+//# fails: status 101 `main` failed with "no number"
+fn main() fails { String } {
+    let n: i32 = "x".parse().ok_or("no number".to_string())?;
+    println("{n}");
+}
+
+//# mistake: error E0201 expected `()`, found an integer
+fn main() -> Result<(), String> {
+    Ok(3)
+}
