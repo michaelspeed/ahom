@@ -647,7 +647,8 @@ impl Flow {
             ExprKind::CallDyn(_, args) => {
                 let vs = self.all(args.iter_mut(), span);
                 // What a `dyn Trait<T>` is given may stay in it.
-                let inside: Regs = vs[0].iter().skip(2).copied().collect();
+                let skip = if let Ty::Ref(..) = args[0].ty { 2 } else { 1 };
+                let inside: Regs = vs[0].iter().skip(skip).copied().collect();
                 for v in &vs[1..] {
                     for (a, b) in v.iter().flat_map(|a| inside.iter().map(move |b| (*a, *b))) {
                         self.link(a, b);
@@ -881,7 +882,10 @@ impl Flow {
                 }
             }
             (Ty::Vec(a), Ty::Vec(b)) | (Ty::Box(a), Ty::Box(b)) => self.conceal(from, a, to, b),
-            (Ty::Adt(x, a), Ty::Adt(y, b)) if x == y && self.shared.shape(self.ck, *x).own() == 0 => {
+            (
+                Ty::Adt(x, a),
+                Ty::Adt(y, b),
+            ) if x == y && self.shared.shape(self.ck, *x).own() == 0 => {
                 let (froms, tos) = (self.split(a, from), self.split(b, to));
                 for i in 0..a.len() {
                     self.conceal(&froms[i], &a[i], &tos[i], &b[i]);

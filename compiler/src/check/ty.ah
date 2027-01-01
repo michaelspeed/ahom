@@ -402,6 +402,8 @@ pub fn home(ty: &Ty) -> Option<usize> {
         Ty::Bool => 8,
         Ty::Array(..) => 9,
         Ty::Range(_) => 10,
+        // The traits come after these.
+        Ty::Dyn(tr, _) => 16 + tr.id,
         _ => return None,
     };
     Some(usize::MAX - kind)

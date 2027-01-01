@@ -53,6 +53,8 @@ pub enum Where {
 pub struct Written {
     pub bytes: Vec<u8>,
     pub relocs: Vec<Reloc>,
+    /// Where calls with a `site` come back to, and the number of that.
+    pub sites: Vec<(u64, u32)>,
     // The rest is for debuggers.
     /// Where code starts that belongs to another place in the source, and the number of that. This
     /// is empty if nobody asked for it.

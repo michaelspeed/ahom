@@ -865,6 +865,12 @@ W static double w_fmod(double a, double b) { return fmod(a, b); }
 W static double w_fmin(double a, double b) { return fmin(a, b); }
 W static double w_fmax(double a, double b) { return fmax(a, b); }
 W static double w_round(double a) { return round(a); }
+W static void w_GetCurrentThreadStackLimits(u64 *low, u64 *high) {
+    struct fiber *f = this_fiber();
+    *high = f && f->stack ? (u64)(f->stack + f->size) : (u64)pthread_get_stackaddr_np(pthread_self());
+    *low = f && f->stack ? (u64)f->stack : *high - pthread_get_stacksize_np(pthread_self());
+}
+
 W static int w_atoi(const char *s) { return atoi(s); }
 W static char *w_getenv(const char *s) { return getenv(s); }
 
@@ -872,7 +878,7 @@ W static char *w_getenv(const char *s) { return getenv(s); }
 static const struct { const char *name; void *at; } names[] = {
     F(AcquireSRWLockExclusive), F(BCryptDeriveKeyPBKDF2), F(BCryptGenRandom), F(BCryptHash),
     F(CloseHandle), F(ConvertFiberToThread), F(ConvertThreadToFiberEx), F(CreateFiberEx),
-    F(DeleteFiber), F(SwitchToFiber), F(CreateDirectoryW), F(CreateFileMappingW), F(CreateFileW), F(CreatePipe),
+    F(DeleteFiber), F(GetCurrentThreadStackLimits), F(SwitchToFiber), F(CreateDirectoryW), F(CreateFileMappingW), F(CreateFileW), F(CreatePipe),
     F(CreateProcessW), F(CreateThread), F(DeleteFileW), F(FindClose), F(FindFirstFileW),
     F(FindNextFileW), F(FormatMessageW), F(FreeEnvironmentStringsW), F(GetProcAddress), F(LoadLibraryA), F(GetActiveProcessorCount),
     F(GetCommandLineW), F(GetConsoleMode), F(GetCurrentProcessId), F(GetEnvironmentStringsW),

@@ -1,0 +1,30 @@
+//# table: run
+static OPS: [(
+    &str,
+    fn(i64, i64) -> i64,
+); 3] = [("+", add), ("*", |a, b| a * b), ("max", std::cmp::max)];
+const FIRST: fn(i64, i64) -> i64 = add;
+
+fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+fn rpn(text: &str) -> Option<i64> {
+    let mut stack = Vec::new();
+    for t in text.split(' ') {
+        match OPS.iter().find(|(name, _)| *name == t) {
+            Some((_, f)) => {
+                let (b, a) = (stack.pop()?, stack.pop()?);
+                stack.push(f(a, b));
+            }
+            None => stack.push(t.parse()?),
+        }
+    }
+    stack.pop()
+}
+
+fn main() {
+    println("{rpn("2 3 + 4 *"):?} {rpn("7 9 max"):?} {rpn("+"):?} {FIRST(1, 2)}");
+}
+
+//= Some(20) Some(9) None 3

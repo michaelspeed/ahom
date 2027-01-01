@@ -15,7 +15,7 @@ use crate::native::elf;
 use crate::native::macho;
 use crate::native::glue::Glue;
 use crate::native::inline::{Body, inline};
-use crate::native::object::{Blob, Module};
+use crate::native::object::{Blob, Module, push_u32};
 use crate::native::raw;
 use std::collections::{HashMap, HashSet};
 use crate::check::ty::{Cap, FN, FN_MUT, FN_ONCE, IntTy, Ty};
@@ -33,8 +33,9 @@ const RUNTIME: &[(
     ("task", "", "p"),
     ("layer_enter", "p", ""),
     ("layer_leave", "p", ""),
+    ("sites", "p", ""),
     ("static_enter", "", ""),
-    ("static_leave", "", ""),
+    ("static_done", "p", ""),
     ("static_start", "", "p"),
     ("static_end", "p", ""),
     ("fail", "ppppp", ""),
@@ -111,6 +112,10 @@ pub struct Globals {
 }
 
 pub struct Cx {
+    /// The places in the program where it calls the library, and where the table of them will be.
+    /// There is none without a start.
+    pub sites: Vec<Span>,
+    pub sites_at: Option<DataId>,
     pub p: &Program,
     pub map: &SourceMap,
     pub module: Module,
@@ -197,6 +202,8 @@ impl Cx {
             groups,
             layouts: Layouts::new(p, s.captures),
             infos: s.infos,
+            sites: Vec::new(),
+            sites_at: None,
             jumps: s.jumps,
             plain: Vec::new(),
             fns: Vec::new(),
@@ -280,6 +287,9 @@ impl Cx {
             'b' => Type::I8,
             _ => Type::F64,
         };
+        if !self.is_runtime {
+            self.sites_at = Some(self.fresh());
+        }
         if self.is_runtime {
             for (i, f) in p.fns.iter().enumerate() {
                 if let Some(name) = &f.export {
@@ -432,6 +442,7 @@ impl Cx {
         let bodies = take(&mut self.bodies);
         let bodies = if debug { bodies } else { inline(bodies, &mut self.module) };
         let system = self.target.system;
+        let mut called = Vec::new();
         for mut b in bodies {
             // A debugger wants to find the steps of the others as they were written.
             if b.code.places.is_empty() {
@@ -445,9 +456,15 @@ impl Cx {
                 Processor::X86_64 => x86_64::write(&self.module, system, &b.sig, &b.code),
             };
             self.module.define(b.id, &code.bytes, &code.relocs);
+            if !code.sites.is_empty() {
+                called.push((b.id, code.bytes.len(), code.sites.clone()));
+            }
             if debug {
                 self.debug.made(b.id, code);
             }
+        }
+        if let Some(id) = self.sites_at {
+            self.write_sites(id, called);
         }
         if debug {
             let processor = self.target.processor;
@@ -464,6 +481,45 @@ impl Cx {
             System::Linux => elf::write(&self.module, self.target.processor),
             System::Windows => coff::write(&self.module),
         }
+    }
+
+    /// For panics in the library: where the calls in the program come back to, and their places. The
+    /// runtime has a struct for each of these parts.
+    fn write_sites(&mut self, id: DataId, called: Vec<(FuncId, usize, Vec<(u64, u32)>)>) {
+        let mut calls = Blob::new();
+        let mut groups = Blob::new();
+        let (mut count, mut first) = (0 as u64, 0);
+        for (f, size, sites) in called {
+            let mut i = 0;
+            while i < sites.len() {
+                // Code of other files can be among it.
+                let file = self.sites[sites[i].1 as usize - 1].file;
+                let from = i;
+                while i < sites.len() && self.sites[sites[i].1 as usize - 1].file == file {
+                    let at = self.map.position(file, self.sites[sites[i].1 as usize - 1].lo);
+                    push_u32(&mut calls.bytes, sites[i].0 as u32);
+                    let place = (at.line as u32).min(0xff_ffff) << 8 | (at.column as u32).min(255);
+                    push_u32(&mut calls.bytes, place);
+                    i += 1;
+                }
+                groups.func(Some(f));
+                groups.word(size as u64);
+                let name = self.map.file(file).name.clone();
+                self.name_in(&mut groups, &name);
+                groups.word(first);
+                groups.word((i - from) as u64);
+                first += (i - from) as u64;
+                count += 1;
+            }
+        }
+        let (calls_at, groups_at) = (self.fresh(), self.fresh());
+        self.put(calls_at, calls);
+        self.put(groups_at, groups);
+        let mut all = Blob::new();
+        all.word(count);
+        all.data(Some(groups_at));
+        all.data(Some(calls_at));
+        self.put(id, all);
     }
 
     fn put(&mut self, id: DataId, b: Blob) {

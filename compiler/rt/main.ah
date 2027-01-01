@@ -37,6 +37,7 @@ mod programs_windows;
 mod secure_linux;
 mod secure_macos;
 mod secure_windows;
+mod sites;
 mod socket;
 mod stack_unix;
 mod stack_windows;

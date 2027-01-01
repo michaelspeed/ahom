@@ -179,6 +179,7 @@ impl Body {
                 (Vec::from([Ty::Range(Box::new(t))]), Ty::Tuple(has))
             }
             (Builtin::HostNumber, _) => (Vec::from([self.any(span)]), Ty::Bool),
+            (Builtin::HostType, _) => (Vec::from([self.any(span)]), Ty::Int(IntTy::U64)),
             (Builtin::HostBits, _) => (Vec::from([self.any(span)]), self.any(span)),
             (Builtin::Panic, _) => (Vec::from([Ty::str_ref()]), Ty::Never),
             (Builtin::Assert, _) => (Vec::from([Ty::Bool]), Ty::unit()),
@@ -233,6 +234,7 @@ impl Body {
             }
             _ => panic("not called by path"),
         };
+        self.expect_dyn(wanted, &ret);
         let out = self.arguments(args, &params, span);
         mk(ExprKind::Builtin(b, out), ret, span)
     }

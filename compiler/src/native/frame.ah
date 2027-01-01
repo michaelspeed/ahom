@@ -73,6 +73,8 @@ pub enum End {
     Release,
     /// What a loop remembers for its `decreases`.
     Measure,
+    /// That this task computes a `static`.
+    Static,
 }
 
 pub struct Loop {
@@ -319,30 +321,40 @@ impl Gen {
 
     /// Gives the address of a `static`, after computing its value if that did not happen yet.
     pub fn getter(&mut self, i: usize) -> Result<(), String> {
-        let ty = &self.cx.p.consts[i].ty;
+        let (ty, span) = (&self.cx.p.consts[i].ty, self.cx.p.consts[i].expr.span);
         self.frame = FrameId::Const(i);
         self.returns(&Ty::Int(IntTy::I64));
         let l = self.cx.layouts.of(ty);
         let (value, ready) = (self.cx.room(l.get().size, l.get().align), self.cx.room(8, 8));
+        // Not zero while the value is computed.
+        let busy = self.cx.room(8, 8);
         let (make, done) = (self.b.create_block(), self.b.create_block());
         let at = self.data(ready);
         let known = self.b.atomic_load(at);
+        self.b.brif(known, done, make);
+        self.b.switch_to_block(make);
+        self.push();
+        let held = self.raw_slot(8, 8);
+        self.register(held, &Ty::unit(), End::Static);
         if self.cx.has_tasks {
             // Another task may be about to compute it, or do so while this one waits.
-            let first = self.b.create_block();
-            self.b.brif(known, done, first);
-            self.b.switch_to_block(first);
             self.rt("static_enter", &[]);
-            let known = self.global(ready);
-            let late = self.b.create_block();
-            self.b.brif(known, late, make);
-            self.b.switch_to_block(late);
-            self.rt("static_leave", &[]);
-            self.b.jump(done, None);
-        } else {
-            self.b.brif(known, done, make);
         }
-        self.b.switch_to_block(make);
+        let b = self.data(busy);
+        self.store(held, b);
+        let late = self.b.create_block();
+        if self.cx.has_tasks {
+            let known = self.global(ready);
+            let first = self.b.create_block();
+            self.b.brif(known, late, first);
+            self.b.switch_to_block(first);
+        }
+        let now = self.load(At::Mem(b, 0), Type::I64);
+        let again = self.b.icmp_imm(IntCC::NotEqual, now, 0);
+        let message = "this `static` has no value: computing it needs itself, or ended in a panic";
+        self.panic_if(again, message, span);
+        let one = self.int(1);
+        self.store(At::Mem(b, 0), one);
         let before = self.rt("static_start", &[]);
         let at = At::Mem(self.data(value), 0);
         self.call(self.cx.consts[i], &[], ty, Want::Mem(at));
@@ -350,9 +362,9 @@ impl Gen {
         let one = self.int(1);
         let at = self.data(ready);
         self.b.atomic_store(one, at);
-        if self.cx.has_tasks {
-            self.rt("static_leave", &[]);
-        }
+        self.b.jump(late, None);
+        self.b.switch_to_block(late);
+        self.pop();
         self.b.jump(done, None);
         self.b.switch_to_block(done);
         let v = self.data(value);
@@ -411,8 +423,12 @@ impl Gen {
     /// What the runtime calls first.
     pub fn start(&mut self, tests: &[usize]) -> Result<(), String> {
         let main = self.cx.p.main;
+        self.returns(&Ty::Int(IntTy::I64));
+        if let Some(sites) = self.cx.sites_at {
+            let sites = self.data(sites);
+            self.rt("sites", &[sites]);
+        }
         if !tests.is_empty() {
-            self.returns(&Ty::Int(IntTy::I64));
             let picked = self.rt("picked", &[]);
             let zero = self.int(0);
             for (i, t) in tests.iter().enumerate() {
@@ -429,7 +445,6 @@ impl Gen {
             return Ok(());
         }
         let ty = self.cx.p.fns[main].body.ty.clone();
-        self.returns(&Ty::Int(IntTy::I64));
         let want = match reg(&ty) {
             Some(r) => Want::Reg(r),
             None => Want::Mem(self.slot_of(&ty)),
@@ -537,6 +552,7 @@ impl Gen {
         let a = self.addr(at);
         match end {
             End::Measure => drop(self.rt("loop_start", &[a])),
+            End::Static => drop(self.rt("static_done", &[a])),
             _ => {
                 if end == End::Drop {
                     self.end_at(ty, a);
@@ -789,7 +805,7 @@ impl Gen {
     fn clear(&mut self, at: At, ty: &Ty, end: End) {
         let mut marks: Vec<(u64, u64)> = Vec::new();
         match end {
-            End::Measure => marks.push((0, 8)),
+            End::Measure | End::Static => marks.push((0, 8)),
             End::Drop if self.marks(ty, 0, &mut marks) => {}
             _ => {
                 marks.clear();
@@ -1058,6 +1074,15 @@ impl Gen {
             let full = self.b.icmp(IntCC::UnsignedLessThan, sp, floor);
             self.panic_if(full, "the stack is full; this recursion is too deep", span);
         }
+    }
+
+    /// Before a call that may lead to the library: a panic there is shown at this place.
+    pub fn seen_from(&mut self, span: Span) {
+        if self.cx.sites_at.is_none() || self.cx.map.file(span.file).name.starts_with("<") {
+            return;
+        }
+        self.cx.sites.push(span);
+        self.b.site = self.cx.sites.len() as u32;
     }
 
     /// Before the runtime does something with such a value that may run functions of the program.

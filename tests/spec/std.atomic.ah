@@ -1,0 +1,66 @@
+//# counters_and_flags: run
+use std::sync::{Atomic, spawn};
+static HITS: Atomic<u64> = Atomic::new(0);
+
+fn main() {
+    let (n, small, done) = (Atomic::new(0u64), Atomic::new(250u8), Atomic::new(false));
+    scope {
+        for _ in 0..8 {
+            spawn(|| for _ in 0..1000 {
+                n.fetch_add(1);
+                HITS.fetch_add(1);
+            });
+        }
+    }
+    println(
+        "{n.load()} {HITS.load()} {small.fetch_add(10)} {small:?} {done.swap(true)} {done.load()}",
+    );
+    println(
+        "{small.compare_exchange(4, 9):?} {small.compare_exchange(4, 9):?} {small.fetch_max(20)} {small.load()}",
+    );
+    let s = Atomic::new(-1i32);
+    println("{s.fetch_sub(5)} {s.load()} {size_of::<Atomic<u8>>()}");
+}
+
+//= 8000 8000 250 4 false true
+//= Ok(4) Err(9) 9 20
+//= -1 -6 8
+
+//# in_every_order: passes in all orders of its tasks
+use std::sync::{Atomic, spawn};
+
+#[every_order]
+test "both count" {
+    let n = Atomic::new(0);
+    scope {
+        spawn(|| n.fetch_add(1));
+        spawn(|| n.fetch_add(1));
+    }
+    assert(n.load() == 2);
+}
+
+test "flags" {
+    for i in 0..4 {
+        let f = Atomic::new(i % 2 == 0);
+        assert(f.load() == (i % 2 == 0));
+        assert(f.swap(i == 1) == (i % 2 == 0));
+        assert(f.load() == (i == 1));
+    }
+}
+
+fn main() {}
+
+//# lost_update: fails changes an atomic value
+use std::sync::{Atomic, spawn};
+
+#[every_order]
+test "one is lost" {
+    let n = Atomic::new(0);
+    scope {
+        spawn(|| n.store(n.load() + 1));
+        spawn(|| n.store(n.load() + 1));
+    }
+    assert(n.load() == 2);
+}
+
+fn main() {}

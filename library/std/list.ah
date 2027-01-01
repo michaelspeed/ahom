@@ -463,6 +463,12 @@ pub fn array_from_fn<T, const N: usize, F: FnMut(usize) -> T>(f: F) -> [T; N] {
     array_of((0..N).map(f).collect())
 }
 
+impl<T: Default, const N: usize> Default for [T; N] {
+    fn default() -> [T; N] {
+        array_from_fn(|_| Default::default())
+    }
+}
+
 /// The items in an array. There have to be `N` of them.
 fn array_of<T, const N: usize>(items: Vec<T>) -> [T; N] {
     let mut all = items;
@@ -622,6 +628,16 @@ impl<T: Copy> Range<T> {
 
     pub fn is_inclusive(&self) -> bool {
         host_ends(self.clone()).4
+    }
+
+    /// The same as `r.start`: the first number. It panics if the range has no start.
+    pub fn low(&self) -> T {
+        self.start().expect("the range has no start")
+    }
+
+    /// The same as `r.end`: the number after `..` or `..=`. It panics if there is none.
+    pub fn high(&self) -> T {
+        self.end().expect("the range has no end")
     }
 }
 

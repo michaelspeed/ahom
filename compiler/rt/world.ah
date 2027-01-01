@@ -5,6 +5,7 @@ use crate::socket::{Socket, Waits};
 use crate::system::{Cond, Mutex};
 use crate::task::{Call, Flow, Group, Place};
 use crate::timers::Timers;
+use crate::sites::Sites;
 use crate::types::*;
 use crate::workers::{Link, Note, Pool, Worker};
 
@@ -131,6 +132,10 @@ pub struct World {
     /// Who computes the value of a `static`, and how many of them inside of each other.
     pub maker: usize,
     pub making: usize,
+
+    /// Where the program calls the library, and the frame of its first function.
+    pub sites: *const Sites,
+    pub bottom: usize,
 
     pub order: Option<Order>,
     pub order_lock: Mutex,

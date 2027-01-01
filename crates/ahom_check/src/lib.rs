@@ -85,6 +85,8 @@ pub(crate) const STD: &[(&str, &str)] = &[
     ("db", include_str!("../../../library/std/db.ah")),
     ("env", include_str!("../../../library/std/env.ah")),
     ("error", include_str!("../../../library/std/error.ah")),
+    // What this uses is only known to the compiler in Ahom.
+    ("any", ""),
     ("form", include_str!("../../../library/std/form.ah")),
     ("format", include_str!("../../../library/std/format.ah")),
     ("fs", include_str!("../../../library/std/fs.ah")),

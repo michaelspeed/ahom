@@ -268,6 +268,21 @@ fn each<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     all.into_iter().map(|x| x.1).collect()
 }
 
+/// The compiler in Ahom shows a panic in the library where the program called it. If the other one
+/// shows the place in the library, this leaves out both.
+fn without_places(got: &Outcome, wanted: &Outcome) -> (Outcome, Outcome) {
+    let (mut a, mut b) = (got.clone(), wanted.clone());
+    if b.2.starts_with("panic at <") {
+        for text in [&mut a.2, &mut b.2] {
+            let rest = text.strip_prefix("panic at ").and_then(|t| t.split_once(": "));
+            if let Some((_, rest)) = rest {
+                *text = rest.to_string();
+            }
+        }
+    }
+    (a, b)
+}
+
 /// Runs programs both ways, and reports where they differ. `fuel` limits how long they may take; the
 /// ones that need more are left out.
 fn compare(programs: &[(String, String)], fuel: Option<u64>, debug: bool) -> usize {
@@ -323,7 +338,8 @@ fn compare(programs: &[(String, String)], fuel: Option<u64>, debug: bool) -> usi
         for ((i, wanted), got) in ready.iter().zip(got) {
             // There, the program has its number as a name.
             let got = (got.0, got.1, got.2.replace(&format!("{i}.ah:"), "case.ah:"));
-            if without_hashes(got.clone()) != without_hashes(wanted.clone()) {
+            let (a, b) = without_places(&got, wanted);
+            if without_hashes(a) != without_hashes(b) {
                 differs(*i, wanted, format!("{got:?} from the compiler in Ahom"));
             }
         }
@@ -562,6 +578,7 @@ fn make_the_same_programs(debug: bool) {
             if cfg!(windows) && c.source.contains("Programs::start") {
                 continue;
             }
+            let (got, wanted) = without_places(got, wanted);
             assert_eq!(got, wanted, "{} for {target}", c.name);
         }
         assert!(got.len() > 350);
@@ -629,7 +646,7 @@ fn both_command_lines_do_the_same() {
         for args in all {
             let mut c = Command::new(exe);
             c.args(*args).current_dir(&dir).env("AHOM_RT", f.0.join("rt.o"));
-            c.env("AHOM_STD", root().canonicalize().unwrap().join("library"));
+            c.env("AHOM_STD", library_of_both());
             let out = c.output().unwrap();
             let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
             said.push((args, out.status.code(), text(&out.stdout), text(&out.stderr)));
@@ -1710,7 +1727,7 @@ fn both_provers_agree() {
         let ran = Command::new(exe)
             .args(["dev", "prove"])
             .arg(&files[i])
-            .env("AHOM_STD", root().join("library"))
+            .env("AHOM_STD", library_of_both())
             .env("AHOM_Z3", &z3)
             .env("AHOM_CACHE", &theirs)
             .output()
@@ -1758,6 +1775,27 @@ fn first_difference(theirs: &str, ours: &str) -> String {
 }
 
 /// The compiler in Ahom has to find the same mistakes, and to make the same programs.
+/// The library without the modules that only the compiler in Ahom knows, which are empty in the
+/// other one.
+fn library_of_both() -> &'static Path {
+    static MADE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    MADE.get_or_init(|| {
+        let from = root().join("library");
+        let to =
+            Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("library-{}", std::process::id()));
+        std::fs::create_dir_all(to.join("std")).unwrap();
+        for part in ["", "std"] {
+            for e in std::fs::read_dir(from.join(part)).unwrap().map(|e| e.unwrap()) {
+                if e.path().is_file() {
+                    std::fs::copy(e.path(), to.join(part).join(e.file_name())).unwrap();
+                }
+            }
+        }
+        std::fs::write(to.join("std/any.ah"), "").unwrap();
+        to
+    })
+}
+
 #[test]
 fn both_checkers_agree() {
     let f = Folder::new("checkers");
@@ -1797,7 +1835,7 @@ fn both_checkers_agree() {
         while let Some(part) = jobs.get(next.fetch_add(1, Relaxed)) {
             let run = |files: &[PathBuf]| {
                 let mut c = Command::new(&exe);
-                c.args(["dev", "found"]).args(files).env("AHOM_STD", root().join("library"));
+                c.args(["dev", "found"]).args(files).env("AHOM_STD", library_of_both());
                 let out = c.output().unwrap();
                 // Only the compiler in Ahom knows edges, and these programs have none.
                 let mut text = String::from_utf8_lossy(&out.stdout).replace("edges: [], ", "");
@@ -1915,7 +1953,7 @@ fn both_interpreters_agree() {
     let wrong: Vec<String> = each(jobs.len(), |j| {
         let mut c = Command::new(ahomc());
         c.args(["dev", "outcomes"]).args(jobs[j].iter().map(|p| p.0));
-        c.env("AHOM_STD", root().join("library"));
+        c.env("AHOM_STD", library_of_both());
         let ran = c.output().unwrap();
         let out = String::from_utf8_lossy(&ran.stdout).into_owned();
         let mut wrong = Vec::new();
@@ -1953,7 +1991,7 @@ fn both_interpreters_agree() {
 /// Gives the server in Ahom what the one in Rust got, and compares what they say.
 fn also(input: &[u8], status: u8, output: &[u8]) {
     let mut c = Command::new(ahomc());
-    c.arg("lsp").env("AHOM_STD", root().canonicalize().unwrap().join("library"));
+    c.arg("lsp").env("AHOM_STD", library_of_both());
     c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut server = c.spawn().unwrap();
     let mut to = server.stdin.take().unwrap();
@@ -1995,7 +2033,9 @@ fn both_servers_agree_about_all_programs() {
     use ahom_lsp::json::{Json, map};
     let f = Folder::new("servers");
     let only = std::env::var("AHOM_CASE").unwrap_or_default();
-    let all: Vec<_> = all_cases().into_iter().filter(|c| c.name.contains(&only)).collect();
+    let mut all: Vec<_> = all_cases().into_iter().filter(|c| c.name.contains(&only)).collect();
+    // The one in Ahom knows a type there that the other one does not.
+    all.retain(|c| c.name != "trait.iterator/a_reference_as_self");
     let answers = each(all.len(), |i| {
         let (text, uri) = (&all[i].source, ahom_lsp::to_uri(&f.0.join(format!("{i}.ah"))));
         let mut sent = String::new();
@@ -2075,6 +2115,8 @@ fn both_compilers_agree() {
         let all = std::fs::read_dir(root().join(place)).unwrap().map(|e| e.unwrap().path());
         files.extend(all.filter(|p| p.extension().is_some_and(|e| e == "ah")));
     }
+    // The other one cannot read `self: Box<Self>`.
+    files.retain(|p| !p.ends_with("std/any.ah"));
     files.sort();
     assert!(files.len() > 100);
     let run = |what: &str, files: &[PathBuf]| {

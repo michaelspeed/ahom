@@ -238,7 +238,8 @@ pub fn check_fn(ck: &mut Checker, id: FnId) -> tir::Fn {
     let mut names = Vec::new();
     for (p, ty) in ast.params.iter().zip(&params) {
         let mutable = (match p.kind {
-            ast::ParamKind::SelfValue { mutable: true } => true,
+            ast::ParamKind::SelfValue { mutable: true }
+            | ast::ParamKind::SelfBox { mutable: true } => true,
             _ => false,
         });
         pats.push(match &p.kind {
@@ -334,7 +335,8 @@ pub fn check_const(ck: &mut Checker, id: usize) -> tir::Body {
     let ty = ck.normalize(&ck.consts[id].ty);
     let mut b = Body::new(ck, module, generics, self_ty, None, Some(Vec::new()));
     b.assoc = assoc;
-    b.fixed = true;
+    // A `static` is computed by the program when it is first used.
+    b.fixed = !b.ck.consts[id].is_static;
     let Some(value) = &ast.value else {
         // Each `impl` of the trait has one.
         return tir::Body { locals: 0, expr: b.err(ast.name.span), ty };
@@ -943,6 +945,13 @@ impl Body {
                 _,
             ) if self.full(t)
                 == self.full(&f) => { d.help("borrow it with `{if *m { "&mut " } else { "&" }}`") }
+            (
+                Ty::Ref(false, t),
+                Ty::Vec(_) | Ty::Array(..) | Ty::String,
+            ) if (match self.at(t) {
+                Ty::Slice(_) | Ty::Str => true,
+                _ => false,
+            }) => { d.help("borrow it with `&`") }
             (_, t) if t.is_unit() => d.help("a `;` after the last expression drops its value"),
             _ => d,
         };
@@ -3197,7 +3206,8 @@ impl Body {
                 let f = &self.ck.fns[id];
                 let (needs, name) = (f.needs.clone(), f.name.clone());
                 self.check_needs(&needs, &name, span);
-                self.check_fixed(id, span);
+                // A constant can hold any function. Calling it is another matter.
+                self.uses.push(Dep::Fn(id));
                 if self.must_be_unsafe(id) {
                     let message = "`{name}` is unsafe, so it cannot be used as a value";
                     let d = Diagnostic::error(
@@ -3550,6 +3560,11 @@ impl Body {
             }
             Ty::Error | Ty::Never => self.err(span),
             Ty::Infer(_) => self.unknown(e.span),
+            Ty::Range(_) if name.name == "start" || name.name == "end" => {
+                let name = if name.name == "start" { "low" } else { "high" };
+                let name = Ident { name: name.to_string(), span };
+                self.method_on(base, &name, &[], &[], span)
+            }
             ty => {
                 let message = "`{self.show(&ty)}` has no fields";
                 self.error("E0207", name.span, message);
@@ -3714,6 +3729,24 @@ impl Body {
         out
     }
 
+    /// Lets the arguments of a call know that a list or box is wanted that holds `dyn` values: the
+    /// result cannot be converted later. `Box<dyn T>` itself can.
+    pub fn expect_dyn(&mut self, wanted: Option<&Ty>, ret: &Ty) {
+        let Some(wanted) = wanted else { return };
+        let wanted = self.full(wanted);
+        let is_dyn = |t: &Ty| (match t {
+            Ty::Dyn(..) => true,
+            _ => false,
+        });
+        let inside = (match &wanted {
+            Ty::Box(t) | Ty::Ref(_, t) => !is_dyn(t),
+            _ => true,
+        });
+        if inside && wanted.any(is_dyn) && could_match(&wanted, &self.full(ret)) {
+            self.unify(&wanted, ret);
+        }
+    }
+
     pub fn check_needs(&mut self, needs: &[usize], name: &str, span: Span) {
         // A constant cannot call such a function anyway.
         for n in if self.fixed { &needs[..0] } else { needs } {
@@ -3815,6 +3848,7 @@ impl Body {
                 let f = &self.ck.fns[id];
                 let (needs, name) = (f.needs.clone(), f.name.clone());
                 self.check_needs(&needs, &name, span);
+                self.expect_dyn(wanted, &ret);
                 let mut args = self.arguments(args, &params, span);
                 args.extend(self.given(&needs, span));
                 self.progress();
@@ -4249,6 +4283,10 @@ impl Body {
         loop {
             place.ty = self.at(&place.ty);
             let ty = place.ty.clone();
+            if ty == Ty::Error {
+                args.iter().for_each(|a| drop(self.expr(a, None)));
+                return self.err(span);
+            }
             // The library has some of these as well, for paths such as `Vec::len`.
             let known = (match ty {
                 Ty::Vec(_)
@@ -4395,8 +4433,11 @@ impl Body {
                 Ty::Adt(OPTION, _) => true,
                 _ => false,
             });
-            if of_option && ["ok", "map_err", "unwrap_err", "is_err"].contains(&name.name.as_str()) {
-                d = d.help("an `Option` has no error; `ok_or(..)` gives it one, and `parse` has none");
+            if of_option
+                    && ["ok", "map_err", "unwrap_err", "is_err"].contains(&name.name.as_str()) {
+                d = d.help(
+                    "an `Option` has no error; `ok_or(..)` gives it one, and `parse` has none",
+                );
             } else if let Some(help) = crate::check::choices::from_rust(&name.name) {
                 d = d.help(help);
             } else if let Some(near) = similar(&name.name, names.iter().copied()) {
@@ -4442,6 +4483,18 @@ impl Body {
         let recv = match kind {
             SelfKind::Value => place,
             SelfKind::Ref(m) => self.borrow(place, m),
+            SelfKind::Boxed => match place.kind {
+                ExprKind::Deref(b) if (match &b.ty {
+                    Ty::Box(_) => true,
+                    _ => false,
+                }) => *b,
+                _ => {
+                    let message = "`{name.name}` can only be called on a value in a `Box`";
+                    let d = Diagnostic::error("E0207", name.span, message);
+                    self.ck.diags.push(d.help("`Box::new(..)` puts it in one"));
+                    return self.err(span);
+                }
+            },
         };
         let mut out = Vec::from([recv]);
         out.extend(self.arguments(args, &params[1..], span));

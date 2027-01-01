@@ -188,6 +188,9 @@ impl Gen {
                     _ => true,
                 };
                 self.site(span, deep);
+                if f.std {
+                    self.seen_from(span);
+                }
                 return Ok(self.call(self.cx.fns[*id], &args, &f.body.ty, want));
             }
             ExprKind::CallValue(callee, es) => {
@@ -195,17 +198,22 @@ impl Gen {
                 let args = self.args(es, &params, self.cx.jumps(callee))?;
                 let (at, ty) = self.operand(callee)?;
                 self.site(span, true);
+                self.seen_from(span);
                 return self.call_on(at.place(), &ty, &args, &params, &ret, want);
             }
             ExprKind::CallDyn(slot, es) => {
                 let tys: Vec<Ty> = es.iter().map(|e| e.ty.clone()).collect();
                 let mut args = self.args(es, &tys, false)?;
                 let fat = At::Mem(args[0], 0);
-                args[0] = self.load(fat, Type::I64);
+                // A box is given by its address, and starts like a box of the value's own type.
+                if let Ty::Ref(..) = tys[0] {
+                    args[0] = self.load(fat, Type::I64);
+                }
                 let table = self.load(fat.add(8), Type::I64);
                 let code = self.load(At::Mem(table, 16 + 8 * *slot as i32), Type::I64);
                 let sig = self.cx.sig(true, &tys[1..], &e.ty);
                 self.site(span, true);
+                self.seen_from(span);
                 return Ok(self.call_address(code, sig, &args, &e.ty, want));
             }
             ExprKind::Const(id, _) => {
@@ -1235,6 +1243,7 @@ impl Gen {
         // What is no whole number goes through memory.
         let (at, a) = match from {
             Ty::Int(t) => (at, *t),
+            Ty::Bool => (at, IntTy::U8),
             _ => {
                 let r = reg(from).unwrap();
                 let v = self.load(at, r);

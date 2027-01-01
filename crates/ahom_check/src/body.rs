@@ -786,6 +786,11 @@ impl<'c, 'a> Body<'c, 'a> {
             (Ty::Ref(m, t), _) if self.full(t) == self.full(&f) => {
                 d.help(format!("borrow it with `{}`", if *m { "&mut " } else { "&" }))
             }
+            (Ty::Ref(false, t), Ty::Vec(_) | Ty::Array(..) | Ty::String)
+                if matches!(self.at(t), Ty::Slice(_) | Ty::Str) =>
+            {
+                d.help("borrow it with `&`")
+            }
             (_, t) if t.is_unit() => d.help("a `;` after the last expression drops its value"),
             _ => d,
         };

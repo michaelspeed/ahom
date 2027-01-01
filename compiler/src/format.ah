@@ -622,6 +622,8 @@ impl Formatter {
                     ParamKind::SelfValue { mutable: true } => text("mut self"),
                     ParamKind::SelfRef { mutable: false } => text("&self"),
                     ParamKind::SelfRef { mutable: true } => text("&mut self"),
+                    ParamKind::SelfBox { mutable: false } => text("self: Box<Self>"),
+                    ParamKind::SelfBox { mutable: true } => text("mut self: Box<Self>"),
                     ParamKind::Typed(p, t) => cat(Vec::from([self.pat(p), text(": "), self.ty(t)])),
                 });
                 cat(d)

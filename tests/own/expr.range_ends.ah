@@ -1,0 +1,19 @@
+//# ends: run
+fn overlap(a: &Range<i32>, b: &Range<i32>) -> Option<Range<i32>> {
+    let r = a.start.max(b.start)..a.end.min(b.end);
+    if r.is_empty() { None } else { Some(r) }
+}
+
+fn main() {
+    println("{overlap(&(1..5), &(3..9)):?} {overlap(&(1..2), &(3..9)):?}");
+    let r = 1u8..=6;
+    println("{r.start} {r.end} {(2..).start}");
+}
+
+//= Some(3..5) None
+//= 1 6 2
+
+//# no_end: panic the range has no end
+fn main() {
+    println("{(2..).end}");
+}

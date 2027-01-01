@@ -12,6 +12,7 @@ extern "C" {
     fn SwitchToFiber(to: usize);
     fn DeleteFiber(which: usize);
     fn ahom_raw_stack() -> usize;
+    fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize);
 }
 
 /// Only the pages that a task touches take memory. The prover of the compiler needs a lot.
@@ -22,6 +23,13 @@ const LEAST: usize = 4 << 20;
 const REST: usize = 1 << 20;
 /// `FIBER_FLAG_FLOAT_SWITCH`
 const FLOATS: u32 = 1;
+
+/// Where the stack of this task ends. What is there when it starts is not known.
+pub fn stack_end() -> usize {
+    let (mut low, mut high) = (0 as usize, 0 as usize);
+    unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+    high
+}
 
 pub fn begin_worker(w: &mut Worker) {
     w.sp = unsafe { ConvertThreadToFiberEx(0, FLOATS) };

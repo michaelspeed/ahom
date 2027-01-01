@@ -475,14 +475,33 @@ pub trait Iterator {
         Some(items.fold(first, f))
     }
 
-    /// Like `fold`, but ends with `None` as soon as `f` gives that.
-    fn try_fold<B, F: FnMut(B, Self::Item) -> Option<B>>(&mut self, start: B, f: F) -> Option<B> {
+    /// Like `fold`, but ends as soon as `f` gives a `None`, an `Err` or a `ControlFlow::Break`,
+    /// which is then the result.
+    fn try_fold<
+        B,
+        R: Try<Output = B>,
+        F: FnMut(B, Self::Item) -> R,
+    >(&mut self, start: B, f: F) -> R {
         let mut f = f;
         let mut out = start;
         while let Some(x) = self.next() {
-            out = f(out, x)?;
+            match f(out, x).branch() {
+                Ok(next) => out = next,
+                Err(end) => return end,
+            }
         }
-        Some(out)
+        R::from_output(out)
+    }
+
+    /// Calls `f` with each item, until it gives a `None`, an `Err` or a `ControlFlow::Break`.
+    fn try_for_each<R: Try<Output = ()>, F: FnMut(Self::Item) -> R>(&mut self, f: F) -> R {
+        let mut f = f;
+        while let Some(x) = self.next() {
+            if let Err(end) = f(x).branch() {
+                return end;
+            }
+        }
+        R::from_output(())
     }
 
     /// The smallest item in the order that `f` gives. If there are several, the first of them.
@@ -2291,6 +2310,7 @@ pub trait Steady {}
 
 // The compiler knows some types by their position, so this comes last.
 pub mod std {
+    pub mod any;
     pub mod app;
 
     /// What compares values.
@@ -2365,7 +2385,8 @@ pub mod std {
         pub use super::super::{Add, BitAnd, BitOr, BitXor, Div, Mul, Neg, Not, Rem, Shl, Shr, Sub};
         pub use super::super::{AddAssign, BitAndAssign, BitOrAssign, BitXorAssign, DivAssign};
         pub use super::super::{MulAssign, RemAssign, ShlAssign, ShrAssign, SubAssign};
-        pub use super::super::{Drop, Fn, FnMut, FnOnce, Index, IndexMut};
+        pub use super::super::{Drop, Fn, FnMut, FnOnce, Index, IndexMut, Try};
+        pub use super::super::ControlFlow;
     }
 
     pub mod os;
@@ -2811,6 +2832,99 @@ pub trait TryFrom<T> {
     type Error;
 
     fn try_from(x: T) -> Result<Self, Self::Error>;
+}
+
+/// What says whether to go on: `Option`, `Result` and `ControlFlow`.
+pub trait Try {
+    /// What there is to go on with.
+    type Output;
+
+    fn from_output(x: Self::Output) -> Self;
+
+    /// What to go on with, or the value to end with.
+    fn branch(self) -> Result<Self::Output, Self>;
+}
+
+impl<T> Try for Option<T> {
+    type Output = T;
+
+    fn from_output(x: T) -> Option<T> {
+        Some(x)
+    }
+
+    fn branch(self) -> Result<T, Option<T>> {
+        match self {
+            Some(x) => Ok(x),
+            None => Err(None),
+        }
+    }
+}
+
+impl<T, E> Try for Result<T, E> {
+    type Output = T;
+
+    fn from_output(x: T) -> Result<T, E> {
+        Ok(x)
+    }
+
+    fn branch(self) -> Result<T, Result<T, E>> {
+        match self {
+            Ok(x) => Ok(x),
+            Err(e) => Err(Err(e)),
+        }
+    }
+}
+
+/// Says whether to go on, with a value for either case. `try_fold` and `try_for_each` of iterators
+/// stop at a `Break`. `C` is `()` if it is left out.
+#[derive(Clone, Copy, Eq, Debug)]
+pub enum ControlFlow<B, C> {
+    Continue(C),
+    Break(B),
+}
+
+impl<B, C> ControlFlow<B, C> {
+    pub fn is_break(&self) -> bool {
+        match self {
+            ControlFlow::Break(_) => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_continue(&self) -> bool {
+        !self.is_break()
+    }
+
+    /// What `Break` holds.
+    pub fn break_value(self) -> Option<B> {
+        match self {
+            ControlFlow::Break(x) => Some(x),
+            ControlFlow::Continue(_) => None,
+        }
+    }
+
+    /// What `Continue` holds.
+    pub fn continue_value(self) -> Option<C> {
+        match self {
+            ControlFlow::Continue(x) => Some(x),
+            ControlFlow::Break(_) => None,
+        }
+    }
+}
+
+impl<B, C> Try for ControlFlow<B, C> {
+    type Output = C;
+
+    fn from_output(x: C) -> ControlFlow<B, C> {
+        ControlFlow::Continue(x)
+    }
+
+    fn branch(self) -> Result<C, ControlFlow<B, C>> {
+        match self {
+            ControlFlow::Continue(x) => Ok(x),
+            ControlFlow::Break(x) => Err(ControlFlow::Break(x)),
+        }
+    }
 }
 
 /// `b.try_into()`. Every type has it for what can be made `TryFrom` it.

@@ -229,10 +229,11 @@ impl Parser {
     fn unexpected<T>(&mut self, wanted: &str) -> Res<T> {
         if let Tok::Label(name) = self.tok() {
             let message = "`'{name}` has no meaning here";
-            let after = self.pos > 0 && (match self.toks[self.pos - 1].tok {
-                Tok::P(p) => p.text() == "&",
-                _ => false,
-            });
+            let after = self.pos > 0
+                && (match self.toks[self.pos - 1].tok {
+                    Tok::P(p) => p.text() == "&",
+                    _ => false,
+                });
             let help = if name == "static" && after {
                 "write `&static str` in a field, a parameter or a result, and `&str` elsewhere"
             } else if name == "static" {
@@ -737,6 +738,29 @@ impl Parser {
                 self.bump();
             });
             ParamKind::SelfRef { mutable: true }
+        } else if self.word_at(0, "self") || self.at_word("mut") && self.word_at(1, "self") {
+            let mutable = self.eat_word("mut");
+            self.bump();
+            self.expect(":")?;
+            let ty = self.ty()?;
+            let this = |t: &Type| (match &t.kind {
+                TypeKind::Path(p) => p.segments.len() == 1 && p.segments[0].ident.name == "Self",
+                _ => false,
+            });
+            let boxed = (match &ty.kind {
+                TypeKind::Path(p) if p.segments.len() == 1 && p.segments[0].ident.name == "Box" => {
+                    (match &p.segments[0].args[..] {
+                        [GenericArg::Type(t)] => this(t),
+                        _ => false,
+                    })
+                }
+                _ => false,
+            });
+            if !boxed {
+                let message = "`self` is written `self`, `&self`, `&mut self` or `self: Box<Self>`";
+                return self.error(ty.span, message);
+            }
+            ParamKind::SelfBox { mutable }
         } else {
             let pat = self.pat_single()?;
             self.expect(":")?;

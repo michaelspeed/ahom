@@ -1,0 +1,11 @@
+//# set_of_numbers: run
+use std::collections::BTreeSet;
+
+fn main() {
+    let all = BTreeSet::from([1, 5, 9, 12]);
+    println(
+        "{all.range(5..12).collect::<Vec<_>>():?} {all.range(6..).next():?} {all.range(..=1).count()}",
+    );
+}
+
+//= [5, 9] Some(9) 1

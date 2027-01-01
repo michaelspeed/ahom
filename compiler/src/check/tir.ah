@@ -562,6 +562,8 @@ pub enum Builtin {
     HostEnds,
     /// Whether a type is one of numbers, or of references to them. `mono` answers it.
     HostNumber,
+    /// A number that stands for the type that is referred to. `mono` answers it.
+    HostType,
     /// A `String` that borrows a text. Nothing frees it, and only `&` reaches it.
     View,
     /// These become calls of `panic` as soon as they are checked.
@@ -667,7 +669,8 @@ impl Builtin {
             | HostSeed
             | HostBits
             | HostEnds
-            | HostNumber => true,
+            | HostNumber
+            | HostType => true,
             _ => false,
         })
     }

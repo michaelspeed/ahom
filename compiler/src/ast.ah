@@ -153,6 +153,8 @@ pub struct Param {
 pub enum ParamKind {
     SelfValue { mutable: bool },
     SelfRef { mutable: bool },
+    /// `self: Box<Self>`.
+    SelfBox { mutable: bool },
     Typed(Pat, Type),
 }
 
@@ -390,10 +392,13 @@ impl Type {
     pub fn lasting(&self) -> bool {
         let of = |ts: &[Type]| ts.iter().any(|t| t.lasting());
         let path = |p: &Path| {
-            p.segments.iter().flat_map(|s| &s.args).any(|a| match a {
-                GenericArg::Type(t) | GenericArg::Assoc(_, t) => t.lasting(),
-                _ => false,
-            })
+            p.segments
+                .iter()
+                .flat_map(|s| &s.args)
+                .any(|a| match a {
+                    GenericArg::Type(t) | GenericArg::Assoc(_, t) => t.lasting(),
+                    _ => false,
+                })
         };
         match &self.kind {
             TypeKind::Lasting(_) => true,
@@ -403,9 +408,12 @@ impl Type {
             | TypeKind::Slice(t)
             | TypeKind::Array(t, _) => t.lasting(),
             TypeKind::Tuple(ts) | TypeKind::Dyn(ts) | TypeKind::Impl(ts) => of(ts),
-            TypeKind::Fn(ts, ret) | TypeKind::FnTrait(_, ts, ret) => {
-                of(ts) || ret.as_ref().is_some_and(|t| t.lasting())
-            }
+            TypeKind::Fn(ts, ret)
+            | TypeKind::FnTrait(
+                _,
+                ts,
+                ret,
+            ) => { of(ts) || ret.as_ref().is_some_and(|t| t.lasting()) }
             _ => false,
         }
     }

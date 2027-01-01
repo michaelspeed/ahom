@@ -30,6 +30,7 @@ const ARM64: &[Raw] = &[
     ("ahom_raw_load", 1, "c8dffc00", ""),
     ("ahom_raw_store", 2, "c89ffc01", ""),
     ("ahom_raw_stack", 0, "910003e0", ""),
+    ("ahom_raw_frame", 0, "aa1d03e0", ""),
     ("ahom_raw_high", 2, "9bc17c00", ""),
     ("ahom_raw_zeros", 1, "dac01000", ""),
     ("ahom_raw_processor", 0, "d2800040", ""),
@@ -59,6 +60,7 @@ const ARM64_LINUX: &[Raw] = &[
 // mov rax, [rdi]
 // xchg [rdi], rsi
 // mov rax, rsp
+// mov rax, rbp
 // mov rax, rdi; mul rsi; mov rax, rdx
 // mov ecx, 127; bsr rax, rdi; cmovz rax, rcx; xor rax, 63
 // mov eax, 1
@@ -73,6 +75,7 @@ const X86_64_UNIX: &[Raw] = &[
     ("ahom_raw_load", 1, "48 8b 07", ""),
     ("ahom_raw_store", 2, "48 87 37", ""),
     ("ahom_raw_stack", 0, "48 89 e0", ""),
+    ("ahom_raw_frame", 0, "48 89 e8", ""),
     ("ahom_raw_high", 2, "48 89 f8 48 f7 e6 48 89 d0", ""),
     ("ahom_raw_zeros", 1, "b9 7f 00 00 00 48 0f bd c7 48 0f 44 c1 48 83 f0 3f", ""),
     ("ahom_raw_processor", 0, "b8 01 00 00 00", ""),
@@ -91,6 +94,7 @@ const X86_64_WINDOWS: &[Raw] = &[
     ("ahom_raw_load", 1, "48 8b 01", ""),
     ("ahom_raw_store", 2, "48 87 11", ""),
     ("ahom_raw_stack", 0, "48 89 e0", ""),
+    ("ahom_raw_frame", 0, "48 89 e8", ""),
     ("ahom_raw_high", 2, "48 89 c8 48 f7 e2 48 89 d0", ""),
     ("ahom_raw_zeros", 1, "ba 7f 00 00 00 48 0f bd c1 48 0f 44 c2 48 83 f0 3f", ""),
     ("ahom_raw_processor", 0, "b8 01 00 00 00", ""),

@@ -86,6 +86,7 @@ pub fn call(b: B, mut args: Vec<Value>, ty: &Ty) -> Res {
         B::HostNumber => unreachable!("it is answered before"),
         B::HostBits => match (&args[0], ty) {
             (Value::Int(v, _), Ty::Int(t)) => Value::Int(ops::wrap(*v, *t), *t),
+            (Value::Bool(b), Ty::Int(t)) => Value::Int(*b as i128, *t),
             (Value::Float(x), Ty::Int(IntTy::U32)) => {
                 Value::Int((*x as f32).to_bits() as i128, IntTy::U32)
             }

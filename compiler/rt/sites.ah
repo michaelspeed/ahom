@@ -1,0 +1,84 @@
+//! Where a program called the library, so that a panic there can be shown at the program's own line.
+
+use crate::stack::stack_end;
+use crate::types::*;
+use crate::world::world;
+
+extern "C" {
+    fn ahom_raw_frame() -> usize;
+}
+
+/// What the program has for this.
+pub struct Sites {
+    count: usize,
+    groups: *const Group,
+    calls: *const Call,
+}
+
+/// A function with calls that come from one file.
+struct Group {
+    code: usize,
+    size: usize,
+    file: Name,
+    first: usize,
+    count: usize,
+}
+
+/// Where a call comes back to, counted from the start of the function. The line and the column of it
+/// share a number.
+struct Call {
+    at: u32,
+    place: u32,
+}
+
+/// A program calls this first.
+#[export_name = "ahom_sites"]
+fn sites(of: *const Sites) {
+    let w = world();
+    w.sites = of;
+    w.bottom = unsafe { *(ahom_raw_frame() as *const usize) };
+}
+
+/// The file, the line and the column of the last call that the program itself made on the way here.
+pub fn last_call() -> Option<(Name, usize, usize)> {
+    let w = world();
+    if w.sites.is_null() {
+        return None;
+    }
+    let end = stack_end();
+    let mut frame = unsafe { ahom_raw_frame() };
+    for _ in 0..10000 {
+        // Each frame starts with the address of the one before it, and where to go back to.
+        let (before, back) = unsafe { (*(frame as *const usize), *((frame + 8) as *const usize)) };
+        if let Some(found) = find(back) {
+            return Some(found);
+        }
+        // The first frames belong to the system, which may use this register for something else.
+        if frame == w.bottom
+                || before <= frame
+                || before - frame > 1 << 20
+                || before % 8 != 0
+                || before >= end {
+            return None;
+        }
+        frame = before;
+    }
+    None
+}
+
+fn find(back: usize) -> Option<(Name, usize, usize)> {
+    let all = unsafe { &*world().sites };
+    for i in 0..all.count {
+        let g = unsafe { &*all.groups.add(i) };
+        if back <= g.code || back > g.code + g.size {
+            continue;
+        }
+        for j in g.first..g.first + g.count {
+            let c = unsafe { &*all.calls.add(j) };
+            if c.at as usize == back - g.code {
+                return Some((g.file, (c.place >> 8) as usize, (c.place & 255) as usize));
+            }
+        }
+    }
+    None
+}

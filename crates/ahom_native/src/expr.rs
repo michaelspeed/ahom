@@ -1198,6 +1198,7 @@ impl Gen<'_, '_, '_> {
         // What is no whole number goes through memory.
         let (at, a) = match from {
             Ty::Int(t) => (at, *t),
+            Ty::Bool => (at, IntTy::U8),
             _ => {
                 let r = reg(from).unwrap();
                 let v = self.load(at, r);

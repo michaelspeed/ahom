@@ -117,6 +117,7 @@ pub fn call(b: B, mut args: Vec<Value>, ty: &Ty) -> Res {
     };
     Ok(match b {
         B::HostNumber
+        | B::HostType
         | B::AssertEq
         | B::AssertNe
         | B::Todo
@@ -152,6 +153,7 @@ pub fn call(b: B, mut args: Vec<Value>, ty: &Ty) -> Res {
         }
         B::HostBits => match (&args[0], ty) {
             (Value::Int(v, _), Ty::Int(t)) => Value::Int(ops::wrap(*v, *t), *t),
+            (Value::Bool(b), Ty::Int(t)) => Value::Int(*b as i128, *t),
             (Value::Float(x), Ty::Int(IntTy::U32)) => {
                 let x = *x as f32;
                 let bits = unsafe { *(&x as *const f32 as *const u32) };

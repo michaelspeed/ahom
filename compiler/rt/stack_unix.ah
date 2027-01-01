@@ -21,6 +21,12 @@ const GUARD: usize = 1 << 16;
 /// What is left for functions that do not look how full the stack is.
 const REST: usize = 1 << 20;
 
+/// Where the stack of this task ends, as far as somebody has to ask.
+pub fn stack_end() -> usize {
+    // All frames before the first function of a task or a program are known or zero.
+    usize::MAX
+}
+
 pub fn begin_worker(_: &mut Worker) {}
 
 pub fn end_worker() {}

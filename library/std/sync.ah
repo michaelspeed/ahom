@@ -6,6 +6,7 @@ extern "C" {
     fn ahom_sync_changed(lock: *mut usize) -> bool;
     fn ahom_sync_add(n: *mut usize, by: usize) -> usize;
     fn ahom_sync_load(n: *const usize) -> usize;
+    fn ahom_sync_look(n: *const usize, changes: bool) -> usize;
     fn ahom_sync_change(n: *mut usize, from: usize, to: usize) -> bool;
     fn ahom_sync_group() -> *mut u8;
     fn ahom_sync_group_free(group: *mut u8);
@@ -237,6 +238,215 @@ impl<T> Drop for Weak<T> {
     }
 }
 
+// Atomic values
+
+/// What fits into an `Atomic`.
+pub trait Word: Copy {
+    fn to_word(self) -> usize;
+
+    fn from_word(word: usize) -> Self;
+}
+
+impl Word for i8 {
+    fn to_word(self) -> usize {
+        self.wrapping_to()
+    }
+
+    fn from_word(word: usize) -> i8 {
+        word.wrapping_to()
+    }
+}
+
+impl Word for i16 {
+    fn to_word(self) -> usize {
+        self.wrapping_to()
+    }
+
+    fn from_word(word: usize) -> i16 {
+        word.wrapping_to()
+    }
+}
+
+impl Word for i32 {
+    fn to_word(self) -> usize {
+        self.wrapping_to()
+    }
+
+    fn from_word(word: usize) -> i32 {
+        word.wrapping_to()
+    }
+}
+
+impl Word for i64 {
+    fn to_word(self) -> usize {
+        self.wrapping_to()
+    }
+
+    fn from_word(word: usize) -> i64 {
+        word.wrapping_to()
+    }
+}
+
+impl Word for isize {
+    fn to_word(self) -> usize {
+        self.wrapping_to()
+    }
+
+    fn from_word(word: usize) -> isize {
+        word.wrapping_to()
+    }
+}
+
+impl Word for u8 {
+    fn to_word(self) -> usize {
+        self.wrapping_to()
+    }
+
+    fn from_word(word: usize) -> u8 {
+        word.wrapping_to()
+    }
+}
+
+impl Word for u16 {
+    fn to_word(self) -> usize {
+        self.wrapping_to()
+    }
+
+    fn from_word(word: usize) -> u16 {
+        word.wrapping_to()
+    }
+}
+
+impl Word for u32 {
+    fn to_word(self) -> usize {
+        self.wrapping_to()
+    }
+
+    fn from_word(word: usize) -> u32 {
+        word.wrapping_to()
+    }
+}
+
+impl Word for u64 {
+    fn to_word(self) -> usize {
+        self.wrapping_to()
+    }
+
+    fn from_word(word: usize) -> u64 {
+        word.wrapping_to()
+    }
+}
+
+impl Word for usize {
+    fn to_word(self) -> usize {
+        self.wrapping_to()
+    }
+
+    fn from_word(word: usize) -> usize {
+        word.wrapping_to()
+    }
+}
+
+impl Word for bool {
+    fn to_word(self) -> usize {
+        self as usize
+    }
+
+    fn from_word(word: usize) -> bool {
+        word != 0
+    }
+}
+
+/// A number or a `bool` that several tasks can change without a lock. Every change is seen by all
+/// of them in the same order.
+pub struct Atomic<T> {
+    word: [usize; 1],
+    _kind: [T; 0],
+}
+
+impl<T: Word> Atomic<T> {
+    pub const fn new(x: T) -> Atomic<T> {
+        Atomic { word: [host_bits(x)], _kind: [] }
+    }
+
+    pub fn load(&self) -> T {
+        T::from_word(unsafe { ahom_sync_look(self.word.as_ptr(), false) })
+    }
+
+    pub fn store(&self, x: T) {
+        self.swap(x);
+    }
+
+    /// Sets the value, and gives the one from before.
+    pub fn swap(&self, x: T) -> T {
+        self.update(|_| x)
+    }
+
+    /// Sets the value to `f` of it, and gives the one from before. `f` runs again if another task
+    /// was faster.
+    pub fn update<F: FnMut(T) -> T>(&self, mut f: F) -> T {
+        let at = self.word.as_ptr();
+        loop {
+            let old = unsafe { ahom_sync_look(at, true) };
+            let new = f(T::from_word(old)).to_word();
+            if unsafe { ahom_sync_change(at as *mut usize, old, new) } {
+                return T::from_word(old);
+            }
+        }
+    }
+
+    /// Sets the value to `to` if it is `from`. Either way it gives the value from before, as an
+    /// `Err` if it was another one.
+    pub fn compare_exchange(&self, from: T, to: T) -> Result<T, T> {
+        let (at, wanted) = (self.word.as_ptr(), from.to_word());
+        loop {
+            let old = unsafe { ahom_sync_look(at, true) };
+            if old != wanted {
+                return Err(T::from_word(old));
+            }
+            if unsafe { ahom_sync_change(at as *mut usize, old, to.to_word()) } {
+                return Ok(from);
+            }
+        }
+    }
+
+    pub fn into_inner(self) -> T {
+        self.load()
+    }
+}
+
+impl<T: Word + Whole> Atomic<T> {
+    /// Adds to the value, and gives the one from before. It starts over if it does not fit.
+    pub fn fetch_add(&self, n: T) -> T {
+        self.update(|x| T::from_word(x.to_word().wrapping_add(n.to_word())))
+    }
+
+    /// Takes away from the value, and gives the one from before.
+    pub fn fetch_sub(&self, n: T) -> T {
+        self.update(|x| T::from_word(x.to_word().wrapping_sub(n.to_word())))
+    }
+
+    pub fn fetch_max(&self, n: T) -> T {
+        self.update(|x| if n > x { n } else { x })
+    }
+
+    pub fn fetch_min(&self, n: T) -> T {
+        self.update(|x| if n < x { n } else { x })
+    }
+}
+
+impl<T: Word + Default> Default for Atomic<T> {
+    fn default() -> Atomic<T> {
+        Atomic::new(T::default())
+    }
+}
+
+impl<T: Word + Debug> Debug for Atomic<T> {
+    fn debug(&self) -> String {
+        self.load().debug()
+    }
+}
+
 // Locks
 
 /// A value that one task at a time can use.
@@ -248,6 +458,13 @@ pub struct Lock<T> {
     value: T,
 }
 
+impl<T: Debug> Debug for Lock<T> {
+    /// Waits until no other task uses the value.
+    fn debug(&self) -> String {
+        self.with(|value| "Lock({value:?})")
+    }
+}
+
 impl<T: Default> Default for Lock<T> {
     fn default() -> Lock<T> {
         Lock::new(Default::default())
@@ -255,7 +472,7 @@ impl<T: Default> Default for Lock<T> {
 }
 
 impl<T> Lock<T> {
-    pub fn new(value: T) -> Lock<T> {
+    pub const fn new(value: T) -> Lock<T> {
         Lock { words: [0, 0], puts: [], value }
     }
 

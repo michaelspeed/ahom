@@ -119,7 +119,9 @@ pub fn in_std(std: &Library, name: &str) -> Vec<&str> from std {
 /// What something of Rust is called here, for those who know that language.
 pub fn from_rust(name: &str) -> Option<&str> {
     Some(match name {
-        "Rc" | "Arc" | "rc" => "a value with several owners is a `std::sync::Shared`, and `Weak` does not keep it",
+        "Rc"
+        | "Arc"
+        | "rc" => "a value with several owners is a `std::sync::Shared`, and `Weak` does not keep it",
         "RefCell"
         | "Cell"
         | "Mutex"
@@ -131,7 +133,8 @@ pub fn from_rust(name: &str) -> Option<&str> {
         | "LazyCell" => { "a `static` can be computed by any code, when it is first used" }
         "mpsc" => "`std::sync::channel` makes a channel",
         "thread" => "`scope {{ let t = spawn(|| ..); }}` runs things at the same time",
-        "fmt" | "Formatter" => {
+        "fmt"
+        | "Formatter" => {
             "`impl Display for T` has `fn to_string(&self) -> String`, and `Debug` has `debug`"
         }
         "consts" | "f64" | "f32" => "`std::math` has `PI`, `E` and the functions of numbers",
@@ -145,7 +148,18 @@ pub fn from_rust(name: &str) -> Option<&str> {
         "from_str_radix" => "write `from_digits(text, base)`, which gives an `Option`",
         "Sized" => "every type parameter has a size, so leave it out",
         "PhantomData" | "marker" => "a type parameter does not have to be used, so leave this out",
+        "from_str" => "`T::parse_from(text)` gives an `Option`, and so does `text.parse()`",
+        "make_contiguous" => "collect the items into a `Vec`",
         "FromStr" => "implement `Parse`, whose `parse_from(text)` gives an `Option`",
+        "partial_cmp" | "total_cmp" => "`cmp` compares floats as well, also those that are NaN",
+        "AtomicUsize"
+        | "AtomicU64"
+        | "AtomicU32"
+        | "AtomicI64"
+        | "AtomicI32"
+        | "AtomicBool"
+        | "atomic" => "`std::sync::Atomic<T>` holds a number or `bool` that tasks can change",
+        "compare_exchange_weak" => "write `compare_exchange(old, new)`",
         "borrow_mut" | "borrow" | "lock" => "write `x.with(|v| ..)`",
         _ => return None,
     })

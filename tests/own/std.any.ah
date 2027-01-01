@@ -1,0 +1,83 @@
+//# downcasts: run
+use std::any::{Any, TypeId};
+
+#[derive(Debug)]
+struct Point<T>(T, T);
+
+trait Plugin: Any {
+    fn id(&self) -> u32;
+    fn as_any(&self) -> &dyn Any;
+}
+
+struct Alpha {
+    level: i32,
+}
+
+impl Plugin for Alpha {
+    fn id(&self) -> u32 {
+        1
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+fn kind(x: &dyn Any) -> String {
+    if let Some(n) = x.downcast_ref::<i32>() {
+        return "number {n}";
+    }
+    if let Some(s) = x.downcast_ref::<String>() {
+        return "text {s}";
+    }
+    if x.is::<Point<i32>>() { "point".to_string() } else { "unknown".to_string() }
+}
+
+fn main() {
+    let mut things: Vec<
+        Box<dyn Any>,
+    > = Vec::from([
+        Box::new(1i32),
+        Box::new("one".to_string()),
+        Box::new(Point(1i32, 2)),
+        Box::new(Point(1u8, 2)),
+    ]);
+    if let Some(n) = things[0].downcast_mut::<i32>() {
+        *n += 41;
+    }
+    for x in &things {
+        println(&kind(&**x));
+    }
+    for x in things {
+        match x.downcast::<Point<u8>>() {
+            Ok(p) => println("{p:?}"),
+            Err(x) => println("still {kind(&*x)}"),
+        }
+    }
+    let p: Box<dyn Plugin> = Box::new(Alpha { level: 3 });
+    println("{p.id()} {p.as_any().downcast_ref::<Alpha>().unwrap().level}");
+    println(
+        "{TypeId::of::<i32>() == TypeId::of::<i32>()} {TypeId::of::<i32>() == TypeId::of::<u32>()}",
+    );
+}
+
+//= number 42
+//= text one
+//= point
+//= unknown
+//= still number 42
+//= still text one
+//= still point
+//= Point(1, 2)
+//= 1 3
+//= true false
+
+//# borrowed: error E0205 does not have `Any`
+use std::any::Any;
+
+fn main() {
+    let text = "x".to_string();
+    let part: &str = &text;
+    let x: Box<dyn Any> = Box::new(part);
+    println("{x.is::<i32>()}");
+}

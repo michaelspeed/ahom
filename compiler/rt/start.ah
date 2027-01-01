@@ -173,8 +173,12 @@ pub fn out_of_memory() -> ! {
     unsafe { exit(70) }
 }
 
+/// The position, or that of the call that led there if it is in the library.
 fn place(loc: *const Loc) -> String {
     let l = unsafe { *loc };
+    if l.file.get().starts_with("<") && let Some((file, line, column)) = crate::sites::last_call() {
+        return "{file.get()}:{line}:{column}";
+    }
     "{l.file.get()}:{l.line}:{l.column}"
 }
 

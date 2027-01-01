@@ -716,6 +716,8 @@ impl Checker {
             let mut d = Diagnostic::error("E0207", name.span, message);
             if let Ty::Param(_, n) = &base {
                 d = d.help("a trait that has it must be a bound on `{n}`");
+            } else if name.name == "IntoIter" {
+                d = d.help("`IntoIterator` calls it `Iter`");
             }
             self.diags.push(d);
         }
@@ -810,7 +812,8 @@ impl Checker {
                 _ => false,
             });
             let args = p.tr.args.iter().map(|t| crate::check::defs::met(t, side, known)).collect();
-            !open && !ty.has_assoc()
+            !open
+                && !ty.has_assoc()
                 && self.solve(&ty, &TraitRef { id: p.tr.id, args }) == Answer::No
         })
     }
@@ -830,8 +833,7 @@ impl Checker {
             let mut all = Vec::from([(&other.ty, &ty)]);
             all.extend(o.args.iter().zip(&tr.args));
             if let Some(known) = crate::check::defs::meeting(&all)
-                && !self.left_out(other, 0, &known)
-                && !self.left_out(def, 1, &known) {
+                && !self.left_out(other, 0, &known) && !self.left_out(def, 1, &known) {
                 let message = "`{name}` is implemented twice for `{self.show(&ty)}`";
                 let d = Diagnostic::error("E0102", span, message).see(other.span, "also here");
                 self.diags.push(d);
@@ -1125,7 +1127,7 @@ fn not_in_table(ck: &Checker, name: &str, f: FnId) -> Option<String> {
     let ast = ck.fns[f].ast;
     let by_ref = (match ast.params.first() {
         Some(p) if (match p.kind {
-            ParamKind::SelfRef { .. } => true,
+            ParamKind::SelfRef { .. } | ParamKind::SelfBox { .. } => true,
             _ => false,
         }) => true,
         _ => false,

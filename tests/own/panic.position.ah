@@ -1,0 +1,26 @@
+//# of_the_call: panic :4:16: `unwrap` on `None`
+fn last(all: &[i32]) -> i32 {
+    // The library finds it out, but the mistake is here.
+    let found = all.iter().max();
+    let most = found.copied().unwrap();
+    most + 1
+}
+
+fn main() {
+    println("{last(&[])}");
+}
+
+//# in_a_closure: panic :3:39: no number
+fn main() {
+    let all = ["1", "x"];
+    let sum: i32 = all.iter().map(|t| t.parse::<i32>().expect("no number")).sum();
+    println("{sum}");
+}
+
+//# in_a_task: panic :4:23: the map does not have this key
+fn main() {
+    let m: std::collections::HashMap<i32, i32> = std::collections::HashMap::new();
+    scope {
+        spawn(|| drop(m[&1]));
+    }
+}

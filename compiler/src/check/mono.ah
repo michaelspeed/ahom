@@ -26,6 +26,7 @@ pub fn build(ck: &Checker, main: FnId) -> Result<(Program, Vec<FnId>), Diagnosti
         consts: Vec::new(),
         adts: Vec::new(),
         closure_ids: HashMap::new(),
+        type_ids: HashMap::new(),
         closures: Vec::new(),
         table_ids: HashMap::new(),
         tables: Vec::new(),
@@ -163,6 +164,8 @@ struct Mono {
     consts: Vec<Option<Body>>,
     adts: Vec<Option<Adt>>,
     closure_ids: HashMap<(usize, Vec<Ty>), usize>,
+    /// The types that `host_type` was asked about.
+    type_ids: HashMap<Ty, usize>,
     closures: Vec<Option<ClosureCode>>,
     table_ids: HashMap<(TraitRef, Ty), usize>,
     tables: Vec<Vec<FnId>>,
@@ -788,6 +791,11 @@ impl Mono {
                 _ => false,
             };
             e.kind = ExprKind::Bool(number);
+        }
+        if let ExprKind::Builtin(Builtin::HostType, es) = &e.kind {
+            let next = self.type_ids.len();
+            let id = *self.type_ids.entry(es[0].ty.clone()).or_insert(next);
+            e.kind = ExprKind::Int(id as i128);
         }
         match call {
             Some(Callee::Fn(f, targs)) => {

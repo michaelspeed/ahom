@@ -1,0 +1,39 @@
+//# boxes: run
+trait Shape {
+    fn area(&self) -> f64;
+}
+
+struct Square(f64);
+
+struct Circle(f64);
+
+impl Shape for Square {
+    fn area(&self) -> f64 {
+        self.0 * self.0
+    }
+}
+
+impl Shape for Circle {
+    fn area(&self) -> f64 {
+        self.0 * self.0 * 3.0
+    }
+}
+
+fn all() -> Vec<Box<dyn Shape>> {
+    Vec::from([Box::new(Square(2.0)), Box::new(Circle(1.0))])
+}
+
+fn main() {
+    println("{all().iter().map(|s| s.area()).sum::<f64>()}");
+    let (a, b) = (Square(1.0), Circle(2.0));
+    let lent: Vec<&dyn Shape> = Vec::from([&a, &b]);
+    println("{lent.iter().map(|s| s.area()).sum::<f64>()}");
+    let maybe: Option<
+        Vec<Box<dyn Fn(i32) -> i32>>,
+    > = Some(Vec::from([Box::new(|x| x + 1), Box::new(|x| x * 2)]));
+    println("{maybe.unwrap().iter().fold(5, |x, f| f(x))}");
+}
+
+//= 7.0
+//= 13.0
+//= 12

@@ -826,6 +826,20 @@ fn sync_change(p: *mut usize, from: usize, to: usize) -> bool {
     change(p, from, to) == from
 }
 
+/// What an atomic value is, for a look at it or right before a change.
+#[export_name = "ahom_sync_look"]
+fn sync_look(p: *const usize, changes: bool) -> usize {
+    if order::on() {
+        let op = if changes {
+            Op::write(p as usize, "changes an atomic value")
+        } else {
+            Op::read(p as usize, "looks at an atomic value")
+        };
+        order::step(op, None, &|| true);
+    }
+    load(p)
+}
+
 #[export_name = "ahom_sync_load"]
 fn sync_load(p: *const usize) -> usize {
     if order::on() {
@@ -1086,6 +1100,24 @@ fn static_enter() {
     w.making += 1;
 }
 
+/// `held` is zero, or the address of the mark that says that the value is being computed.
+#[export_name = "ahom_static_done"]
+fn static_done(held: *mut usize) {
+    let busy = unsafe { *held };
+    if busy == 0 {
+        return;
+    }
+    unsafe {
+        *held = 0;
+        *(busy as *mut usize) = 0;
+    }
+    // Programs without tasks do not ask to enter.
+    if world().making != 0 {
+        static_leave();
+    }
+}
+
+/// Only what older compilers made calls this by itself.
 #[export_name = "ahom_static_leave"]
 fn static_leave() {
     let w = world();

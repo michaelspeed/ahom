@@ -1,0 +1,86 @@
+//# machine: run
+trait State {
+    fn next(self: Box<Self>, input: char) -> Box<dyn State>;
+    fn name(&self) -> String;
+
+    fn twice(self: Box<Self>, input: char) -> Box<dyn State> {
+        self.next(input).next(input)
+    }
+}
+
+struct Start;
+
+struct Word(String);
+
+impl State for Start {
+    fn next(self: Box<Self>, c: char) -> Box<dyn State> {
+        if c.is_alphabetic() { Box::new(Word(c.to_string())) } else { self }
+    }
+
+    fn name(&self) -> String {
+        "start".to_string()
+    }
+}
+
+impl State for Word {
+    fn next(mut self: Box<Self>, c: char) -> Box<dyn State> {
+        if c == ' ' {
+            return Box::new(Start);
+        }
+        self.0.push(c);
+        self
+    }
+
+    fn name(&self) -> String {
+        "word {self.0}"
+    }
+}
+
+fn main() {
+    let mut s: Box<dyn State> = Box::new(Start);
+    for c in "1ab c".chars() {
+        s = s.next(c);
+        println(&s.name());
+    }
+    println(&s.twice('x').name());
+    println(&Box::new(Word("z".to_string())).twice('y').name());
+}
+
+//= start
+//= word a
+//= word ab
+//= start
+//= word c
+//= word cxx
+//= word zyy
+
+//# given_back: run
+struct Noisy(i32);
+
+impl Drop for Noisy {
+    fn drop(&mut self) {
+        LOG.with(|l| l.push(self.0));
+    }
+}
+
+static LOG: std::sync::Lock<Vec<i32>> = std::sync::Lock::new(Vec::new());
+
+trait End {
+    fn end(self: Box<Self>) -> i32;
+}
+
+impl End for Noisy {
+    fn end(self: Box<Self>) -> i32 {
+        self.0 * 10
+    }
+}
+
+fn main() {
+    let all: Vec<Box<dyn End>> = Vec::from([Box::new(Noisy(1)), Box::new(Noisy(2))]);
+    for x in all {
+        println("{x.end()} {LOG.get():?}");
+    }
+}
+
+//= 10 [1]
+//= 20 [1, 2]

@@ -1,0 +1,68 @@
+//# computed_once: run
+use std::collections::HashMap;
+
+static WORDS: HashMap<String, usize> = lengths("a bee sees");
+static LONGEST: Option<String> = longest();
+
+fn lengths(text: &str) -> HashMap<String, usize> {
+    text.split(' ').map(|w| (w.to_string(), w.len())).collect()
+}
+
+fn longest() -> Option<String> {
+    WORDS.iter().max_by_key(|(_, n)| **n).map(|(w, _)| w.clone())
+}
+
+fn main() {
+    println("{WORDS["bee"]} {WORDS.len()} {LONGEST:?}");
+    scope {
+        for _ in 0..3 {
+            spawn(|| assert(LONGEST.as_deref() == Some("sees")));
+        }
+    }
+}
+
+//= 3 3 Some("sees")
+
+//# panics: run
+use std::sync::catch_panic;
+
+static BAD: i32 = half(0);
+
+fn half(x: i32) -> i32 {
+    10 / x
+}
+
+fn main() {
+    for _ in 0..2 {
+        println("{catch_panic(|| BAD).is_err()}");
+    }
+    scope {
+        spawn(|| println("{catch_panic(|| BAD).is_err()}"));
+    }
+}
+
+//= true
+//= true
+//= true
+
+//# by_itself: error E0206 this constant's value depends on itself
+static A: i32 = first();
+
+fn first() -> i32 {
+    A + 1
+}
+
+fn main() {
+    println("{A}");
+}
+
+//# constants_do_not: error E0411 `first` is not a `const fn`
+const A: i32 = first();
+
+fn first() -> i32 {
+    1
+}
+
+fn main() {
+    println("{A}");
+}

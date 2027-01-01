@@ -2282,6 +2282,17 @@ mod task {
     }
 
     #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ahom_sync_look(p: *const usize, changes: bool) -> usize {
+        let op = if changes {
+            Op::write(p as usize, "changes an atomic value")
+        } else {
+            Op::read(p as usize, "looks at an atomic value")
+        };
+        order::step(op, None, &|| true);
+        unsafe { atomic(p as *mut usize) }.load(SeqCst)
+    }
+
+    #[unsafe(no_mangle)]
     pub extern "C" fn ahom_sync_group() -> *const Group {
         let parent = GROUP.with_borrow(|g| g.clone());
         Arc::into_raw(Arc::new(Group {

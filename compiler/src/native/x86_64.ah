@@ -170,6 +170,7 @@ struct Asm {
     /// See `Written`.
     /// These also have how many jumps there are before.
     lines: Vec<(usize, usize, u32)>,
+    sites: Vec<(usize, usize, u32)>,
     ends: Vec<(usize, usize)>,
     start: u64,
     /// The sum, difference or product whose flags are there.
@@ -228,6 +229,7 @@ pub fn write(m: &Module, system: System, sig: &Signature, code: &Code) -> Writte
         second: None,
         rules,
         lines: Vec::new(),
+        sites: Vec::new(),
         start: 0,
         ends: Vec::new(),
         flags: None,
@@ -700,7 +702,7 @@ impl Asm {
                 if !joined {
                     let before = if j > 0 { Some(&steps[j - 1]) } else { None };
                     self.second = (match steps.get(j + 1) {
-                        Some(Step { op: Op::Second, out }) => *out,
+                        Some(Step { op: Op::Second, out, .. }) => *out,
                         _ => None,
                     });
                     self.step(&steps[j], before, next);
@@ -787,12 +789,16 @@ impl Asm {
         let lines = self.lines.iter().map(
             |(at, count, place)| ((at + before[*count]) as u64, *place),
         );
+        let sites = self.sites.iter().map(
+            |(at, count, site)| ((at + before[*count]) as u64, *site),
+        );
         let ends = self.ends.iter().map(|(at, count)| (at + before[*count]) as u64);
-        let (lines, ends) = (lines.collect(), ends.collect());
+        let (lines, sites, ends) = (lines.collect(), sites.collect(), ends.collect());
         Written {
             bytes: take(&mut self.bytes),
             relocs,
             lines,
+            sites,
             kept: take(&mut self.homes.kept),
             saved: self.saved,
             start: self.start,
@@ -1457,6 +1463,13 @@ impl Asm {
         self.byte(0xc3);
     }
 
+    /// Remembers where the call that was just written comes from.
+    fn called(&mut self, site: u32) {
+        if site != 0 {
+            self.sites.push((self.bytes.len(), self.jumps.len(), site));
+        }
+    }
+
     /// The second result comes first. If it goes to the stack, that leaves the first one alone.
     fn results(&mut self, out: Option<Value>) {
         if let Some(v) = self.second {
@@ -1533,11 +1546,13 @@ impl Asm {
                 let at = self.bytes.len() as u64;
                 self.relocs.push(Reloc { at, fill: Fill::Call, to: Symbol::Func(*f) });
                 push_u32(&mut self.bytes, 0);
+                self.called(s.site);
                 return self.results(s.out);
             }
             Op::CallPtr(sig, p, args) => {
                 let r = self.pass(sig, args, Some(*p));
                 self.ins(0, false, false, 0xff, 2, Rm::Reg(r));
+                self.called(s.site);
                 return self.results(s.out);
             }
             _ => {}

@@ -34,6 +34,7 @@ impl Gen {
         let v = match b {
             B::Assert
             | B::HostNumber
+            | B::HostType
             | B::AssertEq
             | B::AssertNe
             | B::Todo

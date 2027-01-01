@@ -1006,6 +1006,14 @@ impl<K: Ord, V> BTreeMap<K, V> {
     }
 }
 
+impl<T: Whole> BTreeSet<T> {
+    /// The values in a range such as `10..20`. For other values than numbers, there is
+    /// `starting_at`.
+    pub fn range(&self, values: Range<T>) -> SortedKeys<T, ()> from self {
+        SortedKeys { all: self.map.range(values) }
+    }
+}
+
 impl<K: Whole, V> BTreeMap<K, V> {
     /// The entries whose keys are in a range such as `10..20`. For other keys than numbers, there is
     /// `starting_at`.
@@ -1671,6 +1679,43 @@ impl<T> ExactSizeIterator for Queued<T> {
     }
 }
 
+impl<T> VecDeque<T> {
+    /// Moves the first `n` items to the end.
+    pub fn rotate_left(&mut self, n: usize) {
+        assert(n <= self.len);
+        for _ in 0..n {
+            let x = self.pop_front().unwrap();
+            self.push_back(x);
+        }
+    }
+
+    /// Moves the last `n` items to the start.
+    pub fn rotate_right(&mut self, n: usize) {
+        assert(n <= self.len);
+        for _ in 0..n {
+            let x = self.pop_back().unwrap();
+            self.push_front(x);
+        }
+    }
+
+    /// Takes the items of `other` and puts them at the end.
+    pub fn append(&mut self, other: &mut VecDeque<T>) {
+        while let Some(x) = other.pop_front() {
+            self.push_back(x);
+        }
+    }
+
+    /// Keeps the first `at` items, and gives the rest.
+    pub fn split_off(&mut self, at: usize) -> VecDeque<T> {
+        assert(at <= self.len);
+        let mut out = VecDeque::new();
+        while self.len > at {
+            out.push_front(self.pop_back().unwrap());
+        }
+        out
+    }
+}
+
 impl<T: Eq> VecDeque<T> {
     pub fn contains(&self, x: &T) -> bool {
         self.iter().any(|y| y == x)
@@ -2099,5 +2144,55 @@ impl<T: Ord> Extend<T> for BinaryHeap<T> {
         for x in items {
             self.push(x);
         }
+    }
+}
+
+// Conversions
+
+impl<K: Hash + Eq, V, const N: usize> From<[(K, V); N]> for HashMap<K, V> {
+    fn from(items: [(K, V); N]) -> HashMap<K, V> {
+        HashMap::from(items)
+    }
+}
+
+impl<K: Ord, V, const N: usize> From<[(K, V); N]> for BTreeMap<K, V> {
+    fn from(items: [(K, V); N]) -> BTreeMap<K, V> {
+        BTreeMap::from(items)
+    }
+}
+
+impl<T: Hash + Eq, const N: usize> From<[T; N]> for HashSet<T> {
+    fn from(items: [T; N]) -> HashSet<T> {
+        HashSet::from(items)
+    }
+}
+
+impl<T: Ord, const N: usize> From<[T; N]> for BTreeSet<T> {
+    fn from(items: [T; N]) -> BTreeSet<T> {
+        BTreeSet::from(items)
+    }
+}
+
+impl<T, const N: usize> From<[T; N]> for VecDeque<T> {
+    fn from(items: [T; N]) -> VecDeque<T> {
+        VecDeque::from(items)
+    }
+}
+
+impl<T: Ord, const N: usize> From<[T; N]> for BinaryHeap<T> {
+    fn from(items: [T; N]) -> BinaryHeap<T> {
+        BinaryHeap::from(items)
+    }
+}
+
+impl<T> From<Vec<T>> for VecDeque<T> {
+    fn from(items: Vec<T>) -> VecDeque<T> {
+        VecDeque::from(items)
+    }
+}
+
+impl<T: Ord> From<Vec<T>> for BinaryHeap<T> {
+    fn from(items: Vec<T>) -> BinaryHeap<T> {
+        BinaryHeap::from(items)
     }
 }

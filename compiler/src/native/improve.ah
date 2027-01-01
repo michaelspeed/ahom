@@ -117,10 +117,10 @@ fn choose(code: &mut Code) {
         let steps = &mut code.blocks[b];
         steps.pop();
         if let Op::Two(..) = &op {
-            steps.insert(n - 2, Step { op, out: Some(new) });
+            steps.insert(n - 2, Step { op, out: Some(new), site: 0 });
         }
-        steps.push(Step { op: Op::Select(on, x, y), out: Some(out) });
-        steps.push(Step { op: Op::Jump(rest), out: None });
+        steps.push(Step { op: Op::Select(on, x, y), out: Some(out), site: 0 });
+        steps.push(Step { op: Op::Jump(rest), out: None, site: 0 });
         code.blocks[side.0 as usize].clear();
     }
 }
@@ -233,7 +233,7 @@ fn straight(code: &mut Code) -> bool {
             }
             code.blocks[b].pop();
             code.blocks[b].extend(more);
-            code.blocks[b].push(Step { op: Op::Jump(next), out: None });
+            code.blocks[b].push(Step { op: Op::Jump(next), out: None, site: 0 });
             found = true;
         }
     }
@@ -695,7 +695,7 @@ fn slots(code: &mut Code) -> bool {
             } else {
                 One::Bits
             };
-            *s = Step { op: Op::One(how, from), out: to };
+            *s = Step { op: Op::One(how, from), out: to, site: 0 };
         }
     }
     code.blocks = blocks;
@@ -1366,7 +1366,8 @@ fn hoist(code: &mut Code) {
                             writes.push(1);
                             own.push(false);
                             reads.push(1);
-                            out.push(Step { op: Op::One(One::Copy, n), out: Some(v) });
+                            let op = Op::One(One::Copy, n);
+                            out.push(Step { op, out: Some(v), site: 0 });
                             numbers.push((n, v));
                             Some(v)
                         }

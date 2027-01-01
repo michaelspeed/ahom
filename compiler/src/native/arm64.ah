@@ -107,6 +107,7 @@ struct Asm {
     long: bool,
     /// See `Written`.
     lines: Vec<(u64, u32)>,
+    sites: Vec<(u64, u32)>,
     ends: Vec<u64>,
     start: u64,
     /// The sum or difference whose flags are there.
@@ -162,6 +163,7 @@ pub fn write(m: &Module, system: System, sig: &Signature, code: &Code) -> Writte
         second: None,
         long: steps > 20_000,
         lines: Vec::new(),
+        sites: Vec::new(),
         start: 0,
         ends: Vec::new(),
         flags: None,
@@ -175,6 +177,7 @@ pub fn write(m: &Module, system: System, sig: &Signature, code: &Code) -> Writte
         bytes,
         relocs: a.relocs,
         lines: a.lines,
+        sites: a.sites,
         kept: a.homes.kept,
         saved,
         start: a.start,
@@ -518,7 +521,7 @@ impl Asm {
                 if !joined {
                     let before = if j > 0 { Some(&steps[j - 1]) } else { None };
                     self.second = (match steps.get(j + 1) {
-                        Some(Step { op: Op::Second, out }) => *out,
+                        Some(Step { op: Op::Second, out, .. }) => *out,
                         _ => None,
                     });
                     self.step(&steps[j], before, next);
@@ -952,6 +955,13 @@ impl Asm {
         self.put(0xd65f_03c0);
     }
 
+    /// Remembers where the call that was just written comes from.
+    fn called(&mut self, site: u32) {
+        if site != 0 {
+            self.sites.push((self.here(), site));
+        }
+    }
+
     /// The second result comes first, because the place for the first one may be its register.
     fn results(&mut self, out: Option<Value>) {
         if let Some(v) = self.second {
@@ -1032,12 +1042,14 @@ impl Asm {
                 let at = self.words.len() as u64 * 4;
                 self.relocs.push(Reloc { at, fill: Fill::Call, to: Symbol::Func(*f) });
                 self.put(0x9400_0000);
+                self.called(s.site);
                 return self.results(s.out);
             }
             Op::CallPtr(sig, p, args) => {
                 self.pass(sig, args);
                 let p = self.base(*p, T1);
                 self.op(0xd63f_0000, 0, p, 0);
+                self.called(s.site);
                 return self.results(s.out);
             }
             _ => {}

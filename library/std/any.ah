@@ -1,0 +1,77 @@
+//! Values whose type is only known while the program runs.
+
+/// What every type without borrowed parts has, so that `dyn Any` can hold any value.
+///
+/// ```
+/// let things: Vec<Box<dyn Any>> = Vec::from([Box::new(1i32), Box::new("one")]);
+/// for x in &things {
+///     if let Some(n) = x.downcast_ref::<i32>() { println("the number {n}"); }
+/// }
+/// ```
+pub trait Any {
+    /// Which type the value has.
+    fn type_id(&self) -> TypeId;
+}
+
+impl<T: Owned> Any for T {
+    fn type_id(&self) -> TypeId {
+        TypeId::of::<T>()
+    }
+}
+
+/// Stands for a type. Two of them are equal if the types are the same. The number behind it can
+/// change whenever the program is built again.
+#[derive(Clone, Copy, Eq, Ord, Hash, Debug)]
+pub struct TypeId {
+    number: u64,
+}
+
+impl TypeId {
+    pub fn of<T: Owned>() -> TypeId {
+        let none: [T; 0] = [];
+        TypeId { number: host_type(&none) }
+    }
+}
+
+impl dyn Any {
+    /// Whether the value is a `T`.
+    pub fn is<T: Owned>(&self) -> bool {
+        self.type_id() == TypeId::of::<T>()
+    }
+
+    /// The value, if it is a `T`.
+    pub fn downcast_ref<T: Owned>(&self) -> Option<&T> {
+        if !self.is::<T>() {
+            return None;
+        }
+        // A `&dyn Any` starts with the address of the value, which is a `T`.
+        Some(unsafe { *(&self as *const &dyn Any as *const &T) })
+    }
+
+    /// The value to change, if it is a `T`.
+    pub fn downcast_mut<T: Owned>(&mut self) -> Option<&mut T> {
+        if !self.is::<T>() {
+            return None;
+        }
+        let mut this = self;
+        // As in `downcast_ref`. Nobody uses `this` after that.
+        Some(unsafe { (&mut this as *mut &mut dyn Any as *mut &mut T).read() })
+    }
+
+    /// Takes the value out of its box if it is a `T`, and gives the box back if not.
+    pub fn downcast<T: Owned>(self: Box<Self>) -> Result<Box<T>, Box<dyn Any>> {
+        if !self.is::<T>() {
+            return Err(self);
+        }
+        // A `Box<dyn Any>` starts with the address of the value, which the new box owns. The list
+        // does not know that there was something in it, so it only frees its own room.
+        let mut room: Vec<Box<dyn Any>> = Vec::with_capacity(1);
+        let at = room.as_mut_ptr();
+        Ok(
+            unsafe {
+                at.write(self);
+                (at as *const Box<T>).read()
+            },
+        )
+    }
+}

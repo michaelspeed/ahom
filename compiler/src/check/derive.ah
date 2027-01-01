@@ -122,7 +122,7 @@ pub fn expand(item: &Item, id: AdtId, of: &TraitItem, code: &[Item], span: Span)
                 });
                 t.has_self = t.by_ref
                     || (match first {
-                        Some(ParamKind::SelfValue { .. }) => true,
+                        Some(ParamKind::SelfValue { .. } | ParamKind::SelfBox { .. }) => true,
                         _ => false,
                     });
                 if let Some(b) = &mut f.body {
@@ -153,12 +153,15 @@ pub fn expand(item: &Item, id: AdtId, of: &TraitItem, code: &[Item], span: Span)
     // Every type parameter has to have the trait as well, as with the built-in derives.
     let bound = Type { kind: TypeKind::Path(path(&[of.name.name.as_str()], span)), span };
     let params = generics.params.iter().map(|p| {
-        let bounds = if p.const_ty.is_some() { Vec::new() } else { Vec::from([bound.clone()]) };
-        GenericParam { bounds, ..p.clone() }
+        let mut bounds = p.bounds.clone();
+        if p.const_ty.is_none() {
+            bounds.push(bound.clone());
+        }
+        GenericParam { bounds, default: None, ..p.clone() }
     });
     let made = ImplItem {
         is_unsafe: false,
-        generics: Generics { params: params.collect(), wheres: Vec::new() },
+        generics: Generics { params: params.collect(), wheres: generics.wheres.clone() },
         of_trait: Some(bound.clone()),
         ty: Type { kind: TypeKind::Known(id), span },
         members,

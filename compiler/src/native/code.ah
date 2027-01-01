@@ -271,6 +271,8 @@ pub enum Op {
 pub struct Step {
     pub op: Op,
     pub out: Option<Value>,
+    /// For a call that a program makes of the library: the number of its place in the source, or 0.
+    pub site: u32,
 }
 
 impl Step {
@@ -385,6 +387,8 @@ pub struct Code {
     pub places: Vec<Vec<u32>>,
     /// That of the steps that come now.
     pub place: u32,
+    /// The `site` of the next call.
+    pub site: u32,
 }
 
 impl Code {
@@ -401,6 +405,7 @@ impl Code {
             params: Vec::new(),
             places: Vec::new(),
             place: 0,
+            site: 0,
         };
         out.create_block();
         for (i, p) in sig.params.iter().enumerate() {
@@ -436,7 +441,12 @@ impl Code {
     }
 
     fn add(&mut self, op: Op, out: Option<Value>) {
-        self.blocks[self.now.0 as usize].push(Step { op, out });
+        let calls = match &op {
+            Op::Call(..) | Op::CallPtr(..) => true,
+            _ => false,
+        };
+        let site = if calls { replace(&mut self.site, 0) } else { 0 };
+        self.blocks[self.now.0 as usize].push(Step { op, out, site });
         if !self.places.is_empty() {
             self.places[self.now.0 as usize].push(self.place);
         }
@@ -490,6 +500,7 @@ impl Code {
             }
             self.now = Block(b as u32);
             for s in take(&mut self.blocks[b]) {
+                self.site = s.site;
                 match s.op {
                     Op::Call(id, args) if !parts(id).is_empty() => {
                         let parts = parts(id);
@@ -551,7 +562,7 @@ impl Code {
         let slots = self.slots.len() as u32;
         self.slots.extend_from_slice(&other.slots);
         let blocks = self.blocks.len() as u32;
-        self.blocks[b].push(Step { op: Op::Jump(Block(blocks)), out: None });
+        self.blocks[b].push(Step { op: Op::Jump(Block(blocks)), out: None, site: 0 });
         let mut ends = 0;
         for steps in &other.blocks {
             let mut new: Vec<Step> = Vec::new();
@@ -573,7 +584,8 @@ impl Code {
                     Op::Return(v) => {
                         ends += 1;
                         if let (Some(v), Some(to)) = (v, call.out) {
-                            new.push(Step { op: Op::One(One::Copy, v), out: Some(to) });
+                            let op = Op::One(One::Copy, v);
+                            new.push(Step { op, out: Some(to), site: 0 });
                         }
                         out = None;
                         Op::Jump(Block(rest as u32))
@@ -582,7 +594,7 @@ impl Code {
                         ends += 1;
                         for (v, to) in [(a, call.out), (b, second)] {
                             if to.is_some() {
-                                new.push(Step { op: Op::One(One::Copy, v), out: to });
+                                new.push(Step { op: Op::One(One::Copy, v), out: to, site: 0 });
                             }
                         }
                         out = None;
@@ -590,7 +602,12 @@ impl Code {
                     }
                     op => op,
                 };
-                new.push(Step { op, out });
+                // What the library calls is for the program a part of its own call.
+                let site = (match &op {
+                    Op::Call(..) | Op::CallPtr(..) if s.site == 0 => call.site,
+                    _ => s.site,
+                });
+                new.push(Step { op, out, site });
             }
             self.blocks.push(new);
             self.given.push(None);

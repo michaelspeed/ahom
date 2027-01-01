@@ -1,0 +1,27 @@
+//# bounds_and_defaults: run
+mod geo {
+    #[derive(Debug, Clone, Default, Eq)]
+    pub struct P<T = f32> {
+        pub x: T,
+        pub y: [T; 2],
+    }
+}
+
+#[derive(Clone)]
+struct Both<I: Iterator, B>
+where
+    B: Display,
+{
+    items: I,
+    b: Option<B>,
+}
+
+fn main() {
+    let p: geo::P = Default::default();
+    println("{p:?} {[String::new(), "a".to_string()] == Default::default()}");
+    let b = Both { items: 1..3, b: Some(3) };
+    println("{b.clone().items.count()} {b.b:?}");
+}
+
+//= P { x: 0.0, y: [0.0, 0.0] } false
+//= 2 Some(3)

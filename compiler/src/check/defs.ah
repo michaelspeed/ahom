@@ -176,6 +176,7 @@ pub struct AdtDef {
 pub enum SelfKind {
     Value,
     Ref(bool),
+    Boxed,
 }
 
 pub struct FnDef {
@@ -1049,7 +1050,15 @@ impl Checker {
             _ => return,
         };
         while args.len() < ast.params.len() {
-            let Some(d) = &ast.params[args.len()].default else { return };
+            let Some(d) = &ast.params[args.len()].default else {
+                // The library itself has no defaults.
+                if let Def::Adt(id) = def
+                    && self.adts[id].name == "ControlFlow"
+                    && self.adts[id].module == PRELUDE {
+                    args.push(Ty::unit());
+                }
+                return;
+            };
             let generics = self.names_only(ast);
             let of = generics[args.len()].of;
             let mut inner = TyScope::new(module, &generics);
@@ -1501,6 +1510,7 @@ impl Checker {
                     "host_bits" => Builtin::HostBits,
                     "host_ends" => Builtin::HostEnds,
                     "host_number" => Builtin::HostNumber,
+                    "host_type" => Builtin::HostType,
                     "host_print" => Builtin::Print,
                     "host_eprint" => Builtin::Eprint,
                     "panic" => Builtin::Panic,
@@ -2473,6 +2483,9 @@ impl Checker {
                     continue;
                 }
                 ParamKind::SelfValue { .. } => (SelfKind::Value, self_ty.clone()),
+                ParamKind::SelfBox { .. } => {
+                    (SelfKind::Boxed, self_ty.clone().map(|t| Ty::Box(Box::new(t))))
+                }
                 ParamKind::SelfRef {
                     mutable,
                 } => (
@@ -2638,7 +2651,11 @@ impl Checker {
             });
             if !known {
                 let message = "the trait has no type `{t.name.name}`";
-                self.error("E0208", t.name.span, message);
+                let mut d = Diagnostic::error("E0208", t.name.span, message);
+                if t.name.name == "IntoIter" {
+                    d = d.help("`IntoIterator` calls it `Iter`");
+                }
+                self.diags.push(d);
                 continue;
             }
             let out = match &t.ty {
@@ -3251,10 +3268,12 @@ pub fn met(t: &Ty, side: usize, known: &HashMap<usize, Ty>) -> Ty {
 
 /// Puts what is known about parameters in their place.
 fn filled(t: &Ty, known: &HashMap<usize, Ty>) -> Ty {
-    t.map(&mut |t| match t {
-        Ty::Param(i, _) => known.get(i).map(|t| filled(t, known)),
-        _ => None,
-    })
+    t.map(
+        &mut |t| match t {
+            Ty::Param(i, _) => known.get(i).map(|t| filled(t, known)),
+            _ => None,
+        },
+    )
 }
 
 /// Whether two types can be the same one, and what that says about their parameters.
@@ -3272,9 +3291,11 @@ fn fits(a: &Ty, b: &Ty, known: &mut HashMap<usize, Ty>) -> bool {
             }
             !itself
         }
-        (Ty::Adt(_, xs), Ty::Adt(_, ys)) | (Ty::Tuple(xs), Ty::Tuple(ys)) => {
-            overlaps(&a, &b) && xs.iter().zip(ys).all(|(a, b)| fits(a, b, known))
-        }
+        (Ty::Adt(_, xs), Ty::Adt(_, ys))
+        | (
+            Ty::Tuple(xs),
+            Ty::Tuple(ys),
+        ) => { overlaps(&a, &b) && xs.iter().zip(ys).all(|(a, b)| fits(a, b, known)) }
         (Ty::Vec(x), Ty::Vec(y))
         | (Ty::Box(x), Ty::Box(y))
         | (Ty::Slice(x), Ty::Slice(y))

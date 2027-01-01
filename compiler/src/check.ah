@@ -104,6 +104,10 @@ const ALWAYS: [&str; 10] = [
 
 /// Whether a name stands somewhere in a text.
 fn names(text: &str, name: &str) -> bool {
+    // This word is part of many names.
+    if name == "any" {
+        return text.contains("any::");
+    }
     let part = |c: char| c.is_alphanumeric() || c == '_';
     let mut from = 0;
     while let Some(i) = text[from..].find(name) {

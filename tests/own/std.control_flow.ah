@@ -1,0 +1,32 @@
+//# tries: run
+use std::ops::ControlFlow;
+
+fn main() {
+    println("{[1u8, 2, 3].iter().try_fold(0u8, |a, x| a.checked_add(*x)):?}");
+    println("{[200u8, 100].iter().try_fold(0u8, |a, x| a.checked_add(*x)):?}");
+    let r = (1..).try_fold(0i32, |sum, x| if sum > 20 {
+        ControlFlow::Break(sum)
+    } else {
+        ControlFlow::Continue(sum + x)
+    });
+    println("{r:?} {r.is_break()} {r.break_value():?}");
+    let half = |x: i32| if x % 2 == 0 { Ok(x / 2) } else { Err("{x} is odd") };
+    println("{[2, 4].into_iter().try_fold(0, |a, x| half(x).map(|h| a + h)):?}");
+    println("{[2, 3, 5].into_iter().try_fold(0, |a, x| half(x).map(|h| a + h)):?}");
+    let mut seen = Vec::new();
+    let end = ["a", "", "b"].into_iter().try_for_each(|s| {
+        if s.is_empty() {
+            return ControlFlow::Break("empty");
+        }
+        seen.push(s);
+        ControlFlow::Continue(())
+    });
+    println("{end:?} {seen:?}");
+}
+
+//= Some(6)
+//= None
+//= Break(21) true Some(21)
+//= Ok(3)
+//= Err("3 is odd")
+//= Break("empty") ["a"]
