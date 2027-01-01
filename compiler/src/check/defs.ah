@@ -227,6 +227,11 @@ pub struct FnDef {
 }
 
 impl FnDef {
+    /// The bounds that are in force inside of it.
+    fn all_preds(&self) -> Vec<Pred> {
+        self.outer_preds.iter().chain(&self.preds).cloned().collect()
+    }
+
     /// All of it but the body, if that was checked.
     fn without_body(&self) -> FnDef {
         FnDef {
@@ -273,7 +278,6 @@ pub enum Dep {
     Fn(FnId),
 }
 
-#[derive(Clone)]
 pub struct ConstDef {
     pub ast: &ConstItem,
     pub module: ModId,
@@ -289,6 +293,26 @@ pub struct ConstDef {
     /// Constants and functions that its value uses.
     pub uses: Vec<Dep>,
     pub out: Option<tir::Body>,
+}
+
+impl ConstDef {
+    /// All of it but the value, if that was checked.
+    fn without_value(&self) -> ConstDef {
+        ConstDef {
+            ast: self.ast,
+            module: self.module,
+            generics: self.generics.clone(),
+            preds: self.preds.clone(),
+            assoc: self.assoc.clone(),
+            in_trait: self.in_trait,
+            self_ty: self.self_ty.clone(),
+            ty: self.ty.clone(),
+            visible: self.visible,
+            is_static: self.is_static,
+            uses: Vec::new(),
+            out: None,
+        }
+    }
 }
 
 /// Types may stay open until the function around the closure is checked.
@@ -829,7 +853,7 @@ impl Checker {
         if ids.len() < MANY || crate::parallel::tasks() < 2 {
             return out;
         }
-        let copy = || self.copy();
+        let copy = || self.copy(Closures::default());
         let one = |ck: &mut Checker, id: FnId| (id, ck.check_early(id));
         for (id, done) in crate::parallel::each_with(ids, 8, copy, one) {
             if let Some(d) = done {
@@ -886,7 +910,7 @@ impl Checker {
     }
 
     /// What is needed to check more bodies, without the ones that were checked.
-    fn copy(&self) -> Checker {
+    fn copy(&self, closures: Closures) -> Checker {
         Checker {
             map: self.map,
             diags: self.diags.clone(),
@@ -894,14 +918,14 @@ impl Checker {
             adts: self.adts.clone(),
             shapes: None,
             fns: self.fns.iter().map(FnDef::without_body).collect(),
-            consts: self.consts.clone(),
+            consts: self.consts.iter().map(ConstDef::without_value).collect(),
             aliases: self.aliases.clone(),
             alias_lasts: self.alias_lasts,
             impls: self.impls.clone(),
             traits: self.traits.clone(),
             trait_impls: self.trait_impls.clone(),
             impls_by_trait: self.impls_by_trait.clone(),
-            closures: Closures::default(),
+            closures,
             allow: self.allow,
             whole: self.whole,
             prove: self.prove,
@@ -964,9 +988,7 @@ impl Checker {
         found: &mut Vec<Diagnostic>,
     ) {
         let Some(mut f) = self.fns[id].out.take() else { return };
-        let preds: Vec<
-            _,
-        > = self.fns[id].outer_preds.iter().chain(&self.fns[id].preds).cloned().collect();
+        let preds = self.fns[id].all_preds();
         self.enter(&preds);
         let mut own = Vec::new();
         crate::check::flow::check_fn(self, shared, id, &mut f, &mut own);
@@ -974,8 +996,9 @@ impl Checker {
         self.flow_found(id, own, found);
     }
 
-    /// The same as `flow` for many functions. Those that demand nothing of types can be looked at at
-    /// the same time.
+    /// The same as `flow` for many functions, which are looked at at the same time. Those that
+    /// demand something of types need a `Checker` that knows this, so each task makes a copy for
+    /// them, unless there are too few to be worth it.
     fn flows_of(
         &mut self,
         shared: &crate::check::region::Shared,
@@ -983,22 +1006,33 @@ impl Checker {
         found: &mut Vec<Diagnostic>,
     ) {
         self.enter(&[]);
-        let mut plain = Vec::new();
+        let demands = |f: &FnDef| !f.outer_preds.is_empty() || !f.preds.is_empty();
+        let bounded = ids.iter().filter(|id| demands(&self.fns[**id])).count();
+        let copies = bounded >= MANY && crate::parallel::tasks() > 1;
+        let mut early = Vec::new();
         for id in &ids {
             let f = &mut self.fns[*id];
-            if f.outer_preds.is_empty() && f.preds.is_empty() {
+            if copies || !demands(f) {
                 if let Some(out) = f.out.take() {
-                    plain.push((*id, out));
+                    early.push((*id, out));
                 }
             }
         }
         let ck = &*self;
-        let done = crate::parallel::each(plain, 8, |w: (FnId, tir::Fn)| {
+        let start = || copies.then(|| ck.copy(ck.closures.clone()));
+        let one = |own: &mut Option<Checker>, w: (FnId, tir::Fn)| {
             let (id, mut f) = w;
-            let mut own = Vec::new();
-            crate::check::flow::check_fn(ck, shared, id, &mut f, &mut own);
-            (id, f, own)
-        });
+            let mut out = Vec::new();
+            match own {
+                Some(own) if demands(&ck.fns[id]) => {
+                    own.enter(&ck.fns[id].all_preds());
+                    crate::check::flow::check_fn(own, shared, id, &mut f, &mut out);
+                }
+                _ => crate::check::flow::check_fn(ck, shared, id, &mut f, &mut out),
+            }
+            (id, f, out)
+        };
+        let done = crate::parallel::each_with(early, 8, start, one);
         let mut ready: HashMap<FnId, Vec<Diagnostic>> = HashMap::new();
         for (id, f, own) in done {
             self.fns[id].out = Some(f);
@@ -1008,7 +1042,8 @@ impl Checker {
             match ready.remove(&id) {
                 Some(own) if own.is_empty() => {}
                 Some(own) => {
-                    self.enter(&[]);
+                    let preds = self.fns[id].all_preds();
+                    self.enter(&preds);
                     self.flow_found(id, own, found);
                 }
                 None => self.flow(shared, id, found),
