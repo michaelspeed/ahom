@@ -2036,6 +2036,8 @@ fn both_servers_agree_about_all_programs() {
     let mut all: Vec<_> = all_cases().into_iter().filter(|c| c.name.contains(&only)).collect();
     // The one in Ahom knows a type there that the other one does not.
     all.retain(|c| c.name != "trait.iterator/a_reference_as_self");
+    // And it finds the methods of a lock in a `Shared`.
+    all.retain(|c| c.name != "task.share/shared");
     let answers = each(all.len(), |i| {
         let (text, uri) = (&all[i].source, ahom_lsp::to_uri(&f.0.join(format!("{i}.ah"))));
         let mut sent = String::new();
