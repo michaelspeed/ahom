@@ -3,7 +3,7 @@
 use crate::native::low;
 use crate::check::last_position;
 use crate::check::repeat;
-use crate::native::code::{Block, IntCC, FloatCC, Type, Value, Two};
+use crate::native::code::{Block, DEEP, IntCC, FloatCC, Type, Value, Two};
 use crate::native::data::{dyn_call, param_types, refuse};
 use crate::native::frame::{At, End, Gen, Known, Loop, Place, Want};
 use crate::native::layout::{is_unsized, reg};
@@ -187,9 +187,12 @@ impl Gen {
                     // Contracts and closures are not counted as callers.
                     _ => true,
                 };
-                self.site(span, deep);
+                self.site(span, deep, true);
                 if f.std {
                     self.seen_from(span);
+                }
+                if deep {
+                    self.b.site |= DEEP;
                 }
                 return Ok(self.call(self.cx.fns[*id], &args, &f.body.ty, want));
             }
@@ -197,8 +200,9 @@ impl Gen {
                 let (params, ret) = self.callable(&callee.ty)?;
                 let args = self.args(es, &params, self.cx.jumps(callee))?;
                 let (at, ty) = self.operand(callee)?;
-                self.site(span, true);
+                self.site(span, true, true);
                 self.seen_from(span);
+                self.b.site |= DEEP;
                 return self.call_on(at.place(), &ty, &args, &params, &ret, want);
             }
             ExprKind::CallDyn(slot, es) => {
@@ -212,8 +216,9 @@ impl Gen {
                 let table = self.load(fat.add(8), Type::I64);
                 let code = self.load(At::Mem(table, 16 + 8 * *slot as i32), Type::I64);
                 let sig = self.cx.sig(true, &tys[1..], &e.ty);
-                self.site(span, true);
+                self.site(span, true, true);
                 self.seen_from(span);
+                self.b.site |= DEEP;
                 return Ok(self.call_address(code, sig, &args, &e.ty, want));
             }
             ExprKind::Const(id, _) => {

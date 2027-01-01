@@ -1103,33 +1103,17 @@ impl u8 {
 
     /// How many bits are 1.
     pub fn count_ones(self) -> u32 {
-        let mut n = self;
-        let mut out = 0;
-        while n != 0 {
-            n &= n - 1;
-            out += 1;
-        }
-        out
+        (self as u64).count_ones()
     }
 
     /// How many bits are 0 before the first 1.
     pub fn leading_zeros(self) -> u32 {
-        let mut n = self;
-        let mut out = 8;
-        let mut step = 4;
-        while step > 0 {
-            if n >> step != 0 {
-                n >>= step;
-                out -= step;
-            }
-            step /= 2;
-        }
-        out - n as u32
+        (self as u64).leading_zeros() - 56
     }
 
     /// How many bits are 0 after the last 1.
     pub fn trailing_zeros(self) -> u32 {
-        if self == 0 { 8 } else { 7 - (self & (!self + 1)).leading_zeros() }
+        (!self & self.wrapping_sub(1)).count_ones()
     }
 
     /// The bits moved up by `n` places. Those that fall out come in again below.
@@ -1327,33 +1311,17 @@ impl u16 {
 
     /// How many bits are 1.
     pub fn count_ones(self) -> u32 {
-        let mut n = self;
-        let mut out = 0;
-        while n != 0 {
-            n &= n - 1;
-            out += 1;
-        }
-        out
+        (self as u64).count_ones()
     }
 
     /// How many bits are 0 before the first 1.
     pub fn leading_zeros(self) -> u32 {
-        let mut n = self;
-        let mut out = 16;
-        let mut step = 8;
-        while step > 0 {
-            if n >> step != 0 {
-                n >>= step;
-                out -= step;
-            }
-            step /= 2;
-        }
-        out - n as u32
+        (self as u64).leading_zeros() - 48
     }
 
     /// How many bits are 0 after the last 1.
     pub fn trailing_zeros(self) -> u32 {
-        if self == 0 { 16 } else { 15 - (self & (!self + 1)).leading_zeros() }
+        (!self & self.wrapping_sub(1)).count_ones()
     }
 
     /// The bits moved up by `n` places. Those that fall out come in again below.
@@ -1551,33 +1519,17 @@ impl u32 {
 
     /// How many bits are 1.
     pub fn count_ones(self) -> u32 {
-        let mut n = self;
-        let mut out = 0;
-        while n != 0 {
-            n &= n - 1;
-            out += 1;
-        }
-        out
+        (self as u64).count_ones()
     }
 
     /// How many bits are 0 before the first 1.
     pub fn leading_zeros(self) -> u32 {
-        let mut n = self;
-        let mut out = 32;
-        let mut step = 16;
-        while step > 0 {
-            if n >> step != 0 {
-                n >>= step;
-                out -= step;
-            }
-            step /= 2;
-        }
-        out - n as u32
+        (self as u64).leading_zeros() - 32
     }
 
     /// How many bits are 0 after the last 1.
     pub fn trailing_zeros(self) -> u32 {
-        if self == 0 { 32 } else { 31 - (self & (!self + 1)).leading_zeros() }
+        (!self & self.wrapping_sub(1)).count_ones()
     }
 
     /// The bits moved up by `n` places. Those that fall out come in again below.
@@ -1775,33 +1727,29 @@ impl u64 {
 
     /// How many bits are 1.
     pub fn count_ones(self) -> u32 {
-        let mut n = self;
-        let mut out = 0;
-        while n != 0 {
-            n &= n - 1;
-            out += 1;
-        }
-        out
+        // Sums of two bits next to each other, then of four, and then of eight.
+        let n = self - (self >> 1 & 0x5555_5555_5555_5555);
+        let n = (n & 0x3333_3333_3333_3333) + (n >> 2 & 0x3333_3333_3333_3333);
+        let n = n + (n >> 4) & 0x0f0f_0f0f_0f0f_0f0f;
+        (n.wrapping_mul(0x0101_0101_0101_0101) >> 56) as u32
     }
 
     /// How many bits are 0 before the first 1.
     pub fn leading_zeros(self) -> u32 {
+        // Every place below the first 1 becomes 1 as well.
         let mut n = self;
-        let mut out = 64;
-        let mut step = 32;
-        while step > 0 {
-            if n >> step != 0 {
-                n >>= step;
-                out -= step;
-            }
-            step /= 2;
-        }
-        out - n as u32
+        n |= n >> 1;
+        n |= n >> 2;
+        n |= n >> 4;
+        n |= n >> 8;
+        n |= n >> 16;
+        n |= n >> 32;
+        64 - n.count_ones()
     }
 
     /// How many bits are 0 after the last 1.
     pub fn trailing_zeros(self) -> u32 {
-        if self == 0 { 64 } else { 63 - (self & (!self + 1)).leading_zeros() }
+        (!self & self.wrapping_sub(1)).count_ones()
     }
 
     /// The bits moved up by `n` places. Those that fall out come in again below.
@@ -1999,13 +1947,7 @@ impl u128 {
 
     /// How many bits are 1.
     pub fn count_ones(self) -> u32 {
-        let mut n = self;
-        let mut out = 0;
-        while n != 0 {
-            n &= n - 1;
-            out += 1;
-        }
-        out
+        self.wrapping_to::<u64>().count_ones() + ((self >> 64) as u64).count_ones()
     }
 
     /// How many bits are 0 before the first 1.
@@ -2025,7 +1967,7 @@ impl u128 {
 
     /// How many bits are 0 after the last 1.
     pub fn trailing_zeros(self) -> u32 {
-        if self == 0 { 128 } else { 127 - (self & (!self + 1)).leading_zeros() }
+        (!self & self.wrapping_sub(1)).count_ones()
     }
 
     /// The bits moved up by `n` places. Those that fall out come in again below.
@@ -2223,33 +2165,17 @@ impl usize {
 
     /// How many bits are 1.
     pub fn count_ones(self) -> u32 {
-        let mut n = self;
-        let mut out = 0;
-        while n != 0 {
-            n &= n - 1;
-            out += 1;
-        }
-        out
+        (self as u64).count_ones()
     }
 
     /// How many bits are 0 before the first 1.
     pub fn leading_zeros(self) -> u32 {
-        let mut n = self;
-        let mut out = 64;
-        let mut step = 32;
-        while step > 0 {
-            if n >> step != 0 {
-                n >>= step;
-                out -= step;
-            }
-            step /= 2;
-        }
-        out - n as u32
+        (self as u64).leading_zeros()
     }
 
     /// How many bits are 0 after the last 1.
     pub fn trailing_zeros(self) -> u32 {
-        if self == 0 { 64 } else { 63 - (self & (!self + 1)).leading_zeros() }
+        (!self & self.wrapping_sub(1)).count_ones()
     }
 
     /// The bits moved up by `n` places. Those that fall out come in again below.

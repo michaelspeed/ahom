@@ -171,6 +171,16 @@ fn swap(d: *const Desc, p: P, n: usize, i: usize, j: usize, loc: *const Loc) {
 fn reverse(d: *const Desc, p: P, n: usize) {
     unsafe {
         let size = (*d).size;
+        if size == 8 {
+            let q = p as *mut u64;
+            for i in 0..n / 2 {
+                let (x, y) = (q.add(i), q.add(n - 1 - i));
+                let old = *x;
+                *x = *y;
+                *y = old;
+            }
+            return;
+        }
         for i in 0..n / 2 {
             exchange(p.add(i * size), p.add((n - 1 - i) * size), size);
         }

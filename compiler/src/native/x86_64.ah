@@ -9,6 +9,7 @@ use crate::native::layout::up;
 use crate::check::repeat;
 use crate::native::alloc::{Home, Homes, Registers, homes};
 use crate::native::code::{
+    DEEP,
     Block,
     Code,
     FloatCC,
@@ -1469,6 +1470,7 @@ impl Asm {
 
     /// Remembers where the call that was just written comes from.
     fn called(&mut self, site: u32) {
+        let site = site & !DEEP;
         if site != 0 {
             self.sites.push((self.bytes.len(), self.jumps.len(), site));
         }

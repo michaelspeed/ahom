@@ -322,6 +322,20 @@ fn matches(p: *const u8, n: usize, q: *const u8, m: usize, what: u32) -> u8 {
 #[export_name = "ahom_trim"]
 fn trim(p: *const u8, n: usize, out: *mut Fat) {
     let (mut lo, mut hi) = (0, n);
+    // Mostly there is nothing to take away, or blanks.
+    unsafe {
+        while lo < hi && *p.add(lo) == 32 {
+            lo += 1;
+        }
+        while hi > lo && *p.add(hi - 1) == 32 {
+            hi -= 1;
+        }
+        let plain = |c: u8| c > 32 && c < 128;
+        if lo < hi && plain(*p.add(lo)) && plain(*p.add(hi - 1)) {
+            *out = Fat { ptr: p.add(lo) as P, meta: hi - lo };
+            return;
+        }
+    }
     while lo < hi {
         let (c, size) = decode(p, lo);
         if !is_space(c) {

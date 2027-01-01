@@ -490,11 +490,29 @@ impl Gen {
                     self.tag(out, ok);
                     return Ok(self.unit(want));
                 }
-                let what = match b {
-                    B::Contains => 0,
-                    B::StartsWith => 1,
-                    _ => 2,
-                };
+                if b != B::Contains {
+                    // Only a text that is long enough is looked at.
+                    let same = self.b.declare_var(Type::I8);
+                    let zero = self.b.iconst(Type::I8, 0);
+                    self.b.def_var(same, zero);
+                    let (look, done) = (self.b.create_block(), self.b.create_block());
+                    let fits = self.b.icmp(IntCC::UnsignedGreaterThanOrEqual, n, m);
+                    self.b.brif(fits, look, done);
+                    self.b.switch_to_block(look);
+                    let from = if b == B::StartsWith {
+                        p
+                    } else {
+                        let o = self.b.isub(n, m);
+                        self.b.iadd(p, o)
+                    };
+                    let o = self.rt("memcmp", &[from, q, m]);
+                    let is = self.b.icmp_imm(IntCC::Equal, o, 0);
+                    self.b.def_var(same, is);
+                    self.b.jump(done, None);
+                    self.b.switch_to_block(done);
+                    return Ok(Some(self.b.use_var(same)));
+                }
+                let what = 0;
                 let what = word(self, what);
                 self.rt("match", &[p, n, q, m, what])
             }

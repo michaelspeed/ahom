@@ -1061,14 +1061,15 @@ impl Gen {
         }
     }
 
-    /// Before a call: tells the function where it is called, and stops if the stack is full.
-    pub fn site(&mut self, span: Span, deep: bool) {
+    /// Before a call: tells the function where it is called, and stops if the stack is full. `next`
+    /// says that the call is the next one, and not somewhere in the runtime.
+    pub fn site(&mut self, span: Span, deep: bool, next: bool) {
         if self.cx.has_watched {
             let loc = self.loc(span);
             self.set_known(Known::Site, loc);
         }
         if deep && !self.cx.is_runtime {
-            let sp = self.b.stack_pointer();
+            let sp = self.b.stack_pointer(next);
             let p = self.task();
             let floor = self.b.steady(p, Known::Floor as i32 * 8);
             let full = self.b.icmp(IntCC::UnsignedLessThan, sp, floor);
@@ -1088,7 +1089,7 @@ impl Gen {
     /// Before the runtime does something with such a value that may run functions of the program.
     pub fn glue_site(&mut self, ty: &Ty, span: Span) {
         if has_glue(ty, &self.cx.glued) {
-            self.site(span, true);
+            self.site(span, true, false);
         }
     }
 

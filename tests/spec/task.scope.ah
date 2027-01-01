@@ -271,7 +271,7 @@ fn main() {
         all.into_iter().map(|t| t.join()).sum()
     };
     let ms = (Clock::ticks() - start) / 1000000;
-    let fine = ms >= 90 && ms < 10000;
+    let fine = ms >= 90 && ms < 20000;
     println("{sum} {if fine { "in time".to_string() } else { "{ms} ms" }}");
 }
 

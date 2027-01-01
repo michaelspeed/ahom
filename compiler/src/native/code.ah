@@ -269,11 +269,15 @@ pub enum Op {
     Trap,
 }
 
+/// A part of `Step.site` for calls that may lead back to the function that makes them.
+pub const DEEP: u32 = 1 << 31;
+
 #[derive(Clone, Debug)]
 pub struct Step {
     pub op: Op,
     pub out: Option<Value>,
     /// For a call that a program makes of the library: the number of its place in the source, or 0.
+    /// Besides this, `DEEP`.
     pub site: u32,
 }
 
@@ -606,7 +610,11 @@ impl Code {
                 };
                 // What the library calls is for the program a part of its own call.
                 let site = (match &op {
-                    Op::Call(..) | Op::CallPtr(..) if s.site == 0 => call.site,
+                    Op::Call(..) | Op::CallPtr(..) => {
+                        let deep = (s.site | call.site) & DEEP;
+                        let place = s.site & !DEEP;
+                        deep | if place == 0 { call.site & !DEEP } else { place }
+                    }
                     _ => s.site,
                 });
                 new.push(Step { op, out, site });
@@ -1149,8 +1157,13 @@ impl Code {
     }
 
     /// How far the stack reaches now.
-    pub fn stack_pointer(&mut self) -> Value {
-        self.step(Type::I64, Op::StackPointer)
+    /// `next` says that it is asked for the sake of the next call that is `DEEP`.
+    pub fn stack_pointer(&mut self, next: bool) -> Value {
+        let v = self.step(Type::I64, Op::StackPointer);
+        if let Some(s) = self.blocks[self.now.0 as usize].last_mut() {
+            s.site = if next { DEEP } else { 0 };
+        }
+        v
     }
 
     // Functions and data

@@ -373,7 +373,7 @@ impl Gen {
                         g.addr(to)
                     }
                 };
-                g.site(items.span, true);
+                g.site(items.span, true, false);
                 let v = g.call_on(
                     f_at.place(),
                     &f_ty,
