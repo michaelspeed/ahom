@@ -67,6 +67,7 @@ pub enum Def {
 /// `None` is visible everywhere, and otherwise only inside that module.
 type Visible = Option<ModId>;
 
+#[derive(Clone)]
 struct Module {
     parent: Option<ModId>,
     /// The items of a block, whose names add to the ones outside.
@@ -76,6 +77,7 @@ struct Module {
 }
 
 /// A package, whose modules start at `root`.
+#[derive(Clone)]
 struct Home {
     root: ModId,
     name: &str,
@@ -101,6 +103,7 @@ struct Use {
     visible: Visible,
 }
 
+#[derive(Clone)]
 pub struct FieldDef {
     pub name: String,
     pub ty: Ty,
@@ -112,6 +115,7 @@ pub struct FieldDef {
     pub name_span: Span,
 }
 
+#[derive(Clone)]
 pub struct VariantDef {
     pub name: String,
     pub shape: Shape,
@@ -152,6 +156,7 @@ fn number(t: &Type) -> Option<IntTy> {
     }
 }
 
+#[derive(Clone)]
 pub struct AdtDef {
     pub name: String,
     pub is_enum: bool,
@@ -222,6 +227,38 @@ pub struct FnDef {
 }
 
 impl FnDef {
+    /// All of it but the body, if that was checked.
+    fn without_body(&self) -> FnDef {
+        FnDef {
+            name: self.name.clone(),
+            module: self.module,
+            ast: self.ast,
+            generics: self.generics.clone(),
+            foreign: self.foreign.clone(),
+            outer_preds: self.outer_preds.clone(),
+            preds: self.preds.clone(),
+            assoc: self.assoc.clone(),
+            in_trait: self.in_trait,
+            unnamed: self.unnamed,
+            opaque: self.opaque.clone(),
+            hidden: self.hidden.clone(),
+            self_ty: self.self_ty.clone(),
+            self_kind: self.self_kind,
+            params: self.params.clone(),
+            ret: self.ret.clone(),
+            fails: self.fails.clone(),
+            needs: self.needs.clone(),
+            visible: self.visible,
+            span: self.span,
+            derived: self.derived,
+            layer: self.layer,
+            out: None,
+            uses: Vec::new(),
+            contract: None,
+            refined: self.refined.clone(),
+        }
+    }
+
     /// What the header says about an associated type of its `impl Trait`.
     pub fn told(&self, name: &str) -> Option<Ty> {
         let mut all = self.opaque.iter().flat_map(|p| &p.assoc);
@@ -236,6 +273,7 @@ pub enum Dep {
     Fn(FnId),
 }
 
+#[derive(Clone)]
 pub struct ConstDef {
     pub ast: &ConstItem,
     pub module: ModId,
@@ -254,6 +292,7 @@ pub struct ConstDef {
 }
 
 /// Types may stay open until the function around the closure is checked.
+#[derive(Clone)]
 pub struct ClosureDef {
     pub params: Vec<Ty>,
     pub ret: Ty,
@@ -267,12 +306,92 @@ pub struct ClosureDef {
     pub captures: Vec<(tir::Bind, Ty)>,
 }
 
+/// The closures of all functions. The number of one says which function it is in, so that it is the
+/// same whenever that function is checked.
+#[derive(Clone, Default)]
+pub struct Closures {
+    of: Vec<Vec<ClosureDef>>,
+    /// Where new ones go: one more than the function, or 0 outside of functions.
+    at: usize,
+}
+
+/// More closures than this do not fit in a function.
+const MOST_CLOSURES: usize = 1 << 24;
+
+impl Closures {
+    pub fn add(&mut self, c: ClosureDef) -> usize {
+        while self.of.len() <= self.at {
+            self.of.push(Vec::new());
+        }
+        let list = &mut self.of[self.at];
+        list.push(c);
+        self.at * MOST_CLOSURES + list.len() - 1
+    }
+
+    pub fn get(&self, id: usize) -> &ClosureDef {
+        &self.of[id / MOST_CLOSURES][id % MOST_CLOSURES]
+    }
+
+    pub fn change(&mut self, id: usize) -> &mut ClosureDef {
+        &mut self.of[id / MOST_CLOSURES][id % MOST_CLOSURES]
+    }
+
+    /// Takes the closures of a function out.
+    fn take_from(&mut self, id: FnId) -> Vec<ClosureDef> {
+        self.of.get_mut(id + 1).map_or(Vec::new(), take)
+    }
+
+    fn put(&mut self, id: FnId, all: Vec<ClosureDef>) {
+        if all.is_empty() {
+            return;
+        }
+        while self.of.len() <= id + 1 {
+            self.of.push(Vec::new());
+        }
+        self.of[id + 1] = all;
+    }
+}
+
+/// All that checking the body of a function finds out.
+struct Done {
+    out: Option<tir::Fn>,
+    hidden: Option<Ty>,
+    uses: Vec<Dep>,
+    contract: Option<tir::Contract>,
+    examples: Vec<tir::Example>,
+    diags: Vec<Diagnostic>,
+    dyn_checks: Vec<(TraitId, Vec<String>, Span)>,
+    closures: Vec<ClosureDef>,
+}
+
+/// What a body can notice of the ones that were checked before it: whether there are errors, and
+/// ones about more than patterns, and how many `impl`s there are.
+#[derive(Clone, Copy, Eq)]
+struct Before {
+    errors: bool,
+    other_errors: bool,
+    impls: usize,
+}
+
+/// Functions that were checked before their turn.
+struct Ahead {
+    before: Before,
+    done: HashMap<FnId, Done>,
+    /// How many messages and modules there were when `before` was last compared.
+    seen: (usize, usize),
+}
+
+/// Fewer functions than this are checked one after the other.
+const MANY: usize = 48;
+
+#[derive(Clone)]
 pub struct AliasDef {
     pub ast: &TypeItem,
     pub module: ModId,
     busy: bool,
 }
 
+#[derive(Clone)]
 pub struct ImplDef {
     pub ty: Ty,
     pub of_trait: Option<TraitRef>,
@@ -310,7 +429,7 @@ pub struct Checker {
     pub trait_impls: Vec<ImplDef>,
     /// Which of them belong to each trait.
     pub impls_by_trait: Vec<Vec<usize>>,
-    pub closures: Vec<ClosureDef>,
+    pub closures: Closures,
     /// Whether a refined type can stand where the next type is read, and the ones that did.
     allow: bool,
     /// Whether to check all of `std`, even what the program does not use.
@@ -357,6 +476,10 @@ pub struct Checker {
     marked: usize,
     /// What `bounded` found out about each type.
     contained: Vec<Contained>,
+    /// Whether this is a copy that checks functions before their turn. Items in a body cannot be
+    /// added to it, and `gave_up` then says that the function has to wait.
+    is_copy: bool,
+    gave_up: bool,
 }
 
 /// What is known about whether a type can be part of itself.
@@ -469,7 +592,7 @@ impl Checker {
             traits: Vec::new(),
             trait_impls: Vec::new(),
             impls_by_trait: Vec::new(),
-            closures: Vec::new(),
+            closures: Closures::default(),
             allow: false,
             met: Vec::new(),
             tests: Vec::new(),
@@ -485,6 +608,8 @@ impl Checker {
             derives: Vec::new(),
             marked: 0,
             contained: Vec::new(),
+            is_copy: false,
+            gave_up: false,
             groups: Vec::new(),
             new_groups: Vec::new(),
             attributes: Vec::new(),
@@ -558,6 +683,7 @@ impl Checker {
         self.headers();
         self.check_uses(ROOT);
         let mut next = (0, 0, 0, 0);
+        let mut ahead = self.ahead(0);
         // Bodies can declare more items, so the lists may grow.
         while next.0 < self.fns.len()
                 || next.1 < self.consts.len()
@@ -565,7 +691,13 @@ impl Checker {
                 || next.3 < self.tests.len() {
             if next.0 < self.fns.len() {
                 if self.whole || !self.can_wait(next.0) {
-                    self.check_fn(next.0);
+                    if !self.still_fits(&mut ahead) {
+                        ahead = self.ahead(next.0);
+                    }
+                    match ahead.done.remove(&next.0) {
+                        Some(d) => self.adopt(next.0, d),
+                        None => self.check_fn(next.0),
+                    }
                 }
                 next.0 += 1;
             } else if next.2 < self.adts.len() {
@@ -657,7 +789,162 @@ impl Checker {
         self.is_std(f.module) && f.derived.is_none() && !f.ast.is_const && plain
     }
 
+    fn before(&self) -> Before {
+        let other = |d: &Diagnostic| d.is_error() && d.code != "E0301" && d.code != "E0302";
+        let on_types: usize = self.impls.values().map(Vec::len).sum();
+        Before {
+            errors: self.diags.iter().any(Diagnostic::is_error),
+            other_errors: self.diags.iter().any(other),
+            impls: self.trait_impls.len() + on_types,
+        }
+    }
+
+    /// Whether functions that were checked before their turn would still come out the same.
+    fn still_fits(&self, ahead: &mut Ahead) -> bool {
+        let now = (self.diags.len(), self.mods.len());
+        if now == ahead.seen {
+            return true;
+        }
+        ahead.seen = now;
+        self.before() == ahead.before
+    }
+
+    /// Checks the functions from `first` on at the same time, each in a copy of all that is known.
+    /// What comes out is used when it is their turn, so messages keep their order, and only as long
+    /// as nothing that came before could have changed it. See `Before`.
+    fn ahead(&self, first: FnId) -> Ahead {
+        let mut out = Ahead {
+            before: self.before(),
+            done: HashMap::new(),
+            seen: (self.diags.len(), self.mods.len()),
+        };
+        // An editor wants notes in order, and modules compare their messages with others.
+        if self.notes.is_some() {
+            return out;
+        }
+        let later = |id: &FnId| (self.whole || !self.can_wait(*id))
+            && self.fns[*id].ast.body.is_some()
+            && !self.groups.iter().any(|g| g.check == *id);
+        let ids: Vec<FnId> = (first..self.fns.len()).filter(later).collect();
+        if ids.len() < MANY || crate::parallel::tasks() < 2 {
+            return out;
+        }
+        let copy = || self.copy();
+        let one = |ck: &mut Checker, id: FnId| (id, ck.check_early(id));
+        for (id, done) in crate::parallel::each_with(ids, 8, copy, one) {
+            if let Some(d) = done {
+                out.done.insert(id, d);
+            }
+        }
+        out
+    }
+
+    /// Checks a function in a copy.
+    fn check_early(&mut self, id: FnId) -> Option<Done> {
+        let diags = self.diags.len();
+        let sizes = self.sizes();
+        self.check_fn(id);
+        let f = &mut self.fns[id];
+        let done = Done {
+            out: f.out.take(),
+            hidden: f.hidden.take(),
+            uses: take(&mut f.uses),
+            contract: f.contract.take(),
+            examples: take(&mut self.examples),
+            diags: self.diags.split_off(diags),
+            dyn_checks: take(&mut self.dyn_checks),
+            closures: self.closures.take_from(id),
+        };
+        assert(self.sizes() == sizes);
+        (!replace(&mut self.gave_up, false)).then_some(done)
+    }
+
+    /// How many there are of all that a body must not add to in a copy.
+    fn sizes(&self) -> [usize; 8] {
+        [
+            self.mods.len(),
+            self.fns.len(),
+            self.consts.len(),
+            self.adts.len(),
+            self.aliases.len(),
+            self.traits.len(),
+            self.trait_impls.len(),
+            self.headers.len(),
+        ]
+    }
+
+    fn adopt(&mut self, id: FnId, d: Done) {
+        let f = &mut self.fns[id];
+        f.out = d.out;
+        f.hidden = d.hidden;
+        f.uses = d.uses;
+        f.contract = d.contract;
+        self.examples.extend(d.examples);
+        self.diags.extend(d.diags);
+        self.dyn_checks.extend(d.dyn_checks);
+        self.closures.put(id, d.closures);
+    }
+
+    /// What is needed to check more bodies, without the ones that were checked.
+    fn copy(&self) -> Checker {
+        Checker {
+            map: self.map,
+            diags: self.diags.clone(),
+            mods: self.mods.clone(),
+            adts: self.adts.clone(),
+            shapes: None,
+            fns: self.fns.iter().map(FnDef::without_body).collect(),
+            consts: self.consts.clone(),
+            aliases: self.aliases.clone(),
+            alias_lasts: self.alias_lasts,
+            impls: self.impls.clone(),
+            traits: self.traits.clone(),
+            trait_impls: self.trait_impls.clone(),
+            impls_by_trait: self.impls_by_trait.clone(),
+            closures: Closures::default(),
+            allow: self.allow,
+            whole: self.whole,
+            prove: self.prove,
+            offer: self.offer,
+            code: self.code,
+            marks: self.marks.clone(),
+            exports: self.exports.clone(),
+            met: self.met.clone(),
+            tests: Vec::new(),
+            packages: self.packages.clone(),
+            examples: Vec::new(),
+            orders: self.orders.clone(),
+            benches: self.benches.clone(),
+            libraries: Vec::new(),
+            dyn_checks: Vec::new(),
+            env: self.env.clone(),
+            headers: Vec::new(),
+            services: self.services.clone(),
+            layers: self.layers.clone(),
+            new_layers: self.new_layers.clone(),
+            groups: self.groups.clone(),
+            new_groups: self.new_groups.clone(),
+            attributes: self.attributes.clone(),
+            described: self.described.clone(),
+            new_described: self.new_described.clone(),
+            tasks: self.tasks.clone(),
+            notes: None,
+            std: self.std,
+            derives: Vec::new(),
+            marked: self.marked,
+            contained: self.contained.clone(),
+            is_copy: true,
+            gave_up: false,
+        }
+    }
+
     fn check_fn(&mut self, id: FnId) {
+        let outer = replace(&mut self.closures.at, id + 1);
+        self.check_body(id);
+        self.closures.at = outer;
+    }
+
+    fn check_body(&mut self, id: FnId) {
         let before = self.diags.len();
         let out = body::check_fn(self, id);
         let derived = self.fns[id].derived;
@@ -793,7 +1080,7 @@ impl Checker {
 
     /// The result of a closure, if its type is known.
     pub fn closure_ret(&self, id: usize) -> Option<Ty> {
-        let ty = self.normalize(&self.closures[id].ret);
+        let ty = self.normalize(&self.closures.get(id).ret);
         (!ty.is_open()).then_some(ty)
     }
 
@@ -937,6 +1224,10 @@ impl Checker {
 
     /// Declares the items of a block, and returns the module that holds them.
     pub fn declare_block(&mut self, parent: ModId, items: impl Iterator<Item = &Item>) -> ModId {
+        if self.is_copy {
+            self.gave_up = true;
+            return parent;
+        }
         let id = self.add_module(parent, true);
         for item in items {
             self.declare_item(id, item);
@@ -1491,6 +1782,10 @@ impl Checker {
     }
 
     pub fn path_error(&mut self, error: &PathError, path: &[&Ident]) {
+        // It looks for similar names everywhere, and this message is not going to be seen.
+        if self.gave_up {
+            return;
+        }
         let (code, i, what) = match error {
             PathError::Missing(i) => ("E0101", *i, "is not found"),
             PathError::Private(i) => ("E0103", *i, "is private"),
@@ -2615,7 +2910,7 @@ impl Checker {
             }),
             Ty::Ptr(..) => cap != Cap::Display,
             Ty::Closure(id, args) => {
-                let c = &self.closures[*id];
+                let c = self.closures.get(*id);
                 (match cap {
                     Cap::Copy | Cap::Clone => true,
                     _ => false,

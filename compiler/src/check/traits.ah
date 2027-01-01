@@ -26,6 +26,7 @@ use crate::ast::*;
 use crate::diag::Diagnostic;
 use crate::source::Span;
 
+#[derive(Clone)]
 pub struct TraitDef {
     pub name: String,
     pub module: ModId,
@@ -237,7 +238,7 @@ impl Checker {
         match ty {
             Ty::Fn(params, ret) => Some((params.clone(), (**ret).clone())),
             Ty::Closure(id, args) => {
-                let c = &self.closures[*id];
+                let c = self.closures.get(*id);
                 Some((c.params.iter().map(|t| t.subst(args)).collect(), c.ret.subst(args)))
             }
             Ty::Ref(_, t) | Ty::Box(t) => {
@@ -407,13 +408,16 @@ impl Checker {
             | Ty::Box(t)
             | Ty::Range(t)
             | Ty::Ptr(_, t) => self.is_owned(t, lent, seen),
-            Ty::Closure(id, args) => self.closures[*id].captures.iter().all(|(how, t)| {
-                !(match how {
-                    Bind::Ref(m) => *m || !lent,
-                    _ => false,
-                })
-                    && self.is_owned(&t.subst(args), lent, seen)
-            }),
+            Ty::Closure(id, args) => self.closures
+                .get(*id).captures
+                .iter()
+                .all(|(how, t)| {
+                    !(match how {
+                        Bind::Ref(m) => *m || !lent,
+                        _ => false,
+                    })
+                        && self.is_owned(&t.subst(args), lent, seen)
+                }),
             Ty::Adt(id, args) => {
                 if seen.contains(ty) {
                     return true;
@@ -1052,9 +1056,10 @@ impl Checker {
             Ty::Closure(
                 id,
                 args,
-            ) => self.closures[*id].captures.iter().any(
-                |(how, t)| *how == Bind::Move && self.ends_with_code(&t.subst(args), seen),
-            ),
+            ) => self.closures
+                .get(*id).captures
+                .iter()
+                .any(|(how, t)| *how == Bind::Move && self.ends_with_code(&t.subst(args), seen)),
             Ty::Adt(id, args) => {
                 if self.has_destructor(*id) || args.iter().any(|t| self.ends_with_code(t, seen)) {
                     return true;

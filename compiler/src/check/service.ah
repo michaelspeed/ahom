@@ -28,6 +28,7 @@ use crate::diag::Diagnostic;
 use crate::source::Span;
 use crate::ast;
 
+#[derive(Clone)]
 pub struct ServiceDef {
     pub ast: &ServiceItem,
     pub name: String,
@@ -38,6 +39,7 @@ pub struct ServiceDef {
     pub layers: Vec<(&str, usize)>,
 }
 
+#[derive(Clone)]
 pub struct LayerDef {
     pub ast: &LayerItem,
     pub module: ModId,

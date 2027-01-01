@@ -71,7 +71,7 @@ impl Body {
             }
         }
         for (id, wanted, span) in take(&mut self.kinds) {
-            let c = &self.ck.closures[id];
+            let c = self.ck.closures.get(id);
             let message = match (wanted, c.kind) {
                 (
                     KindOf::Pointer,
@@ -97,7 +97,7 @@ impl Body {
     /// How a call uses what it calls.
     fn call_kind(&self, ty: &Ty) -> FnKind {
         match ty {
-            Ty::Closure(id, _) => self.ck.closures[*id].kind,
+            Ty::Closure(id, _) => self.ck.closures.get(*id).kind,
             Ty::Fn(..) => FnKind::Fn,
             _ => {
                 let bounds = self.ck.own_bounds(ty);
@@ -468,7 +468,7 @@ impl Body {
                     };
                     captures.push(tir::Capture { local, how, ty, span: at });
                 }
-                let c = &mut self.ck.closures[*id];
+                let c = self.ck.closures.change(*id);
                 c.kind = code.kind;
                 c.changes = code.kind != FnKind::Fn;
                 c.looks = captures.iter().any(

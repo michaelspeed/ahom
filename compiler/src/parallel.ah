@@ -6,16 +6,34 @@ use std::sync::Lock;
 /// More tasks than this do not make anything here faster.
 const TASKS: usize = 8;
 
+/// How many tasks there can be.
+pub fn tasks() -> usize {
+    TASKS.min(processors())
+}
+
 /// What `f` makes of each item, in the order of the items. Several tasks take `share` of them at a
 /// time, so nothing may depend on which comes first.
 pub fn each<T, R, F: Fn(T) -> R>(items: Vec<T>, share: usize, f: F) -> Vec<R> {
+    each_with(items, share, || (), |_, x| f(x))
+}
+
+/// The same, where each task has something of its own, which `start` makes, to work with.
+pub fn each_with<
+    T,
+    R,
+    S,
+    B: Fn() -> S,
+    F: Fn(&mut S, T) -> R,
+>(items: Vec<T>, share: usize, start: B, f: F) -> Vec<R> {
     let n = items.len();
-    let tasks = TASKS.min((n + share - 1) / share).min(processors());
+    let tasks = tasks().min((n + share - 1) / share);
     if tasks < 2 {
-        return items.into_iter().map(f).collect();
+        let mut own = start();
+        return items.into_iter().map(|x| f(&mut own, x)).collect();
     }
     let left = Lock::new((0usize, items.into_iter()));
     let work = || {
+        let mut own = start();
         let mut out: Vec<(usize, Vec<R>)> = Vec::new();
         loop {
             let (at, some) = left.with(|l| {
@@ -32,7 +50,7 @@ pub fn each<T, R, F: Fn(T) -> R>(items: Vec<T>, share: usize, f: F) -> Vec<R> {
             }
             let mut made = Vec::new();
             for x in some {
-                made.push(f(x));
+                made.push(f(&mut own, x));
             }
             out.push((at, made));
         }

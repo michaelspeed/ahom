@@ -754,10 +754,11 @@ impl Body {
     /// Tells the solver what is known about the types of closures.
     pub fn sync_closures(&mut self) {
         for &id in &self.closures {
-            let c = &self.ck.closures[id];
+            let c = self.ck.closures.get(id);
             let params = c.params.iter().map(|t| self.full(t)).collect();
             let ret = self.full(&c.ret);
-            (self.ck.closures[id].params, self.ck.closures[id].ret) = (params, ret);
+            let c = self.ck.closures.change(id);
+            (c.params, c.ret) = (params, ret);
         }
     }
 
@@ -4128,9 +4129,8 @@ impl Body {
         first: LocalId,
         span: Span,
     ) -> Expr {
-        let id = self.ck.closures.len();
         let (kind, keeps) = (FnKind::Fn, Vec::new());
-        self.ck.closures.push(ClosureDef {
+        let id = self.ck.closures.add(ClosureDef {
             params,
             ret,
             kind,

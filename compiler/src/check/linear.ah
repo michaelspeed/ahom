@@ -40,7 +40,7 @@ impl Checker {
             Ty::Closure(
                 id,
                 args,
-            ) => { self.closures[*id].captures.iter().any(|(_, t)| lost(&t.subst(args))) }
+            ) => { self.closures.get(*id).captures.iter().any(|(_, t)| lost(&t.subst(args))) }
             _ => false,
         }
     }
@@ -130,7 +130,8 @@ impl Flow {
             return;
         }
         let f = &self.ck.fns[id];
-        let owned = f.self_kind == Some(SelfKind::Value) || f.self_kind == Some(SelfKind::Boxed)
+        let owned = f.self_kind == Some(SelfKind::Value)
+            || f.self_kind == Some(SelfKind::Boxed)
             || f.self_kind == Some(SelfKind::Shared(false));
         // A trait's function may work on a linear value, unless it could take it and lose it.
         let own = f.in_trait.is_some() && !(f.ast.body.is_some() && owned);

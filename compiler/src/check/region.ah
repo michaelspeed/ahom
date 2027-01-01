@@ -446,7 +446,7 @@ impl Shared {
                 args.iter().for_each(|t| self.add_slots(ck, t, exact, out));
             }
             Ty::Closure(id, args) => {
-                for (how, t) in &ck.closures[*id].captures {
+                for (how, t) in &ck.closures.get(*id).captures {
                     let t = t.subst(args);
                     match how {
                         Bind::Ref(m) => {

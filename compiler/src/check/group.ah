@@ -45,6 +45,7 @@ use crate::source::Span;
 use crate::walk;
 
 /// A `module` with layers.
+#[derive(Clone)]
 pub struct Group {
     pub ast: &ModuleItem,
     pub module: ModId,
@@ -58,6 +59,7 @@ pub struct Group {
     pub check: usize,
 }
 
+#[derive(Clone)]
 pub struct AttributeDef {
     pub ast: &AttributeItem,
     pub module: ModId,
