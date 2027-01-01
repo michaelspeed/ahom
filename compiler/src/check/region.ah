@@ -76,6 +76,9 @@ pub enum Own {
     Firm,
     /// The hidden type of an `impl Trait`.
     Hidden,
+    /// In what an associated type belongs to, as in `<&T as IntoIterator>::Iter` or
+    /// `T::Name<&str>`. Nothing tells how such a type uses it.
+    Tied,
     /// In what a `dyn Trait` says about its types, as in `dyn Iterator<Item = &T>`.
     Part,
 }
@@ -684,7 +687,7 @@ impl Flow {
             }
             Ty::Param(i, _) => out.extend(inst.regs.get(*i).into_iter().flatten().copied()),
             Ty::Assoc(on, tr, name) => {
-                let regs = self.projected(on, tr, name, inst, exact);
+                let regs = self.projected(on, tr, name, inst, exact, &mut |s, _| own(s, Own::Tied));
                 out.extend(regs);
             }
             Ty::Closure(..) => {
@@ -707,6 +710,7 @@ impl Flow {
         name: &str,
         inst: &mut Inst,
         exact: bool,
+        own: &mut dyn FnMut(&mut Self, Own) -> Region,
     ) -> Regs {
         // A result only takes from what the type holds. A parameter could put something in.
         let gives = self.gives && !exact;
@@ -720,7 +724,7 @@ impl Flow {
         if n == 0 {
             return Vec::new();
         }
-        let mut regs = self.walk(on, inst, &mut |s, _| s.region());
+        let mut regs = self.walk(on, inst, own);
         if let (Ty::Iter(_), ITERATOR) = (&known, tr.id) {
             return regs.split_off(1);
         }
@@ -755,7 +759,7 @@ impl Flow {
             }
         }
         for t in &tr.args {
-            regs.extend(self.walk(t, inst, &mut |s, _| s.region()));
+            regs.extend(self.walk(t, inst, own));
         }
         if let Answer::Yes(From::Impl(i, args)) = self.ck.solve(&known, &tr_known)
             && let Some(decl) = self.ck.trait_impls[i].assoc.get(&name.to_string()) {
@@ -772,6 +776,15 @@ impl Flow {
                 self.matching(d, t, &regs[at..at + n], &mut found);
                 at += n;
             }
+            // `T::Name<A>` has arguments of its own, which stand for themselves.
+            let own = self.ck.own_args(&tr_known);
+            found.extend(self.split(own, &regs[at..]).into_iter().map(|r| Vec::from([r])));
+            let args: Vec<Ty> = args.into_iter().chain(own.iter().cloned()).collect();
+            let first = args.len() - own.len();
+            let places: Vec<
+                Ty,
+            > = (first..args.len()).map(|i| Ty::Param(i, String::new())).collect();
+            let decl = &decl.subst_both(&[], &places);
             // What the type holds itself, and not through its type parameters.
             let mut around = regs.clone();
             for r in found.iter().flatten().flatten() {
@@ -976,7 +989,8 @@ impl Flow {
             });
             firm.extend(rest(regs, skip).iter().copied());
         }
-        let every: Regs = params.iter().chain(&inst.regs).flatten().copied().collect();
+        let types: Regs = inst.regs.iter().flatten().copied().collect();
+        let every: Regs = params.iter().flatten().chain(&types).copied().collect();
         let apart = self.apart(id, &sources);
         // What a `dyn` type says about its types lasts at least as long as the value.
         let mut around = None;
@@ -997,6 +1011,9 @@ impl Flow {
                     Own::Firm => {
                         firm.iter().for_each(|a| s.link(*a, r));
                         inner.iter().for_each(|a| s.same(*a, r));
+                    }
+                    Own::Tied => {
+                        all.iter().chain(&types).for_each(|a| s.same(*a, r));
                     }
                     Own::Hidden if exact => every.iter().for_each(|a| s.same(*a, r)),
                     Own::Hidden => every.iter().for_each(|a| s.link(*a, r)),
@@ -1070,7 +1087,7 @@ impl Flow {
             self.tied(p, &on, inst);
             for (name, ty) in &p.assoc {
                 let regs = self.walk(ty, inst, &mut |s, _| s.region());
-                let given = self.projected(&p.ty, &p.tr, name, inst, true);
+                let given = self.projected(&p.ty, &p.tr, name, inst, true, &mut |s, _| s.region());
                 if given.len() == regs.len() {
                     given.iter().zip(&regs).for_each(|(g, r)| self.same(*g, *r));
                     continue;
@@ -1311,8 +1328,14 @@ impl Flow {
                 }
                 let r = s.universal();
                 s.results.push(r);
+                if kind == Own::Tied {
+                    for a in all.iter().chain([&general]) {
+                        s.allowed.push((*a, r));
+                        s.allowed.push((r, *a));
+                    }
+                }
                 let from = match kind {
-                    Own::Plain | Own::Holder => &all,
+                    Own::Plain | Own::Holder | Own::Tied => &all,
                     Own::Part if apart => &all,
                     Own::Firm => &firm,
                     Own::Exact | Own::Part => &inner,

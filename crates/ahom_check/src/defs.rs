@@ -2586,8 +2586,13 @@ impl<'a> Checker<'a> {
             }
             let ty = self.generic_arg(a, kinds.get(tys.len()).copied().flatten(), scope);
             // What a box holds can have any size.
+            let any_size = match def {
+                Def::Box => true,
+                Def::Adt(id) => self.adts[id].generics.get(tys.len()).is_some_and(|g| g.r#unsized),
+                _ => false,
+            };
             if let GenericArg::Type(t) = a
-                && def != Def::Box
+                && !any_size
             {
                 self.sized(&ty, t.span);
             }

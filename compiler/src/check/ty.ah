@@ -81,6 +81,10 @@ pub const TRIED: AdtId = 2;
 pub type AdtId = usize;
 pub type TraitId = usize;
 
+/// The type parameters that an associated type has itself, as in `type Item<T>;`, count from here,
+/// so that they stay apart from those around it.
+pub const OWN_PARAMS: usize = 1000000;
+
 /// A trait with its arguments, leaving out the type that implements it.
 #[derive(Clone, Eq, Debug, Hash)]
 pub struct TraitRef {
@@ -108,6 +112,18 @@ impl Pred {
             ty: self.ty.subst(args),
             tr: self.tr.subst(args),
             assoc: self.assoc.iter().map(|(n, t)| (n.clone(), t.subst(args))).collect(),
+        }
+    }
+}
+
+impl Pred {
+    /// Like `subst`, and replaces the type parameters that an associated type has itself by `own`.
+    pub fn subst_both(&self, args: &[Ty], own: &[Ty]) -> Pred {
+        let one = |t: &Ty| t.subst_both(args, own);
+        Pred {
+            ty: one(&self.ty),
+            tr: TraitRef { id: self.tr.id, args: self.tr.args.iter().map(one).collect() },
+            assoc: self.assoc.iter().map(|(n, t)| (n.clone(), one(t))).collect(),
         }
     }
 }
@@ -153,7 +169,8 @@ pub enum Ty {
     Opaque(usize, Vec<Ty>),
     /// `dyn Trait<args, Name = Type>`.
     Dyn(TraitRef, Vec<(String, Ty)>),
-    /// `<T as Trait>::Name`, where `T` is not known well enough to say more.
+    /// `<T as Trait>::Name`, where `T` is not known well enough to say more. What the type takes
+    /// itself, as in `T::Name<u8>`, comes after the arguments of the trait.
     Assoc(Box<Ty>, TraitRef, String),
     /// A type that inference has not found yet.
     Infer(usize),
@@ -281,6 +298,20 @@ impl Ty {
                 Ty::Infer(_) => true,
                 _ => false,
             }),
+        )
+    }
+
+    /// Like `subst`, and replaces the type parameters that an associated type has itself by `own`.
+    pub fn subst_both(&self, args: &[Ty], own: &[Ty]) -> Ty {
+        if own.is_empty() {
+            return self.subst(args);
+        }
+        self.map(
+            &mut |t| match t {
+                Ty::Param(i, _) if *i >= OWN_PARAMS => own.get(*i - OWN_PARAMS).cloned(),
+                Ty::Param(i, _) => args.get(*i).cloned(),
+                _ => None,
+            },
         )
     }
 

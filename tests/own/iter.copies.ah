@@ -1,0 +1,68 @@
+//# of_lists: run
+static LOG: std::sync::Lock<Vec<i32>> = std::sync::Lock::new(Vec::new());
+
+fn said() -> Vec<i32> {
+    LOG.with(|l| replace(l, Vec::new()))
+}
+
+struct Loud(i32);
+
+impl Clone for Loud {
+    fn clone(&self) -> Loud {
+        LOG.with(|l| l.push(self.0));
+        Loud(self.0 * 10)
+    }
+}
+
+impl Drop for Loud {
+    fn drop(&mut self) {
+        LOG.with(|l| l.push(-self.0));
+    }
+}
+
+fn main() {
+    let mut a = Vec::from(["a".to_string(), "b".into(), "c".into()]).into_iter();
+    a.next();
+    let b = a.clone();
+    println("{a.len()} {a.next():?} {a.collect::<Vec<_>>():?} {b.collect::<Vec<_>>():?}");
+    let xs = [1, 2, 3];
+    let mut i = xs.iter();
+    i.next();
+    let j = i.clone().map(|x| x * 2);
+    println(
+        "{i.clone().sum::<i32>()} {i.rev().copied().collect::<Vec<_>>():?} {j.clone().max():?} {j.count()}",
+    );
+    let c = "aßb".chars();
+    let mut d = c.clone();
+    d.next();
+    println("{c.collect::<String>()} {d.collect::<String>()}");
+    println(
+        "{[1, 2].into_iter().cycle().take(5).collect::<Vec<_>>():?} {[1, 2].iter().cycle().skip(1).take(3).collect::<Vec<_>>():?}",
+    );
+    let mut l = Vec::from([Loud(1), Loud(2), Loud(3)]).into_iter();
+    l.next();
+    println("{said():?}");
+    let m = l.clone();
+    println("{m.len()} {said():?}");
+    drop(l);
+    println("{said():?}");
+    drop(m);
+    println("{said():?}");
+}
+
+//= 2 Some("b") ["c"] ["b", "c"]
+//= 5 [3, 2] Some(6) 2
+//= aßb ßb
+//= [1, 2, 1, 2, 1] [2, 1, 2]
+//= [-1]
+//= 2 [2, 3]
+//= [-2, -3]
+//= [-20, -30]
+
+//# of_what_has_none: error E0205 does not have `Clone`
+struct A;
+
+fn main() {
+    let a = Vec::from([A]).into_iter();
+    let b = a.clone();
+}

@@ -15,6 +15,7 @@ use crate::check::ty::{
     FN_ONCE,
     ITERATOR,
     OPS,
+    OWN_PARAMS,
     Pred,
     TraitId,
     TraitRef,
@@ -35,8 +36,18 @@ pub struct TraitDef {
     pub supers: Vec<Pred>,
     /// Associated types, with the bounds on each.
     pub assoc: Vec<(String, Vec<Pred>)>,
+    /// The ones with type parameters of their own, which `assoc` has without bounds.
+    pub generic: HashMap<String, GenericAssoc>,
     pub fns: HashMap<String, FnId>,
     pub consts: HashMap<String, ConstId>,
+}
+
+/// `type Name<T: A>: B;` in a trait.
+#[derive(Clone)]
+pub struct GenericAssoc {
+    /// What it asks of its parameters.
+    pub asked: Vec<Pred>,
+    pub bounds: Vec<Pred>,
 }
 
 impl TraitDef {
@@ -185,8 +196,38 @@ impl Checker {
                 let p = Pred { ty: ty.clone(), tr: tr.clone(), assoc: assoc.clone() };
                 self.elaborate(self.split(p))
             }
+            Ty::Assoc(..) => self.generic_bounds(ty).0,
             _ => Vec::new(),
         }
+    }
+
+    /// The arguments that an associated type takes itself.
+    pub fn own_args(&self, tr: &TraitRef) -> &[Ty] from tr {
+        &tr.args[(self.traits[tr.id].generics.len() - 1).min(tr.args.len())..]
+    }
+
+    /// What a trait says about `T::Name<A>`, and whether that is certain: the arguments may not be
+    /// known well enough to tell whether they are what it asks for.
+    fn generic_bounds(&self, ty: &Ty) -> (Vec<Pred>, bool) {
+        let none = (Vec::new(), true);
+        let Ty::Assoc(on, tr, name) = ty else { return none };
+        let own = self.own_args(tr);
+        if own.is_empty() {
+            return none;
+        }
+        let Some(def) = self.traits[tr.id].generic.get(name) else { return none };
+        let all: Vec<Ty> = once((**on).clone()).chain(tr.args.clone()).collect();
+        let mut sure = true;
+        for p in &def.asked {
+            let p = self.normalize_pred(&p.subst_both(&all, own));
+            match self.solve(&p.ty, &p.tr) {
+                Answer::Yes(_) => {}
+                Answer::Maybe(_) => sure = false,
+                Answer::No => return none,
+            }
+        }
+        let bounds = def.bounds.iter().map(|p| p.subst_both(&all, own)).collect();
+        (self.elaborate(bounds), sure)
     }
 
     /// The parameters and result of a function pointer or closure.
@@ -195,7 +236,8 @@ impl Checker {
             Ty::Fn(params, ret) => Some((params.clone(), (**ret).clone())),
             Ty::Closure(id, args) => {
                 let c = &self.closures[*id];
-                Some((c.params.iter().map(|t| t.subst(args)).collect(), c.ret.subst(args)))
+                let params = c.params.iter().map(|t| self.normalize(&t.subst(args))).collect();
+                Some((params, c.ret.subst(args)))
             }
             Ty::Ref(_, t) | Ty::Box(t) => {
                 if let Ty::Dyn(tr, assoc) = &**t
@@ -230,12 +272,17 @@ impl Checker {
             return Answer::No;
         }
         let mut maybe = Vec::new();
-        let own = self.own_bounds(ty);
+        let (own, sure) = match ty {
+            Ty::Assoc(..) => self.generic_bounds(ty),
+            _ => (self.own_bounds(ty), true),
+        };
         for p in self.env.iter().chain(&own).filter(|p| p.tr.id == tr.id) {
             let args = p.tr.args.iter().zip(&tr.args).map(|(a, b)| fit(a, b, &mut []));
             match args.fold(fit(&p.ty, ty, &mut []), least) {
-                Fit::Yes => return Answer::Yes(Source::Given(p.clone())),
-                Fit::Maybe => maybe.push(Source::Given(p.clone())),
+                Fit::Yes if sure || self.env.contains(p) => {
+                    return Answer::Yes(Source::Given(p.clone()));
+                }
+                Fit::Yes | Fit::Maybe => maybe.push(Source::Given(p.clone())),
                 Fit::No => {}
             }
         }
@@ -285,10 +332,13 @@ impl Checker {
         if best == Fit::No {
             return (best, Vec::new());
         }
+        if binds.iter().any(Option::is_none) {
+            self.bind_parts(def, &mut binds);
+        }
         let open = binds.iter().any(Option::is_none);
         let args: Vec<Ty> = binds.into_iter().map(|b| b.unwrap_or(Ty::Error)).collect();
         if open {
-            return (best, args);
+            return (Fit::Maybe, args);
         }
         for p in &def.preds {
             let mut p = p.subst(&args);
@@ -302,6 +352,47 @@ impl Checker {
             }
         }
         (best, args)
+    }
+
+    /// Finds the parameters of an `impl` that only its bounds tell, as `U` in
+    /// `impl<F: Fn() -> U, U> Make for By<F>`.
+    fn bind_parts(&self, def: &ImplDef, binds: &mut [Option<Ty>]) {
+        for _ in 0..binds.len() {
+            let mut found = false;
+            for p in &def.preds {
+                let known = |t: &Ty| !t.any(|t| match t {
+                    Ty::Param(i, _) => binds.get(*i).is_some_and(Option::is_none),
+                    _ => false,
+                });
+                if !known(&p.ty)
+                        || !p.tr.args.iter().all(known)
+                        || p.assoc.iter().all(|a| known(&a.1)) {
+                    continue;
+                }
+                let args: Vec<Ty> = binds.iter().map(|b| b.clone().unwrap_or(Ty::Error)).collect();
+                let (ty, tr) = (self.normalize(&p.ty.subst(&args)), p.tr.subst(&args));
+                let args = tr.args.iter().map(|t| self.normalize(t)).collect();
+                let tr = TraitRef { id: tr.id, args };
+                for (name, pat) in &p.assoc {
+                    let part = self.project(&ty, &tr, name);
+                    let unknown = part.any(|t| match t {
+                        Ty::Error => true,
+                        Ty::Assoc(..) => t.any(|t| match t {
+                            Ty::Infer(_) | Ty::Closure(..) => true,
+                            _ => false,
+                        }),
+                        _ => false,
+                    });
+                    if !unknown {
+                        fit(pat, &part, binds);
+                        found = true;
+                    }
+                }
+            }
+            if !found {
+                return;
+            }
+        }
     }
 
     /// Whether only types without references have this trait.
@@ -432,16 +523,19 @@ impl Checker {
 
     /// An associated type of `ty`. It stays open if only a bound is known.
     pub fn project(&self, ty: &Ty, tr: &TraitRef, name: &str) -> Ty {
-        let own = self.own_bounds(ty);
-        let given = self.env.iter().chain(&own).filter(|p| p.ty == *ty && p.tr == *tr);
-        if let Some((_, t)) = given.flat_map(|p| &p.assoc).find(|(n, _)| n == name) {
-            return t.clone();
+        let args = self.own_args(tr);
+        if args.is_empty() {
+            let own = self.own_bounds(ty);
+            let given = self.env.iter().chain(&own).filter(|p| p.ty == *ty && p.tr == *tr);
+            if let Some((_, t)) = given.flat_map(|p| &p.assoc).find(|(n, _)| n == name) {
+                return t.clone();
+            }
         }
         match self.solve(ty, tr) {
             Answer::Yes(
-                Source::Impl(i, args),
+                Source::Impl(i, of),
             ) => match self.trait_impls[i].assoc.get(&name.to_string()) {
-                Some(t) => self.normalize(&t.subst(&args)),
+                Some(t) => self.normalize(&t.subst_both(&of, args)),
                 None => Ty::Error,
             },
             // The only one is the `Output` of an operator or a function.
@@ -551,6 +645,10 @@ impl Checker {
                     let assoc = Vec::from([("Output".to_string(), ret)]);
                     return Some(Pred { ty: on.clone(), tr, assoc });
                 }
+                TypeKind::Unsized => {
+                    let message = "`?Sized` belongs where a type parameter is declared";
+                    self.error("E0002", b.span, message);
+                }
                 _ => self.error("E0101", b.span, "this is not a trait"),
             }
             return None;
@@ -591,6 +689,20 @@ impl Checker {
                     if !known {
                         let message = "`{self.traits[id].name}` has no type `{name.name}`";
                         self.error("E0207", name.span, message);
+                        continue;
+                    }
+                    let at = self.owner(on, &TraitRef { id, args: Vec::new() }, &name.name);
+                    let at = if self.assoc_item(id, &name.name).is_some() {
+                        id
+                    } else {
+                        at.map_or(id, |t| t.id)
+                    };
+                    let item = self.assoc_item(at, &name.name);
+                    if item.is_some_and(|t| !t.generics.params.is_empty()) {
+                        let message = "`{name.name}` is a different type for each of its arguments";
+                        let help = "say what `Type::{name.name}<..>` has in a `where` clause";
+                        let d = Diagnostic::error("E0204", name.span, message).help(help);
+                        self.diags.push(d);
                         continue;
                     }
                     assoc.push((name.name.clone(), self.ty(t, within)));
@@ -671,6 +783,62 @@ impl Checker {
         out
     }
 
+    /// How a trait declares an associated type.
+    pub fn assoc_item(&self, id: TraitId, name: &str) -> Option<&TypeItem> {
+        self.traits[id].ast.members.iter().find_map(|m| match &m.kind {
+            ItemKind::TypeAlias(t) if t.name.name == name => Some(t),
+            _ => None,
+        })
+    }
+
+    /// Adds the arguments that an associated type takes itself to those of its trait.
+    pub fn with_own(
+        &mut self,
+        mut tr: TraitRef,
+        name: &Segment,
+        within: &mut TyScope,
+    ) -> Option<TraitRef> {
+        let wanted = self.assoc_item(tr.id, &name.ident.name)?.generics.params.len();
+        let mut args: Vec<Ty> = name.args.iter().map(|a| self.own_arg(a, within)).collect();
+        if args.is_empty() && let Some(f) = &mut within.infer {
+            args = (0..wanted).map(|_| f(name.ident.span)).collect();
+        }
+        if args.len() != wanted {
+            let s = if wanted == 1 { "" } else { "s" };
+            let message = "expected {wanted} type argument{s}, found {args.len()}";
+            self.error("E0204", name.ident.span, message);
+            return None;
+        }
+        tr.args.append(&mut args);
+        Some(tr)
+    }
+
+    fn own_arg(&mut self, a: &GenericArg, within: &mut TyScope) -> Ty {
+        let ty = self.generic_arg(a, None, within);
+        self.sized_in(&ty, within, a.span());
+        ty
+    }
+
+    /// The parameters that an associated type declares, and what it asks of them, which applies
+    /// to the types in `within` from then on.
+    pub fn own_params(&mut self, t: &TypeItem, within: &mut TyScope) -> Vec<Pred> {
+        for p in &t.generics.params {
+            let message = if p.const_ty.is_some() {
+                "an associated type only takes types, no numbers"
+            } else if p.default.is_some() {
+                "the parameter of an associated type cannot have a default"
+            } else {
+                continue;
+            };
+            self.error("E0002", p.name.span, message);
+        }
+        let outer = take(&mut within.preds);
+        within.own = self.names_only(&t.generics);
+        within.preds = outer.clone();
+        self.preds(&t.generics, OWN_PARAMS, within);
+        within.preds[outer.len()..].to_vec()
+    }
+
     pub fn assoc_names(&self, id: TraitId) -> Vec<&str> {
         let ast = self.traits[id].ast;
         let names = ast.members.iter().filter_map(|m| match &m.kind {
@@ -694,7 +862,7 @@ impl Checker {
             let on = self.ty(t, within);
             for b in bounds {
                 // That is no trait, and `needs_size` finds it where it means something.
-                if is_word(t, "Self") && is_word(b, "Sized") {
+                if t.is_word("Self") && b.is_word("Sized") || b.is_unsized() {
                     continue;
                 }
                 if let Some(p) = self.bound(&on, b, within) {
@@ -705,15 +873,35 @@ impl Checker {
     }
 
     /// `base::name` as a type, such as `T::Item`.
-    pub fn assoc_ty(&mut self, base: Ty, name: &Ident, within: &TyScope) -> Ty {
+    pub fn assoc_ty(&mut self, base: Ty, of: &Segment, within: &mut TyScope) -> Ty {
+        let name = &of.ident;
         if within.self_ty == Some(&base)
             && let Some(t) = within.assoc.and_then(|a| a.get(&name.name)) {
-            return t.clone();
+            let t = t.clone();
+            let mut params: usize = 0;
+            t.map(
+                &mut |t| {
+                    if let Ty::Param(i, _) = t && *i >= OWN_PARAMS {
+                        params = params.max(*i - OWN_PARAMS + 1);
+                    }
+                    None
+                },
+            );
+            if of.args.len() < params {
+                let message = "`{name.name}` needs its type arguments here";
+                self.error("E0204", name.span, message);
+                return Ty::Error;
+            }
+            let args: Vec<Ty> = of.args.iter().map(|a| self.own_arg(a, within)).collect();
+            return t.subst_both(&[], &args);
         }
         let env = self.elaborate(within.preds.clone());
-        for p in env.iter().filter(|p| p.ty == base) {
+        for p in env.iter().chain(&self.own_bounds(&base)).filter(|p| p.ty == base) {
             if self.assoc_names(p.tr.id).contains(&name.name.as_str()) {
-                return Ty::Assoc(Box::new(base), p.tr.clone(), name.name.clone());
+                return match self.with_own(p.tr.clone(), of, within) {
+                    Some(tr) => Ty::Assoc(Box::new(base), tr, name.name.clone()),
+                    None => Ty::Error,
+                };
             }
         }
         if base != Ty::Error {
@@ -762,13 +950,27 @@ impl Checker {
                     if self.traits[id].assoc.iter().any(|(n, _)| *n == t.name.name) {
                         self.twice(&t.name);
                     }
+                    let asked = self.own_params(t, &mut within);
                     if let Some(default) = &t.ty {
                         let ty = self.ty(default, &mut within);
                         self.sized(&ty, default.span);
                     }
-                    let on = Ty::Assoc(Box::new(this.clone()), tr.clone(), t.name.name.clone());
+                    let mut of = tr.clone();
+                    for (i, g) in within.own.iter().enumerate() {
+                        of.args.push(g.param(OWN_PARAMS + i));
+                    }
+                    let on = Ty::Assoc(Box::new(this.clone()), of, t.name.name.clone());
                     let mut bounds = Vec::new();
-                    self.bounds(&on, &t.bounds, &mut within, &mut bounds);
+                    // A type of a trait can have any size.
+                    let said: Vec<
+                        Type,
+                    > = t.bounds.iter().filter(|b| !b.is_unsized()).cloned().collect();
+                    self.bounds(&on, &said, &mut within, &mut bounds);
+                    within.preds.truncate(1);
+                    if !take(&mut within.own).is_empty() {
+                        let all = GenericAssoc { asked, bounds: take(&mut bounds) };
+                        self.traits[id].generic.insert(t.name.name.clone(), all);
+                    }
                     self.traits[id].assoc.push((t.name.name.clone(), bounds));
                     continue;
                 }
@@ -867,6 +1069,12 @@ impl Checker {
                 self.error("E0205", span, message);
             }
         }
+        let names: Vec<String> = self.assoc_names(tr.id).iter().map(|n| n.to_string()).collect();
+        for name in names {
+            if let Some(def) = self.traits[tr.id].generic.get(&name).cloned() {
+                self.check_generic(&name, &def, at, &full, &preds);
+            }
+        }
         // Everything without a default must be there.
         let ast = self.traits[tr.id].ast;
         let mut missing = Vec::new();
@@ -937,6 +1145,39 @@ impl Checker {
             if fit(&wanted, &found, &mut []) == Fit::No {
                 let message = "the trait has `{self.show(&wanted)}` here";
                 self.error("E0208", span, message);
+            }
+        }
+        self.env = outer;
+    }
+
+    /// Checks what an `impl` sets for an associated type with type parameters.
+    fn check_generic(
+        &mut self,
+        name: &str,
+        def: &GenericAssoc,
+        at: usize,
+        full: &[Ty],
+        preds: &[Pred],
+    ) {
+        let span = self.trait_impls[at].span;
+        let more: Vec<
+            Pred,
+        > = def.asked.iter().map(|p| self.normalize_pred(&p.subst(full))).collect();
+        let outer = self.env.clone();
+        let all: Vec<Pred> = preds.iter().chain(&more).cloned().collect();
+        self.enter(&all);
+        let asked = self.trait_impls[at].asked.clone();
+        for (of, p, span) in &asked {
+            if of == name && self.solve(&p.ty, &p.tr) == Answer::No {
+                let message = "the trait does not ask for `{self.show(&p.ty)}: {self.show_trait(&p.tr)}` here";
+                self.error("E0208", *span, message);
+            }
+        }
+        for p in &def.bounds {
+            let p = self.normalize_pred(&p.subst(full));
+            if self.solve(&p.ty, &p.tr) == Answer::No {
+                let message = "`{name}` needs `{self.show(&p.ty)}: {self.show_trait(&p.tr)}`";
+                self.error("E0205", span, message);
             }
         }
         self.env = outer;
@@ -1123,6 +1364,9 @@ impl Checker {
 /// Why a trait cannot be used as `dyn`, if that is so. Functions that have code do not count: those
 /// that cannot be in the table work for types with a size.
 fn not_dyn(ck: &Checker, id: TraitId) -> Option<String> {
+    if let Some(name) = ck.traits[id].generic.keys().min() {
+        return Some("its type `{name}` takes arguments");
+    }
     let mut names: Vec<(&String, &FnId)> = ck.traits[id].fns.iter().collect();
     names.sort_by_key(|f| f.1);
     let counts = |f: &FnItem| f.body.is_none() && !needs_size(f);
@@ -1130,19 +1374,9 @@ fn not_dyn(ck: &Checker, id: TraitId) -> Option<String> {
     needed.find_map(|(name, f)| not_in_table(ck, name, *f))
 }
 
-/// Whether a type is nothing but this name.
-fn is_word(t: &Type, word: &str) -> bool {
-    match &t.kind {
-        TypeKind::Path(p) => p.segments.len() == 1 && p.segments[0].ident.name == word,
-        _ => false,
-    }
-}
-
 /// Whether a trait's function says `where Self: Sized`, and so is not for `dyn` values.
 pub fn needs_size(f: &FnItem) -> bool {
-    f.generics.wheres.iter().any(
-        |w| is_word(&w.0, "Self") && w.1.iter().any(|b| is_word(b, "Sized")),
-    )
+    f.generics.wheres.iter().any(|w| w.0.is_word("Self") && w.1.iter().any(|b| b.is_word("Sized")))
 }
 
 /// Why a function cannot be called through a table, if that is so.

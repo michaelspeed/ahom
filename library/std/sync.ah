@@ -1,5 +1,7 @@
 //! Tasks, and what they share: locks, channels and shared values.
 
+use super::collections::{Hash, Hasher};
+
 extern "C" {
     fn ahom_sync_enter(lock: *mut usize) -> bool;
     fn ahom_sync_leave(lock: *mut usize);
@@ -170,7 +172,79 @@ impl<T: Default> Default for Shared<T> {
     }
 }
 
-impl<T: Eq> Eq for Shared<T> {
+impl From<&str> for Shared<str> {
+    fn from(text: &str) -> Shared<str> {
+        let (at, out) = room_for::<u8, str>(text.len());
+        let from = text.as_ptr();
+        for i in 0..text.len() {
+            unsafe { at.add(i).write(*from.add(i)) };
+        }
+        out
+    }
+}
+
+impl From<String> for Shared<str> {
+    fn from(text: String) -> Shared<str> {
+        Shared::from(text.as_str())
+    }
+}
+
+impl<T> From<Vec<T>> for Shared<[T]> {
+    fn from(items: Vec<T>) -> Shared<[T]> {
+        let (at, out) = room_for::<T, [T]>(items.len());
+        for (i, x) in items.into_iter().enumerate() {
+            unsafe { at.add(i).write(x) };
+        }
+        out
+    }
+}
+
+impl<T: Clone> From<&[T]> for Shared<[T]> {
+    fn from(items: &[T]) -> Shared<[T]> {
+        Shared::from(items.to_vec())
+    }
+}
+
+impl<T, const N: usize> From<[T; N]> for Shared<[T]> {
+    fn from(items: [T; N]) -> Shared<[T]> {
+        Shared::from(Vec::from(items))
+    }
+}
+
+impl<T> FromIterator<T> for Shared<[T]> {
+    fn from_iter<I: Iterator<Item = T>>(items: I) -> Shared<[T]> {
+        Shared::from(items.collect::<Vec<T>>())
+    }
+}
+
+/// How a pointer to a text or a list looks in memory.
+struct Wide {
+    at: *const u8,
+    len: usize,
+}
+
+/// A `Shared` for a text or a list with `len` parts, which still have to be put at the pointer.
+fn room_for<T, L: ?Sized>(len: usize) -> (*mut T, Shared<L>) {
+    let room = unsafe { ahom_sync_new(size_of::<Counts>() + size_of::<T>() * len) } as *mut Counts;
+    unsafe { room.write(Counts { count: 1, weak: 1 }) };
+    let at = unsafe { room.add(1) } as *mut T;
+    let wide = Wide { at: at as *const u8, len };
+    (at, Shared { at: unsafe { (&wide as *const Wide as *const *const L).read() } })
+}
+
+impl<T: Ord + ?Sized> Ord for Shared<T> {
+    fn cmp(&self, other: &Shared<T>) -> Ordering {
+        self.get().cmp(other.get())
+    }
+}
+
+impl<T: Hash + ?Sized> Hash for Shared<T> {
+    fn hash(&self, h: &mut Hasher) {
+        self.get().hash(h);
+    }
+}
+
+impl<T: Eq + ?Sized> Eq for Shared<T> {
     fn eq(&self, other: &Shared<T>) -> bool {
         self.get() == other.get()
     }

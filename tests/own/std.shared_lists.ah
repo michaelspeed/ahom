@@ -1,0 +1,106 @@
+//# texts_and_lists: run
+use std::sync::Shared;
+use std::collections::HashMap;
+
+fn show<T>(x: &T) -> String
+where
+    T: ?Sized + Display,
+{
+    "{x}"
+}
+
+struct Held<T>
+where
+    T: ?Sized,
+{
+    b: Box<T>,
+}
+
+fn both<T, U>(a: &T, b: &U) -> usize
+where
+    T: ?Sized + AsRef<str>,
+    U: AsRef<str> + ?Sized,
+{
+    a.as_ref().len() + b.as_ref().len()
+}
+
+fn main() {
+    println("{show("a")} {show(&1)} {both("a", "bcd")}");
+    let h: Held<dyn Display> = Held { b: Box::new(3) };
+    println("{h.b}");
+    let s: Shared<str> = Shared::from("abc");
+    let t: Shared<str> = "abc".into();
+    let u: Shared<str> = Shared::from("x".to_string());
+    let l: Shared<[i32]> = Shared::from(Vec::from([1, 2]));
+    let m: Shared<[i32]> = Vec::from([1, 2, 3]).into();
+    let n: Shared<[i32]> = Shared::from([1, 2, 3]);
+    println("{s} {t:?} {u.len()} {l:?} {m.len()} {n.iter().sum::<i32>()} {s == t} {&s[1..]}");
+    let c: Vec<Shared<str>> = ["a", "b"].into_iter().map(Shared::from).collect();
+    println("{c:?}");
+    let mut m: HashMap<Shared<str>, i32> = HashMap::new();
+    m.insert(s.clone(), 1);
+    println("{m[&t]} {s < u} {s.strong_count()}");
+    drop(m);
+    println("{s.strong_count()}");
+    let w: Shared<[String]> = (0..3).map(|i| "s{i}").collect();
+    let w2 = w.clone();
+    drop(w);
+    println("{w2:?} {w2[1]} {w2.iter().map(|s| s.len()).sum::<usize>()}");
+    for x in w2.iter() {
+        print("{x} ");
+    }
+    println("");
+    let e: Shared<[String]> = Vec::new().into();
+    println("{e.is_empty()} {Shared::<str>::from("").len()}");
+    let wk = w2.downgrade();
+    println("{wk.upgrade().map(|w| w.len()):?}");
+    drop(w2);
+    println("{wk.upgrade().is_none()}");
+}
+
+//= a 1 4
+//= 3
+//= abc "abc" 1 [1, 2] 3 6 true bc
+//= ["a", "b"]
+//= 1 true 2
+//= 1
+//= ["s0", "s1", "s2"] s1 6
+//= s0 s1 s2 
+//= true 0
+//= Some(3)
+//= true
+
+//# items_end_once: run
+use std::sync::Shared;
+
+static LOG: std::sync::Lock<Vec<i32>> = std::sync::Lock::new(Vec::new());
+
+fn said() -> Vec<i32> {
+    LOG.with(|l| replace(l, Vec::new()))
+}
+
+struct Loud(i32);
+
+impl Drop for Loud {
+    fn drop(&mut self) {
+        LOG.with(|l| l.push(self.0));
+    }
+}
+
+fn main() {
+    let a: Shared<[Loud]> = Vec::from([Loud(1), Loud(2)]).into();
+    let b = a.clone();
+    drop(a);
+    println("{b.len()} {said():?}");
+    drop(b);
+    println("{said():?}");
+    let wide: Shared<[(u8, i128)]> = Shared::from([(1, 2), (3, -4)]);
+    println("{wide:?}");
+    let empty: Shared<[()]> = Shared::from([(), ()]);
+    println("{empty.len()}");
+}
+
+//= 2 []
+//= [1, 2]
+//= [(1, 2), (3, -4)]
+//= 2

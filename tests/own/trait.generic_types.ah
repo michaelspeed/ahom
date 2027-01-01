@@ -1,0 +1,371 @@
+//# containers: run
+use std::collections::BTreeMap;
+
+trait Family {
+    type Of<T>;
+    fn one<T>(x: T) -> Self::Of<T>;
+    fn map<A, B>(x: Self::Of<A>, f: impl Fn(A) -> B) -> Self::Of<B>;
+}
+
+struct Lists;
+
+struct Choices;
+
+impl Family for Lists {
+    type Of<T> = Vec<T>;
+
+    fn one<T>(x: T) -> Vec<T> {
+        Vec::from([x])
+    }
+
+    fn map<A, B>(x: Vec<A>, f: impl Fn(A) -> B) -> Self::Of<B> {
+        x.into_iter().map(f).collect()
+    }
+}
+
+impl Family for Choices {
+    type Of<U> = Option<U>;
+
+    fn one<T>(x: T) -> Self::Of<T> {
+        Some(x)
+    }
+
+    fn map<A, B>(x: Option<A>, f: impl Fn(A) -> B) -> Option<B> {
+        x.map(f)
+    }
+}
+
+fn twice<F: Family>(n: i32) -> F::Of<String> {
+    let x = F::one(n);
+    let y: F::Of<i64> = F::map::<i32, i64>(x, |n| n as i64 * 2);
+    F::map::<i64, String>(y, |n| "<{n}>")
+}
+
+struct Both<F: Family> {
+    numbers: F::Of<i32>,
+    words: <F as Family>::Of<String>,
+}
+
+fn main() {
+    println("{twice::<Lists>(4):?} {twice::<Choices>(5):?}");
+    let b: Both<Lists> = Both { numbers: Vec::from([1, 2]), words: Lists::one("a".to_string()) };
+    println("{b.numbers:?} {b.words:?}");
+    let c: <Choices as Family>::Of<BTreeMap<u8, char>> = Choices::one(BTreeMap::from([(1, 'x')]));
+    println("{c:?}");
+}
+
+//= ["<8>"] Some("<10>")
+//= [1, 2] ["a"]
+//= Some({1: 'x'})
+
+//# bounds: run
+trait Store {
+    type Cell<T: Clone>: Clone + Debug where T: Debug;
+    fn cell<T: Clone + Debug>(&self, x: T) -> Self::Cell<T>;
+    fn read<T: Clone + Debug>(&self, c: &Self::Cell<T>) -> T;
+}
+
+#[derive(Clone, Debug)]
+struct Plain<T> {
+    held: T,
+}
+
+struct InPlace;
+
+struct Apart;
+
+impl Store for InPlace {
+    type Cell<T: Clone> = Plain<T> where T: Debug;
+
+    fn cell<T: Clone + Debug>(&self, x: T) -> Plain<T> {
+        Plain { held: x }
+    }
+
+    fn read<T: Clone + Debug>(&self, c: &Plain<T>) -> T {
+        c.held.clone()
+    }
+}
+
+impl Store for Apart {
+    type Cell<T: Clone + Debug> = Box<T>;
+
+    fn cell<T: Clone + Debug>(&self, x: T) -> Box<T> {
+        Box::new(x)
+    }
+
+    fn read<T: Clone + Debug>(&self, c: &Box<T>) -> T {
+        (**c).clone()
+    }
+}
+
+fn keep<S: Store>(s: &S, text: &str) -> String {
+    let c = s.cell(text.to_string());
+    let d = c.clone();
+    "{d:?} {s.read(&c)} {s.read::<String>(&d).len()}"
+}
+
+fn shown<S: Store>(s: &S) -> String
+where
+    S::Cell<u8>: Eq,
+{
+    let (a, b) = (s.cell(3u8), s.cell(4u8));
+    "{a == b} {a == a.clone()}"
+}
+
+fn main() {
+    println("{keep(&InPlace, "ab")} {keep(&Apart, "c")} {shown(&Apart)}");
+}
+
+//= Plain { held: "ab" } ab 2 "c" c 1 false true
+
+//# with_references: run
+trait Parser {
+    type Out<T>;
+    fn run<T>(&self, text: &str, found: T) -> Self::Out<T>;
+}
+
+struct Pairs;
+
+impl Parser for Pairs {
+    type Out<T> = (T, usize);
+
+    fn run<T>(&self, text: &str, found: T) -> (T, usize) {
+        (found, text.len())
+    }
+}
+
+fn first<P: Parser>(p: &P, text: &str) -> P::Out<&str> from text {
+    p.run(text, &text[..1])
+}
+
+fn main() {
+    let s = "hello".to_string();
+    let (a, n) = first(&Pairs, &s);
+    println("{a} {n}");
+}
+
+//= h 5
+
+//# held_too_long: error E0408 does not live long enough
+trait Family {
+    type Of<T>;
+    fn one<T>(x: T) -> Self::Of<T>;
+}
+
+struct Lists;
+
+impl Family for Lists {
+    type Of<T> = Vec<T>;
+
+    fn one<T>(x: T) -> Vec<T> {
+        Vec::from([x])
+    }
+}
+
+fn wrap<F: Family>(x: &str) -> F::Of<&str> {
+    F::one(x)
+}
+
+fn main() {
+    let all;
+    {
+        let s = "a".to_string();
+        all = wrap::<Lists>(&s);
+    }
+    println("{all:?}");
+}
+
+//# a_default: run
+trait Plan {
+    type Many<T> = Vec<T>;
+    fn many(&self) -> Self::Many<u8>;
+}
+
+struct A;
+
+struct B;
+
+impl Plan for A {
+    fn many(&self) -> Vec<u8> {
+        Vec::from([1])
+    }
+}
+
+impl Plan for B {
+    type Many<T> = (T, T);
+
+    fn many(&self) -> (u8, u8) {
+        (1, 2)
+    }
+}
+
+fn main() {
+    println("{A.many():?} {B.many():?}");
+}
+
+//= [1] (1, 2)
+
+//# no_arguments: error E0204 expected 1 type argument, found 0
+trait Family {
+    type Of<T>;
+    fn none() -> Self::Of;
+}
+
+fn main() {}
+
+//# other_count: error E0208 gives `Of` 1 type parameter
+trait Family {
+    type Of<T>;
+}
+
+struct A;
+
+impl Family for A {
+    type Of = Vec<u8>;
+}
+
+fn main() {}
+
+//# bound_not_met: error E0205 needs `Not<T>: Clone`
+trait Family {
+    type Of<T>: Clone;
+}
+
+struct A;
+
+struct Not<T>(T);
+
+impl Family for A {
+    type Of<T> = Not<T>;
+}
+
+fn main() {}
+
+//# asks_more: error E0208 the trait does not ask for `T: Clone`
+trait Family {
+    type Of<T>;
+}
+
+struct A;
+
+impl Family for A {
+    type Of<T: Clone> = Vec<T>;
+}
+
+fn main() {}
+
+//# bound_of_an_argument: error E0205 does not have `Clone`
+trait Family {
+    type Of<T: Clone>: Clone;
+    fn one<T>(x: T) -> Self::Of<T>;
+}
+
+struct Not;
+
+fn two<F: Family>() {
+    let a = F::one(Not);
+    let b = a.clone();
+}
+
+fn main() {}
+
+//# no_dyn: error E0205 takes arguments
+trait Family {
+    type Of<T>;
+    fn name(&self) -> String;
+}
+
+fn show(f: &dyn Family) {}
+
+fn main() {}
+
+//# one_type_for_all: error E0204 a different type for each of its arguments
+trait Family {
+    type Of<T>;
+}
+
+fn show<F: Family<Of = u8>>(f: F) {}
+
+fn main() {}
+
+//# through_others: run
+trait Lending {
+    type Item<T> where Self: Sized;
+    fn get<T: Default>(&mut self) -> Option<Self::Item<T>>;
+
+    fn two<T: Default>(&mut self) -> (Option<Self::Item<T>>, Option<Self::Item<T>>) {
+        let a = self.get::<T>();
+        (a, self.get())
+    }
+}
+
+struct C(i32);
+
+impl Lending for C {
+    type Item<T> = Result<T, String> where Self: Sized;
+
+    fn get<T: Default>(&mut self) -> Option<Result<T, String>> {
+        self.0 += 1;
+        if self.0 > 1 { None } else { Some(Ok(T::default())) }
+    }
+}
+
+impl<L: Lending> Lending for Box<L> {
+    type Item<T> = (L::Item<T>, u8);
+
+    fn get<T: Default>(&mut self) -> Option<Self::Item<T>> {
+        let x = (**self).get::<T>()?;
+        Some((x, 7))
+    }
+}
+
+trait Monad {
+    type M<T>;
+    fn bind<A, B, F: Fn(A) -> Self::M<B>>(m: Self::M<A>, f: F) -> Self::M<B>;
+    fn unit<A>(a: A) -> Self::M<A>;
+}
+
+struct Opt;
+
+impl Monad for Opt {
+    type M<T> = Option<T>;
+
+    fn bind<A, B, F: Fn(A) -> Option<B>>(m: Option<A>, f: F) -> Option<B> {
+        m.and_then(f)
+    }
+
+    fn unit<A>(a: A) -> Option<A> {
+        Some(a)
+    }
+}
+
+fn add<M: Monad>(a: M::M<i32>, b: impl Fn() -> M::M<i32>) -> M::M<i32> {
+    M::bind::<i32, i32, _>(a, |x| M::bind::<i32, i32, _>(b(), |y| M::unit(x + y)))
+}
+
+fn main() {
+    let mut c = Box::new(C(0));
+    println("{c.two::<u8>():?}");
+    println("{add::<Opt>(Some(1), || Some(2)):?}");
+    println("{add::<Opt>(Some(1), || None):?}");
+}
+
+//= (Some((Ok(0), 7)), None)
+//= Some(3)
+//= None
+
+//# of_a_reference: error E0408 does not live long enough
+fn walk(x: &Vec<String>) -> <&Vec<String> as IntoIterator>::Iter {
+    x.iter()
+}
+
+fn main() {
+    let it;
+    {
+        let v = Vec::from(["abc".to_string()]);
+        it = walk(&v);
+    }
+    for s in it {
+        println("{s}");
+    }
+}

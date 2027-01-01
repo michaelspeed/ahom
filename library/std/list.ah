@@ -595,13 +595,6 @@ impl<T> Vec<T> {
         self.dedup_by(|a, b| f(a) == f(b));
     }
 
-    /// Adds all items of an iterator.
-    pub fn extend<I: IntoIterator<Item = T>>(&mut self, items: I) {
-        for x in items {
-            self.push(x);
-        }
-    }
-
     /// Moves all items of `other` to the end of this list.
     pub fn append(&mut self, other: &mut Vec<T>) {
         if self.is_empty() {

@@ -906,7 +906,14 @@ impl Flow {
                 for p in &self.ck.fns[*f].opaque {
                     for (name, decl) in &p.assoc {
                         let mut held = self.inst(&[had.clone()], Vec::from([from.to_vec()]));
-                        let given = self.projected(&on, &p.tr, name, &mut held, false);
+                        let given = self.projected(
+                            &on,
+                            &p.tr,
+                            name,
+                            &mut held,
+                            false,
+                            &mut |s, _| s.region(),
+                        );
                         let parts = self.split(args, &to[1..]);
                         let mut inst = self.inst(args, parts);
                         let goal = self.walk(decl, &mut inst, &mut |_, _| to[0]);
@@ -973,7 +980,7 @@ impl Flow {
         let mut inst = self.inst(&[ty.clone()], Vec::from([held.to_vec()]));
         let mut all = Vec::new();
         for (name, _) in assoc {
-            all.extend(self.projected(&on, tr, name, &mut inst, true));
+            all.extend(self.projected(&on, tr, name, &mut inst, true, &mut |s, _| s.region()));
         }
         if all.len() + 1 != slots.len() {
             return false;

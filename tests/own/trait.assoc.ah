@@ -1,0 +1,401 @@
+//# bounds_in_closures: run
+trait Show {
+    fn sh(&self) -> i32 {
+        1
+    }
+}
+
+impl Show for &i32 {}
+
+fn words<I: Iterator>(mut it: I) -> usize
+where
+    I::Item: Show,
+{
+    let f = |x: I::Item| 1;
+    f(it.next().unwrap())
+}
+
+fn words2<I: Iterator>(it: I) -> i32
+where
+    I::Item: Show,
+{
+    let mut m = it.map(|x| 1i32);
+    m.next().unwrap()
+}
+
+fn main() {
+    println("{words([1].iter())}");
+    println("{words2([1].iter())}");
+}
+
+//= 1
+//= 1
+
+//# collections_of_references: run
+use std::collections::BTreeMap;
+
+fn longest<T, I>(it: I) -> usize
+where
+    I: Iterator<Item = &T>,
+    T: AsRef<str>,
+{
+    it.map(|s| s.as_ref().len()).max().unwrap_or(0)
+}
+
+fn total<T: Copy + Add<Output = T> + Default, I: IntoIterator<Item = &T>>(it: I) -> T {
+    let mut t = T::default();
+    for x in it {
+        t = t + *x;
+    }
+    t
+}
+
+fn pairs<K, V, I: IntoIterator<Item = (K, V)>>(it: I) -> Vec<(V, K)> {
+    it.into_iter().map(|(k, v)| (v, k)).collect()
+}
+
+fn nested<T, I, J>(it: I) -> Vec<T>
+where
+    I: IntoIterator<Item = J>,
+    J: IntoIterator<Item = T>,
+{
+    let mut out = Vec::new();
+    for j in it {
+        for x in j {
+            out.push(x);
+        }
+    }
+    out
+}
+
+fn keys<K: Ord + Clone, V>(m: &BTreeMap<K, V>) -> Vec<K> {
+    m.keys().cloned().collect()
+}
+
+fn words<I: Iterator>(it: I) -> String
+where
+    I::Item: Display,
+{
+    it.map(|x| "{x}").collect::<Vec<_>>().join("-")
+}
+
+fn strs<I: Iterator<Item = &str>>(it: I) -> usize {
+    it.map(|s| s.len()).sum()
+}
+
+fn main() {
+    let v = Vec::from(["a".to_string(), "bcd".into()]);
+    println(
+        "{longest(v.iter())} {total(&[1, 2, 3])} {total([1.5].iter())} {pairs([(1, 'a')]):?} {nested([[1, 2], [3, 4]]):?} {words(0..3)} {strs("a bc".split(" "))}",
+    );
+}
+
+//= 3 6 1.5 [('a', 1)] [1, 2, 3, 4] 0-1-2 3
+
+//# of_an_impl: run
+trait Parse {
+    type Item;
+    fn parse(&self, s: &str) -> Option<(Self::Item, usize)>;
+}
+
+struct Word;
+
+impl Parse for Word {
+    type Item = String;
+
+    fn parse(&self, s: &str) -> Option<(String, usize)> {
+        let n = s.find(" ").unwrap_or(s.len());
+        if n == 0 { None } else { Some((s[..n].to_string(), n)) }
+    }
+}
+
+struct Then<P, Q> {
+    p: P,
+    q: Q,
+}
+
+impl<A, B, P: Parse<Item = A>, Q: Parse<Item = B>> Parse for Then<P, Q> {
+    type Item = (A, B);
+
+    fn parse(&self, s: &str) -> Option<((A, B), usize)> {
+        let (a, n) = self.p.parse(s)?;
+        let (b, m) = self.q.parse(&s[n + 1..])?;
+        Some(((a, b), n + 1 + m))
+    }
+}
+
+struct Mapped<P, F> {
+    p: P,
+    f: F,
+}
+
+impl<A, B, P, F> Parse for Mapped<P, F>
+where
+    P: Parse<Item = A>,
+    F: Fn(A) -> B,
+{
+    type Item = B;
+
+    fn parse(&self, s: &str) -> Option<(B, usize)> {
+        let (a, n) = self.p.parse(s)?;
+        Some(((self.f)(a), n))
+    }
+}
+
+impl<T, P: Parse<Item = T>> Then<P, P> {
+    fn both(&self, s: &str) -> Vec<T> {
+        match self.parse(s) {
+            Some(((a, b), _)) => Vec::from([a, b]),
+            None => Vec::new(),
+        }
+    }
+}
+
+fn mapped<A, B, P: Parse<Item = A>, F: Fn(A) -> B>(p: P, f: F) -> Mapped<P, F> {
+    Mapped { p, f }
+}
+
+fn run<T, P: Parse<Item = T>>(p: &P, s: &str) -> T {
+    p.parse(s).unwrap().0
+}
+
+struct Keeper<F> {
+    f: F,
+}
+
+trait Make {
+    fn make(&self) -> String;
+}
+
+impl<U: Display, F: Fn() -> U> Make for Keeper<F> {
+    fn make(&self) -> String {
+        "<{(self.f)()}>"
+    }
+}
+
+fn main() {
+    let p = mapped(Then { p: Word, q: Word }, |(a, b)| a.len() * 10 + b.len());
+    println("{run(&p, "abc de")} {Then { p: Word, q: Word }.both("x y"):?}");
+    let q = Mapped { p: Word, f: |w: String| w.len() };
+    println("{q.parse("four x"):?}");
+    println("{Keeper { f: || 4 }.make()} {Keeper { f: || "a" }.make()}");
+    let b: Vec<Box<dyn Make>> = Vec::from([Box::new(Keeper { f: || 1.5 })]);
+    println("{b[0].make()}");
+}
+
+//= 32 ["x", "y"]
+//= Some((4, 4))
+//= <4> <a>
+//= <1.5>
+
+//# found_by_a_call: run
+struct M<I, F> {
+    i: I,
+    f: F,
+}
+
+impl<I: Iterator, U, F: FnMut(I::Item) -> U> Iterator for M<I, F> {
+    type Item = U;
+
+    fn next(&mut self) -> Option<U> {
+        let x = self.i.next()?;
+        Some((self.f)(x))
+    }
+}
+
+fn words<I: Iterator>(it: I) -> i32 {
+    let mut m = M { i: it, f: |x| 1 };
+    m.next().unwrap()
+}
+
+fn main() {
+    println("{words([1].iter())}");
+}
+
+//= 1
+
+//# in_generic_code: run
+trait Parse {
+    type Item;
+    fn parse(&self) -> Self::Item;
+}
+
+struct Lit<T> {
+    x: T,
+}
+
+impl<T: Clone> Parse for Lit<T> {
+    type Item = T;
+
+    fn parse(&self) -> T {
+        self.x.clone()
+    }
+}
+
+struct Two<P> {
+    p: P,
+}
+
+trait Twice {
+    type Out;
+    fn twice(&self) -> Self::Out;
+}
+
+impl<T, P: Parse<Item = T>> Twice for Two<P> {
+    type Out = (T, T);
+
+    fn twice(&self) -> (T, T) {
+        (self.p.parse(), self.p.parse())
+    }
+}
+
+fn g<P: Parse>(p: P) -> (P::Item, P::Item) {
+    let t = Two { p };
+    t.twice()
+}
+
+fn h(s: &str) -> (&str, &str) {
+    Two { p: Lit { x: s } }.twice()
+}
+
+fn main() {
+    println("{g(Lit { x: "a" }):?}");
+    let s = "zz".to_string();
+    println("{h(&s):?}");
+}
+
+//= ("a", "a")
+//= ("zz", "zz")
+
+//# borrowed_through_it: error E0408 does not live long enough
+trait Parse {
+    type Item;
+    fn parse(&self) -> Self::Item;
+}
+
+struct Lit<T> {
+    x: T,
+}
+
+impl<T: Clone> Parse for Lit<T> {
+    type Item = T;
+
+    fn parse(&self) -> T {
+        self.x.clone()
+    }
+}
+
+struct Two<P> {
+    p: P,
+}
+
+trait Twice {
+    type Out;
+    fn twice(&self) -> Self::Out;
+}
+
+impl<T, P: Parse<Item = T>> Twice for Two<P> {
+    type Out = (T, T);
+
+    fn twice(&self) -> (T, T) {
+        (self.p.parse(), self.p.parse())
+    }
+}
+
+fn main() {
+    let r;
+    {
+        let s = "zz".to_string();
+        r = Two { p: Lit { x: &s[..] } }.twice();
+    }
+    println("{r:?}");
+}
+
+//# borrowed_by_a_closure: error E0408 does not live long enough
+trait Get {
+    type Out;
+    fn get(&self) -> Self::Out;
+}
+
+struct Keep<F> {
+    f: F,
+}
+
+impl<U, F: Fn() -> U> Get for Keep<F> {
+    type Out = U;
+
+    fn get(&self) -> U {
+        (self.f)()
+    }
+}
+
+fn main() {
+    let r;
+    {
+        let s = "zz".to_string();
+        let t = &s;
+        r = Keep { f: move || t.as_str() }.get();
+    }
+    println("{r:?}");
+}
+
+//# kept_through_it: error E0408 does not live long enough
+trait Parse {
+    type Item;
+    fn parse(&self) -> Self::Item;
+}
+
+struct Lit<T> {
+    x: T,
+}
+
+impl<T: Clone> Parse for Lit<T> {
+    type Item = T;
+
+    fn parse(&self) -> T {
+        self.x.clone()
+    }
+}
+
+struct Two<P> {
+    p: P,
+    n: i32,
+}
+
+impl<T, P: Parse<Item = T>> Two<P> {
+    fn one(&self) -> T {
+        self.p.parse()
+    }
+
+    fn put(&self, v: &mut Vec<T>) {
+        v.push(self.p.parse());
+    }
+}
+
+fn main() {
+    let mut v = Vec::new();
+    {
+        let s = "zz".to_string();
+        Two { p: Lit { x: &s[..] }, n: 1 }.put(&mut v);
+    }
+    println("{v:?}");
+}
+
+//# nothing_tells: error E0202 `U` does not appear in `S<F>`
+struct S<F> {
+    f: F,
+}
+
+trait Run {
+    fn run(&self);
+}
+
+impl<U, F: Fn(U)> Run for S<F> {
+    fn run(&self) {}
+}
+
+fn main() {}
+
+//# equal_sign: error E0002 takes bounds, and no `==`
+fn c<P: Iterator>(x: P) where P::Item == i32 {}
+fn main() {}

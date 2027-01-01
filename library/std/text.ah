@@ -1210,6 +1210,14 @@ impl<T: Piece> Piece for &T {
     }
 }
 
+impl<P: Piece> Extend<P> for String {
+    fn extend<I: IntoIterator<Item = P>>(&mut self, items: I) {
+        for x in items {
+            x.add_to(self);
+        }
+    }
+}
+
 /// `contains` with a pattern that is no text.
 pub fn holds<P: Pattern>(text: &str, by: P) -> bool {
     let mut by = by;

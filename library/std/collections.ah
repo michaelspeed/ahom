@@ -388,13 +388,6 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
         }
     }
 
-    /// Sets the values of several keys.
-    pub fn extend<I: IntoIterator<Item = (K, V)>>(&mut self, entries: I) {
-        for (k, v) in entries {
-            self.insert(k, v);
-        }
-    }
-
     fn add(&mut self, hash: u64, key: K, value: V) {
         // Gaps count as well, because their slots are still in the way.
         if self.items.len() >= self.room {
@@ -886,12 +879,6 @@ impl<T: Hash + Eq> HashSet<T> {
         out.into_iter()
     }
 
-    pub fn extend<I: IntoIterator<Item = T>>(&mut self, items: I) {
-        for x in items {
-            self.insert(x);
-        }
-    }
-
     /// Keeps the values for which `f` holds.
     pub fn retain<F: FnMut(&T) -> bool>(&mut self, mut f: F) {
         self.map.retain(|x, _| f(x));
@@ -1045,13 +1032,6 @@ impl<K: Ord, V> BTreeMap<K, V> {
         let mut out = BTreeMap::new();
         out.extend(entries);
         out
-    }
-
-    /// Sets the values of several keys.
-    pub fn extend<I: IntoIterator<Item = (K, V)>>(&mut self, entries: I) {
-        for (k, v) in entries {
-            self.insert(k, v);
-        }
     }
 
     /// The part and the place in it where a key is, or where it belongs.
@@ -1649,12 +1629,6 @@ impl<T: Ord> BTreeSet<T> {
         out
     }
 
-    pub fn extend<I: IntoIterator<Item = T>>(&mut self, items: I) {
-        for x in items {
-            self.insert(x);
-        }
-    }
-
     pub fn contains(&self, x: &T) -> bool {
         self.map.contains_key(x)
     }
@@ -1829,12 +1803,6 @@ impl<T> VecDeque<T> {
         let mut out = VecDeque::new();
         out.extend(items);
         out
-    }
-
-    pub fn extend<I: IntoIterator<Item = T>>(&mut self, items: I) {
-        for x in items {
-            self.push_back(x);
-        }
     }
 
     pub fn len(&self) -> usize {
@@ -2190,12 +2158,6 @@ impl<T: Ord> BinaryHeap<T> {
         out
     }
 
-    pub fn extend<I: IntoIterator<Item = T>>(&mut self, items: I) {
-        for x in items {
-            self.push(x);
-        }
-    }
-
     pub fn push(&mut self, x: T) {
         let mut at = self.items.len();
         self.items.push(x);
@@ -2455,6 +2417,14 @@ impl<K: Hash + Eq, V> Extend<(K, V)> for HashMap<K, V> {
     }
 }
 
+impl<K: Hash + Eq + Copy, V: Copy> Extend<(&K, &V)> for HashMap<K, V> {
+    fn extend<I: IntoIterator<Item = (&K, &V)>>(&mut self, items: I) {
+        for (k, v) in items {
+            self.insert(*k, *v);
+        }
+    }
+}
+
 /// The values that both have: `&a & &b`.
 impl<T: Hash + Eq + Clone> BitAnd<&HashSet<T>> for &HashSet<T> {
     type Output = HashSet<T>;
@@ -2535,10 +2505,26 @@ impl<T: Hash + Eq> Extend<T> for HashSet<T> {
     }
 }
 
+impl<T: Copy + Hash + Eq> Extend<&T> for HashSet<T> {
+    fn extend<I: IntoIterator<Item = &T>>(&mut self, items: I) {
+        for x in items {
+            self.insert(*x);
+        }
+    }
+}
+
 impl<K: Ord, V> Extend<(K, V)> for BTreeMap<K, V> {
     fn extend<I: IntoIterator<Item = (K, V)>>(&mut self, items: I) {
         for (k, v) in items {
             self.insert(k, v);
+        }
+    }
+}
+
+impl<K: Ord + Copy, V: Copy> Extend<(&K, &V)> for BTreeMap<K, V> {
+    fn extend<I: IntoIterator<Item = (&K, &V)>>(&mut self, items: I) {
+        for (k, v) in items {
+            self.insert(*k, *v);
         }
     }
 }
@@ -2551,6 +2537,14 @@ impl<T: Ord> Extend<T> for BTreeSet<T> {
     }
 }
 
+impl<T: Copy + Ord> Extend<&T> for BTreeSet<T> {
+    fn extend<I: IntoIterator<Item = &T>>(&mut self, items: I) {
+        for x in items {
+            self.insert(*x);
+        }
+    }
+}
+
 impl<T> Extend<T> for VecDeque<T> {
     fn extend<I: IntoIterator<Item = T>>(&mut self, items: I) {
         for x in items {
@@ -2559,10 +2553,26 @@ impl<T> Extend<T> for VecDeque<T> {
     }
 }
 
+impl<T: Copy> Extend<&T> for VecDeque<T> {
+    fn extend<I: IntoIterator<Item = &T>>(&mut self, items: I) {
+        for x in items {
+            self.push_back(*x);
+        }
+    }
+}
+
 impl<T: Ord> Extend<T> for BinaryHeap<T> {
     fn extend<I: IntoIterator<Item = T>>(&mut self, items: I) {
         for x in items {
             self.push(x);
+        }
+    }
+}
+
+impl<T: Copy + Ord> Extend<&T> for BinaryHeap<T> {
+    fn extend<I: IntoIterator<Item = &T>>(&mut self, items: I) {
+        for x in items {
+            self.push(*x);
         }
     }
 }

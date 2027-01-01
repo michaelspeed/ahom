@@ -586,9 +586,14 @@ impl Parser {
             "type" => {
                 self.bump();
                 let name = self.ident()?;
-                let generics = self.generics()?;
+                let mut generics = self.generics()?;
                 let bounds = if self.eat(":") { self.bounds()? } else { Vec::new() };
                 let ty = if self.eat("=") { Some(self.ty()?) } else { None };
+                // `where T: Clone` is about a type parameter, and anything else a refinement.
+                let of_type = self.name_at(1) || self.word_at(1, "Self");
+                if self.at_word("where") && of_type && self.nth_at(2, ":") {
+                    self.wheres(&mut generics)?;
+                }
                 let refinement = if self.eat_word("where") { Some(self.expr()?) } else { None };
                 self.expect(";")?;
                 Ok(ItemKind::TypeAlias(TypeItem { name, generics, bounds, ty, refinement }))
@@ -912,8 +917,19 @@ impl Parser {
         if self.eat_word("where") {
             while !self.at("{{") && !self.at(";") && !self.at("(") {
                 let ty = self.ty()?;
-                self.expect(":")?;
-                generics.wheres.push((ty, self.bounds()?));
+                if self.at("==") || self.at("=") {
+                    let message = "a `where` clause takes bounds, and no `==`";
+                    let help = "write `P: Parse<Item = T>` for what an associated type is";
+                    let d = Diagnostic::error("E0002", self.span(), message).help(help);
+                    self.diags.push(d);
+                    self.bump();
+                    self.ty()?;
+                } else {
+                    self.expect(":")?;
+                    let bounds = self.bounds()?;
+                    self.any_size(&ty, &bounds, generics);
+                    generics.wheres.push((ty, bounds));
+                }
                 if !self.eat(",") {
                     break;
                 }
@@ -922,11 +938,31 @@ impl Parser {
         Ok(())
     }
 
+    /// Notes what `where T: ?Sized` says about a parameter that the same item declares.
+    fn any_size(&mut self, ty: &Type, bounds: &[Type], generics: &mut Generics) {
+        let Some(b) = bounds.iter().find(|b| b.is_unsized()) else { return };
+        let name = match &ty.kind {
+            TypeKind::Path(p) if p.segments.len() == 1 => p.segments[0].ident.name.clone(),
+            _ => String::new(),
+        };
+        match generics.params.iter_mut().find(|p| p.name.name == name) {
+            Some(p) => p.unsized = true,
+            None => {
+                let message = "`?Sized` belongs where a type parameter is declared";
+                self.diags.push(Diagnostic::error("E0002", b.span, message));
+            }
+        }
+    }
+
     fn bounds(&mut self) -> Res<Vec<Type>> {
         let mut out = Vec::new();
         loop {
             if self.at_lifetime() {
                 self.lifetime();
+            } else if self.at("?") {
+                let lo = self.bump();
+                self.expect_word("Sized")?;
+                out.push(Type { kind: TypeKind::Unsized, span: self.from(lo) });
             } else {
                 out.push(self.ty()?);
             }
@@ -1141,9 +1177,10 @@ impl Parser {
         self.expect("::")?;
         let ident = self.ident()?;
         let mut args = Vec::new();
-        if !in_type && self.at("::") && self.nth_at(1, "<") {
-            self.bump();
-            self.bump();
+        let next = if self.at("::") { 1 } else { 0 };
+        if (in_type || next == 1) && (self.nth_at(next, "<") || self.two_opened(next)) {
+            self.eat("::");
+            self.expect("<")?;
             args = self.generic_args()?;
         }
         Ok((on, tr, Segment { ident, args }))
@@ -1266,7 +1303,7 @@ impl Parser {
             TypeKind::Tuple(tys)
         } else if self.at("<") || self.at("<<") {
             let (on, tr, name) = self.of_type(true)?;
-            TypeKind::Of(on, tr, name.ident)
+            TypeKind::Of(on, tr, name)
         } else if self.eat("!") {
             TypeKind::Never
         } else if self.eat_word("_") {

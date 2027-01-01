@@ -322,11 +322,7 @@ impl Gen {
         if self.is_plain(ty) {
             return self.copy_value(At::Mem(from, 0), At::Mem(to, 0), ty);
         }
-        let own = match ty {
-            Ty::Iter(_) => false,
-            _ => has_code(ty),
-        };
-        if own {
+        if has_code(ty) {
             let id = self.cx.glue(Glue::Copy, ty);
             self.b.call(id, None, &[from, to]);
         } else {
@@ -355,6 +351,35 @@ impl Gen {
                 let (q, len) = (self.b.load(Type::I64, from, 0), self.b.load(Type::I64, from, 16));
                 let p = self.copy_items(of, q, len);
                 list(self, p, len);
+            }
+            Ty::Iter(of) => {
+                let (lends, owns) = (self.b.create_block(), self.b.create_block());
+                let done = self.b.create_block();
+                let mode = self.b.load(Type::I64, from, 40);
+                let one = self.int(1);
+                let bit = self.b.band(mode, one);
+                self.b.brif(bit, lends, owns);
+                self.b.switch_to_block(lends);
+                self.copy(At::Mem(from, 0), At::Mem(to, 0), 48);
+                self.b.jump(done, None);
+                // Only the items that are left are copied.
+                self.b.switch_to_block(owns);
+                let q = self.b.load(Type::I64, from, 0);
+                let (
+                    start,
+                    end,
+                ) = (self.b.load(Type::I64, from, 16), self.b.load(Type::I64, from, 24));
+                let size = self.size(of) as i64;
+                let skipped = self.b.imul_imm(start, size);
+                let (first, count) = (self.b.iadd(q, skipped), self.b.isub(end, start));
+                let p = self.copy_items(of, first, count);
+                let zero = self.int(0);
+                let stride = self.b.load(Type::I64, from, 32);
+                for (i, v) in [p, count, zero, count, stride, mode].into_iter().enumerate() {
+                    self.b.store(v, to, i as i32 * 8);
+                }
+                self.b.jump(done, None);
+                self.b.switch_to_block(done);
             }
             Ty::Array(of, n) => {
                 let n = self.int(n.len().unwrap() as i64);

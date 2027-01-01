@@ -3326,6 +3326,14 @@ impl<T> Extend<T> for Vec<T> {
     }
 }
 
+impl<T: Copy> Extend<&T> for Vec<T> {
+    fn extend<I: IntoIterator<Item = &T>>(&mut self, items: I) {
+        for x in items {
+            self.push(*x);
+        }
+    }
+}
+
 impl<T> Option<T> {
     /// What `f` makes of the value, or the default one without a value.
     pub fn map_or_default<U: Default, F: FnOnce(T) -> U>(self, f: F) -> U {
