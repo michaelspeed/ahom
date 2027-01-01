@@ -115,7 +115,11 @@ fn names(text: &str, name: &str) -> bool {
     let mut from = 0;
     while let Some(i) = text[from..].find(name) {
         let (lo, hi) = (from + i, from + i + name.len());
-        let before = text[..lo].chars().last();
+        // Only a letter that is not plain ASCII takes a look at all the text before it.
+        let before = match text[..lo].as_bytes().last() {
+            Some(b) if *b < 128 => Some(*b as char),
+            _ => text[..lo].chars().last(),
+        };
         let after = text[hi..].chars().next();
         if !before.is_some_and(part) && !after.is_some_and(part) {
             return true;
@@ -206,9 +210,11 @@ pub fn check(std: &Library, map: &mut SourceMap, root: &File, how: Options) -> C
     let mut names = Vec::new();
     let mut texts = Vec::from([(id, std.prelude.as_str())]);
     // Files have the order in which the prelude names them.
-    let mut modules: Vec<&(String, String)> = std.modules.iter().collect();
-    modules.sort_by_key(|m| std.prelude.find("pub mod {m.0};"));
-    for (name, text) in modules {
+    let place = |m: &(String, String)| std.prelude.find("pub mod {m.0};");
+    let all = std.modules.iter().map(|m| (place(m), m));
+    let mut modules: Vec<(Option<usize>, &(String, String))> = all.collect();
+    modules.sort_by_key(|m| m.0);
+    for (_, (name, text)) in modules {
         if wanted.as_ref().is_none_or(|w| w.contains(name)) {
             names.push(name.clone());
             texts.push((map.add("<std::{name}>", text.clone()), text.as_str()));

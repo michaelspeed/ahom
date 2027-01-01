@@ -768,6 +768,8 @@ impl Checker {
         self.diags.retain(|d| d.is_error() || !others.contains(&d.span.file));
         let notes = self.notes.take().map_or(Notes::default(), |n| n.into_inner());
         let public = self.offer.map_or(Vec::new(), |std| self.public(std));
+        // There is much to give back, which goes faster with several tasks.
+        crate::parallel::each(take(&mut self.fns), 64, |f| drop(f));
         Checked { program, diags: self.diags, notes, public }
     }
 

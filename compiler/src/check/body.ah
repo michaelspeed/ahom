@@ -1329,7 +1329,7 @@ impl Body {
                         ).help("end it with `return`, `break`, `continue` or `panic(..)`");
                         self.ck.diags.push(d);
                     }
-                    e
+                    Box::new(e)
                 });
                 let mut names = Vec::new();
                 let pat = self.pattern(pat, &ty, &mut names);
@@ -2153,7 +2153,7 @@ impl Body {
                         s.next_loop_expr(id, pat, iter, body, span)
                     } else {
                         let (iter, body) = (Box::new(iter), Box::new(body));
-                        mk(ExprKind::For { id, pat, iter, body }, Ty::unit(), span)
+                        mk(ExprKind::For { id, pat: Box::new(pat), iter, body }, Ty::unit(), span)
                     };
                     if stmts.is_empty() {
                         return e;
@@ -2300,7 +2300,7 @@ impl Body {
                     let mut names = Vec::new();
                     let p = self.pattern(p, &ty, &mut names);
                     self.bind_names(names);
-                    mk(ExprKind::Let(p, Box::new(e)), Ty::Bool, span)
+                    mk(ExprKind::Let(Box::new(p), Box::new(e)), Ty::Bool, span)
                 }
             };
             out = Some(match out {

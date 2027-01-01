@@ -61,8 +61,17 @@ pub fn grow(l: *mut List, more: usize, size: usize, align: usize) {
         if cap.wrapping_sub(len) >= more || size == 0 {
             return;
         }
-        // The least that the system gives is 16 bytes.
-        let mut new = if cap < 2 { if size == 1 { 16 } else { 4 } } else { cap * 2 };
+        // The least that the system gives is 16 bytes. Most lists of large items stay short.
+        let first = if size == 1 {
+            16
+        } else if size < 64 {
+            4
+        } else if size < 128 {
+            2
+        } else {
+            1
+        };
+        let mut new = if cap * 2 < first { first } else { cap * 2 };
         if new < len + more {
             new = len + more;
         }

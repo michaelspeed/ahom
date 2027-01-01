@@ -546,7 +546,7 @@ impl Body {
             let state = Pat { kind: PatKind::Tuple(pats), ty: args[0].clone(), span };
             let kind = PatKind::Variant(OPTION, 1, Vec::from([state]));
             let pat = Pat { kind, ty: fields[0].clone(), span };
-            stmts.push(Stmt::Let { pat, init: field(0), els: Some(stop) });
+            stmts.push(Stmt::Let { pat, init: field(0), els: Some(Box::new(stop)) });
             return;
         }
         let pats: Vec<
@@ -581,7 +581,7 @@ impl Body {
         stmts.push(Stmt::Let {
             pat: pat(PatKind::Variant(OPTION, 1, Vec::from([state])), &fields[0]),
             init: mk(taken, fields[0].clone(), span),
-            els: Some(stop),
+            els: Some(Box::new(stop)),
         });
         let set = ExprKind::Assign(None, Box::new(field(0)), Box::new(back));
         self.later_on(mk(set, Ty::unit(), span), stmts);

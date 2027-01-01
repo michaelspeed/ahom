@@ -199,12 +199,12 @@ pub enum ExprKind {
     ToDyn(Box<Expr>, usize),
     Block(Vec<Stmt>, Option<Box<Expr>>),
     /// Tests a pattern, and binds its names when it matches.
-    Let(Pat, Box<Expr>),
+    Let(Box<Pat>, Box<Expr>),
     If(Box<Expr>, Box<Expr>, Option<Box<Expr>>),
     Match(Box<Expr>, Vec<Arm>),
     Loop(LoopId, Box<Expr>),
     While(LoopId, Box<Expr>, Box<Expr>),
-    For { id: LoopId, pat: Pat, iter: Box<Expr>, body: Box<Expr> },
+    For { id: LoopId, pat: Box<Pat>, iter: Box<Expr>, body: Box<Expr> },
     /// Starts counting the turns of a loop that has a `decreases`.
     LoopStart(LocalId),
     LoopCheck(Box<LoopCheck>),
@@ -390,7 +390,7 @@ pub struct ClosureCode {
 
 #[derive(Clone, Debug)]
 pub enum Stmt {
-    Let { pat: Pat, init: Expr, els: Option<Expr> },
+    Let { pat: Pat, init: Expr, els: Option<Box<Expr>> },
     /// A `let` without a value.
     Declare { local: LocalId, mutable: bool, span: Span },
     Expr(Expr),
