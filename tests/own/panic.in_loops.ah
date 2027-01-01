@@ -1,0 +1,27 @@
+//# what_came_before_stays: run
+use std::sync::{Atomic, Shared, catch_panic};
+
+fn add(seen: &Atomic<usize>, list: &[u64], n: usize) -> u64 {
+    let mut sum = 0u64;
+    for i in 0..n {
+        seen.store(i + 1);
+        sum += list[i];
+    }
+    sum
+}
+
+fn main() {
+    let seen = Shared::new(Atomic::new(0usize));
+    let list: Vec<u64> = Vec::from([5, 6, 7]);
+    for n in 2..6 {
+        seen.get().store(0);
+        let (a, b) = (seen.clone(), list.clone());
+        let sum = catch_panic(|| add(a.get(), &b, n)).unwrap_or(99);
+        println("{n}: {sum}, {seen.get().load()} turns");
+    }
+}
+
+//= 2: 11, 2 turns
+//= 3: 18, 3 turns
+//= 4: 99, 4 turns
+//= 5: 99, 4 turns

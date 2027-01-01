@@ -6,7 +6,7 @@ use crate::check::repeat;
 use crate::native::code::{Block, DEEP, IntCC, FloatCC, Type, Value, Two};
 use crate::native::data::{dyn_call, param_types, refuse};
 use crate::native::frame::{At, End, Gen, Known, Loop, Place, Want};
-use crate::native::layout::{is_unsized, reg};
+use crate::native::layout::{is_unsized, kind, reg};
 use crate::check::tir::{BinOp, Bind, Expr, ExprKind, Stmt, TextPart, UnOp};
 use crate::check::ty::{IntTy, Ty};
 use crate::source::Span;
@@ -269,6 +269,11 @@ impl Gen {
             }
             k if k.is_place() => {
                 let p = self.place(e)?;
+                if let Some(r) = reg(&e.ty) {
+                    let v = self.load(p.at, r);
+                    self.b.mark(kind_at(e));
+                    return Ok(self.give(v, want));
+                }
                 return Ok(self.read(p.at, &e.ty, e.moves, want));
             }
             _ => {}
@@ -556,6 +561,9 @@ impl Gen {
                 self.field(p, &inner.ty, 0, *i)
             }
             ExprKind::Deref(inner) => {
+                if let Ty::Ptr(..) = &inner.ty {
+                    self.b.raw = true;
+                }
                 let p = self.place(inner)?;
                 self.target(p.at, &e.ty)
             }
@@ -982,13 +990,16 @@ impl Gen {
             let v = self.scalar(value, r)?;
             let p = self.place(place)?;
             self.store(p.at, v);
+            self.b.mark(kind_at(place));
             return Ok(());
         };
         let v = self.operand(value)?;
         let p = self.place(place)?;
         let old = self.load(p.at, r);
+        self.b.mark(kind_at(place));
         let v = self.arith(op, ty, old, v, span);
         self.store(p.at, v);
+        self.b.mark(kind_at(place));
         Ok(())
     }
 
@@ -1604,5 +1615,21 @@ impl Gen {
         let (at, ty) = self.peel(v);
         let len = if ty == Ty::String { 16 } else { 8 };
         (self.load(at, Type::I64), self.load(at.add(len), Type::I64))
+    }
+}
+
+/// What is at a place, as in `LIST`. Raw pointers may lead to anything.
+fn kind_at(place: &Expr) -> u32 {
+    let mut at = place;
+    loop {
+        at = match &at.kind {
+            ExprKind::Field(inner, _) | ExprKind::Index(inner, _) | ExprKind::Deref(inner) => {
+                if let Ty::Ptr(..) = &inner.ty {
+                    return 0;
+                }
+                inner
+            }
+            _ => return kind(&place.ty),
+        };
     }
 }

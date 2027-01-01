@@ -2,7 +2,7 @@
 
 use crate::check::with_sign;
 use crate::native::low;
-use crate::native::code::{Block, IntCC, Type, Value};
+use crate::native::code::{Block, IntCC, LIST, Type, Value};
 use crate::native::expr::Res;
 use crate::native::frame::{At, End, Gen, Loop, Place, Want};
 use crate::native::layout::{is_unsized, reg};
@@ -26,7 +26,13 @@ impl Gen {
         match ty {
             Ty::Array(t, n) => (self.addr(p.at), self.int(n.len().unwrap() as i64), t),
             Ty::Slice(t) => (self.addr(p.at), p.meta.expect("a slice has a length"), t),
-            Ty::Vec(t) => (self.load(p.at, Type::I64), self.load(p.at.add(16), Type::I64), t),
+            Ty::Vec(t) => {
+                let first = self.load(p.at, Type::I64);
+                self.b.mark(LIST);
+                let len = self.load(p.at.add(16), Type::I64);
+                self.b.mark(LIST);
+                (first, len, t)
+            }
             _ => panic("not a list: {ty:?}"),
         }
     }

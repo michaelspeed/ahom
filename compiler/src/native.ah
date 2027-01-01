@@ -1,6 +1,7 @@
 //! Makes a native program from a checked one: machine code, in an object file that a linker puts
 //! together with the runtime.
 
+pub mod ahead;
 pub mod alloc;
 pub mod arm64;
 pub mod builtins;

@@ -6,12 +6,27 @@
 
 use crate::check::repeat;
 use std::collections::HashMap;
+use crate::native::ahead::ahead;
 use crate::native::low;
 use crate::native::arm64::{pattern, quick};
 use crate::native::reach::{self, Reach, opposite};
-use crate::native::code::{Block, Code, DEEP, IntCC, One, Op, Step, Two, Type, Value, compare};
+use crate::native::code::{
+    Block,
+    Code,
+    DEEP,
+    IntCC,
+    KINDS,
+    One,
+    Op,
+    Step,
+    Two,
+    Type,
+    Value,
+    compare,
+};
 
 pub fn improve(code: &mut Code) {
+    code.unmark();
     shallow(code);
     settle(code);
     simplify(code);
@@ -49,17 +64,28 @@ pub fn improve(code: &mut Code) {
 /// What only makes sense for code that no other code takes in any more, and that is not improved
 /// again: after this, values may be written in more than one place.
 pub fn finish(code: &mut Code) {
-    hoist(code);
+    code.unmark();
+    let order = forwards(code);
+    let loops = has_loop(code, &order);
+    if loops {
+        if ahead(code, &order) {
+            simplify(code);
+            sweep(code);
+            merge(code);
+        }
+        hoist(code);
+    }
     addresses(code);
     sweep(code);
     through(code);
     choose(code);
-    turn(code);
+    if loops {
+        turn(code);
+    }
 }
 
-/// Takes one of two numbers where a jump would leave out a single cheap step. Processors guess where
-/// a jump goes, and lose time when they are wrong.
-fn choose(code: &mut Code) {
+/// How many ways lead to each block.
+fn ways(code: &Code) -> Vec<u32> {
     let mut ways = repeat(&(0 as u32), code.blocks.len());
     for steps in &code.blocks {
         for n in after(steps) {
@@ -68,28 +94,39 @@ fn choose(code: &mut Code) {
             }
         }
     }
+    ways
+}
+
+/// Takes one of two numbers where a jump would leave out a single cheap step. Processors guess where
+/// a jump goes, and lose time when they are wrong.
+fn choose(code: &mut Code) {
+    let ways = ways(code);
     for b in 0..code.blocks.len() {
         let steps = &code.blocks[b];
         let n = steps.len();
         let Some(Op::Branch(on, yes, no)) = steps.last().map(|s| &s.op) else { continue };
+        let (on, yes, no) = (*on, *yes, *no);
+        if count(code, &ways, b, (on, yes, no)) {
+            continue;
+        }
+        let steps = &code.blocks[b];
         // The question has to be the step before, so that both become one.
-        if n < 2 || steps[n - 2].out != Some(*on) {
+        if n < 2 || steps[n - 2].out != Some(on) {
             continue;
         }
         let Op::Int(..) = &steps[n - 2].op else { continue };
-        let on = *on;
         let goes = |from: Block, to: Block| match code.blocks[from.0 as usize].last() {
             Some(Step { op: Op::Jump(n), .. }) => ways[from.0 as usize] == 1 && *n == to,
             _ => false,
         };
-        let (side, rest) = if goes(*yes, *no) {
-            (*yes, *no)
-        } else if goes(*no, *yes) {
-            (*no, *yes)
+        let (side, rest) = if goes(yes, no) {
+            (yes, no)
+        } else if goes(no, yes) {
+            (no, yes)
         } else {
             continue;
         };
-        let first = side == *yes;
+        let first = side == yes;
         let own = &code.blocks[side.0 as usize];
         let (cheap, out) = match own.len() {
             2 => match (&own[0].op, own[0].out) {
@@ -225,6 +262,77 @@ fn three(code: &mut Code) {
     for (b, i, op) in new {
         code.blocks[b][i].op = op;
     }
+}
+
+/// Counts without a jump: `if a < b { n += 1; }` adds the answer to `n`. The check of the sum stays,
+/// and says nothing new for 0. Says whether block `b` ends with such a question.
+fn count(code: &mut Code, ways: &[u32], b: usize, way: (Value, Block, Block)) -> bool {
+    let (on, yes, no) = way;
+    let plus = |side: Block, rest: Block| -> Option<(Value, usize)> {
+        let (side, rest) = (side.0 as usize, rest.0 as usize);
+        let [sum, over, last] = &code.blocks[side][..] else { return None };
+        let (Op::Two(op, n, one), Op::Over(_, _, _, _, v)) = (&sum.op, &over.op) else {
+            return None;
+        };
+        let Op::Branch(q, bad, then) = &last.op else { return None };
+        let then = then.0 as usize;
+        let [back, on] = &code.blocks[then][..] else { return None };
+        let goes = match (&back.op, &on.op) {
+            (
+                Op::One(One::Copy, x),
+                Op::Jump(to),
+            ) => { sum.out == Some(*x) && back.out == Some(*n) && to.0 as usize == rest }
+            _ => false,
+        };
+        let fits = goes
+            && (*op == Two::Add || *op == Two::Sub)
+            && code.known(*one) == Some(1)
+            && sum.out == Some(*v)
+            && over.out == Some(*q)
+            && code.stops(bad.0 as usize)
+            && ways[side] == 1
+            && ways[then] == 1;
+        if fits { Some((*n, side)) } else { None }
+    };
+    let (side, n, first) = if let Some((n, side)) = plus(yes, no) {
+        (side, n, true)
+    } else if let Some((n, side)) = plus(no, yes) {
+        (side, n, false)
+    } else {
+        return false;
+    };
+    // The same question again is a part of the step, and the old one goes away.
+    let op = match code.blocks[b].iter().rev().nth(1).filter(|s| s.out == Some(on)).map(|s| &s.op) {
+        Some(Op::Int(cc, x, y)) => Op::Int(if first { *cc } else { opposite(*cc) }, *x, *y),
+        Some(Op::Float(cc, x, y)) if first => Op::Float(*cc, *x, *y),
+        _ => {
+            let zero = code.iconst(code.type_of(on), 0);
+            Op::Int(if first { IntCC::NotEqual } else { IntCC::Equal }, on, zero)
+        }
+    };
+    let t = code.type_of(n);
+    let mut fresh = |t: Type| {
+        let v = code.declare_var(t).0;
+        code.changes[v.0 as usize] = false;
+        v
+    };
+    let answer = fresh(Type::I8);
+    let mut add = answer;
+    let mut more = Vec::from([Step { op, out: Some(answer), site: 0 }]);
+    if t != Type::I8 {
+        add = fresh(t);
+        more.push(Step { op: Op::One(One::UExtend, answer), out: Some(add), site: 0 });
+    }
+    for mut s in take(&mut code.blocks[side]) {
+        match &mut s.op {
+            Op::Two(_, _, one) | Op::Over(_, _, _, one, _) => *one = add,
+            _ => {}
+        }
+        more.push(s);
+    }
+    code.blocks[b].pop();
+    code.blocks[b].extend(more);
+    true
 }
 
 /// Jumps past blocks that only jump on.
@@ -554,7 +662,7 @@ fn shallow(code: &mut Code) {
 }
 
 /// How often each value is written.
-fn writes(code: &Code) -> Vec<u32> {
+pub fn writes(code: &Code) -> Vec<u32> {
     let mut out = repeat(&(0 as u32), code.types.len());
     for b in &code.blocks {
         for s in b {
@@ -758,6 +866,13 @@ fn fold(code: &mut Code, s: &mut Step, flags: &mut [bool]) {
             }
             // The other way around, numbers fit into the instruction.
             (Some(_), None) => Op::Int(cc.turned(), *b, *a),
+            _ => return,
+        },
+        Op::Over(op @ (Two::Add | Two::Sub), false, a, b, _) => match (known(*a), known(*b)) {
+            (Some(x), Some(y)) if code.type_of(*a) == Type::I64 => {
+                let over = if *op == Two::Add { x > u64::MAX - y } else { x < y };
+                Op::One(One::Copy, code.iconst(Type::I8, over as i64))
+            }
             _ => return,
         },
         // A product with a number fits up to a limit.
@@ -990,9 +1105,11 @@ fn key(kind: u64, a: u64, b: u64, more: u64) -> Key {
 struct Seen {
     all: HashMap<Key, Value>,
     log: Vec<Key>,
-    /// Another number whenever memory or a variable may have changed.
-    memory: u64,
+    /// Another number whenever memory of this kind or a variable may have changed.
+    memory: [u64; KINDS],
     versions: Vec<u64>,
+    /// The names of values in keys.
+    from: Vec<u64>,
     /// For values that turned out to be another one, that one.
     same: Vec<Option<Value>>,
     last: u64,
@@ -1000,6 +1117,8 @@ struct Seen {
     start: u64,
     /// The limits of values, for one version of each.
     limits: Vec<Option<(u64, Reach)>>,
+    /// The versions that were there before.
+    former: Vec<(usize, u64)>,
     /// The limits that were there before.
     older: Vec<(usize, Option<(u64, Reach)>)>,
     /// The questions that were asked, with the versions of what they are about.
@@ -1016,6 +1135,18 @@ impl Seen {
     fn new_number(&mut self) -> u64 {
         self.last += 1;
         self.last
+    }
+
+    /// Memory of these kinds may have changed.
+    fn forget(&mut self, kinds: u32) {
+        if kinds != 0 {
+            let n = self.new_number();
+            for k in 0..KINDS {
+                if kinds >> k & 1 == 1 {
+                    self.memory[k] = n;
+                }
+            }
+        }
     }
 
     fn find(&self, k: Key) -> Option<Value> {
@@ -1078,6 +1209,23 @@ impl Seen {
         }
     }
 
+    /// A variable gets another value, with this number.
+    fn write(&mut self, v: Value, n: u64) {
+        let v = v.0 as usize;
+        let old = self.versions[v];
+        if old != n {
+            self.former.push((v, old));
+            self.versions[v] = n;
+        }
+    }
+
+    fn undo_versions(&mut self, to: usize) {
+        while self.former.len() > to {
+            let (v, old) = self.former.pop().expect("there are more");
+            self.versions[v] = old;
+        }
+    }
+
     fn undo_limits(&mut self, to: usize) {
         while self.older.len() > to {
             let (v, old) = self.older.pop().expect("there are more");
@@ -1106,7 +1254,7 @@ const FLOAT: u64 = 400;
 const OVER: u64 = 500;
 
 /// The order of blocks in which each one comes after those that lead to it, apart from loops.
-fn forwards(code: &Code) -> Vec<usize> {
+pub fn forwards(code: &Code) -> Vec<usize> {
     let mut seen = repeat(&false, code.blocks.len());
     let mut out: Vec<usize> = Vec::new();
     let mut work: Vec<(usize, bool)> = Vec::from([(0, false)]);
@@ -1130,10 +1278,10 @@ fn forwards(code: &Code) -> Vec<usize> {
     out
 }
 
-const NOBODY: usize = usize::MAX;
+pub const NOBODY: usize = usize::MAX;
 
 /// For each block the closest one that every way to it goes through, and how many ways lead to it.
-fn gates(code: &Code, order: &[usize]) -> (Vec<usize>, Vec<u32>) {
+pub fn gates(code: &Code, order: &[usize]) -> (Vec<usize>, Vec<u32>) {
     let mut places = repeat(&NOBODY, code.blocks.len());
     for (i, b) in order.iter().enumerate() {
         places[*b] = i;
@@ -1183,7 +1331,7 @@ fn gates(code: &Code, order: &[usize]) -> (Vec<usize>, Vec<u32>) {
 }
 
 /// The blocks that each one is the gate of.
-fn behind(gate: &[usize], order: &[usize]) -> Vec<Vec<usize>> {
+pub fn behind(gate: &[usize], order: &[usize]) -> Vec<Vec<usize>> {
     let mut out: Vec<Vec<usize>> = repeat(&Vec::new(), gate.len());
     for b in order {
         if gate[*b] != NOBODY {
@@ -1457,12 +1605,14 @@ fn share(code: &mut Code) {
     let mut seen = Seen {
         all: HashMap::new(),
         log: Vec::new(),
-        memory: 0,
+        memory: [0; KINDS],
         versions: repeat(&(0 as u64), count),
         last: 0,
         start: 0,
+        from: (0..count).map(|v| v as u64).collect(),
         same: repeat(&None, count),
         limits: repeat(&None, count),
+        former: Vec::new(),
         older: Vec::new(),
         asked: repeat(&None, count),
     };
@@ -1475,14 +1625,15 @@ fn share(code: &mut Code) {
         }
     }
     let mut blocks = take(&mut code.blocks);
-    seen.memory = seen.new_number();
+    seen.forget(u32::MAX);
     // What each block starts with: how much of the log counts, and the state of memory. The answer
     // is what the last jump knows.
     struct Turn {
         b: usize,
         log: usize,
         older: usize,
-        memory: u64,
+        former: usize,
+        memory: [u64; KINDS],
         start: u64,
         answer: Option<(Value, bool)>,
     }
@@ -1491,13 +1642,15 @@ fn share(code: &mut Code) {
         b: 0,
         log: 0,
         older: 0,
+        former: 0,
         memory: seen.memory,
-        start: seen.memory,
+        start: seen.memory[0],
         answer: None,
     });
     while let Some(t) = work.pop() {
         seen.undo(t.log);
         seen.undo_limits(t.older);
+        seen.undo_versions(t.former);
         if ways[t.b] == 1 || t.b == 0 && ways[0] == 0 {
             (seen.memory, seen.start) = (t.memory, t.start);
         } else {
@@ -1505,14 +1658,14 @@ fn share(code: &mut Code) {
             match changed(code, &blocks, &before, gate[t.b], t.b) {
                 Some((writes, memory)) => {
                     seen.start = t.start;
-                    for v in writes {
-                        seen.versions[v.0 as usize] = seen.new_number();
-                    }
-                    seen.memory = if memory { seen.new_number() } else { t.memory };
+                    let n = seen.new_number();
+                    writes.into_iter().for_each(|v| seen.write(v, n));
+                    seen.memory = t.memory;
+                    seen.forget(memory);
                 }
                 None => {
-                    seen.memory = seen.new_number();
-                    seen.start = seen.memory;
+                    seen.forget(u32::MAX);
+                    seen.start = seen.memory[0];
                 }
             }
         }
@@ -1537,21 +1690,22 @@ fn share(code: &mut Code) {
             };
             let (log, older) = (seen.log.len(), seen.older.len());
             let (memory, start) = (seen.memory, seen.start);
-            work.push(Turn { b: *n, log, older, memory, start, answer });
+            let former = seen.former.len();
+            work.push(Turn { b: *n, log, older, former, memory, start, answer });
         }
     }
     code.blocks = blocks;
 }
 
-/// What the ways from `gate` to a block change: these variables, and maybe the memory. Gives nothing
-/// if that would take long to find out.
+/// What the ways from `gate` to a block change: these variables, and these kinds of memory. Gives
+/// nothing if that would take long to find out.
 fn changed(
     code: &Code,
     blocks: &[Vec<Step>],
     before: &[Vec<usize>],
     gate: usize,
     to: usize,
-) -> Option<(Vec<Value>, bool)> {
+) -> Option<(Vec<Value>, u32)> {
     if gate == NOBODY {
         return None;
     }
@@ -1568,28 +1722,20 @@ fn changed(
         work.extend_from_slice(&before[b]);
     }
     let mut writes = Vec::new();
-    let mut memory = false;
+    let mut memory = 0u32;
     for b in found {
         for s in &blocks[b] {
             if let Some(v) = s.out && code.changes[v.0 as usize] {
                 writes.push(v);
             }
-            memory |= writes_memory(&s.op);
+            memory |= s.changes();
         }
     }
     Some((writes, memory))
 }
 
-fn writes_memory(op: &Op) -> bool {
-    match op {
-        Op::Store(..) | Op::StackStore(..) | Op::StoreAt(..) => true,
-        Op::Call(..) | Op::CallPtr(..) | Op::AtomicLoad(_) | Op::AtomicStore(..) => true,
-        _ => false,
-    }
-}
-
 /// The blocks that may follow.
-fn after(steps: &[Step]) -> [Option<Block>; 2] {
+pub fn after(steps: &[Step]) -> [Option<Block>; 2] {
     match steps.last().map(|s| &s.op) {
         Some(Op::Jump(a)) => [Some(*a), None],
         Some(Op::Branch(_, a, b)) => [Some(*a), Some(*b)],
@@ -1652,7 +1798,8 @@ fn look(code: &mut Code, steps: &mut [Step], seen: &mut Seen, lasting: &[bool]) 
         // A value for a key: known ones by their bits, and variables with their version.
         let part = |v: Value| match code.known(v) {
             Some(n) => Some((n, 1 as u64)),
-            None if lasting[v.0 as usize] => Some((v.0 as u64, 0 as u64)),
+            // A copy of a variable counts as what that held then.
+            None if lasting[v.0 as usize] => Some((seen.from[v.0 as usize], 0 as u64)),
             None if code.changes[v.0 as usize] => {
                 Some((v.0 as u64 | (seen.version(code, v) + 1) << 32, 0 as u64))
             }
@@ -1697,7 +1844,7 @@ fn look(code: &mut Code, steps: &mut [Step], seen: &mut Seen, lasting: &[bool]) 
             Op::Load(p, at) => match (part(*p), s.out) {
                 (Some((x, 0)), Some(out)) => {
                     let place = (*at as i64 + (1 << 32)) as u64 * 8 + code.type_of(out) as u64;
-                    Some(key(LOAD, x, seen.memory, place))
+                    Some(key(LOAD, x, seen.memory[s.site as usize], place))
                 }
                 _ => None,
             },
@@ -1710,12 +1857,20 @@ fn look(code: &mut Code, steps: &mut [Step], seen: &mut Seen, lasting: &[bool]) 
             Op::Data(id) => Some(key(DATA, id.0 as u64, 0, 0)),
             _ => None,
         };
-        if writes_memory(&s.op) {
-            seen.memory = seen.new_number();
-        }
+        seen.forget(s.changes());
         let Some(out) = s.out else { continue };
+        if let (Op::One(One::Copy, v), true) = (&s.op, lasting[out.0 as usize]) {
+            if code.type_of(*v) == code.type_of(out) && code.known(*v).is_none() {
+                seen.from[out.0 as usize] = if code.changes[v.0 as usize] {
+                    v.0 as u64 | (seen.version(code, *v) + 1) << 32
+                } else {
+                    seen.from[v.0 as usize]
+                };
+            }
+        }
         if code.changes[out.0 as usize] {
-            seen.versions[out.0 as usize] = seen.new_number();
+            let n = seen.new_number();
+            seen.write(out, n);
             if let Some(r) = reach {
                 seen.limit(out, seen.versions[out.0 as usize], r);
             }
@@ -1771,32 +1926,26 @@ fn is_costly(op: &Op, n: u64) -> bool {
     }
 }
 
-/// Takes steps out of loops that give the same in each turn.
-fn hoist(code: &mut Code) {
-    let order = forwards(code);
+/// The loops of a function: the block at the start, and all blocks, with those inside of others
+/// first. `before` has the blocks that lead to each one.
+pub fn rounds(
+    code: &Code,
+    order: &[usize],
+    gate: &[usize],
+    before: &[Vec<usize>],
+) -> Vec<(usize, Vec<usize>)> {
     let mut places = repeat(&NOBODY, code.blocks.len());
     for (i, b) in order.iter().enumerate() {
         places[*b] = i;
     }
-    let mut before: Vec<Vec<usize>> = repeat(&Vec::new(), code.blocks.len());
     let mut heads: Vec<usize> = Vec::new();
     for (i, b) in order.iter().enumerate() {
         for n in after(&code.blocks[*b]) {
-            if let Some(n) = n {
-                let n = n.0 as usize;
-                before[n].push(*b);
-                if places[n] <= i && !heads.contains(&n) {
-                    heads.push(n);
-                }
+            if let Some(n) = n && places[n.0 as usize] <= i && !heads.contains(&(n.0 as usize)) {
+                heads.push(n.0 as usize);
             }
         }
     }
-    if heads.is_empty() {
-        return;
-    }
-    let (gate, _) = gates(code, &order);
-    let mut writes = writes(code);
-    // The blocks of each loop, with those inside of others first.
     let mut loops: Vec<(usize, Vec<usize>)> = Vec::new();
     for head in heads {
         let mut all: Vec<usize> = Vec::from([head]);
@@ -1819,6 +1968,40 @@ fn hoist(code: &mut Code) {
         }
     }
     loops.sort_by_key(|l| l.1.len());
+    loops
+}
+
+/// The blocks that lead to each one.
+pub fn comes_from(code: &Code, order: &[usize]) -> Vec<Vec<usize>> {
+    let mut before: Vec<Vec<usize>> = repeat(&Vec::new(), code.blocks.len());
+    for b in order {
+        for n in after(&code.blocks[*b]) {
+            if let Some(n) = n {
+                before[n.0 as usize].push(*b);
+            }
+        }
+    }
+    before
+}
+
+/// Whether any block leads back to one that came before.
+pub fn has_loop(code: &Code, order: &[usize]) -> bool {
+    let mut seen = repeat(&false, code.blocks.len());
+    for b in order {
+        seen[*b] = true;
+        if after(&code.blocks[*b]).iter().any(|n| n.is_some_and(|n| seen[n.0 as usize])) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Takes steps out of loops that give the same in each turn.
+fn hoist(code: &mut Code) {
+    let order = forwards(code);
+    let (gate, _) = gates(code, &order);
+    let loops = rounds(code, &order, &gate, &comes_from(code, &order));
+    let mut writes = writes(code);
     let mut own = repeat(&false, code.types.len());
     let mut reads = repeat(&(0 as u32), code.types.len());
     for steps in &code.blocks {
@@ -2047,6 +2230,9 @@ fn fields(code: &mut Code) {
     }
 }
 
+/// A value that is made from another one that changes, which is the second. Then what it is.
+type Brief = (Value, Value, Option<(Value, u32)>, Option<(Value, Value, u32)>);
+
 /// Finds addresses of items in lists, which a processor can work out while it reads.
 fn addresses(code: &mut Code) {
     let writes = writes(code);
@@ -2056,11 +2242,20 @@ fn addresses(code: &mut Code) {
     let mut scaled: Vec<Option<(Value, u32)>> = repeat(&None, count);
     let mut sums: Vec<Option<(Value, Value, u32)>> = repeat(&None, count);
     let mut changes: Vec<(usize, usize, Op)> = Vec::new();
+    let order = forwards(code);
+    let ways = ways(code);
     for _ in 0..2 {
         changes.clear();
-        for (i, steps) in code.blocks.iter().enumerate() {
+        // What holds at the start of blocks that only one way leads to.
+        let mut starts: Vec<Vec<Brief>> = repeat(&Vec::new(), code.blocks.len());
+        for i in order.iter().copied() {
+            let steps = &code.blocks[i];
             // Those made from something that changes, which only hold until it does.
             let mut brief: Vec<(Value, Value)> = Vec::new();
+            for (out, from, s, sum) in take(&mut starts[i]) {
+                (scaled[out.0 as usize], sums[out.0 as usize]) = (s, sum);
+                brief.push((out, from));
+            }
             for (j, s) in steps.iter().enumerate() {
                 if let (Some(out), true) = (s.out, s.out.is_some_and(|o| once(o))) {
                     let mut from: [Option<Value>; 2] = [None, None];
@@ -2116,6 +2311,19 @@ fn addresses(code: &mut Code) {
                         }
                         b.1 != out
                     });
+                }
+            }
+            if !brief.is_empty() {
+                for n in after(steps) {
+                    if let Some(n) = n && ways[n.0 as usize] == 1 {
+                        starts[n.0 as usize] = brief
+                            .iter()
+                            .map(|(
+                                v,
+                                from,
+                            )| { (*v, *from, scaled[v.0 as usize], sums[v.0 as usize]) })
+                            .collect();
+                    }
                 }
             }
             for (v, _) in brief {

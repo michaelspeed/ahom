@@ -271,15 +271,26 @@ pub enum Op {
     Trap,
 }
 
+/// For a step that reads or writes memory, `site` says what is there, if only safe code gets to that
+/// place: `LIST` is the address, room and length of a list, and larger numbers stand for plain
+/// numbers by their type. Such a place never holds something of another kind, or its content was
+/// written by a step without this. 0 says nothing.
+pub const LIST: u32 = 1;
+/// There are fewer kinds than this.
+pub const KINDS: usize = 9;
+
 /// A part of `Step.site` for calls that may lead back to the function that makes them.
 pub const DEEP: u32 = 1 << 31;
+/// Another part of it, for calls that hardly ever come.
+pub const RARE: u32 = 1 << 30;
 
 #[derive(Clone, Debug)]
 pub struct Step {
     pub op: Op,
     pub out: Option<Value>,
     /// For a call that a program makes of the library: the number of its place in the source, or 0.
-    /// Besides this, `DEEP`.
+    /// For memory: the kind of what is there, such as `LIST`.
+    /// Besides this, `DEEP` and `RARE`.
     pub site: u32,
 }
 
@@ -364,6 +375,19 @@ impl Step {
         }
     }
 
+    /// The kinds of memory that the step may change, as bits. A change of a known kind also counts
+    /// for what is not known.
+    pub fn changes(&self) -> u32 {
+        match &self.op {
+            Op::Store(..) | Op::StackStore(..) | Op::StoreAt(..) if self.site != 0 => {
+                1 | 1 << self.site
+            }
+            Op::Store(..) | Op::StackStore(..) | Op::StoreAt(..) => u32::MAX,
+            Op::Call(..) | Op::CallPtr(..) | Op::AtomicLoad(_) | Op::AtomicStore(..) => u32::MAX,
+            _ => 0,
+        }
+    }
+
     pub fn is_call(&self) -> bool {
         match &self.op {
             Op::Call(..) | Op::CallPtr(..) => true,
@@ -390,6 +414,12 @@ pub struct Code {
     dead: Vec<Block>,
     now: Block,
     params: Vec<Value>,
+    /// Blocks that the program hardly ever gets to. Those without a place here are not such.
+    pub rare: Vec<bool>,
+    /// Whether this follows raw pointers, or reads references or writes anything through them. This
+    /// can make references to memory that has another kind of value for the rest of the code, so kinds
+    /// say nothing here.
+    pub raw: bool,
     /// For debuggers: the number of the place in the source for each step, or 0. This is empty for
     /// all other code, which may change its steps.
     pub places: Vec<Vec<u32>>,
@@ -411,6 +441,8 @@ impl Code {
             dead: Vec::new(),
             now: Block(0),
             params: Vec::new(),
+            rare: Vec::new(),
+            raw: false,
             places: Vec::new(),
             place: 0,
             site: 0,
@@ -460,10 +492,39 @@ impl Code {
         }
     }
 
+    /// Says what is in the memory that the last step reads or writes.
+    pub fn mark(&mut self, kind: u32) {
+        let Some(s) = self.blocks[self.now.0 as usize].last_mut() else { return };
+        match &s.op {
+            Op::Load(..) | Op::Store(..) | Op::StackLoad(..) | Op::StackStore(..) => s.site = kind,
+            _ => {}
+        }
+    }
+
+    /// Forgets what is in memory if raw pointers are there.
+    pub fn unmark(&mut self) {
+        if !self.raw {
+            return;
+        }
+        for s in self.blocks.iter_mut().flat_map(|b| b.iter_mut()) {
+            match &s.op {
+                Op::Load(..) | Op::Store(..) | Op::StackLoad(..) | Op::StackStore(..) => s.site = 0,
+                _ => {}
+            }
+        }
+    }
+
     /// A step that gives a value.
     fn step(&mut self, t: Type, op: Op) -> Value {
         let v = self.fresh(t);
         self.add(op, Some(v));
+        v
+    }
+
+    /// Adds such a step that is there already in another place, for a new value.
+    pub fn take_step(&mut self, t: Type, s: Step) -> Value {
+        let v = self.step(t, s.op);
+        self.mark(s.site);
         v
     }
 
@@ -519,7 +580,14 @@ impl Code {
                             self.store(v, args[0], parts[1].0);
                         }
                     }
-                    op => self.add(op, s.out),
+                    op => {
+                        let call = self.site;
+                        self.add(op, s.out);
+                        if let Some(new) = self.blocks[b].last_mut() {
+                            new.site = call;
+                        }
+                        self.site = 0;
+                    }
                 }
             }
         }
@@ -538,6 +606,11 @@ impl Code {
             Some(Op::Trap) => true,
             _ => false,
         }
+    }
+
+    /// Whether the program hardly ever gets to a block.
+    pub fn is_rare(&self, b: usize) -> bool {
+        self.rare.get(b) == Some(&true) || self.blocks[b].iter().any(|s| s.site & RARE != 0)
     }
 
     /// Whether the function ever gives control back.
@@ -563,6 +636,7 @@ impl Code {
         self.given.push(None);
         let rest = self.blocks.len() - 1;
 
+        self.raw |= other.raw;
         let values = self.types.len() as u32;
         self.types.extend_from_slice(&other.types);
         self.consts.extend_from_slice(&other.consts);
@@ -613,9 +687,9 @@ impl Code {
                 // What the library calls is for the program a part of its own call.
                 let site = (match &op {
                     Op::Call(..) | Op::CallPtr(..) => {
-                        let deep = (s.site | call.site) & DEEP;
-                        let place = s.site & !DEEP;
-                        deep | if place == 0 { call.site & !DEEP } else { place }
+                        let marks = (s.site | call.site) & DEEP | s.site & RARE;
+                        let place = s.site & !(DEEP | RARE);
+                        marks | if place == 0 { call.site & !(DEEP | RARE) } else { place }
                     }
                     _ => s.site,
                 });

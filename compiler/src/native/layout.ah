@@ -40,6 +40,14 @@ pub fn reg(ty: &Ty) -> Option<Type> {
     })
 }
 
+/// The number that stands for such values in memory, as in `LIST`, or 0.
+pub fn kind(ty: &Ty) -> u32 {
+    match (ty, reg(ty)) {
+        (Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char, Some(r)) => 2 + r as u32,
+        _ => 0,
+    }
+}
+
 /// Whether a function that returns this gives nothing back.
 pub fn is_nothing(ty: &Ty) -> bool {
     ty.is_unit() || *ty == Ty::Never
