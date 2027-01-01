@@ -142,7 +142,7 @@ impl Gen {
                 let Ty::Ref(_, to) = &v.1 else { panic("unreachable") };
                 let to = (**to).clone();
                 let from = At::Mem(self.load(v.0, Type::I64), 0);
-                if self.cx.layouts.of(&to).get().plain {
+                if self.layouts.of(&to).get().plain {
                     return Ok(self.read(from, &to, false, want));
                 }
                 self.glue_site(&to, span);
@@ -458,7 +458,7 @@ impl Gen {
             }
             B::VecNew => {
                 let Ty::Vec(t) = ty else { panic("unreachable") };
-                let align = self.cx.layouts.of(t).get().align;
+                let align = self.layouts.of(t).get().align;
                 self.empty(out, align);
                 return Ok(self.unit(want));
             }
@@ -657,7 +657,7 @@ impl Gen {
             }
             B::BoxNew => {
                 let args = self.consumed(es)?;
-                let l = self.cx.layouts.of(&es[0].ty);
+                let l = self.layouts.of(&es[0].ty);
                 let (size, align) = (self.int(l.get().size as i64), self.int(l.get().align as i64));
                 let p = self.rt("alloc", &[size, align]);
                 let x = self.held(es, &args, 0);
@@ -847,7 +847,7 @@ impl Gen {
 
     /// Where an `Option` keeps its value.
     fn payload(&self, at: At, ty: &Ty) -> At {
-        at.add(self.cx.layouts.of(ty).get().fields[1][0])
+        at.add(self.layouts.of(ty).get().fields[1][0])
     }
 
     /// Makes an `Option` a `Some` if `ok` is 1.
@@ -910,7 +910,7 @@ impl Gen {
         // The runtime gets a copy, so that the list itself does not have to be in memory.
         let spare = self.slot_of(&Ty::String);
         self.copy_value(At::Mem(list, 0), spare, &Ty::String);
-        let align = self.cx.layouts.of(&t).get().align;
+        let align = self.layouts.of(&t).get().align;
         let args = [self.addr(spare), self.int(size as i64), self.int(align as i64)];
         self.b.site |= RARE;
         self.rt("vec_grow", &args);

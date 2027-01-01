@@ -1,6 +1,6 @@
 //! The parts of an object file: functions, texts, places in the source, and descriptions of types.
 
-use crate::native::frame::Gen;
+use crate::native::frame::{Gen, Written};
 use crate::native::layout::{Layouts, captured, is_nothing, is_unsized, reg};
 use crate::native::scan::{FrameId, Info, Scan, circles};
 use crate::check::tir::{Expr, Program, Shape};
@@ -8,7 +8,7 @@ use crate::native::arm64;
 use crate::native::x86_64;
 use crate::native::target::{Processor, System, Target};
 use crate::native::improve;
-use crate::native::code::{DataId, FuncId, Param, Signature, Type};
+use crate::native::code::{Code, DataId, FuncId, Param, Signature, Type};
 use crate::native::coff;
 use crate::native::debug::{self, Debug};
 use crate::native::elf;
@@ -17,7 +17,7 @@ use crate::native::glue::Glue;
 use crate::native::inline::{Body, inline};
 use crate::native::object::{Blob, Module, push_u32};
 use crate::native::raw;
-use crate::parallel::each;
+use crate::parallel::{each, each_with};
 use std::collections::{HashMap, HashSet};
 use crate::check::ty::{Cap, FN, FN_MUT, FN_ONCE, IntTy, Ty};
 use crate::source::{SourceMap, Span};
@@ -108,6 +108,27 @@ const RUNTIME: &[(
     ("memset", "pip", ""),
     ("memcmp", "ppp", "i"),
 ];
+
+/// A function to write, by its position among those of its kind.
+enum Job {
+    Function(usize),
+    Watched(usize),
+    Constant(usize),
+    Closure(usize),
+    Invariant(usize),
+}
+
+impl Job {
+    fn write(self, g: &mut Gen) -> Result<(), String> {
+        match self {
+            Job::Function(i) => g.function(i),
+            Job::Watched(i) => g.watched(i),
+            Job::Constant(i) => g.constant(i),
+            Job::Closure(i) => g.closure(i),
+            Job::Invariant(i) => g.invariant(i),
+        }
+    }
+}
 
 pub struct Globals {
     /// What the runtime knows about the first task.
@@ -355,13 +376,15 @@ impl Cx {
             self.invariants.push(id);
         }
 
+        let mut jobs = Vec::new();
         for (i, f) in p.fns.iter().enumerate() {
             let sig = self.sig(false, &param_types(f), &f.body.ty);
-            self.define(self.plain[i], sig.clone(), |g| g.function(i))?;
+            jobs.push((self.plain[i], sig.clone(), Job::Function(i)));
             if self.fns[i] != self.plain[i] {
-                self.define(self.fns[i], sig, |g| g.watched(i))?;
+                jobs.push((self.fns[i], sig, Job::Watched(i)));
             }
         }
+        self.define_all(jobs)?;
         for (i, f) in p.fns.iter().enumerate() {
             if self.is_runtime {
                 break;
@@ -382,14 +405,15 @@ impl Cx {
             let id = *self.own_symbols.get(&"ahom_raw_data".to_string()).unwrap();
             self.define(id, self.getter_sig(), |g| g.first())?;
         }
+        let mut jobs = Vec::new();
         for (i, c) in p.consts.iter().enumerate() {
             let sig = self.sig(false, &[], &c.ty);
-            self.define(self.consts[i], sig, |g| g.constant(i))?;
+            jobs.push((self.consts[i], sig, Job::Constant(i)));
         }
         for (i, c) in p.closures.iter().enumerate() {
             let params: Vec<Ty> = c.params.iter().map(|p| p.ty.clone()).collect();
             let sig = self.sig(true, &params, &c.ret);
-            self.define(self.closures[i], sig, |g| g.closure(i))?;
+            jobs.push((self.closures[i], sig, Job::Closure(i)));
         }
         for i in 0..p.adts.len() {
             if let Some(id) = self.invariants[i] {
@@ -399,9 +423,10 @@ impl Cx {
                     Param::new(Type::I64),
                     Param::new(Type::I64),
                 ]);
-                self.define(id, sig, |g| g.invariant(i))?;
+                jobs.push((id, sig, Job::Invariant(i)));
             }
         }
+        self.define_all(jobs)?;
         let mut sig = Signature::new();
         sig.returns = Some(Type::I64);
         let start = self.module.declare(start, sig.clone(), true);
@@ -431,11 +456,56 @@ impl Cx {
     fn define<
         F: FnOnce(&mut Gen) -> Result<(), String>,
     >(&mut self, id: FuncId, sig: Signature, body: F) -> Result<(), String> {
-        let mut g = Gen::new(self, &sig);
-        body(&mut g)?;
-        let code = g.end()?;
+        let debug = take(&mut self.debug);
+        let w = self.write(&self.layouts, debug, &sig, body);
+        self.adopt(id, sig, w)
+    }
+
+    /// Writes the steps of a function. What it shares with others is added later.
+    fn write<
+        F: FnOnce(&mut Gen) -> Result<(), String>,
+    >(&self, layouts: &Layouts, debug: Debug, sig: &Signature, body: F) -> Written {
+        let mut g = Gen::new(self, layouts, debug, sig);
+        match body(&mut g) {
+            Ok(()) => g.end(),
+            Err(e) => Written { code: Err(e), asks: g.asks, debug: g.debug },
+        }
+    }
+
+    fn adopt(&mut self, id: FuncId, sig: Signature, w: Written) -> Result<(), String> {
+        self.debug = w.debug;
+        // What it asked for comes before what it could not do in the end.
+        let (mut code, failed) = match w.code {
+            Ok(code) => (code, None),
+            Err(e) => (Code::default(), Some(e)),
+        };
+        w.asks.answer(self, &mut code)?;
+        if let Some(e) = failed {
+            return Err(e);
+        }
         self.debug.end(id, self.map);
         self.bodies.push(Body { id, sig, code });
+        Ok(())
+    }
+
+    /// Writes many functions at the same time.
+    fn define_all(&mut self, jobs: Vec<(FuncId, Signature, Job)>) -> Result<(), String> {
+        if self.debug.folder.is_some() {
+            // The places in the source have numbers, which go on from one function to the next.
+            for (id, sig, job) in jobs {
+                self.define(id, sig, |g| job.write(g))?;
+            }
+            return Ok(());
+        }
+        let cx = &*self;
+        let written = each_with(jobs, 16, || cx.layouts.another(), |layouts, j| {
+            let (id, sig, job) = j;
+            let w = cx.write(layouts, Debug::default(), &sig, |g| job.write(g));
+            (id, sig, w)
+        });
+        for (id, sig, w) in written {
+            self.adopt(id, sig, w)?;
+        }
         Ok(())
     }
 
@@ -556,7 +626,7 @@ impl Cx {
         Ok(id)
     }
 
-    fn glue_sig(what: Glue) -> Signature {
+    pub fn glue_sig(what: Glue) -> Signature {
         let p = || Param::new(Type::I64);
         match what {
             Glue::End => Signature { params: Vec::from([p()]), ..Signature::new() },
@@ -737,7 +807,7 @@ impl Cx {
             }
             Ty::Fn(..) => 16,
             Ty::Closure(c, _) => {
-                let all = self.layouts.captures.get(c).map_or(&[][..], |c| c);
+                let all = self.layouts.captures.get().get(c).map_or(&[][..], |c| c);
                 let fields = all.iter().map(|c| (String::new(), captured(c)));
                 variants.push((String::new(), Shape::Tuple, fields.collect()));
                 17
@@ -825,7 +895,7 @@ impl Cx {
         Ok(id)
     }
 
-    fn bare_sig(&self, i: usize) -> Signature {
+    pub fn bare_sig(&self, i: usize) -> Signature {
         let c = &self.p.closures[i];
         let params: Vec<Ty> = c.params.iter().map(|p| p.ty.clone()).collect();
         self.sig(false, &params, &c.ret)

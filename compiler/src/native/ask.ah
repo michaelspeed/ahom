@@ -1,0 +1,162 @@
+//! What the code of a function asks for that all functions share, such as texts and descriptions of
+//! types. Many functions are written at the same time, so they only note this, and go on with names
+//! that stand for the answers. The answers are found in the order of the functions, which gives the
+//! same program each time.
+
+use crate::check::ty::Ty;
+use crate::native::code::{Code, DataId, FuncId, Op, Type};
+use crate::native::data::Cx;
+use crate::native::glue::Glue;
+use crate::source::Span;
+use std::collections::HashMap;
+
+/// Numbers from here on stand for answers.
+const ASKED: usize = 1 << 40;
+
+enum Ask {
+    Glue(Glue, Ty),
+    Room(u64, u64),
+    Text(String),
+    Name(String),
+    Loc(Span),
+    Desc(Ty),
+    Table(usize, Ty, Ty),
+    Getter(usize),
+    Foreign(String),
+    Bare(usize),
+}
+
+#[derive(Default)]
+pub struct Asks {
+    all: Vec<Ask>,
+    /// Most functions ask for these more than once.
+    descs: HashMap<Ty, DataId>,
+    glue: HashMap<(Glue, Ty), FuncId>,
+    /// The places of calls that may lead to the library.
+    sites: Vec<Span>,
+}
+
+impl Asks {
+    fn data(&mut self, a: Ask) -> DataId {
+        self.all.push(a);
+        DataId(ASKED + self.all.len() - 1)
+    }
+
+    fn func(&mut self, a: Ask) -> FuncId {
+        self.all.push(a);
+        FuncId(ASKED + self.all.len() - 1)
+    }
+
+    pub fn glue(&mut self, what: Glue, ty: &Ty) -> FuncId {
+        let key = (what, ty.clone());
+        if let Some(id) = self.glue.get(&key) {
+            return *id;
+        }
+        let id = self.func(Ask::Glue(what, ty.clone()));
+        self.glue.insert(key, id);
+        id
+    }
+
+    pub fn room(&mut self, size: u64, align: u64) -> DataId {
+        self.data(Ask::Room(size, align))
+    }
+
+    pub fn text(&mut self, s: &str) -> DataId {
+        self.data(Ask::Text(s.to_string()))
+    }
+
+    pub fn name(&mut self, s: &str) -> DataId {
+        self.data(Ask::Name(s.to_string()))
+    }
+
+    pub fn loc(&mut self, span: Span) -> DataId {
+        self.data(Ask::Loc(span))
+    }
+
+    pub fn desc(&mut self, ty: &Ty) -> DataId {
+        if let Some(id) = self.descs.get(ty) {
+            return *id;
+        }
+        let id = self.data(Ask::Desc(ty.clone()));
+        self.descs.insert(ty.clone(), id);
+        id
+    }
+
+    pub fn table(&mut self, at: usize, from: &Ty, to: &Ty) -> DataId {
+        self.data(Ask::Table(at, from.clone(), to.clone()))
+    }
+
+    pub fn getter(&mut self, i: usize) -> FuncId {
+        self.func(Ask::Getter(i))
+    }
+
+    pub fn foreign(&mut self, symbol: &str) -> DataId {
+        self.data(Ask::Foreign(symbol.to_string()))
+    }
+
+    pub fn bare(&mut self, i: usize) -> FuncId {
+        self.func(Ask::Bare(i))
+    }
+
+    /// The number of a place among those of this function.
+    pub fn site(&mut self, span: Span) -> u32 {
+        self.sites.push(span);
+        self.sites.len() as u32
+    }
+
+    /// What a function gives back in a register.
+    pub fn returns(&self, cx: &Cx, id: FuncId) -> Option<Type> {
+        if id.0 < ASKED {
+            return cx.returns(id);
+        }
+        match &self.all[id.0 - ASKED] {
+            Ask::Glue(what, _) => Cx::glue_sig(*what).returns,
+            Ask::Bare(i) => cx.bare_sig(*i).returns,
+            _ => Some(Type::I64),
+        }
+    }
+
+    /// Finds the answers, and puts them into the code.
+    pub fn answer(self, cx: &mut Cx, code: &mut Code) -> Result<(), String> {
+        let mut found: Vec<usize> = Vec::with_capacity(self.all.len());
+        for a in self.all {
+            found.push(match a {
+                Ask::Glue(what, ty) => cx.glue(what, &ty).0,
+                Ask::Room(size, align) => cx.room(size, align).0,
+                Ask::Text(s) => cx.text(&s).0,
+                Ask::Name(s) => cx.name(&s).0,
+                Ask::Loc(span) => cx.loc(span).0,
+                Ask::Desc(ty) => cx.desc(&ty).0,
+                Ask::Table(at, from, to) => cx.table(at, &from, &to)?.0,
+                Ask::Getter(i) => cx.getter(i)?.0,
+                Ask::Foreign(s) => cx.foreign(&s).0,
+                Ask::Bare(i) => cx.bare(i)?.0,
+            });
+        }
+        let first = cx.sites.len() as u32;
+        cx.sites.extend(self.sites);
+        let data = |id: &mut DataId| {
+            if id.0 >= ASKED {
+                *id = DataId(found[id.0 - ASKED]);
+            }
+        };
+        let func = |id: &mut FuncId| {
+            if id.0 >= ASKED {
+                *id = FuncId(found[id.0 - ASKED]);
+            }
+        };
+        for s in code.blocks.iter_mut().flat_map(|b| b.iter_mut()) {
+            match &mut s.op {
+                Op::Task(id) | Op::Data(id) => data(id),
+                Op::Func(id) => func(id),
+                Op::Call(id, _) => {
+                    func(id);
+                    s.move_site(first);
+                }
+                Op::CallPtr(..) => s.move_site(first),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}

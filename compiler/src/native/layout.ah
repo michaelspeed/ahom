@@ -22,7 +22,7 @@ pub struct Layout {
 
 pub struct Layouts {
     adts: &[Adt],
-    pub captures: HashMap<usize, Vec<Capture>>,
+    pub captures: Shared<HashMap<usize, Vec<Capture>>>,
     known: Lock<HashMap<Ty, Shared<Layout>>>,
 }
 
@@ -74,7 +74,17 @@ pub fn captured(c: &Capture) -> Ty {
 
 impl Layouts {
     pub fn new(program: &Program, captures: HashMap<usize, Vec<Capture>>) -> Layouts {
-        Layouts { adts: &program.adts, captures, known: Lock::new(HashMap::new()) }
+        Layouts {
+            adts: &program.adts,
+            captures: Shared::new(captures),
+            known: Lock::new(HashMap::new()),
+        }
+    }
+
+    /// The same for another task.
+    pub fn another(&self) -> Layouts {
+        let captures = self.captures.clone();
+        Layouts { adts: self.adts, captures, known: Lock::new(HashMap::new()) }
     }
 
     pub fn of(&self, ty: &Ty) -> Shared<Layout> {
@@ -132,7 +142,7 @@ impl Layouts {
                 l
             }
             Ty::Closure(id, _) => {
-                let tys = self.captures.get(id).map_or(&[][..], |c| c).iter().map(captured);
+                let tys = self.captures.get().get(id).map_or(&[][..], |c| c).iter().map(captured);
                 self.variants(&[tys.collect()], false)
             }
             _ => simple(0, 1),

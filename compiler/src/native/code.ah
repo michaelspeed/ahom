@@ -379,12 +379,19 @@ impl Step {
     /// for what is not known.
     pub fn changes(&self) -> u32 {
         match &self.op {
-            Op::Store(..) | Op::StackStore(..) | Op::StoreAt(..) if self.site != 0 => {
-                1 | 1 << self.site
-            }
+            Op::Store(..)
+            | Op::StackStore(..)
+            | Op::StoreAt(..) if self.site != 0 => { 1 | 1 << self.site }
             Op::Store(..) | Op::StackStore(..) | Op::StoreAt(..) => u32::MAX,
             Op::Call(..) | Op::CallPtr(..) | Op::AtomicLoad(_) | Op::AtomicStore(..) => u32::MAX,
             _ => 0,
+        }
+    }
+
+    /// Gives the place of a call another number, if it has one.
+    pub fn move_site(&mut self, by: u32) {
+        if self.site & !(DEEP | RARE) != 0 {
+            self.site += by;
         }
     }
 

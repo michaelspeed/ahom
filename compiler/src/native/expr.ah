@@ -25,7 +25,7 @@ impl Gen {
         let before = self.from_source(e.span);
         let v = self.expr_here(e, want)?;
         // Known numbers are no steps, but a debugger should be able to stop at them.
-        let v = v.map(|v| if self.cx.debug.is_here() { self.b.step_for(v) } else { v });
+        let v = v.map(|v| if self.debug.is_here() { self.b.step_for(v) } else { v });
         self.b.place = before;
         Ok(v)
     }
@@ -35,7 +35,7 @@ impl Gen {
         if let (Ty::Closure(id, _), Want::Reg(_)) = (&e.ty, want) {
             // Used as a plain function, which is only allowed if it captures nothing.
             self.discard(e)?;
-            let f = self.cx.bare(*id)?;
+            let f = self.asks.bare(*id);
             return Ok(Some(self.b.func_addr(f)));
         }
         match &e.kind {
@@ -226,8 +226,12 @@ impl Gen {
                 return Ok(self.call(self.cx.consts[*id], &[], ty, want));
             }
             ExprKind::Static(id) => {
-                let f = self.cx.getter(*id)?;
-                let v = self.b.call(f, self.cx.returns(f), &[]).expect("it gives an address");
+                let f = self.asks.getter(*id);
+                let v = self.b.call(
+                    f,
+                    self.asks.returns(self.cx, f),
+                    &[],
+                ).expect("it gives an address");
                 return Ok(self.give(v, want));
             }
             ExprKind::Builtin(b, es) => return self.builtin(*b, es, e, want),
@@ -797,7 +801,7 @@ impl Gen {
             }
             ExprKind::Str(s) => self.str_at(s, at),
             ExprKind::Tuple(es) => {
-                let l = self.cx.layouts.of(&e.ty);
+                let l = self.layouts.of(&e.ty);
                 let items = es.iter().enumerate();
                 let items = items.map(|(i, e)| (at.add(l.get().fields[0][i]), e.ty.clone(), e));
                 self.build(items.collect(), false)?;
@@ -838,7 +842,7 @@ impl Gen {
             ExprKind::Adt { adt, variant, fields, base } => {
                 let a = &self.cx.p.adts[*adt];
                 let tys = &a.variants[*variant].fields;
-                let l = self.cx.layouts.of(&e.ty);
+                let l = self.layouts.of(&e.ty);
                 let to = |i: usize| at.add(l.get().fields[*variant][i]);
                 let items = fields.iter().map(|(i, e)| (to(*i), tys[*i].1.clone(), e)).collect();
                 self.build(items, base.as_ref().is_some_and(|b| self.cx.jumps(&b.expr)))?;
@@ -864,7 +868,7 @@ impl Gen {
                     self.b.brif(quiet, done, go);
                     self.b.switch_to_block(go);
                     let args = [self.addr(at), self.name(""), self.loc(span)];
-                    self.b.call(f, self.cx.returns(f), &args);
+                    self.b.call(f, self.asks.returns(self.cx, f), &args);
                     self.b.jump(done, None);
                     self.b.switch_to_block(done);
                 }
@@ -887,7 +891,7 @@ impl Gen {
                 }
             }
             ExprKind::Closure { id, captures, .. } => {
-                let l = self.cx.layouts.of(&Ty::Closure(*id, Vec::new()));
+                let l = self.layouts.of(&Ty::Closure(*id, Vec::new()));
                 for (i, c) in captures.iter().enumerate() {
                     let to = at.add(l.get().fields[0][i]);
                     let from = match self.slots.get(&c.local) {
@@ -914,11 +918,11 @@ impl Gen {
                     let low = self.load(at.add(8), Type::I64);
                     self.load(At::Mem(low, 16 + 8 * *table as i32), Type::I64)
                 } else {
-                    let table = self.cx.table(*table, from, to)?;
+                    let table = self.asks.table(*table, from, to);
                     self.data(table)
                 };
                 self.store(at.add(8), table);
-                if let Some(alive) = self.cx.layouts.of(&e.ty).get().alive {
+                if let Some(alive) = self.layouts.of(&e.ty).get().alive {
                     // The mark was where the table is now.
                     let one = self.b.iconst(Type::I8, 1);
                     self.store(at.add(alive), one);

@@ -23,7 +23,7 @@ impl Gen {
     }
 
     pub fn field(&self, p: Place, ty: &Ty, variant: usize, i: usize) -> Place {
-        p.at.add(self.cx.layouts.of(ty).get().fields[variant][i]).place()
+        p.at.add(self.layouts.of(ty).get().fields[variant][i]).place()
     }
 
     /// The first item of a list, how many there are, and their type.

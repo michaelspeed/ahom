@@ -389,7 +389,7 @@ impl Types {
             }
             Ty::Tuple(tys) => self.fields(ty, &name, tys),
             Ty::Closure(c, _) => {
-                let all = self.layouts.captures.get(c).map_or(&[][..], |c| c);
+                let all = self.layouts.captures.get().get(c).map_or(&[][..], |c| c);
                 let tys: Vec<Ty> = all.iter().map(captured).collect();
                 self.fields(ty, &name, &tys)
             }

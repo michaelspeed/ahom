@@ -5,9 +5,10 @@
 //! when it moves away, so dropping what is left never does harm. That is why every slot for such
 //! values starts as zeros, and why a `return` can simply drop all of them.
 
-use crate::native::debug::Spot;
+use crate::native::ask::Asks;
+use crate::native::debug::{Debug, Spot};
 use crate::native::data::{Cx, param_types, refuse, has_glue};
-use crate::native::layout::{captured, is_nothing, reg};
+use crate::native::layout::{Layouts, captured, is_nothing, reg};
 use crate::native::scan::{FrameId, Info};
 use crate::native::target::System;
 use crate::check::tir::{Bind, LocalId, LoopId, Pat, PatKind};
@@ -91,8 +92,19 @@ const LARGEST: u64 = 1 << 16;
 
 type Ending = (At, Ty, End);
 
+/// The steps of a function.
+pub struct Written {
+    pub code: Result<Code, String>,
+    pub asks: Asks,
+    pub debug: Debug,
+}
+
 pub struct Gen {
-    pub cx: &mut Cx,
+    pub cx: &Cx,
+    pub asks: Asks,
+    /// Each task has its own, so that they do not wait for each other.
+    pub layouts: &Layouts,
+    pub debug: Debug,
     pub b: Code,
     pub params: Vec<Value>,
     pub frame: FrameId,
@@ -126,7 +138,12 @@ pub enum Known {
 }
 
 impl Gen {
-    pub fn new(cx: &mut Cx, sig: &Signature) -> Gen from cx {
+    pub fn new(
+        cx: &Cx,
+        layouts: &Layouts,
+        debug: Debug,
+        sig: &Signature,
+    ) -> Gen from { cx, layouts } {
         let mut b = Code::new(sig);
         let (prologue, body) = (b.create_block(), b.create_block());
         let (exit, done) = (b.create_block(), b.create_block());
@@ -135,6 +152,9 @@ impl Gen {
         b.switch_to_block(body);
         Gen {
             cx,
+            asks: Asks::default(),
+            layouts,
+            debug,
             b,
             params,
             frame: FrameId::None,
@@ -195,7 +215,7 @@ impl Gen {
     }
 
     /// Gives the code, which is complete now.
-    pub fn end(mut self) -> Result<Code, String> {
+    pub fn end(mut self) -> Written {
         self.b.switch_to_block(self.prologue);
         if let Some(slot) = self.task {
             let first = self.cx.globals.first;
@@ -214,11 +234,12 @@ impl Gen {
         }
         let body = self.body;
         self.b.jump(body, None);
-        if self.bytes > 1 << 30 {
+        let code = if self.bytes > 1 << 30 {
             Err(refuse("a function needs too much memory"))
         } else {
             Ok(self.b)
-        }
+        };
+        Written { code, asks: self.asks, debug: self.debug }
     }
 
     // Functions
@@ -308,7 +329,7 @@ impl Gen {
         if let Some(id) = self.cx.own_symbols.get(&symbol.to_string()).copied() {
             return Ok(self.call(id, args, ret, self.ret));
         }
-        let id = self.cx.foreign(symbol);
+        let id = self.asks.foreign(symbol);
         let code = self.data(id);
         Ok(self.call_address(code, sig, args, ret, self.ret))
     }
@@ -327,10 +348,10 @@ impl Gen {
         let (ty, span) = (&self.cx.p.consts[i].ty, self.cx.p.consts[i].expr.span);
         self.frame = FrameId::Const(i);
         self.returns(&Ty::Int(IntTy::I64));
-        let l = self.cx.layouts.of(ty);
-        let (value, ready) = (self.cx.room(l.get().size, l.get().align), self.cx.room(8, 8));
+        let l = self.layouts.of(ty);
+        let (value, ready) = (self.asks.room(l.get().size, l.get().align), self.asks.room(8, 8));
         // Not zero while the value is computed.
-        let busy = self.cx.room(8, 8);
+        let busy = self.asks.room(8, 8);
         let (make, done) = (self.b.create_block(), self.b.create_block());
         let at = self.data(ready);
         let known = self.b.atomic_load(at);
@@ -382,8 +403,8 @@ impl Gen {
         self.returns(&c.ret);
         let env = self.params.remove(0);
         let ty = Ty::Closure(i, Vec::new());
-        let l = self.cx.layouts.of(&ty);
-        let captures = self.cx.layouts.captures.get(&i).cloned().unwrap_or_default();
+        let l = self.layouts.of(&ty);
+        let captures = self.layouts.captures.get().get(&i).cloned().unwrap_or_default();
         for (j, c) in captures.iter().enumerate() {
             let at = At::Mem(env, l.get().fields[0][j] as i32);
             let at = match c.how {
@@ -487,11 +508,11 @@ impl Gen {
     // Memory
 
     pub fn size(&self, ty: &Ty) -> u64 {
-        self.cx.layouts.of(ty).get().size
+        self.layouts.of(ty).get().size
     }
 
     pub fn drops(&self, ty: &Ty) -> bool {
-        self.cx.layouts.of(ty).get().drops
+        self.layouts.of(ty).get().drops
     }
 
     pub fn int(&mut self, v: i64) -> Value {
@@ -517,7 +538,7 @@ impl Gen {
     }
 
     pub fn slot_of(&mut self, ty: &Ty) -> At {
-        let l = self.cx.layouts.of(ty);
+        let l = self.layouts.of(ty);
         self.raw_slot(l.get().size, l.get().align)
     }
 
@@ -674,7 +695,7 @@ impl Gen {
             }
             return true;
         }
-        let l = self.cx.layouts.of(ty);
+        let l = self.layouts.of(ty);
         let l = l.get();
         match ty {
             Ty::String
@@ -713,7 +734,7 @@ impl Gen {
                 _,
             ) => (0..l.size / 8).all(|i| self.leaves(&Ty::Int(IntTy::U64), at + i * 8, out)),
             Ty::Closure(id, _) => {
-                let all = self.cx.layouts.captures.get(id).map_or(&[][..], |c| c);
+                let all = self.layouts.captures.get().get(id).map_or(&[][..], |c| c);
                 all.iter().zip(&l.fields[0]).all(|(c, o)| self.leaves(&captured(c), at + *o, out))
             }
             Ty::Array(of, n) if n.len().is_some_and(|n| n <= 8) => {
@@ -823,7 +844,7 @@ impl Gen {
     /// Finds the parts of a value that tell whether something has to end: where they are, and
     /// their sizes. Gives `false` if these are too many.
     fn marks(&self, ty: &Ty, at: u64, out: &mut Vec<(u64, u64)>) -> bool {
-        let l = self.cx.layouts.of(ty);
+        let l = self.layouts.of(ty);
         let l = l.get();
         if !l.drops {
             return true;
@@ -838,7 +859,8 @@ impl Gen {
                 id,
                 _,
             ) => {
-                self.cx.layouts.captures
+                self.layouts.captures
+                    .get()
                     .get(id)
                     .map_or(&[][..], |c| c)
                     .iter()
@@ -878,7 +900,7 @@ impl Gen {
 
     fn pinned(&self, id: LocalId, ty: &Ty) -> bool {
         // Only memory has a place that a debugger can look at.
-        reg(ty).is_some() && (self.cx.debug.is_here() || self.info().pinned.contains(&id))
+        reg(ty).is_some() && (self.debug.is_here() || self.info().pinned.contains(&id))
     }
 
     /// Where the variable lives. Its value ends with the within that is open now.
@@ -907,8 +929,8 @@ impl Gen {
     /// Says which function this is, if a debugger should know.
     fn debugged(&mut self, name: &str, span: Span, ret: &Ty) {
         // Files of `std` are not on the disk.
-        if self.cx.debug.folder.is_some() && !self.cx.map.file(span.file).name.starts_with("<") {
-            self.cx.debug.start(name, span, ret);
+        if self.debug.folder.is_some() && !self.cx.map.file(span.file).name.starts_with("<") {
+            self.debug.start(name, span, ret);
             self.b.keep_places();
         }
     }
@@ -916,20 +938,20 @@ impl Gen {
     /// The code that follows belongs to this place. Gives the one before.
     pub fn from_source(&mut self, span: Span) -> u32 {
         let old = self.b.place;
-        if self.cx.debug.is_here() && span != Span::default() {
-            self.b.place = self.cx.debug.number(span);
+        if self.debug.is_here() && span != Span::default() {
+            self.b.place = self.debug.number(span);
         }
         old
     }
 
     pub fn named(&mut self, id: LocalId, span: Span) {
-        if self.cx.debug.is_here() && span != Span::default() {
-            self.cx.debug.name(id, span);
+        if self.debug.is_here() && span != Span::default() {
+            self.debug.name(id, span);
         }
     }
 
     fn spot(&mut self, id: LocalId, ty: &Ty, at: At) {
-        if !self.cx.debug.is_here() {
+        if !self.debug.is_here() {
             return;
         }
         let spot = match at {
@@ -942,7 +964,7 @@ impl Gen {
             }
             At::Var(_) => return,
         };
-        self.cx.debug.spot(id, ty, spot);
+        self.debug.spot(id, ty, spot);
     }
 
     // Control flow
@@ -1007,22 +1029,22 @@ impl Gen {
     }
 
     pub fn text(&mut self, s: &str) -> (Value, Value) {
-        let id = self.cx.text(s);
+        let id = self.asks.text(s);
         (self.data(id), self.int(s.len() as i64))
     }
 
     pub fn name(&mut self, s: &str) -> Value {
-        let id = self.cx.name(s);
+        let id = self.asks.name(s);
         self.data(id)
     }
 
     pub fn loc(&mut self, span: Span) -> Value {
-        let id = self.cx.loc(span);
+        let id = self.asks.loc(span);
         self.data(id)
     }
 
     pub fn desc(&mut self, ty: &Ty) -> Value {
-        let id = self.cx.desc(ty);
+        let id = self.asks.desc(ty);
         self.data(id)
     }
 
@@ -1058,7 +1080,7 @@ impl Gen {
     /// Calls the runtime. Gives 0 if there is no result.
     pub fn rt(&mut self, name: &str, args: &[Value]) -> Value {
         let id = *self.cx.rt.get(&name.to_string()).expect("the runtime has it");
-        match self.b.call(id, self.cx.returns(id), args) {
+        match self.b.call(id, self.asks.returns(self.cx, id), args) {
             Some(v) => v,
             None => self.int(0),
         }
@@ -1085,8 +1107,7 @@ impl Gen {
         if self.cx.sites_at.is_none() || self.cx.map.file(span.file).name.starts_with("<") {
             return;
         }
-        self.cx.sites.push(span);
-        self.b.site = self.cx.sites.len() as u32;
+        self.b.site = self.asks.site(span);
     }
 
     /// Before the runtime does something with such a value that may run functions of the program.
@@ -1099,7 +1120,7 @@ impl Gen {
     /// Calls a function with arguments that are ready.
     pub fn call(&mut self, id: FuncId, args: &[Value], ret: &Ty, want: Want) -> Option<Value> {
         let all = self.call_args(args, ret, want);
-        let v = self.b.call(id, self.cx.returns(id), &all);
+        let v = self.b.call(id, self.asks.returns(self.cx, id), &all);
         self.called(v, ret, want)
     }
 
