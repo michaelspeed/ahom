@@ -1,0 +1,88 @@
+//# by_a_function: error E0409 only lasts for one call
+fn c<B>(x: String, f: fn(&String) -> B) -> B {
+    f(&x)
+}
+
+fn p(s: &String) -> &str {
+    s.as_str()
+}
+
+fn main() {
+    let r = c("abcdefgh".to_string(), p);
+    let z = "ijklmnop".to_string();
+    println(r);
+    println(&z);
+}
+
+//# by_a_dyn: error E0409 only lasts for one call
+fn c<B>(x: String, f: &dyn Fn(&String) -> B) -> B {
+    f(&x)
+}
+
+fn p(s: &String) -> &str {
+    s.as_str()
+}
+
+fn main() {
+    let r = c("abcdefgh".to_string(), &p);
+    let z = "ijklmnop".to_string();
+    println(r);
+    println(&z);
+}
+
+//# in_a_field: error E0409 only lasts for one call
+struct Held<B> {
+    f: fn(&String) -> B,
+}
+
+fn run<B>(h: &Held<B>, x: String) -> B from h {
+    (h.f)(&x)
+}
+
+fn p(s: &String) -> &str {
+    s.as_str()
+}
+
+fn main() {
+    let h = Held { f: p };
+    println(run(&h, "a".to_string()));
+}
+
+//# by_a_closure: error E0409 only lasts for one call
+fn b<T, B, F: FnMut(&T) -> B>(x: T, mut f: F) -> B {
+    f(&x)
+}
+
+fn c<T, B, F: FnMut(&T) -> B>(x: T, f: F) -> B {
+    b(x, f)
+}
+
+fn main() {
+    println(c("a".to_string(), |s| s.as_str()));
+}
+
+//# passed_on: run
+fn b<T, B, F: FnMut(&T) -> B>(x: T, mut f: F) -> B {
+    f(&x)
+}
+
+fn c<T, B, F: FnMut(&T) -> B>(x: T, f: F) -> B {
+    b(x, f)
+}
+
+fn d<B>(x: String, f: fn(&String) -> B) -> B {
+    b(x, f)
+}
+
+fn e<B>(x: String, f: &dyn Fn(&String) -> B) -> B {
+    f(&x)
+}
+
+fn main() {
+    let names = ["none", "one"];
+    println(
+        "{c(1, |x| x + 1)} {d("abc".to_string(), String::len)} {e("a".to_string(), &|s| names[s.len()])} {c("b".to_string(), |s| names[s.len()])}",
+    );
+}
+
+//= 2 3 one one

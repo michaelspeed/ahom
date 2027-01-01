@@ -598,6 +598,16 @@ impl Flow {
             ExprKind::Adt { variant, fields, base, .. } => {
                 let out = self.fresh(&ty);
                 let vs = self.all(fields.iter_mut().map(|f| &mut f.1), span);
+                let Ty::Adt(id, targs) = &ty else { panic("unreachable") };
+                for (i, e) in fields.iter() {
+                    if self.gives_late(
+                            &self.ck.adts[*id].variants[*variant].fields[*i].ty,
+                            targs,
+                            e,
+                        ) {
+                        self.short.push(e.span);
+                    }
+                }
                 for ((i, e), v) in fields.iter().zip(vs) {
                     let to = self.field_regs(&ty, &out, *variant, *i, &e.ty);
                     self.pass(&v, &to, &e.ty);
@@ -621,6 +631,12 @@ impl Flow {
                 let vs = self.all(args.iter_mut(), span);
                 let tys: Vec<Ty> = args.iter().map(|a| a.ty.clone()).collect();
                 self.linear_call(*id, targs, span);
+                for ((decl, e), v) in self.ck.fns[*id].params.iter().zip(args.iter()).zip(&vs) {
+                    self.outlasts(&e.ty, v);
+                    if self.gives_late(decl, targs, e) {
+                        self.short.push(e.span);
+                    }
+                }
                 let out = self.call(*id, targs, &vs, &tys, &ty);
                 self.returned(&ty, out)
             }
@@ -633,6 +649,7 @@ impl Flow {
             }
             ExprKind::CallValue(f, args) => {
                 let vs = self.all(args.iter_mut().chain([&mut **f]), span);
+                args.iter().zip(&vs).for_each(|(a, v)| self.outlasts(&a.ty, v));
                 let (on, args) = vs.split_last().unwrap();
                 let out = self.fresh(&ty);
                 let exact = self.slots(&ty);
@@ -658,6 +675,7 @@ impl Flow {
             }
             ExprKind::CallDyn(_, args) => {
                 let vs = self.all(args.iter_mut(), span);
+                args.iter().zip(&vs).for_each(|(a, v)| self.outlasts(&a.ty, v));
                 // What a `dyn Trait<T>` is given may stay in it.
                 let skip = if let Ty::Ref(..) = args[0].ty { 2 } else { 1 };
                 let inside: Regs = vs[0].iter().skip(skip).copied().collect();
