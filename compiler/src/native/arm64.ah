@@ -6,7 +6,9 @@
 
 use crate::native::bits_of;
 use crate::native::layout::up;
+use std::collections::{HashMap, HashSet};
 use crate::check::repeat;
+use crate::native::improve::after;
 use crate::native::alloc::{Home, Homes, Registers, homes};
 use crate::native::code::{
     DEEP,
@@ -15,7 +17,8 @@ use crate::native::code::{
     FloatCC,
     IntCC,
     One,
-    Op, RARE,
+    Op,
+    RARE,
     Signature,
     StackSlot,
     Step,
@@ -193,6 +196,8 @@ struct Asm {
     /// The place and the parts of an instruction that reads or writes 8 bytes, if the next one may
     /// become a pair with it.
     single: Option<(usize, Single)>,
+    /// The steps, as block and place, that must not become a pair with another one.
+    alone: HashSet<(u32, u32)>,
     /// The number that `T1` holds.
     large: Option<u64>,
     /// Values that are the stack pointer, and are only compared.
@@ -263,11 +268,13 @@ pub fn write(m: &Module, system: System, sig: &Signature, code: &Code) -> Writte
         ends: Vec::new(),
         flags: None,
         single: None,
+        alone: HashSet::new(),
         large: None,
         stacks: Vec::new(),
     };
     a.homes.skip(code);
     a.find_stacks();
+    a.find_alone();
     a.function();
     let mut bytes: Vec<u8> = Vec::new();
     for w in &a.words {
@@ -730,7 +737,13 @@ impl Asm {
                         Some(Step { op: Op::Second, out, .. }) => *out,
                         _ => None,
                     });
-                    self.step(&steps[j], before, next);
+                    if self.alone.contains(&(b.0, j as u32)) {
+                        self.single = None;
+                        self.step(&steps[j], before, next);
+                        self.single = None;
+                    } else {
+                        self.step(&steps[j], before, next);
+                    }
                 }
             }
         }
@@ -900,6 +913,96 @@ impl Asm {
     }
 
     /// Finds the values for which the stack pointer itself can be compared.
+    /// Finds the steps in loops that should not be made for two words at once. Processors hand on what
+    /// was just written to the next read of the same word in no time, but not to or from a pair, and
+    /// a loop may wait for that in each turn.
+    fn find_alone(&mut self) {
+        let order = &self.homes.order;
+        let mut at = repeat(&0usize, self.code.blocks.len());
+        for (i, b) in order.iter().enumerate() {
+            at[b.0 as usize] = i;
+        }
+        // From its first block to the last one that goes back there.
+        let mut ends = repeat(&0usize, order.len());
+        for (i, b) in order.iter().enumerate() {
+            for n in after(&self.code.blocks[b.0 as usize]) {
+                if let Some(n) = n {
+                    let to = at[self.homes.lead(n).0 as usize];
+                    if to <= i {
+                        ends[to] = i + 1;
+                    }
+                }
+            }
+        }
+        let mut loops: Vec<(usize, usize)> = Vec::new();
+        for (to, end) in ends.iter().enumerate() {
+            if *end > 0 {
+                loops.push((to, *end - 1));
+            }
+        }
+        if loops.is_empty() {
+            return;
+        }
+        // The smallest one around each block counts.
+        loops.sort_by_key(|l| l.0 + order.len() - l.1);
+        let mut inner = repeat(&usize::MAX, order.len());
+        for (i, l) in loops.iter().enumerate() {
+            for b in l.0..l.1 + 1 {
+                inner[b] = i;
+            }
+        }
+        let mut places: HashMap<u32, (u32, i32)> = HashMap::new();
+        for b in order {
+            for s in &self.code.blocks[b.0 as usize] {
+                if let (Op::StackAddr(slot, n), Some(out)) = (&s.op, s.out) {
+                    places.insert(out.0, (slot.0 | 1 << 31, *n));
+                }
+            }
+        }
+        let place = |s: &Step| -> Option<(bool, u32, i32)> {
+            let near = |p: Value, n: i32, write: bool| match places.get(&p.0) {
+                Some((slot, m)) => (write, *slot, *m + n),
+                None => (write, p.0, n),
+            };
+            let (found, v) = match &s.op {
+                Op::StackLoad(slot, n) => ((false, slot.0 | 1 << 31, *n), s.out?),
+                Op::StackStore(v, slot, n) => ((true, slot.0 | 1 << 31, *n), *v),
+                Op::Load(p, n) | Op::Steady(p, n) => (near(*p, *n, false), s.out?),
+                Op::Store(v, p, n) => (near(*p, *n, true), *v),
+                _ => return None,
+            };
+            if self.code.type_of(v).bytes() == 8 { Some(found) } else { None }
+        };
+        let mut alone = HashSet::new();
+        for (i, l) in loops.iter().enumerate() {
+            if !inner.contains(&i) {
+                continue;
+            }
+            let mut used: HashSet<(bool, u32, i32)> = HashSet::new();
+            for b in &order[l.0..l.1 + 1] {
+                for s in &self.code.blocks[b.0 as usize] {
+                    if let Some(p) = place(s) {
+                        used.insert(p);
+                    }
+                }
+            }
+            for k in l.0..l.1 + 1 {
+                if inner[k] != i {
+                    continue;
+                }
+                let b = order[k];
+                for (j, s) in self.code.blocks[b.0 as usize].iter().enumerate() {
+                    if let Some((write, root, n)) = place(s) {
+                        if used.contains(&(!write, root, n)) {
+                            alone.insert((b.0, j as u32));
+                        }
+                    }
+                }
+            }
+        }
+        self.alone = alone;
+    }
+
     fn find_stacks(&mut self) {
         for b in &self.homes.order {
             let steps = &self.code.blocks[b.0 as usize];
