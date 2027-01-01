@@ -670,6 +670,7 @@ impl Flow {
                 // A type parameter in the result cannot hold a reference that only lasts for this
                 // call, because it was chosen before.
                 let long = self.from_params(&ty);
+                let owned = if long.contains(&true) { self.from_owned(&ty) } else { Vec::new() };
                 for (from, to) in self.through(&f.ty, on, &args.concat(), &out) {
                     if let Some(general) = self.general.or(self.around)
                         && out.iter().zip(&long).any(|(r, long)| *r == to && *long)
@@ -677,7 +678,9 @@ impl Flow {
                                 Ty::Closure(..) => true,
                                 _ => false,
                             }) {
-                        self.link(general, to);
+                        if !out.iter().zip(&owned).any(|(r, owned)| *r == to && *owned) {
+                            self.link(general, to);
+                        }
                         continue;
                     }
                     self.link(from, to);

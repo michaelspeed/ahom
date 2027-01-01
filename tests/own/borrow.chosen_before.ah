@@ -871,3 +871,43 @@ fn main() {
 }
 
 //= 4
+
+//# owned_results: run
+struct H<B> {
+    f: fn(&String) -> B,
+}
+
+impl<B: Owned> H<B> {
+    fn ask(&self) -> B {
+        let short = "four".to_string();
+        (self.f)(&short)
+    }
+}
+
+fn plain<B: Owned>(f: fn(&String) -> B) -> B {
+    let short = "three".to_string();
+    f(&short)
+}
+
+fn on<B: Owned>(f: fn(&String) -> B) -> B {
+    plain(f)
+}
+
+fn both<A, B: Owned>(a: A, f: fn(&String) -> (B, B)) -> (A, B) {
+    let short = "three".to_string();
+    (a, f(&short).1)
+}
+
+fn main() {
+    println("{H { f: String::len }.ask()} {plain(String::len)} {on(String::len)} {both("a", |s| (1, s.len())):?}");
+}
+
+//= 4 5 5 ("a", 5)
+
+//# a_parameter_without_owned: error E0409 has to last until the program ends
+fn keep<A: Owned, B>(b: &B, f: fn(&B) -> A, g: fn(&B) -> &B) -> &static B {
+    f(b);
+    g(b)
+}
+
+fn main() {}

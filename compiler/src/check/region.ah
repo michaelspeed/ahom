@@ -938,6 +938,22 @@ impl Flow {
 
     /// For each slot of a type, whether it belongs to a type parameter of this function.
     pub fn from_params(&mut self, ty: &Ty) -> Vec<bool> {
+        self.from_these(ty, |_| true)
+    }
+
+    /// The same, but only for type parameters that hold no references, as `B: Owned` says.
+    pub fn from_owned(&mut self, ty: &Ty) -> Vec<bool> {
+        let ck = self.ck;
+        self.from_these(
+            ty,
+            |i| ck.env.iter().any(|p| match &p.ty {
+                Ty::Param(j, _) => *j == i && ck.owned_trait(p.tr.id),
+                _ => false,
+            }),
+        )
+    }
+
+    fn from_these(&mut self, ty: &Ty, which: impl Fn(usize) -> bool) -> Vec<bool> {
         let mut count: usize = 0;
         ty.map(
             &mut |t| {
@@ -947,8 +963,9 @@ impl Flow {
                 None
             },
         );
-        let mark = self.region();
-        let mut inst = self.inst(&[], repeat(&Vec::from([mark]), count));
+        let (mark, other) = (self.region(), self.region());
+        let regs = (0..count).map(|i| Vec::from([if which(i) { mark } else { other }])).collect();
+        let mut inst = self.inst(&[], regs);
         if ty.any(
                 |t| (match t {
                     Ty::Assoc(..) | Ty::Closure(..) => true,
@@ -1301,11 +1318,14 @@ impl Flow {
             Ty::Closure(..) => Vec::new(),
             _ => self.from_params(&gives),
         };
+        let owned = if long.contains(&true) { self.from_owned(&gives) } else { Vec::new() };
         for (from, to) in edges {
             if late.contains(&from)
                 && let Some(general) = self.general.or(self.around)
                 && ret.iter().zip(&long).any(|(r, long)| *r == to && *long) {
-                self.link(general, to);
+                if !ret.iter().zip(&owned).any(|(r, owned)| *r == to && *owned) {
+                    self.link(general, to);
+                }
             } else if late.contains(&from) && !open.contains(&to) {
                 self.short.push(self.span);
             } else {
