@@ -178,3 +178,44 @@ fn main() {
     });
     println("{all.rev().next():?}");
 }
+
+//# queues_from_both_ends: run
+use std::collections::VecDeque;
+
+/// A queue that goes on at the start of its room is walked like a plain list.
+fn main() {
+    let mut fine = true;
+    for turn in 0..20 {
+        let mut q: VecDeque<String> = VecDeque::new();
+        let mut list: Vec<String> = Vec::new();
+        for i in 0..turn {
+            q.push_back("{i}");
+        }
+        for _ in 0..turn {
+            q.pop_front();
+        }
+        for i in 0..turn {
+            if i % 3 == 0 {
+                q.push_front("{i}");
+                list.insert(0, "{i}");
+            } else {
+                q.push_back("{i}");
+                list.push("{i}");
+            }
+        }
+        fine = fine && q.iter().eq(list.iter()) && q.iter().rev().eq(list.iter().rev());
+        fine = fine && q.iter().len() == list.len() && q.iter().clone().count() == list.len();
+        for a in 0..list.len() {
+            for b in a..list.len() + 1 {
+                fine = fine && q.range(a..b).eq(list[a..b].iter());
+                let mut both = q.range(a..b);
+                let (x, y) = (both.next(), both.next_back());
+                fine = fine && x == list[a..b].first() && both.len() == (b - a).saturating_sub(2);
+                fine = fine && (b - a < 2 || y == list[a..b].last());
+            }
+        }
+    }
+    println("{fine}");
+}
+
+//= true

@@ -9,3 +9,77 @@ fn main() {
 }
 
 //= [5, 9] Some(9) 1
+
+//# keys_of_any_type: run
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
+
+fn main() {
+    let mut m = BTreeMap::new();
+    for w in "fig apple date cherry banana elder".split(' ') {
+        m.insert(w.to_string(), w.len());
+    }
+    let text = |s: &str| s.to_string();
+    let some = m.range((Bound::Included(text("b")), Bound::Excluded(text("elder"))));
+    println("{some.map(|(k, _)| k.as_str()).collect():?}");
+    let some = m.range((Bound::Excluded(text("cherry")), Bound::Unbounded));
+    println("{some.rev().map(|(k, _)| k.as_str()).collect():?}");
+    println("{m.range((Bound::Included(text("x")), Bound::Included(text("a")))).count()}");
+    for (_, n) in m.range_mut((Bound::Unbounded, Bound::Included(text("cherry")))) {
+        *n *= 100;
+    }
+    println("{m:?}");
+    let pairs = BTreeSet::from([(1, 'b'), (1, 'a'), (2, 'a'), (0, 'z')]);
+    let ones = pairs.range((Bound::Included((1, 'a')), Bound::Excluded((2, 'a'))));
+    println("{ones.collect::<Vec<_>>():?}");
+}
+
+//= ["banana", "cherry", "date"]
+//= ["fig", "elder", "date"]
+//= 0
+//= {"apple": 500, "banana": 600, "cherry": 600, "date": 4, "elder": 5, "fig": 3}
+//= [(1, 'a'), (1, 'b')]
+
+//# values_in_a_range_change: run
+use std::collections::BTreeMap;
+use std::ops::Bound;
+
+/// Compares with a plain look at all keys, for all ways to start and to end.
+fn main() {
+    let ends = [
+        Bound::Unbounded,
+        Bound::Included(-3),
+        Bound::Included(150),
+        Bound::Excluded(150),
+        Bound::Included(151),
+        Bound::Excluded(600),
+        Bound::Excluded(1000),
+    ];
+    let mut fine = true;
+    for a in ends {
+        for b in ends {
+            let mut m: BTreeMap<i32, i32> = (0..400).map(|i| (i * 2, 0)).collect();
+            m.range_mut((a, b)).for_each(|e| *e.1 += 1);
+            let inside = |k: i32| {
+                (match a {
+                    Bound::Included(x) => x <= k,
+                    Bound::Excluded(x) => x < k,
+                    Bound::Unbounded => true,
+                })
+                    && (match b {
+                        Bound::Included(x) => k <= x,
+                        Bound::Excluded(x) => k < x,
+                        Bound::Unbounded => true,
+                    })
+            };
+            fine = fine && m.iter().all(|(k, v)| *v == inside(*k) as i32);
+            fine = fine && m.range((a, b)).all(|e| inside(*e.0));
+            fine = fine && m.range((a, b)).count() == m.values().sum::<i32>() as usize;
+        }
+    }
+    let mut m = BTreeMap::from([(1, 1), (2, 2), (3, 3)]);
+    m.range_mut(2..).for_each(|e| *e.1 = 0);
+    println("{fine} {m:?}");
+}
+
+//= true {1: 1, 2: 0, 3: 0}

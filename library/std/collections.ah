@@ -1232,27 +1232,87 @@ impl<K: Ord, V> BTreeMap<K, V> {
     }
 }
 
-impl<T: Whole> BTreeSet<T> {
-    /// The values in a range such as `10..20`. For other values than numbers, there is
-    /// `starting_at`.
-    pub fn range(&self, values: Range<T>) -> SortedKeys<T, ()> from self {
+impl<T: Ord> BTreeSet<T> {
+    /// The values in a range such as `10..20`. For other values than numbers, see `KeyRange`.
+    pub fn range<R: KeyRange<T>>(&self, values: R) -> SortedKeys<T, ()> from self {
         SortedKeys { all: self.map.range(values) }
     }
 }
 
-impl<K: Whole, V> BTreeMap<K, V> {
-    /// The entries whose keys are in a range such as `10..20`. For other keys than numbers, there is
-    /// `starting_at`.
-    pub fn range(&self, keys: Range<K>) -> Sorted<K, V> from self {
-        let (part, at) = match keys.start() {
-            Some(key) => self.place(&key, false),
-            None => (0, 0),
+/// Where a range of keys starts or ends.
+#[derive(Clone, Copy, Eq, Debug)]
+pub enum Bound<T> {
+    /// The key belongs to it.
+    Included(T),
+    /// The key does not belong to it.
+    Excluded(T),
+    Unbounded,
+}
+
+/// What `range` of a `BTreeMap` or a `BTreeSet` takes: `10..20` for numbers, and for all other keys
+/// where it starts and ends, as in `(Bound::Included(a), Bound::Excluded(b))`.
+pub trait KeyRange<K> {
+    /// The start and the end.
+    fn bounds(self) -> (Bound<K>, Bound<K>);
+}
+
+impl<K: Whole> KeyRange<K> for Range<K> {
+    fn bounds(self) -> (Bound<K>, Bound<K>) {
+        let start = self.start().map_or(Bound::Unbounded, |k| Bound::Included(k));
+        let end = match self.end() {
+            Some(k) if self.is_inclusive() => Bound::Included(k),
+            Some(k) => Bound::Excluded(k),
+            None => Bound::Unbounded,
         };
-        let (to, to_at) = match keys.end() {
-            Some(key) => self.place(&key, keys.is_inclusive()),
-            None => (self.parts.len(), 0),
+        (start, end)
+    }
+}
+
+impl<K> KeyRange<K> for (Bound<K>, Bound<K>) {
+    fn bounds(self) -> (Bound<K>, Bound<K>) {
+        self
+    }
+}
+
+impl<K: Ord, V> BTreeMap<K, V> {
+    /// The entries whose keys are in a range such as `10..20`. For other keys than numbers, see
+    /// `KeyRange`.
+    pub fn range<R: KeyRange<K>>(&self, keys: R) -> Sorted<K, V> from self {
+        let (from, end) = self.places(keys);
+        between(&self.parts, from, end)
+    }
+
+    /// The same, with the values to change them.
+    pub fn range_mut<R: KeyRange<K>>(&mut self, keys: R) -> Items<(&K, &mut V)> from self {
+        let (from, end) = self.places(keys);
+        let mut out = Vec::new();
+        for (i, part) in self.parts.iter_mut().enumerate() {
+            if i < from.0 || i > end.0 {
+                continue;
+            }
+            let first = if i == from.0 { from.1 } else { 0 };
+            let last = if i == end.0 { end.1 } else { part.len() };
+            for (k, v) in part.iter_mut().take(last).skip(first) {
+                out.push((&*k, v));
+            }
+        }
+        out.into_iter()
+    }
+
+    /// Where the first entry of a range is, and the first one after it.
+    fn places<R: KeyRange<K>>(&self, keys: R) -> ((usize, usize), (usize, usize)) {
+        let (start, end) = keys.bounds();
+        let from = match start {
+            Bound::Included(key) => self.place(&key, false),
+            Bound::Excluded(key) => self.place(&key, true),
+            Bound::Unbounded => (0, 0),
         };
-        between(&self.parts, (part, at), (to, to_at))
+        let to = match end {
+            Bound::Included(key) => self.place(&key, true),
+            Bound::Excluded(key) => self.place(&key, false),
+            Bound::Unbounded => (self.parts.len(), 0),
+        };
+        (from, to)
     }
 }
 
@@ -1852,8 +1912,17 @@ impl<T> VecDeque<T> {
     }
 
     fn slot(&self, i: usize) -> usize {
-        let at = self.first + i;
-        if at < self.slots.len() { at } else { at - self.slots.len() }
+        let at = self.first.wrapping_add(i);
+        let n = self.slots.len();
+        if at < n { at } else { at.wrapping_sub(n) }
+    }
+
+    /// The place at `at`, which has to be one of `slots`.
+    fn room(&mut self, at: usize) -> &mut Option<T> {
+        if host_native() {
+            return unsafe { &mut *self.slots.as_mut_ptr().add(at) };
+        }
+        &mut self.slots[at]
     }
 
     /// Makes sure that one more item fits.
@@ -1875,8 +1944,9 @@ impl<T> VecDeque<T> {
 
     pub fn push_back(&mut self, x: T) {
         self.grow();
+        // There is room for more than `len` items.
         let at = self.slot(self.len);
-        self.slots[at] = Some(x);
+        *self.room(at) = Some(x);
         self.len += 1;
     }
 
@@ -1891,10 +1961,10 @@ impl<T> VecDeque<T> {
         if self.len == 0 {
             return None;
         }
-        let x = self.slots[self.first].take();
+        let at = self.first;
         self.first = self.slot(1);
         self.len -= 1;
-        x
+        self.room(at).take()
     }
 
     pub fn pop_back(&mut self) -> Option<T> {
@@ -1903,16 +1973,26 @@ impl<T> VecDeque<T> {
         }
         self.len -= 1;
         let at = self.slot(self.len);
-        self.slots[at].take()
+        self.room(at).take()
     }
 
     pub fn get(&self, i: usize) -> Option<&T> {
-        if i < self.len { self.slots[self.slot(i)].as_ref() } else { None }
+        if i >= self.len {
+            return None;
+        }
+        let at = self.slot(i);
+        if host_native() {
+            return unsafe { (*self.slots.as_ptr().add(at)).as_ref() };
+        }
+        self.slots[at].as_ref()
     }
 
     pub fn get_mut(&mut self, i: usize) -> Option<&mut T> {
+        if i >= self.len {
+            return None;
+        }
         let at = self.slot(i);
-        if i < self.len { self.slots[at].as_mut() } else { None }
+        self.room(at).as_mut()
     }
 
     pub fn front(&self) -> Option<&T> {
@@ -1924,7 +2004,16 @@ impl<T> VecDeque<T> {
     }
 
     pub fn iter(&self) -> Queued<T> {
-        Queued { list: self, at: 0, to: self.len }
+        self.between(0, self.len)
+    }
+
+    /// The items from one position up to another one.
+    fn between(&self, from: usize, to: usize) -> Queued<T> {
+        // How many stand in `slots` before these go on at the start.
+        let before = self.slots.len() - self.first;
+        let (a, b) = (from.min(before), to.min(before));
+        let now = &self.slots[self.first + a..self.first + b];
+        Queued { now, at: 0, later: &self.slots[from - a..to - b] }
     }
 
     pub fn front_mut(&mut self) -> Option<&mut T> {
@@ -1994,36 +2083,50 @@ impl<T> VecDeque<T> {
 
 #[derive(Clone)]
 pub struct Queued<T> {
-    list: &VecDeque<T>,
+    /// What stands in one piece, and the place of the next item in it.
+    now: &[Option<T>],
     at: usize,
-    to: usize,
+    /// What comes after that.
+    later: &[Option<T>],
 }
 
 impl<T> Iterator for Queued<T> {
     type Item = &T;
 
     fn next(&mut self) -> Option<&T> {
-        if self.at >= self.to {
-            return None;
+        if self.at >= self.now.len() {
+            if self.later.is_empty() {
+                return None;
+            }
+            let now = self.later;
+            (self.now, self.at, self.later) = (now, 0, &now[now.len()..]);
         }
+        let x = &self.now[self.at];
         self.at += 1;
-        self.list.get(self.at - 1)
+        x.as_ref()
     }
 }
 
 impl<T> DoubleEndedIterator for Queued<T> {
     fn next_back(&mut self) -> Option<&T> {
-        if self.at >= self.to {
+        let (now, later) = (self.now, self.later);
+        if !later.is_empty() {
+            let last = later.len() - 1;
+            self.later = &later[..last];
+            return later[last].as_ref();
+        }
+        if self.at >= now.len() {
             return None;
         }
-        self.to -= 1;
-        self.list.get(self.to)
+        let last = now.len() - 1;
+        self.now = &now[..last];
+        now[last].as_ref()
     }
 }
 
 impl<T> ExactSizeIterator for Queued<T> {
     fn len(&self) -> usize {
-        self.to - self.at
+        self.now.len() - self.at + self.later.len()
     }
 }
 
@@ -2774,7 +2877,7 @@ impl<T> VecDeque<T> {
     pub fn range(&self, range: Range<usize>) -> Queued<T> from self {
         let (from, to) = range.within(self.len);
         assert(from <= to && to <= self.len);
-        Queued { list: self, at: from, to }
+        self.between(from, to)
     }
 
     /// Where the first item is for which `before` does not hold. All items for which it holds have

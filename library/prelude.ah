@@ -2459,6 +2459,7 @@ pub mod std {
         pub use super::super::{MulAssign, RemAssign, ShlAssign, ShrAssign, SubAssign};
         pub use super::super::{Drop, Fn, FnMut, FnOnce, Index, IndexMut, Try};
         pub use super::super::{ControlFlow, Deref, DerefMut};
+        pub use super::collections::Bound;
     }
 
     pub mod os;
