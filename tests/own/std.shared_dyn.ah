@@ -142,3 +142,12 @@ fn make() -> Shared<dyn Text> {
 }
 
 fn main() {}
+
+//# get_of_a_lock: error E0204 expected 0 arguments, found 1
+use std::sync::{Lock, Shared};
+
+fn main() {
+    let count = Shared::new(Lock::new(1));
+    // Neither `get` takes an argument, so this is about the one of `Shared`.
+    count.get(5).with(|n| *n += 1);
+}
