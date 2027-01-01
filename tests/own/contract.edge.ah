@@ -735,3 +735,16 @@ fn name(id: i32) -> String needs { Store } fails { Missing }
 }
 
 fn main() {}
+
+//# breaks_deep_in_a_recursion: fails edge `none` breaks in all > count > count > count > count > count > .. > count > count
+fn count(n: u64) -> u64
+    edge none: n == 0 => result == 0
+{
+    if n == 0 { 1 } else { count(n - 1) + 1 }
+}
+
+fn all() -> u64 {
+    count(100)
+}
+
+fn main() {}

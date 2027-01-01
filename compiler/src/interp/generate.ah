@@ -170,14 +170,15 @@ pub fn try_edges(
             }
         };
         let (args, panic) = shrink(program, args, p, &x.names, again);
-        let path = last.2.iter().map(|f| program.fns[*f].name.clone()).collect();
+        let name = |f: &Option<FnId>| f.map_or("..".to_string(), |f| program.fns[f].name.clone());
+        let path = last.2.iter().map(name).collect();
         out.failure = Some(EdgeFailure { edge: last.1.clone(), path, args, panic });
         return out;
     }
     out
 }
 
-type Hits = Vec<(Span, String, Vec<FnId>)>;
+type Hits = Vec<super::contract::Hit>;
 
 /// `None` if the input is not allowed.
 fn edge_attempt(

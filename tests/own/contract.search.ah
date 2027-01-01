@@ -37,9 +37,9 @@ fn main() {
     println("{try { low(-1)? }.is_ok()}");
 }
 
-//# recursion_without_end: fails the stack is full; this recursion is too deep
+//# recursion_without_end: fails_tests the stack is full; this recursion is too deep
 fn depth(n: u64) -> u64 {
-    depth(n) + 1
+    1 + (1 + (1 + (1 + (1 + (1 + depth(n))))))
 }
 
 test "ends" (n: u8) {
@@ -48,7 +48,7 @@ test "ends" (n: u8) {
 
 fn main() {}
 
-//# values_that_nest_too_deeply: fails the stack is full; this value nests too deeply
+//# values_that_nest_too_deeply: fails_tests the stack is full; this value nests too deeply
 #[derive(Clone, Eq)]
 struct Node {
     next: Option<Box<Node>>,

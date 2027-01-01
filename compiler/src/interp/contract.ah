@@ -37,7 +37,27 @@ pub struct Trace {
     /// The functions of the program that are running, without those of `std`.
     pub path: Vec<FnId>,
     /// The place of each edge, and how the run got there.
-    pub hits: Vec<(Span, String, Vec<FnId>)>,
+    pub hits: Vec<Hit>,
+}
+
+/// The place of an edge, its name, and how the run got there. `None` stands for functions that are
+/// left out, as a recursion can be deep.
+pub type Hit = (Span, String, Vec<Option<FnId>>);
+
+/// How many functions at each end of a long way are kept.
+const SHOWN: usize = 6;
+
+impl Trace {
+    fn hit(&mut self, span: Span, name: &str) {
+        let (all, n) = (&self.path, self.path.len());
+        let way = if n <= 2 * SHOWN + 1 {
+            all.iter().map(|f| Some(*f)).collect()
+        } else {
+            let first = all[..SHOWN].iter().map(|f| Some(*f));
+            first.chain([None]).chain(all[n - SHOWN..].iter().map(|f| Some(*f))).collect()
+        };
+        self.hits.push((span, name.to_string(), way));
+    }
 }
 
 fn refuse<T>(message: String, span: Span, note: &str, at: Span) -> Res<T> {
@@ -115,7 +135,7 @@ impl Vm {
             if let Some(trace) = &mut self.watch.trace {
                 for e in &c.edges {
                     if is_true(&frame[e.taken]) {
-                        trace.hits.push((e.span, e.name.clone(), trace.path.clone()));
+                        trace.hit(e.span, &e.name);
                     }
                 }
             }
@@ -123,7 +143,7 @@ impl Vm {
             if let Some(g) = given {
                 self.fill_olds(&g.olds, &mut frame)?;
                 if is_true(&frame[g.edge.taken]) && let Some(trace) = &mut self.watch.trace {
-                    trace.hits.push((g.edge.span, g.edge.name.clone(), trace.path.clone()));
+                    trace.hit(g.edge.span, &g.edge.name);
                 }
             }
             let (mut before, mut allowed) = (Vec::new(), Vec::new());
