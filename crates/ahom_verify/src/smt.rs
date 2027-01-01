@@ -18,7 +18,7 @@ const EFFORT: u32 = 6_000_000;
 /// The same for a guess, which is worth less.
 const LITTLE: u32 = 300_000;
 /// Only for a question that makes little progress for its effort.
-const PATIENCE: u32 = 20_000;
+const PATIENCE: u32 = 120_000;
 
 pub enum Answer {
     Proved,
