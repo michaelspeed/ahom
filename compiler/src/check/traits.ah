@@ -1040,7 +1040,9 @@ impl Checker {
             self.diags.push(d);
             return;
         }
-        let shorter = f.ast.params.iter().zip(&w.ast.params).find(|(a, b)| lasts(a) && !lasts(b));
+        let shorter = f.ast.params.iter().zip(&w.ast.params).find(
+            |(a, b)| self.param_lasts(a, f.module) && !self.param_lasts(b, w.module),
+        );
         if let Some((p, _)) = shorter {
             let message = "the trait does not promise a `&static` reference here";
             let d = Diagnostic::error("E0208", p.span, message).see(w.span, "declared here");
@@ -1299,13 +1301,5 @@ pub fn header_span(i: &ImplItem) -> Span {
     match &i.of_trait {
         Some(t) => t.span.to(i.ty.span),
         None => i.ty.span,
-    }
-}
-
-/// Whether a parameter needs a reference to something that never ends.
-pub fn lasts(p: &crate::ast::Param) -> bool {
-    match &p.kind {
-        ParamKind::Typed(_, t) => t.lasting(),
-        _ => false,
     }
 }

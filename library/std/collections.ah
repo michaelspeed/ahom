@@ -274,8 +274,12 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
     }
 
     /// The place of a key, to fill it if it is empty: `m.entry(k).or_insert(0)`.
-    pub fn entry(&mut self, key: K) -> Place<K, V> {
-        Place { map: self, key }
+    pub fn entry(&mut self, key: K) -> hash_map::Entry<K, V> {
+        let hash = hash_of(&key);
+        match self.find(hash, &key) {
+            Some(at) => hash_map::Entry::Occupied(hash_map::OccupiedEntry { map: self, at }),
+            None => hash_map::Entry::Vacant(hash_map::VacantEntry { map: self, hash, key }),
+        }
     }
 
     /// Sets the values of several keys.
@@ -307,7 +311,10 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
 
     /// Removes a key, and returns it with its value.
     pub fn remove_entry(&mut self, key: &K) -> Option<(K, V)> {
-        let i = self.find(hash_of(key), key)?;
+        self.take_at(self.find(hash_of(key), key)?)
+    }
+
+    fn take_at(&mut self, i: usize) -> Option<(K, V)> {
         let e = self.items[i].take()?;
         self.len -= 1;
         if self.len == 0 {
@@ -379,36 +386,136 @@ impl<K: Debug, V: Debug> Debug for HashMap<K, V> {
 }
 
 /// What `HashMap::entry` gives.
-pub struct Place<K, V> {
-    map: &mut HashMap<K, V>,
-    key: K,
-}
+pub mod hash_map {
+    use super::HashMap;
 
-impl<K: Hash + Eq, V> Place<K, V> {
-    pub fn key(&self) -> &K {
-        &self.key
+    /// The place of a key in a map, which may have a value or none yet.
+    pub enum Entry<K, V> {
+        Occupied(OccupiedEntry<K, V>),
+        Vacant(VacantEntry<K, V>),
     }
 
-    /// Changes the value with `f` if there is one.
-    pub fn and_modify<F: FnOnce(&mut V)>(self, f: F) -> Place<K, V> from self {
-        if let Some(v) = self.map.get_mut(&self.key) {
-            f(v);
+    /// The place of a key that is there.
+    pub struct OccupiedEntry<K, V> {
+        pub(super) map: &mut HashMap<K, V>,
+        pub(super) at: usize,
+    }
+
+    /// The place of a key that is not there.
+    pub struct VacantEntry<K, V> {
+        pub(super) map: &mut HashMap<K, V>,
+        pub(super) hash: u64,
+        pub(super) key: K,
+    }
+
+    impl<K: Hash + Eq, V> OccupiedEntry<K, V> {
+        /// The key that the map has.
+        pub fn key(&self) -> &K {
+            match &self.map.items[self.at] {
+                Some(e) => &e.key,
+                None => panic("a slot leads to a gap"),
+            }
         }
-        self
+
+        pub fn get(&self) -> &V {
+            match &self.map.items[self.at] {
+                Some(e) => &e.value,
+                None => panic("a slot leads to a gap"),
+            }
+        }
+
+        pub fn get_mut(&mut self) -> &mut V {
+            match &mut self.map.items[self.at] {
+                Some(e) => &mut e.value,
+                None => panic("a slot leads to a gap"),
+            }
+        }
+
+        /// The value, for as long as the map is borrowed.
+        pub fn into_mut(self) -> &mut V {
+            match &mut self.map.items[self.at] {
+                Some(e) => &mut e.value,
+                None => panic("a slot leads to a gap"),
+            }
+        }
+
+        /// Sets the value, and returns the one that was there.
+        pub fn insert(&mut self, value: V) -> V {
+            replace(self.get_mut(), value)
+        }
+
+        /// Removes the key, and returns its value.
+        pub fn remove(self) -> V {
+            self.remove_entry().1
+        }
+
+        pub fn remove_entry(self) -> (K, V) {
+            self.map.take_at(self.at).expect("a slot leads to an entry")
+        }
     }
 
-    pub fn or_insert(self, value: V) -> &mut V {
-        self.map.get_or_insert_with(self.key, || value)
+    impl<K: Hash + Eq, V> VacantEntry<K, V> {
+        pub fn key(&self) -> &K {
+            &self.key
+        }
+
+        pub fn into_key(self) -> K {
+            self.key
+        }
+
+        /// Puts a value in, and returns the place where it is.
+        pub fn insert(self, value: V) -> &mut V {
+            self.map.add(self.hash, self.key, value);
+            let at = self.map.items.len() - 1;
+            OccupiedEntry { map: self.map, at }.into_mut()
+        }
     }
 
-    pub fn or_insert_with<F: FnOnce() -> V>(self, f: F) -> &mut V from self {
-        self.map.get_or_insert_with(self.key, f)
-    }
-}
+    impl<K: Hash + Eq, V> Entry<K, V> {
+        pub fn key(&self) -> &K {
+            match self {
+                Entry::Occupied(e) => e.key(),
+                Entry::Vacant(e) => e.key(),
+            }
+        }
 
-impl<K: Hash + Eq, V: Default> Place<K, V> {
-    pub fn or_default(self) -> &mut V {
-        self.map.get_or_insert_with(self.key, || Default::default())
+        /// Changes the value with `f` if there is one.
+        pub fn and_modify<F: FnOnce(&mut V)>(mut self, f: F) -> Entry<K, V> from self {
+            if let Entry::Occupied(e) = &mut self {
+                f(e.get_mut());
+            }
+            self
+        }
+
+        pub fn or_insert(self, value: V) -> &mut V {
+            match self {
+                Entry::Occupied(e) => e.into_mut(),
+                Entry::Vacant(e) => e.insert(value),
+            }
+        }
+
+        pub fn or_insert_with<F: FnOnce() -> V>(self, f: F) -> &mut V from self {
+            match self {
+                Entry::Occupied(e) => e.into_mut(),
+                Entry::Vacant(e) => e.insert(f()),
+            }
+        }
+
+        pub fn or_insert_with_key<F: FnOnce(&K) -> V>(self, f: F) -> &mut V from self {
+            match self {
+                Entry::Occupied(e) => e.into_mut(),
+                Entry::Vacant(e) => {
+                    let value = f(&e.key);
+                    e.insert(value)
+                }
+            }
+        }
+    }
+
+    impl<K: Hash + Eq, V: Default> Entry<K, V> {
+        pub fn or_default(self) -> &mut V {
+            self.or_insert_with(|| Default::default())
+        }
     }
 }
 
@@ -903,8 +1010,13 @@ impl<K: Ord, V> BTreeMap<K, V> {
     }
 
     /// The place of a key, to fill it if it is empty: `m.entry(k).or_insert(0)`.
-    pub fn entry(&mut self, key: K) -> SortedPlace<K, V> {
-        SortedPlace { map: self, key }
+    pub fn entry(&mut self, key: K) -> btree_map::Entry<K, V> {
+        let (part, at, found) = self.find(&key);
+        if found {
+            btree_map::Entry::Occupied(btree_map::OccupiedEntry { map: self, part, at })
+        } else {
+            btree_map::Entry::Vacant(btree_map::VacantEntry { map: self, part, at, key })
+        }
     }
 
     /// Removes a key, and returns its value.
@@ -913,7 +1025,11 @@ impl<K: Ord, V> BTreeMap<K, V> {
         if !found {
             return None;
         }
-        let (_, value) = self.parts[part].remove(at);
+        Some(self.take_at(part, at).1)
+    }
+
+    fn take_at(&mut self, part: usize, at: usize) -> (K, V) {
+        let e = self.parts[part].remove(at);
         self.len -= 1;
         let n = self.parts[part].len();
         if n == 0 {
@@ -922,7 +1038,7 @@ impl<K: Ord, V> BTreeMap<K, V> {
             let mut next = self.parts.remove(part + 1);
             self.parts[part].append(&mut next);
         }
-        Some(value)
+        e
     }
 
     /// Takes the entry with the smallest key out.
@@ -1031,36 +1147,125 @@ impl<K: Whole, V> BTreeMap<K, V> {
 }
 
 /// What `BTreeMap::entry` gives.
-pub struct SortedPlace<K, V> {
-    map: &mut BTreeMap<K, V>,
-    key: K,
-}
+pub mod btree_map {
+    use super::BTreeMap;
 
-impl<K: Ord, V> SortedPlace<K, V> {
-    pub fn key(&self) -> &K {
-        &self.key
+    /// The place of a key in a map, which may have a value or none yet.
+    pub enum Entry<K, V> {
+        Occupied(OccupiedEntry<K, V>),
+        Vacant(VacantEntry<K, V>),
     }
 
-    /// Changes the value with `f` if there is one.
-    pub fn and_modify<F: FnOnce(&mut V)>(self, f: F) -> SortedPlace<K, V> from self {
-        if let Some(v) = self.map.get_mut(&self.key) {
-            f(v);
+    /// The place of a key that is there.
+    pub struct OccupiedEntry<K, V> {
+        pub(super) map: &mut BTreeMap<K, V>,
+        pub(super) part: usize,
+        pub(super) at: usize,
+    }
+
+    /// The place of a key that is not there.
+    pub struct VacantEntry<K, V> {
+        pub(super) map: &mut BTreeMap<K, V>,
+        pub(super) part: usize,
+        pub(super) at: usize,
+        pub(super) key: K,
+    }
+
+    impl<K: Ord, V> OccupiedEntry<K, V> {
+        /// The key that the map has.
+        pub fn key(&self) -> &K {
+            &self.map.parts[self.part][self.at].0
         }
-        self
+
+        pub fn get(&self) -> &V {
+            &self.map.parts[self.part][self.at].1
+        }
+
+        pub fn get_mut(&mut self) -> &mut V {
+            &mut self.map.parts[self.part][self.at].1
+        }
+
+        /// The value, for as long as the map is borrowed.
+        pub fn into_mut(self) -> &mut V {
+            &mut self.map.parts[self.part][self.at].1
+        }
+
+        /// Sets the value, and returns the one that was there.
+        pub fn insert(&mut self, value: V) -> V {
+            replace(self.get_mut(), value)
+        }
+
+        /// Removes the key, and returns its value.
+        pub fn remove(self) -> V {
+            self.remove_entry().1
+        }
+
+        pub fn remove_entry(self) -> (K, V) {
+            self.map.take_at(self.part, self.at)
+        }
     }
 
-    pub fn or_insert(self, value: V) -> &mut V {
-        self.map.get_or_insert_with(self.key, || value)
+    impl<K: Ord, V> VacantEntry<K, V> {
+        pub fn key(&self) -> &K {
+            &self.key
+        }
+
+        pub fn into_key(self) -> K {
+            self.key
+        }
+
+        /// Puts a value in, and returns the place where it is.
+        pub fn insert(self, value: V) -> &mut V {
+            let (part, at) = self.map.add(self.part, self.at, self.key, value);
+            &mut self.map.parts[part][at].1
+        }
     }
 
-    pub fn or_insert_with<F: FnOnce() -> V>(self, f: F) -> &mut V from self {
-        self.map.get_or_insert_with(self.key, f)
-    }
-}
+    impl<K: Ord, V> Entry<K, V> {
+        pub fn key(&self) -> &K {
+            match self {
+                Entry::Occupied(e) => e.key(),
+                Entry::Vacant(e) => e.key(),
+            }
+        }
 
-impl<K: Ord, V: Default> SortedPlace<K, V> {
-    pub fn or_default(self) -> &mut V {
-        self.map.get_or_insert_with(self.key, || Default::default())
+        /// Changes the value with `f` if there is one.
+        pub fn and_modify<F: FnOnce(&mut V)>(mut self, f: F) -> Entry<K, V> from self {
+            if let Entry::Occupied(e) = &mut self {
+                f(e.get_mut());
+            }
+            self
+        }
+
+        pub fn or_insert(self, value: V) -> &mut V {
+            match self {
+                Entry::Occupied(e) => e.into_mut(),
+                Entry::Vacant(e) => e.insert(value),
+            }
+        }
+
+        pub fn or_insert_with<F: FnOnce() -> V>(self, f: F) -> &mut V from self {
+            match self {
+                Entry::Occupied(e) => e.into_mut(),
+                Entry::Vacant(e) => e.insert(f()),
+            }
+        }
+
+        pub fn or_insert_with_key<F: FnOnce(&K) -> V>(self, f: F) -> &mut V from self {
+            match self {
+                Entry::Occupied(e) => e.into_mut(),
+                Entry::Vacant(e) => {
+                    let value = f(&e.key);
+                    e.insert(value)
+                }
+            }
+        }
+    }
+
+    impl<K: Ord, V: Default> Entry<K, V> {
+        pub fn or_default(self) -> &mut V {
+            self.or_insert_with(|| Default::default())
+        }
     }
 }
 

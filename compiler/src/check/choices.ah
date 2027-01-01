@@ -131,6 +131,7 @@ pub fn from_rust(name: &str) -> Option<&str> {
         | "OnceLock"
         | "LazyLock"
         | "LazyCell" => { "a `static` can be computed by any code, when it is first used" }
+        "matches" => "write `x is Some(1..=5)`",
         "mpsc" => "`std::sync::channel` makes a channel",
         "thread" => "`scope {{ let t = spawn(|| ..); }}` runs things at the same time",
         "fmt"

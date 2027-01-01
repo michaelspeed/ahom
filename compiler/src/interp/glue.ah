@@ -134,7 +134,7 @@ impl Vm {
                 }
             }
             Value::Dyn(v, _) => self.text(v, debug, out, span)?,
-            Value::Fn(_) | Value::Closure(..) => panic("functions have no text"),
+            Value::Fn(_) | Value::Closure(..) => out.push_str("fn"),
             Value::Moved => return stop(MOVED, span),
         }
         Ok(())

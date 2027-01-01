@@ -1,0 +1,50 @@
+//# hooks: run
+type Hook = Box<dyn Fn(i32) -> i32 + Owned>;
+
+#[derive(Default)]
+struct Hooks {
+    all: Vec<Hook>,
+}
+
+impl Hooks {
+    fn on(mut self, f: impl Fn(i32) -> i32 + Owned) -> Self {
+        self.all.push(Box::new(f));
+        self
+    }
+
+    fn named(mut self, name: &str, h: Hook) -> Self {
+        if !name.is_empty() {
+            self.all.push(h);
+        }
+        self
+    }
+}
+
+fn adder(n: i32) -> Hook {
+    Box::new(move |x| x + n)
+}
+
+fn main() {
+    let h = Hooks::default().on(|x| x * 2).named(&"a".to_string(), adder(5));
+    println("{h.all.iter().fold(1, |x, f| f(x))}");
+}
+
+//= 7
+
+//# borrows: error E0408 `s` does not live long enough
+type Hook = Box<dyn Fn() -> usize + Owned>;
+type Hooks = Vec<Hook>;
+
+struct All {
+    hooks: Hooks,
+}
+
+fn add(all: &mut All, h: Hook) {
+    all.hooks.push(h);
+}
+
+fn main() {
+    let mut all = All { hooks: Vec::new() };
+    let s = String::from("x");
+    add(&mut all, Box::new(|| s.len()));
+}

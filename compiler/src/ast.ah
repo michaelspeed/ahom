@@ -400,23 +400,28 @@ impl Type {
 
     /// Whether there is a `&static T` in this type, or a `dyn T + Owned`.
     pub fn lasting(&self) -> bool {
-        let of = |ts: &[Type]| ts.iter().any(|t| t.lasting());
+        self.lasting_by(&|_| false)
+    }
+
+    /// The same, where `named` knows more about what a name stands for.
+    pub fn lasting_by(&self, named: &dyn Fn(&Path) -> bool) -> bool {
+        let of = |ts: &[Type]| ts.iter().any(|t| t.lasting_by(named));
         let path = |p: &Path| {
             p.segments
                 .iter()
                 .flat_map(|s| &s.args)
                 .any(|a| match a {
-                    GenericArg::Type(t) | GenericArg::Assoc(_, t) => t.lasting(),
+                    GenericArg::Type(t) | GenericArg::Assoc(_, t) => t.lasting_by(named),
                     _ => false,
                 })
         };
         match &self.kind {
             TypeKind::Lasting(_) => true,
-            TypeKind::Path(p) => path(p),
+            TypeKind::Path(p) => path(p) || named(p),
             TypeKind::Ref(_, t)
             | TypeKind::Ptr(_, t)
             | TypeKind::Slice(t)
-            | TypeKind::Array(t, _) => t.lasting(),
+            | TypeKind::Array(t, _) => t.lasting_by(named),
             TypeKind::Dyn(ts) => of(ts) || ts.iter().any(|t| t.is_owned()),
             TypeKind::Tuple(ts) | TypeKind::Impl(ts) => of(ts),
             TypeKind::Fn(ts, ret)
@@ -424,7 +429,7 @@ impl Type {
                 _,
                 ts,
                 ret,
-            ) => { of(ts) || ret.as_ref().is_some_and(|t| t.lasting()) }
+            ) => { of(ts) || ret.as_ref().is_some_and(|t| t.lasting_by(named)) }
             _ => false,
         }
     }

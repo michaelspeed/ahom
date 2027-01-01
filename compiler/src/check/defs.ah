@@ -302,6 +302,8 @@ pub struct Checker {
     pub fns: Vec<FnDef>,
     pub consts: Vec<ConstDef>,
     pub aliases: Vec<AliasDef>,
+    /// Whether one of them has a `&static T` or `dyn T + Owned` in it.
+    alias_lasts: bool,
     pub impls: HashMap<AdtId, Vec<ImplDef>>,
     pub traits: Vec<TraitDef>,
     pub trait_impls: Vec<ImplDef>,
@@ -426,6 +428,7 @@ impl Checker {
             fns: Vec::new(),
             consts: Vec::new(),
             aliases: Vec::new(),
+            alias_lasts: false,
             impls: HashMap::new(),
             traits: Vec::new(),
             trait_impls: Vec::new(),
@@ -1175,6 +1178,7 @@ impl Checker {
                 if let Some(b) = t.generics.params.iter().flat_map(|p| &p.bounds).next() {
                     self.error("E0002", b.span, "an alias cannot have bounds");
                 }
+                self.alias_lasts = self.alias_lasts || t.ty.as_ref().is_some_and(|t| t.lasting());
                 self.aliases.push(AliasDef { ast: t, module, busy: false });
                 self.add(module, Ns::Type, &t.name, vis, Def::Alias(self.aliases.len() - 1));
                 if t.ty.is_none() {
@@ -1766,6 +1770,34 @@ impl Checker {
         find(Ns::Value).or_else(|| find(Ns::Type))
     }
 
+    /// Whether a type as written says that what it refers to lasts, if need be through an alias.
+    pub fn lasts(&self, t: &Type, module: ModId) -> bool {
+        if self.alias_lasts { self.lasts_at(t, module, 0) } else { t.lasting() }
+    }
+
+    /// Whether a parameter needs a reference to something that never ends.
+    pub fn param_lasts(&self, p: &crate::ast::Param, module: ModId) -> bool {
+        match &p.kind {
+            crate::ast::ParamKind::Typed(_, t) => self.lasts(t, module),
+            _ => false,
+        }
+    }
+
+    fn lasts_at(&self, t: &Type, module: ModId, depth: usize) -> bool {
+        t.lasting_by(
+            &|p| {
+                let names: Vec<&str> = p.segments.iter().map(|s| s.ident.name.as_str()).collect();
+                let m = p.within.unwrap_or(module);
+                let found = self.resolve_from(m, &names, p.global, Ns::Type, &mut Vec::new());
+                let Ok((Def::Alias(id), _)) = found else { return false };
+                let of = &self.aliases[id];
+                // An alias of itself is an error that others find.
+                let Some(t) = of.ast.ty.as_ref().filter(|_| depth < 20) else { return false };
+                self.lasts_at(t, of.module, depth + 1)
+            },
+        )
+    }
+
     pub fn is_control_flow(&self, id: usize) -> bool {
         let found = self.mods[PRELUDE].items.get(&(Ns::Type, "ControlFlow".to_string()));
         found.is_some_and(|f| f.0 == Def::Adt(id))
@@ -2310,7 +2342,7 @@ impl Checker {
                 let is_enum = self.adts[id].is_enum;
                 let visible = if is_enum { None } else { self.visible(f.vis, module) };
                 let (name, name_span) = (f.name.name.clone(), f.name.span);
-                let lasting = f.ty.lasting();
+                let lasting = self.lasts(&f.ty, module);
                 defs.push(FieldDef { name, ty, lasting, visible, span: f.ty.span, name_span });
             }
             out.push(VariantDef { name: name.name.clone(), shape: shape(fields), fields: defs });
@@ -2409,7 +2441,7 @@ impl Checker {
                 _ => false,
             }),
             Ty::Fn(..) => (match cap {
-                Cap::Copy | Cap::Clone => true,
+                Cap::Copy | Cap::Clone | Cap::Debug => true,
                 _ => false,
             }),
             Ty::Ptr(..) => cap != Cap::Display,

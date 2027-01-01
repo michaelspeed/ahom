@@ -3287,7 +3287,8 @@ impl Body {
                     ).help("write a function or closure that calls it in an `unsafe` block");
                     self.ck.diags.push(d);
                 }
-                if self.ck.fns[id].ast.params.iter().any(crate::check::traits::lasts) {
+                let f = &self.ck.fns[id];
+                if f.ast.params.iter().any(|p| self.ck.param_lasts(p, f.module)) {
                     let message = "`{name}` needs a `&static` reference, so it cannot be a value";
                     self.error("E0409", span, message);
                     return self.err(span);

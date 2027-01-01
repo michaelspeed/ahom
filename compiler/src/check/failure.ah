@@ -524,6 +524,11 @@ impl Body {
     }
 
     fn unlisted(&mut self, ty: &Ty, span: Span) -> Expr {
+        if let Some(Handler::Row(row) | Handler::Panic { row: Some(row), .. }) = self.handlers.last()
+            && row.iter().any(|t| t.any(|t| *t == Ty::Error)) {
+            // The header has a mistake already.
+            return self.err(span);
+        }
         let name = self.show(ty);
         let message = "this can fail with `{name}`, which the function does not list";
         let d = Diagnostic::error(

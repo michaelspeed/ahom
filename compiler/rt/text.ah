@@ -264,6 +264,7 @@ pub fn write(d: *const Desc, p: P, n: usize, debug: bool, out: &mut String) {
                 write(t.d, t.p, t.n, debug, out);
             }
             RANGE => range_text(d, p, out),
+            FN => out.push_str("fn"),
             _ => {}
         }
     }

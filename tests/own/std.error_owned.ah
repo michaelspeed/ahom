@@ -1,0 +1,51 @@
+//# up: run
+use std::error::Error;
+
+type Check = Box<dyn Fn(&str) -> bool>;
+
+struct Checks {
+    all: Vec<(String, Check)>,
+}
+
+/// Although `c` may hold references, the error does not.
+fn first(c: &Checks, text: &str) -> usize fails { Box<dyn Error> } {
+    let Some((name, _)) = c.all.iter().find(|(_, f)| !f(text)) else { return text.len() };
+    fail "it is {name}".into();
+}
+
+fn main() {
+    let words = Vec::from(["a", "b"]);
+    let e = {
+        let c = Checks {
+            all: Vec::from([
+                ("unknown".to_string(), Box::new(|t: &str| words.contains(&t)) as Check),
+            ]),
+        };
+        let fine: Result<usize, _> = first(&c, "a");
+        println("{fine.is_ok()}");
+        let bad: Result<usize, _> = first(&c, "x");
+        bad.unwrap_err()
+    };
+    println("{e}");
+}
+
+//= true
+//= it is unknown
+
+//# refers: error E0205 `Error` needs `Bad: Owned`
+use std::error::Error;
+
+#[derive(Debug)]
+struct Bad {
+    text: &str,
+}
+
+impl Display for Bad {
+    fn to_string(&self) -> String {
+        self.text.to_string()
+    }
+}
+
+impl Error for Bad {}
+
+fn main() {}

@@ -498,7 +498,7 @@ impl Shared {
         if !self.has_own(ck, &f.ret) {
             return Source::Params(Vec::new());
         }
-        if f.ast.ret.as_ref().is_some_and(|t| t.lasting()) {
+        if f.ast.ret.as_ref().is_some_and(|t| ck.lasts(t, f.module)) {
             return Source::Params(Vec::new());
         }
         if !f.ast.origin.is_empty() {
@@ -936,7 +936,7 @@ impl Flow {
         let f = &ck.fns[id];
         let mut params = Vec::new();
         for (i, ((decl, arg), ty)) in f.params.iter().zip(args).zip(tys).enumerate() {
-            let lasting = f.ast.params.get(i).is_some_and(crate::check::traits::lasts);
+            let lasting = f.ast.params.get(i).is_some_and(|p| ck.param_lasts(p, f.module));
             let regs = self.walk(
                 decl,
                 &mut inst,
@@ -1246,7 +1246,8 @@ impl Flow {
         inst.mix = Some(general);
         let mut out = Vec::new();
         for (i, ty) in params.iter().enumerate() {
-            let lasting = ck.fns[id].ast.params.get(i).is_some_and(crate::check::traits::lasts);
+            let of = &ck.fns[id];
+            let lasting = of.ast.params.get(i).is_some_and(|p| ck.param_lasts(p, of.module));
             let regs = self.walk(
                 ty,
                 &mut inst,
@@ -1296,7 +1297,10 @@ impl Flow {
             firm.extend(regs[if outer { 0 } else { skip }..].iter().copied());
         }
         let every: Regs = out.iter().flatten().copied().chain([general]).collect();
-        let says = |id: FnId| ck.fns[id].ast.ret.as_ref().is_some_and(|t| t.lasting());
+        let says = |id: FnId| {
+            let f = &ck.fns[id];
+            f.ast.ret.as_ref().is_some_and(|t| ck.lasts(t, f.module))
+        };
         let lasting = says(id) || says(decl);
         let result = self.walk(
             ret,
