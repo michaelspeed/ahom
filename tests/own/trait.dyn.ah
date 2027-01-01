@@ -1,0 +1,12 @@
+//# in_a_body: error E0205 `Clone` cannot be used as `dyn Clone`, because `clone` mentions `Self`
+fn main() {
+    let x: Option<Box<dyn Clone>> = None;
+    println("{x.is_none()}");
+}
+//# in_a_closure_of_a_test: error E0205 `dyn Iterator` has to say what `Item` is
+test "iterators" {
+    let none = || -> Option<Box<dyn Iterator>> { None };
+    assert(none().is_none());
+}
+
+fn main() {}

@@ -386,7 +386,6 @@ struct Done {
     contract: Option<tir::Contract>,
     examples: Vec<tir::Example>,
     diags: Vec<Diagnostic>,
-    dyn_checks: Vec<(TraitId, Vec<String>, Span)>,
     closures: Vec<ClosureDef>,
     notes: Notes,
     swayed: bool,
@@ -872,6 +871,7 @@ impl Checker {
                 }
                 next.1 += 1;
             }
+            self.check_dyns();
             steps.push(Step {
                 of,
                 diags: (self.begun, self.diags.len()),
@@ -1019,7 +1019,6 @@ impl Checker {
             contract: f.contract.take(),
             examples: take(&mut self.examples),
             diags: self.diags.split_off(diags),
-            dyn_checks: take(&mut self.dyn_checks),
             closures: self.closures.take_from(id),
             notes: self.take_notes(),
             swayed: self.swayed,
@@ -1050,7 +1049,6 @@ impl Checker {
         f.contract = d.contract;
         self.examples.extend(d.examples);
         self.diags.extend(d.diags);
-        self.dyn_checks.extend(d.dyn_checks);
         self.closures.put(id, d.closures);
     }
 
@@ -1122,6 +1120,7 @@ impl Checker {
     fn check_body(&mut self, id: FnId) {
         let before = self.diags.len();
         let out = body::check_fn(self, id);
+        self.check_dyns();
         let derived = self.fns[id].derived;
         Self::explain(&mut self.diags[before..], derived);
         self.fns[id].out = Some(out);
