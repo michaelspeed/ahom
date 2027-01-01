@@ -13,7 +13,7 @@
 use super::{Before, Checker, Errors, FnId, Step};
 use crate::ast::{Block, ClauseKind, File, Item, ItemKind};
 use crate::check::derive::lasting;
-use crate::check::mono::{self, Work};
+use crate::check::mono::Work;
 use crate::check::notes::{Book, Moved, Moves, Notes};
 use crate::check::region::Shared;
 use crate::check::{Library, with_std, without_guesses};
@@ -397,9 +397,7 @@ impl Session {
             self.ck.diags.clear();
         }
         if work.is_none() {
-            let mut w = mono::start(&self.ck, main);
-            w.only_look();
-            work = self.ck.all_work(w).ok();
+            work = self.ck.start_work(main, true);
         }
         self.work = work;
         self.ck.take_notes();

@@ -33,6 +33,7 @@ use crate::parser::{Parsed, parse};
 use crate::source::{FileId, SourceMap};
 use defs::Checker;
 use notes::Notes;
+use std::collections::HashSet;
 use std::env::processors;
 use std::sync::Lock;
 
@@ -132,17 +133,27 @@ fn names(text: &str, name: &str) -> bool {
 /// The modules of `std` that a program can reach. To get at any other one, it would have to have
 /// its name somewhere.
 fn reached(std: &Library, map: &SourceMap) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for (m, _) in &std.modules {
-        if ALWAYS.contains(&m.as_str()) || map.files().any(|f| names(&f.1.text, m)) {
-            out.push(m.clone());
-        }
-    }
+    let open: Vec<
+        &str,
+    > = std.modules.iter().map(|m| m.0.as_str()).filter(|m| !ALWAYS.contains(m)).collect();
+    let texts: Vec<&str> = map.files().map(|f| f.1.text.as_str()).collect();
+    let found = crate::parallel::each(texts, 2, |text| -> Vec<
+        &str,
+    > { open.iter().copied().filter(|m| names(text, m)).collect() });
+    let found = HashSet::from_iter(found.into_iter().flatten());
+    let in_order = std.modules.iter().map(|m| &m.0);
+    let mut out: Vec<
+        String,
+    > = in_order
+        .filter(|m| ALWAYS.contains(&m.as_str()) || found.contains(&m.as_str()))
+        .cloned()
+        .collect();
     let mut at = 0;
     while at < out.len() {
         let text = std.text(&out[at]).expect("it is from there");
+        let named: Vec<&str> = text.split("super::").skip(1).collect();
         for (m, _) in &std.modules {
-            if !out.contains(m) && text.contains(&"super::{m}") {
+            if !out.contains(m) && named.iter().any(|n| n.starts_with(m.as_str())) {
                 out.push(m.clone());
             }
         }

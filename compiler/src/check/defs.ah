@@ -919,12 +919,63 @@ impl Checker {
 
     /// Puts the program together, and checks the functions of `std` on the way that it needs.
     fn whole_program(&mut self, main: FnId) -> Option<crate::check::tir::Program> {
-        let work = crate::check::mono::start(self, main);
-        let work = self.all_work(work).ok()?;
+        let work = self.start_work(main, false)?;
         Some(crate::check::mono::finish(self, work))
     }
 
-    /// Does all the work of putting a program together, unless there are errors.
+    /// Puts a program together, unless there are errors. With `only_look`, nobody wants it, even if it
+    /// has something to prove.
+    fn start_work(&mut self, main: FnId, only_look: bool) -> Option<crate::check::mono::Work> {
+        let mut work = crate::check::mono::start(self, main);
+        if only_look {
+            work.only_look();
+        }
+        if !work.is_kept() && self.fns.len() >= MANY {
+            // Starting with all functions of the program gives several tasks something to do. They
+            // are not all used, so what is wrong then has to be found again without them.
+            let plain = |id: &FnId| {
+                let f = &self.fns[*id];
+                f.generics.is_empty() && f.out.is_some() && !self.is_std(f.module)
+            };
+            let all: Vec<FnId> = (0..self.fns.len()).filter(plain).collect();
+            work.also(all.into_iter());
+            let before = self.diags.len();
+            if let Ok(w) = self.all_work(work) {
+                return Some(w);
+            }
+            self.diags.truncate(before);
+            work = crate::check::mono::start(self, main);
+            work.only_look();
+        }
+        self.all_work(work).ok()
+    }
+
+    /// Checks the bodies of functions that nothing declares items in.
+    fn check_several(&mut self, ids: &[FnId]) {
+        let mut early: HashMap<FnId, Done> = HashMap::new();
+        if ids.len() >= MANY && crate::parallel::tasks() > 1 {
+            let copy = || self.copy();
+            let one = |ck: &mut Copied, id: FnId| (id, ck.get().check_early(id));
+            for (id, done) in crate::parallel::each_with(ids.to_vec(), 4, copy, one) {
+                if let Some(d) = done {
+                    early.insert(id, d);
+                }
+            }
+        }
+        for id in ids {
+            match early.remove(id) {
+                Some(mut d) => {
+                    if let Some(notes) = &self.notes {
+                        notes.with(|n| n.append(take(&mut d.notes)));
+                    }
+                    self.adopt(*id, d);
+                }
+                None => self.check_fn(*id),
+            }
+        }
+    }
+
+    /// Does all the work that is left to put a program together, unless there are errors.
     fn all_work(
         &mut self,
         mut work: crate::check::mono::Work,
@@ -942,9 +993,7 @@ impl Checker {
             }
             let shared = crate::check::region::Shared::new(self);
             let mut found = Vec::new();
-            for id in &work.missing {
-                self.check_fn(*id);
-            }
+            self.check_several(&work.missing[..]);
             self.flows_of(&shared, work.missing.clone(), &mut |_, mut d| found.append(&mut d));
             self.enter(&[]);
             self.env.clear();

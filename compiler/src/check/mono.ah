@@ -2,6 +2,7 @@
 //! with. What comes out has no type parameters, no associated types and no trait calls.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Lock;
 use crate::check::defs::Checker;
 use crate::check::tir::*;
 use crate::check::traits::{Answer, Source};
@@ -9,48 +10,16 @@ use crate::check::ty::{AdtId, Cap, DROP, ITERATOR, IntTy, TraitRef, Ty, trait_op
 use crate::diag::Diagnostic;
 use crate::source::Span;
 
+/// Fewer functions than this are looked at one after the other.
+const MANY: usize = 64;
+
 /// How deep types may nest. A function that calls itself with ever larger types passes any limit.
 const DEEPEST: usize = 100;
 
 /// Starts with `main` and whatever else a program needs. `go_on` does the work.
 pub fn start(ck: &Checker, main: FnId) -> Work {
     assert(ck.env.is_empty());
-    let w = Work {
-        fn_ids: HashMap::new(),
-        const_ids: HashMap::new(),
-        adt_ids: HashMap::new(),
-        plain_adts: Vec::new(),
-        todo: Vec::new(),
-        fns: Vec::new(),
-        consts: Vec::new(),
-        adts: Vec::new(),
-        closure_ids: HashMap::new(),
-        type_ids: HashMap::new(),
-        closures: Vec::new(),
-        table_ids: HashMap::new(),
-        tables: Vec::new(),
-        above: Vec::new(),
-        table_of: Vec::new(),
-        lifted: Vec::new(),
-        error: None,
-        keeps: ck.code,
-        implements: HashMap::new(),
-        native: false,
-        beside: false,
-        only_beside: HashSet::new(),
-        ever_beside: HashSet::new(),
-        plain: HashMap::new(),
-        known: HashMap::new(),
-        known_for: Vec::new(),
-        waiting: Vec::new(),
-        missing: Vec::new(),
-        examples: Vec::new(),
-        subjects: Vec::new(),
-        edges: Vec::new(),
-        proofs: Vec::new(),
-        main: 0,
-    };
-    let mut m = Mono { ck, w };
+    let mut m = Mono { ck, w: Work::new(ck.code), seen: None };
     m.w.keeps |= (0..ck.fns.len()).any(|id| m.to_prove(id));
     for (i, imp) in ck.trait_impls.iter().enumerate() {
         m.w.implements.extend(imp.fns.values().map(|f| (*f, i)));
@@ -77,9 +46,12 @@ pub fn start(ck: &Checker, main: FnId) -> Work {
 /// yet. Those are in `missing` then, and once they are checked, this can go on.
 ///
 /// This takes the code of functions out of `ck` where nothing else can need it. If nobody wants the
-/// program, it only looks at the code and puts it back.
+/// program, it only looks at the code.
 pub fn go_on(ck: &mut Checker, mut w: Work) -> Result<Work, Diagnostic> {
     assert(ck.env.is_empty());
+    if !w.keeps {
+        return look(&*ck, w);
+    }
     w.missing.clear();
     let mut waiting = take(&mut w.waiting);
     w.todo.append(&mut waiting);
@@ -88,7 +60,7 @@ pub fn go_on(ck: &mut Checker, mut w: Work) -> Result<Work, Diagnostic> {
             if !w.waiting.is_empty() {
                 break;
             }
-            let mut m = Mono { ck: &*ck, w };
+            let mut m = Mono { ck: &*ck, w, seen: None };
             m.lift();
             w = m.w;
             if w.todo.is_empty() {
@@ -98,9 +70,7 @@ pub fn go_on(ck: &mut Checker, mut w: Work) -> Result<Work, Diagnostic> {
         };
         // Each function without type parameters is made once, or twice if it was only called from
         // code for native programs at first.
-        let keeps = w.keeps;
         let code = match &t {
-            Todo::Fn(_, id, _) if !keeps => ck.fns[*id].out.take(),
             Todo::Fn(
                 at,
                 id,
@@ -110,49 +80,34 @@ pub fn go_on(ck: &mut Checker, mut w: Work) -> Result<Work, Diagnostic> {
             _ => None,
         };
         let value = match &t {
-            Todo::Const(_, id, _) if !keeps => ck.consts[*id].out.take(),
             Todo::Const(_, id, args) if args.is_empty() => ck.consts[*id].out.take(),
             Todo::Const(_, id, _) => ck.consts[*id].out.clone(),
             _ => None,
         };
-        let mut back = (None, None);
-        let mut m = Mono { ck: &*ck, w };
+        let mut m = Mono { ck: &*ck, w, seen: None };
         match t {
             Todo::Fn(at, id, args) => {
                 m.w.beside = m.w.only_beside.contains(&at);
                 let Some(mut f) = code else {
-                    if !m.w.missing.contains(&id) {
-                        m.w.missing.push(id);
-                    }
-                    m.w.waiting.push(Todo::Fn(at, id, args));
+                    m.waits(at, id, args);
                     w = m.w;
                     continue;
                 };
-                f.params.iter_mut().for_each(|p| m.pat(p, &args));
-                m.body(&mut f.body, &args);
-                f.olds.iter_mut().for_each(|o| m.expr(&mut o.1, &args));
-                m.contracts(&mut f, id, &args);
+                m.code(&mut f, &args);
+                let (contracts, own, keeps) = m.contracts(&f.name, id, &args);
+                (f.contracts, f.own, f.keeps) = (contracts, own, keeps);
                 m.w.native |= f.foreign.is_some() && !m.w.beside;
                 m.w.beside = false;
-                if keeps {
-                    f.std = m.ck.is_std(m.ck.fns[id].module);
-                    f.prelude = m.ck.fns[id].module == crate::check::defs::PRELUDE;
-                    f.marks = m.ck.marks(id);
-                    f.export = m.ck.export(id).cloned();
-                    m.w.fns[at] = Some(f);
-                } else {
-                    f.contracts.clear();
-                    back.0 = Some((id, f));
-                }
+                f.std = m.ck.is_std(m.ck.fns[id].module);
+                f.prelude = m.ck.fns[id].module == crate::check::defs::PRELUDE;
+                f.marks = m.ck.marks(id);
+                f.export = m.ck.export(id).cloned();
+                m.w.fns[at] = Some(f);
             }
             Todo::Const(at, id, args) => {
                 let mut c = value.expect("checked");
                 m.body(&mut c, &args);
-                if keeps {
-                    m.w.consts[at] = Some(c);
-                } else {
-                    back.1 = Some((id, c));
-                }
+                m.w.consts[at] = Some(c);
             }
             Todo::Invariant(at, id, args) => {
                 let c = m.contract(m.ck.adts[id].invariant.as_ref().expect("checked"), &args);
@@ -160,16 +115,70 @@ pub fn go_on(ck: &mut Checker, mut w: Work) -> Result<Work, Diagnostic> {
             }
         }
         w = m.w;
-        if let Some((id, f)) = back.0 {
-            ck.fns[id].out = Some(f);
-        }
-        if let Some((id, c)) = back.1 {
-            ck.consts[id].out = Some(c);
-        }
         if let Some(e) = w.error {
             return Err(e);
         }
     }
+    Ok(w)
+}
+
+/// Looks at all that is left to do, for a program that nobody wants. Any order will do.
+fn look(ck: &Checker, mut w: Work) -> Result<Work, Diagnostic> {
+    w.missing.clear();
+    let mut waiting = take(&mut w.waiting);
+    w.todo.append(&mut waiting);
+    while !w.todo.is_empty() {
+        if w.todo.len() < MANY {
+            let first = w.todo.pop().unwrap();
+            let mut m = Mono { ck, w, seen: None };
+            m.look_at(first);
+            w = m.w;
+        } else {
+            let todo = take(&mut w.todo);
+            // What the tasks find goes into `seen`, and each one goes on with what it found first.
+            let seen = Lock::new(take(&mut w.fn_ids));
+            let implements = &w.implements;
+            let start = || {
+                let mut w = Work::new(false);
+                w.implements = implements.clone();
+                Mono { ck, w, seen: Some(&seen) }
+            };
+            let one = |m: &mut Mono, t: Todo| {
+                m.look_at(t);
+                let w = &mut m.w;
+                (take(&mut w.lifted), take(&mut w.table_of), take(&mut w.waiting), w.error.take())
+            };
+            let done = crate::parallel::each_with(todo, 4, start, one);
+            w.fn_ids = seen.into_inner();
+            let mut m = Mono { ck, w, seen: None };
+            for (lifted, tables, waiting, error) in done {
+                for tr in lifted {
+                    if !m.w.lifted.contains(&tr) {
+                        m.w.lifted.push(tr);
+                    }
+                }
+                for (tr, ty) in tables {
+                    m.table(&tr, &ty);
+                }
+                for t in waiting {
+                    if let Todo::Fn(at, id, args) = t {
+                        m.waits(at, id, args);
+                    }
+                }
+                m.w.error = take(&mut m.w.error).or(error);
+            }
+            w = m.w;
+        }
+        if let Some(e) = w.error {
+            return Err(e);
+        }
+        if w.todo.is_empty() && w.waiting.is_empty() {
+            let mut m = Mono { ck, w, seen: None };
+            m.lift();
+            w = m.w;
+        }
+    }
+    w.missing.sort();
     Ok(w)
 }
 
@@ -178,7 +187,7 @@ pub fn finish(ck: &Checker, w: Work) -> Program {
     if !w.keeps {
         return no_program();
     }
-    let mut m = Mono { ck, w };
+    let mut m = Mono { ck, w, seen: None };
     let mut proofs = take(&mut m.w.proofs);
     m.used_proofs(&mut proofs);
     let w = m.w;
@@ -219,6 +228,8 @@ enum Todo {
 struct Mono {
     ck: &Checker,
     w: Work,
+    /// The functions that any of several tasks has found, if they only look.
+    seen: Option<&Lock<HashMap<(FnId, Vec<Ty>), usize>>>,
 }
 
 /// What there is of a program so far.
@@ -272,9 +283,62 @@ pub struct Work {
 }
 
 impl Work {
+    fn new(keeps: bool) -> Work {
+        Work {
+            fn_ids: HashMap::new(),
+            const_ids: HashMap::new(),
+            adt_ids: HashMap::new(),
+            plain_adts: Vec::new(),
+            todo: Vec::new(),
+            fns: Vec::new(),
+            consts: Vec::new(),
+            adts: Vec::new(),
+            closure_ids: HashMap::new(),
+            type_ids: HashMap::new(),
+            closures: Vec::new(),
+            table_ids: HashMap::new(),
+            tables: Vec::new(),
+            above: Vec::new(),
+            table_of: Vec::new(),
+            lifted: Vec::new(),
+            error: None,
+            keeps,
+            implements: HashMap::new(),
+            native: false,
+            beside: false,
+            only_beside: HashSet::new(),
+            ever_beside: HashSet::new(),
+            plain: HashMap::new(),
+            known: HashMap::new(),
+            known_for: Vec::new(),
+            waiting: Vec::new(),
+            missing: Vec::new(),
+            examples: Vec::new(),
+            subjects: Vec::new(),
+            edges: Vec::new(),
+            proofs: Vec::new(),
+            main: 0,
+        }
+    }
+
     /// Nobody wants the program, even if it has something to prove.
     pub fn only_look(&mut self) {
         self.keeps = false;
+    }
+
+    /// Whether somebody wants the program.
+    pub fn is_kept(&self) -> bool {
+        self.keeps
+    }
+
+    /// Adds functions without type parameters, whether the program uses them or not. Several tasks
+    /// can look at these at the same time. What is found in them counts only if it is not wrong.
+    pub fn also(&mut self, all: impl Iterator<Item = FnId>) {
+        for id in all {
+            if self.fn_ids.insert((id, Vec::new()), 0).is_none() {
+                self.todo.push(Todo::Fn(0, id, Vec::new()));
+            }
+        }
     }
 
     /// Looks at some functions again, for all types that they are used with.
@@ -313,11 +377,56 @@ enum Callee {
 }
 
 impl Mono {
+    /// Notes that a function has to be checked first.
+    fn waits(&mut self, at: usize, id: FnId, args: Vec<Ty>) {
+        if !self.w.missing.contains(&id) {
+            self.w.missing.push(id);
+        }
+        self.w.waiting.push(Todo::Fn(at, id, args));
+    }
+
+    fn code(&mut self, f: &mut Fn, args: &[Ty]) {
+        f.params.iter_mut().for_each(|p| self.pat(p, args));
+        self.body(&mut f.body, args);
+        f.olds.iter_mut().for_each(|o| self.expr(&mut o.1, args));
+    }
+
+    /// Looks at the code of something, and then at all else that is to do or is found on the way.
+    fn look_at(&mut self, first: Todo) {
+        let mut next = Some(first);
+        while let Some(t) = next {
+            match t {
+                Todo::Fn(at, id, args) => {
+                    if let Some(f) = &self.ck.fns[id].out {
+                        // Nothing changes in the code of a program that nobody wants.
+                        let f = unsafe { &mut *(f as *const Fn as *mut Fn) };
+                        self.code(f, &args);
+                        self.contracts(&f.name, id, &args);
+                    } else {
+                        self.waits(at, id, args);
+                    }
+                }
+                Todo::Const(_, id, args) => {
+                    let c = self.ck.consts[id].out.as_ref().expect("checked");
+                    self.body(unsafe { &mut *(c as *const Body as *mut Body) }, &args);
+                }
+                Todo::Invariant(_, id, args) => {
+                    self.contract(self.ck.adts[id].invariant.as_ref().expect("checked"), &args);
+                }
+            }
+            if self.w.error.is_some() {
+                // With ever larger types, there would be no end to the rest.
+                self.w.todo.clear();
+            }
+            next = self.w.todo.pop();
+        }
+    }
+
     fn function(&mut self, id: FnId, args: Vec<Ty>) -> usize {
         let key = (id, args);
         if let Some(at) = self.w.fn_ids.get(&key) {
             let at = *at;
-            if !self.w.beside && self.w.only_beside.remove(&at) {
+            if self.w.keeps && !self.w.beside && self.w.only_beside.remove(&at) {
                 // It is called from other places too, so what it needs counts after all.
                 let code = self.left_in(id, &key.1).unwrap_or_else(|| (id, key.1));
                 self.w.todo.push(Todo::Fn(at, code.0, code.1));
@@ -327,6 +436,14 @@ impl Mono {
         if key.1.iter().any(|t| depth(t) > DEEPEST) {
             let message = "this function calls itself with ever larger types";
             self.w.error = Some(Diagnostic::error("E0206", self.ck.fns[id].span, message));
+            return 0;
+        }
+        if !self.w.keeps {
+            self.w.fn_ids.insert((id, key.1.clone()), 0);
+            if self.seen.is_none_or(|s| s.with(|s| s.insert((id, key.1.clone()), 0)).is_none()) {
+                let (id, args) = self.left_in(id, &key.1).unwrap_or((id, key.1));
+                self.w.todo.push(Todo::Fn(0, id, args));
+            }
             return 0;
         }
         let at = self.w.fns.len();
@@ -638,36 +755,45 @@ impl Mono {
         c
     }
 
-    /// Finds everything that a call of the function has to check.
-    fn contracts(&mut self, f: &mut Fn, id: FnId, args: &[Ty]) {
+    /// Everything that a call of the function has to check, the type whose values it has to leave as
+    /// they should be, and the parameters that refer to one.
+    fn contracts(
+        &mut self,
+        name: &str,
+        id: FnId,
+        args: &[Ty],
+    ) -> (Vec<Contract>, Option<usize>, Vec<usize>) {
         let ck = self.ck;
+        let (mut all, mut keeps) = (Vec::new(), Vec::new());
         if let Some(&i) = self.w.implements.get(&id) {
             let imp = &ck.trait_impls[i];
             let tr = imp.of_trait.as_ref().unwrap();
-            if let Some(&wanted) = ck.traits[tr.id].fns.get(&f.name.as_str())
+            if let Some(&wanted) = ck.traits[tr.id].fns.get(&name)
                 && let Some(c) = &ck.fns[wanted].contract {
                 let tys = once(&imp.ty).chain(&tr.args);
                 let mut full: Vec<Ty> = tys.map(|t| self.concrete(t, args)).collect();
                 full.extend_from_slice(&args[imp.generics..]);
-                f.contracts.push(self.contract(c, &full));
+                all.push(self.contract(c, &full));
             }
         }
         if let Some(c) = &ck.fns[id].contract {
-            f.contracts.push(self.contract(c, args));
+            all.push(self.contract(c, args));
         }
-        let Some(own) = &ck.fns[id].self_ty else { return };
+        let Some(own) = &ck.fns[id].self_ty else { return (all, None, keeps) };
         let own = self.concrete(own, args);
         if let Ty::Adt(adt, adt_args) = &own && ck.adts[*adt].has_invariant() {
-            f.own = Some(self.adt(*adt, adt_args.clone()));
+            let at = self.adt(*adt, adt_args.clone());
             for (i, t) in ck.fns[id].params.iter().enumerate() {
                 if (match self.concrete(t, args) {
                         Ty::Ref(true, t) if *t == own => true,
                         _ => false,
                     }) {
-                    f.keeps.push(i);
+                    keeps.push(i);
                 }
             }
+            return (all, Some(at), keeps);
         }
+        (all, None, keeps)
     }
 
     /// Still in terms of the checker's types, so that traits can be looked up.
@@ -976,7 +1102,7 @@ impl Mono {
             && let Some(to) = self.leads_to(&e.ty, args)
             && let Some(from) = self.leads_to(&inner.ty, args)
             && let Ty::Dyn(tr, _) = to {
-            *at = match &from {
+            let to = match &from {
                 Ty::Dyn(low, _) => {
                     if !self.w.lifted.contains(low) {
                         self.w.lifted.push((**low).clone());
@@ -987,6 +1113,9 @@ impl Mono {
                 }
                 _ => self.table(&tr, &from),
             };
+            if keeps {
+                *at = to;
+            }
         }
         self.change(&mut e.ty, args);
         let native = match &e.kind {

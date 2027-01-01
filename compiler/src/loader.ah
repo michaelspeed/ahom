@@ -226,6 +226,8 @@ impl Ahead {
             open.append(&mut inner);
             all.push((FileId((first + all.len()) as u32), path, text));
         }
+        // Those that take longest come first.
+        all.sort_by_key(|f| !f.2.len());
         let parsed = crate::parallel::each(all, 1, |f: (FileId, String, String)| {
             let (id, path, text) = f;
             let parsed = parse(id, &text);
