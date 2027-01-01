@@ -4373,6 +4373,16 @@ impl Body {
         })
     }
 
+    /// Whether a type has a method of its own with this name that takes only `self`.
+    fn takes_nothing(&self, ty: &Ty, name: &str) -> bool {
+        let Some(home) = home(&self.at(ty)) else { return false };
+        self.ck.impls.get(&home).is_some_and(|all| {
+            all.iter().any(|i| {
+                i.fns.get(&name.to_string()).is_some_and(|f| self.ck.fns[*f].params.len() == 1)
+            })
+        })
+    }
+
     fn method_on(
         &mut self,
         recv: Expr,
@@ -4421,11 +4431,11 @@ impl Body {
             if known && let Some(e) = self.builtin_method(&place, name, args, span) {
                 return e;
             }
-            // `repo.get(id)` is about the value, as the `get` of a `Shared` takes nothing. A
-            // `dyn` can have one too.
+            // `repo.get(id)` is about the value, as the `get` of a `Shared` takes nothing. Not if
+            // that of the value takes nothing either. A `dyn` can have one too.
             let of_value = name.name == "get"
                 && self.ck.shared_of(&ty).is_some_and(|t| {
-                    !args.is_empty()
+                    !args.is_empty() && !self.takes_nothing(t, &name.name)
                         || (match self.at(t) {
                             Ty::Dyn(..) => true,
                             _ => false,
