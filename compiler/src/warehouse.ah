@@ -311,10 +311,10 @@ pub fn lay(dir: &str, files: &[tar::Entry]) -> Result<(), String> needs { Files 
 }
 
 /// Lets only this user read a file. On Windows, the folder of a user is private already.
-pub fn make_private(file: &str) needs { Programs } {
-    if system() != "windows" {
-        run(path::parent(file).unwrap_or("."), "chmod", &["600", file]);
-    }
+/// Says whether that worked.
+pub fn make_private(file: &str) -> bool needs { Programs } {
+    let dir = path::parent(file).unwrap_or(".");
+    system() == "windows" || ["/bin/chmod", "chmod"].iter().any(|p| run(dir, *p, &["600", file]))
 }
 
 /// The number of this day, counted from 1970.
@@ -396,10 +396,10 @@ fn keep(dir: &str, files: &[tar::Entry]) needs { Programs } {
     }
 }
 
-/// It is fine if this does not work.
-fn run(dir: &str, program: &str, args: &[&str]) needs { Programs } {
+/// Whether a program did what it should.
+fn run(dir: &str, program: &str, args: &[&str]) -> bool needs { Programs } {
     let command = Command::new(program, args).within(dir);
-    let _ = try { Programs::run(&command)? };
+    (try { Programs::run(&command)? }).is_ok_and(|r| r.is_ok())
 }
 
 pub fn remove(dir: &str) needs { Files, Programs } {

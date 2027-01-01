@@ -183,7 +183,9 @@ fn new(args: &[String]) -> u8 {
     let dir = Path::new(path);
     let name = dir.file_name().map(|n| n.to_string_lossy().replace('-', "_").to_lowercase());
     let Some(name) = name.filter(|n| package::is_name(n)) else {
-        eprintln!("error: a package is named with small letters, digits and `_`");
+        eprintln!(
+            "error: a package is named with small letters, digits and `_`, but not like a word of the language"
+        );
         return 1;
     };
     let manifest = format!(

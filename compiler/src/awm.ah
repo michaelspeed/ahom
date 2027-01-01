@@ -15,6 +15,7 @@ use std::fs::{Files, read_text, write_text};
 use std::gzip;
 use std::io::{Stdin, Stdio};
 use std::json::{Json, ToJson};
+use std::os::IoError;
 use std::path;
 use std::process::Programs;
 use std::random::Random;
@@ -672,7 +673,9 @@ fn keep_tokens(file: &str, all: &[(String, String)]) -> Done<()> needs { Files, 
         Files::make_folder(dir)?;
         // Nobody else may read the file, before there is something in it.
         write_text(file, "")?;
-        warehouse::make_private(file);
+        if !warehouse::make_private(file) {
+            fail IoError::Other("others could read it".to_string());
+        }
         write_text(file, &lines.join(""))?;
     };
     done.map_err(|e| "cannot write {file}: {e}")
@@ -868,11 +871,7 @@ fn collect(home: &str) -> Done<Vec<tar::Entry>> needs { Files, Programs, Stdio }
     Ok(out)
 }
 
-fn walk(
-    home: &str,
-    inside: &str,
-    out: &mut Vec<String>,
-) needs { Files } fails { std::os::IoError } {
+fn walk(home: &str, inside: &str, out: &mut Vec<String>) needs { Files } fails { IoError } {
     let dir = if inside.is_empty() { home.to_string() } else { path::join(home, inside) };
     for name in Files::list(&dir)? {
         let within = if inside.is_empty() { name.clone() } else { "{inside}/{name}" };

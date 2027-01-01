@@ -643,7 +643,9 @@ fn new(args: &[String]) -> u8 needs { Files, Stdio } {
     let [path] = paths[..] else { return usage("`new` needs one path") };
     let name = path::name(path).map(|n| n.replace("-", "_").to_ascii_lowercase());
     let Some(name) = name.filter(|n| package::is_name(n)) else {
-        return failed("a package is named with small letters, digits and `_`");
+        return failed(
+            "a package is named with small letters, digits and `_`, but not like a word of the language",
+        );
     };
     let manifest = "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\
                     edition = \"{package::EDITION}\"\n\n[dependencies]\n";

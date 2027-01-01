@@ -182,7 +182,7 @@ impl Reader<'_> {
                 match (table.as_str(), name.as_str(), value) {
                     ("package", "name", Value::Text(t)) => {
                         if !is_name(&t) {
-                            let message = "a package is named with small letters, digits and `_`";
+                            let message = "a package is named with small letters, digits and `_`, but not like a word of the language";
                             return Err((span, message.into()));
                         }
                         out.name = t;

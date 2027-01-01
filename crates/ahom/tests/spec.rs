@@ -1284,7 +1284,9 @@ fn every_rule_has_a_test() {
         .iter()
         .map(|c| c.name.split('/').next().unwrap().to_string())
         .chain(own_cases().iter().map(|c| c.name.split('/').next().unwrap().to_string()))
-        .chain(["mod.file", "mod.package", "mod.warehouse", "mod.rights", "mod.api"].map(String::from))
+        .chain(
+            ["mod.file", "mod.package", "mod.warehouse", "mod.rights", "mod.api"].map(String::from),
+        )
         .filter(|n| n != "later")
         .collect();
     assert_eq!(now, tested);
