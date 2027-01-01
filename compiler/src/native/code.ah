@@ -272,8 +272,8 @@ pub enum Op {
 }
 
 /// For a step that reads or writes memory, `site` says what is there, if only safe code gets to that
-/// place: `LIST` is the address, room and length of a list, and larger numbers stand for plain
-/// numbers by their type. Such a place never holds something of another kind, or its content was
+/// place: `LIST` is the address, room and length of a list, or what a reference or a box consists of,
+/// and larger numbers stand for plain numbers by their type. Such a place never holds something of another kind, or its content was
 /// written by a step without this. 0 says nothing.
 pub const LIST: u32 = 1;
 /// There are fewer kinds than this.

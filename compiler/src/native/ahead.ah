@@ -10,6 +10,10 @@
 //!
 //! What the first turn reads for sure, and no turn changes, is read before the loop as well. Most of
 //! that are the addresses and lengths of lists behind references.
+//!
+//! What a loop changes at one place in memory, as in `sums[k] += list[i]`, is in a variable while it
+//! runs, if nothing else there can be at that place. Where that depends on numbers, there are more
+//! questions before the loop, and a third copy of it for when their answers are good too.
 
 use crate::check::repeat;
 use std::collections::HashMap;
@@ -24,6 +28,9 @@ const LONG: usize = 160;
 const MANY: usize = 12;
 /// How much work the search for one check may be.
 const WORK: usize = 300;
+/// How many places in memory can be in variables, and how many of these may change.
+const HELD: usize = 8;
+const CHANGED: usize = 4;
 
 /// A number that is known before the loop. Those with parts have them by their places in the list.
 #[derive(Copy, Clone, Eq)]
@@ -49,6 +56,20 @@ enum Ask {
     /// The step at this place of a block, which only reads what stays the same, gives this answer. Or
     /// it does so in the first turn.
     Same(usize, usize, bool),
+    /// The places in memory from one number on, and before another one, after the address `p` are
+    /// apart from others. These are from the address `low` on, and begin at `high` at most.
+    Apart { p: Value, from: i64, to: i64, low: usize, high: usize, first: i64, end: i64 },
+}
+
+/// A place in memory that is in a variable while the loop runs.
+struct Held {
+    p: Value,
+    at: i32,
+    t: Type,
+    site: u32,
+    changes: bool,
+    /// Where the loop reads and writes it.
+    uses: Vec<(usize, usize)>,
 }
 
 /// How large a value can be.
@@ -74,6 +95,12 @@ struct Look {
     early: HashMap<u32, (usize, usize)>,
     /// Those that read memory, and give the same in each turn.
     reads: Vec<(usize, usize)>,
+    /// The steps of the first turn that use memory for sure, each with how many of the questions in
+    /// `path` have to have good answers for that.
+    sure: Vec<(usize, usize, usize)>,
+    /// The writes of the first turn that it gets to if the program does not stop before.
+    soon: Vec<(usize, usize)>,
+    path: Vec<Ask>,
     terms: Vec<Term>,
     asks: Vec<Ask>,
     /// Variables at the start of a turn, while it is looked for what the turn makes of them.
@@ -109,7 +136,13 @@ fn one(code: &mut Code, head: usize, blocks: &[usize], before: &[Vec<usize>]) ->
     let checks = blocks.iter().any(
         |b| after(&code.blocks[*b]).iter().any(|n| { n.is_some_and(|n| code.stops(n.0 as usize)) }),
     );
-    if !checks {
+    let changes = blocks.iter().any(|b| {
+        code.blocks[*b].iter().any(|s| match &s.op {
+            Op::Store(..) => true,
+            _ => false,
+        })
+    });
+    if !checks && !changes {
         return false;
     }
     let writes = writes(code);
@@ -132,6 +165,9 @@ fn one(code: &mut Code, head: usize, blocks: &[usize], before: &[Vec<usize>]) ->
         own,
         early: HashMap::new(),
         reads: Vec::new(),
+        sure: Vec::new(),
+        soon: Vec::new(),
+        path: Vec::new(),
         terms: Vec::new(),
         asks: Vec::new(),
         open: Vec::new(),
@@ -167,12 +203,15 @@ fn one(code: &mut Code, head: usize, blocks: &[usize], before: &[Vec<usize>]) ->
             own.into_iter().for_each(|a| look.ask(a));
         }
     }
-    let (terms, asks) = (take(&mut look.terms), take(&mut look.asks));
+    let asks = take(&mut look.asks);
+    let held = look.hold(blocks);
+    let more: Vec<Ask> = take(&mut look.asks).into_iter().filter(|a| !asks.contains(a)).collect();
+    let terms = take(&mut look.terms);
     let (early, reads) = (take(&mut look.early), take(&mut look.reads));
     for (b, on) in &always {
         jump(code, *b, *on);
     }
-    if maybe.is_empty() {
+    if maybe.is_empty() && held.is_empty() {
         return !always.is_empty();
     }
     let first = code.create_block();
@@ -183,14 +222,6 @@ fn one(code: &mut Code, head: usize, blocks: &[usize], before: &[Vec<usize>]) ->
     }
     let mut made = Made { terms: &terms, early: &early, values: HashMap::new(), done: Vec::new() };
     made.done.resize(terms.len(), None);
-    let last = ask(code, first, head, &mut made, &asks);
-    // What was read before the loop is not read again.
-    let mut known: Vec<(usize, usize, Value)> = Vec::new();
-    for (b, i) in reads {
-        let v = code.blocks[b][i].out.expect("it reads something");
-        known.push((b, i, made.value(code, v)));
-    }
-    code.jump(Block(head as u32), None);
     // What only tells the mistakes of this loop has copies as well, so that it needs nothing from
     // the loop as it was.
     let mut whole = blocks.to_vec();
@@ -205,26 +236,129 @@ fn one(code: &mut Code, head: usize, blocks: &[usize], before: &[Vec<usize>]) ->
             }
         }
     }
-    let copies = copy(code, &whole, &writes);
-    for (b, i, v) in known {
-        let b = copies.iter().find(|c| c.0 == b).expect("the whole loop has copies").1;
-        code.blocks[b][i].op = Op::One(One::Copy, v);
+    // Writes a copy for when the answers so far are good.
+    let another = |code: &mut Code, made: &mut Made| {
+        // What was read before the loop is not read again.
+        let mut known: Vec<(usize, usize, Value)> = Vec::new();
+        for (b, i) in &reads {
+            let v = code.blocks[*b][*i].out.expect("it reads something");
+            known.push((*b, *i, made.value(code, v)));
+        }
+        let copies = copy(code, &whole, &writes);
+        lighten(code, &copies, &known, &maybe);
+        copies
+    };
+    if maybe.is_empty() {
+        // The loop as it was is good enough for when a place cannot be in a variable.
+        let mut all = asks;
+        all.extend(more);
+        hold(code, first, Block(head as u32), &held, &all, &mut made, another, head);
+        return true;
     }
-    for (b, on) in maybe {
-        let to = copies.iter().find(|c| c.0 == on.0 as usize).map_or(on, |c| Block(c.1 as u32));
-        let b = copies.iter().find(|c| c.0 == b).expect("the whole loop has copies").1;
-        jump(code, b, to);
-    }
+    let last = ask(code, first, Block(head as u32), &mut made, &asks);
+    let copies = another(code, &mut made);
     // All good answers lead to the copy.
-    let start = copies.iter().find(|c| c.0 == head).expect("it is a part of the loop").1;
-    if let Some(s) = code.blocks[last].last_mut() {
-        s.op = Op::Jump(Block(start as u32));
+    let mut start = Block(new_place(&copies, head) as u32);
+    if !held.is_empty() {
+        let next = code.create_block();
+        hold(code, next, start, &held, &more, &mut made, another, head);
+        start = next;
     }
+    code.switch_to_block(Block(last as u32));
+    code.jump(start, None);
     code.rare.resize(code.blocks.len(), false);
     for b in blocks {
         code.rare[*b] = true;
     }
     true
+}
+
+/// Where the copy of a block is.
+fn new_place(copies: &[(usize, usize)], b: usize) -> usize {
+    copies.iter().find(|c| c.0 == b).expect("the whole loop has copies").1
+}
+
+/// Leaves out of a copy what was read before the loop, and the checks that hold.
+fn lighten(
+    code: &mut Code,
+    copies: &[(usize, usize)],
+    known: &[(usize, usize, Value)],
+    maybe: &[(usize, Block)],
+) {
+    for (b, i, v) in known {
+        let b = new_place(copies, *b);
+        code.blocks[b][*i].op = Op::One(One::Copy, *v);
+    }
+    for (b, on) in maybe {
+        let to = copies.iter().find(|c| c.0 == on.0 as usize).map_or(*on, |c| Block(c.1 as u32));
+        jump(code, new_place(copies, *b), to);
+    }
+}
+
+/// Makes one more copy of a loop, in which these places in memory are in variables. Block `first`
+/// asks whether that can be, and else leads to `other`.
+fn hold(
+    code: &mut Code,
+    first: Block,
+    other: Block,
+    held: &[Held],
+    asks: &[Ask],
+    made: &mut Made,
+    another: impl Fn(&mut Code, &mut Made) -> Vec<(usize, usize)>,
+    head: usize,
+) {
+    let last = ask(code, first, other, made, asks);
+    let mut places: Vec<(Value, Value)> = Vec::new();
+    for h in held {
+        let p = made.value(code, h.p);
+        let now = code.load(h.t, p, h.at);
+        code.mark(h.site);
+        let x = code.declare_var(h.t);
+        code.def_var(x, now);
+        places.push((p, x.0));
+    }
+    let copies = another(code, made);
+    for (h, place) in held.iter().zip(&places) {
+        for (b, i) in &h.uses {
+            let s = &mut code.blocks[new_place(&copies, *b)][*i];
+            if let Op::Store(v, ..) = &s.op {
+                let v = *v;
+                s.op = Op::One(One::Copy, v);
+                s.out = Some(place.1);
+                s.site = 0;
+            } else {
+                s.op = Op::One(One::Copy, place.1);
+                s.site = 0;
+            }
+        }
+    }
+    // Each way out writes what changed, also those to the end of the program: somebody may look at
+    // it after that.
+    for (_, b) in &copies {
+        for n in after(&code.blocks[*b]) {
+            let Some(n) = n else { continue };
+            if copies.iter().any(|c| c.1 == n.0 as usize) && !code.stops(n.0 as usize) {
+                continue;
+            }
+            let out = code.create_block();
+            code.switch_to_block(out);
+            for (h, place) in held.iter().zip(&places) {
+                if h.changes {
+                    code.store(place.1, place.0, h.at);
+                    code.mark(h.site);
+                }
+            }
+            code.jump(n, None);
+            let to = n.0 as usize;
+            lead(&mut code.blocks[*b], |x| if x == to { out.0 as usize } else { x });
+            if code.stops(to) {
+                code.rare.resize(code.blocks.len(), false);
+                code.rare[out.0 as usize] = true;
+            }
+        }
+    }
+    code.switch_to_block(Block(last as u32));
+    code.jump(Block(new_place(&copies, head) as u32), None);
 }
 
 fn jump(code: &mut Code, b: usize, to: Block) {
@@ -308,10 +442,9 @@ struct Made {
 }
 
 /// Writes the questions from block `first` on, and gives the last block of them. A bad answer leads
-/// to the loop as it was.
-fn ask(code: &mut Code, first: Block, head: usize, made: &mut Made, asks: &[Ask]) -> usize {
+/// to `bad`.
+fn ask(code: &mut Code, first: Block, bad: Block, made: &mut Made, asks: &[Ask]) -> usize {
     code.switch_to_block(first);
-    let bad = Block(head as u32);
     let mut last = first;
     for a in asks {
         let next = code.create_block();
@@ -335,6 +468,24 @@ fn ask(code: &mut Code, first: Block, head: usize, made: &mut Made, asks: &[Ask]
                 let (v, over) = code.checked(op, false, x, y);
                 made.done[*t] = Some(v);
                 code.brif(over, bad, next);
+            }
+            Ask::Apart { p, from, to, low, high, first, end } => {
+                // The others begin after the last place, or end before the first one. That one is in
+                // use, so the address of its end is a number that fits.
+                let after = code.create_block();
+                let p = made.value(code, *p);
+                let (low, high) = (made.term(code, *low), made.term(code, *high));
+                let (low, last) = (code.iadd_imm(low, *first), code.iadd_imm(p, *to));
+                let good = code.icmp(IntCC::UnsignedGreaterThanOrEqual, low, last);
+                code.brif(good, next, after);
+                code.switch_to_block(after);
+                let start = code.iadd_imm(p, *from);
+                let less = code.icmp(IntCC::UnsignedLessThan, high, start);
+                let room = code.isub(start, high);
+                let (end, no) = (code.iconst(Type::I64, *end), code.iconst(Type::I64, 0));
+                let room = code.select(less, room, no);
+                let good = code.icmp(IntCC::UnsignedGreaterThanOrEqual, room, end);
+                code.brif(good, next, bad);
             }
             Ask::Same(b, i, good) => {
                 let op = code.blocks[*b][*i].op.clone();
@@ -461,6 +612,12 @@ impl Look {
             let code = self.code;
             let steps = &code.blocks[b][..];
             for (i, s) in steps.iter().enumerate() {
+                if let Op::Load(..) | Op::Store(..) = &s.op && sure {
+                    self.sure.push((b, i, self.asks.len()));
+                }
+                if let Op::Store(..) = &s.op {
+                    self.soon.push((b, i));
+                }
                 let Some(out) = s.out else { continue };
                 if !self.once(out) {
                     old[out.0 as usize] = false;
@@ -500,6 +657,7 @@ impl Look {
                 }
                 _ => break,
             };
+            let stops = good.is_none_or(|g| g.2);
             if let Some((v, good, check)) = good && sure {
                 let count = self.asks.len();
                 self.work = WORK;
@@ -510,12 +668,282 @@ impl Look {
                     sure = self.begins(v, b, at, good, &old);
                 }
             }
-            if to == self.head || !sure {
+            if to == self.head || !sure && !stops {
                 break;
             }
             b = to;
         }
+        self.path = self.asks.clone();
         self.asks.truncate(needed);
+    }
+
+    // Places in memory
+
+    /// Finds the places that can be in variables while the loop runs. What that needs is in `asks`.
+    fn hold(&mut self, blocks: &[usize]) -> Vec<Held> {
+        let code = self.code;
+        let none: Vec<Held> = Vec::new();
+        // Behind raw pointers, others may look at the same memory.
+        if code.raw {
+            return none;
+        }
+        let mut all: Vec<Held> = Vec::new();
+        let mut others: Vec<(usize, usize)> = Vec::new();
+        for b in blocks {
+            for (i, s) in code.blocks[*b].iter().enumerate() {
+                let (p, at, t, writes) = match &s.op {
+                    Op::Load(p, at) => {
+                        if self.reads.contains(&(*b, i)) {
+                            continue;
+                        }
+                        let Some(out) = s.out else { return none };
+                        (*p, *at, code.type_of(out), false)
+                    }
+                    Op::Store(v, p, at) => (*p, *at, code.type_of(*v), true),
+                    Op::Call(..) | Op::CallPtr(..) | Op::AtomicLoad(_) | Op::AtomicStore(..) => {
+                        return none;
+                    }
+                    Op::StackLoad(..) | Op::StackStore(..) | Op::LoadAt(..) | Op::StoreAt(..) => {
+                        return none;
+                    }
+                    _ => continue,
+                };
+                if !self.stays(p) {
+                    others.push((*b, i));
+                    continue;
+                }
+                let found = all.iter().position(
+                    |h| h.p == p && h.at == at && h.t == t && h.site == s.site,
+                );
+                match found {
+                    Some(n) => {
+                        all[n].changes = all[n].changes || writes;
+                        all[n].uses.push((*b, i));
+                    }
+                    None => all.push(Held {
+                        p,
+                        at,
+                        t,
+                        site: s.site,
+                        changes: writes,
+                        uses: Vec::from([(*b, i)]),
+                    }),
+                }
+            }
+        }
+        // Only one address after the other, each with all that it leads to.
+        let mut out: Vec<Held> = Vec::new();
+        let addresses: Vec<Value> = all.iter().filter(|h| h.changes).map(|h| h.p).collect();
+        let mut done: Vec<Value> = Vec::new();
+        for p in addresses {
+            if done.contains(&p) {
+                continue;
+            }
+            done.push(p);
+            let asks = self.asks.len();
+            if self.alone(p, &all, &others) {
+                for h in &all {
+                    if h.p == p {
+                        out.push(Held {
+                            p,
+                            at: h.at,
+                            t: h.t,
+                            site: h.site,
+                            changes: h.changes,
+                            uses: h.uses.clone(),
+                        });
+                    }
+                }
+            } else {
+                self.asks.truncate(asks);
+            }
+        }
+        if out.len() > HELD || out.iter().filter(|h| h.changes).count() > CHANGED {
+            return none;
+        }
+        out
+    }
+
+    /// Whether the loop reads and writes what is after the address `p` only through that, if all
+    /// answers are good, and does so in the first turn for sure.
+    fn alone(&mut self, p: Value, all: &[Held], others: &[(usize, usize)]) -> bool {
+        let (mut from, mut to) = (i64::MAX, 0i64);
+        let mut needed = 0usize;
+        let mut kinds = 0u32;
+        for h in all {
+            if h.p != p {
+                continue;
+            }
+            let (at, end) = (h.at as i64, h.at as i64 + h.t.bytes() as i64);
+            if at < 0 {
+                return false;
+            }
+            for o in all {
+                let apart = o.at as i64 >= end || o.at as i64 + o.t.bytes() as i64 <= at;
+                if o.p == p && !apart && (o.at != h.at || o.t != h.t || o.site != h.site) {
+                    return false;
+                }
+            }
+            // One that changes is written in the first turn, or the program stops. So nobody else has
+            // a part in it, and it can be written on each way out.
+            if h.changes && !h.uses.iter().any(|u| self.soon.contains(u)) {
+                return false;
+            }
+            let mut first: Option<usize> = None;
+            for (b, i, n) in &self.sure {
+                if first.is_none() && h.uses.contains(&(*b, *i)) {
+                    first = Some(*n);
+                }
+            }
+            let Some(n) = first else { return false };
+            needed = needed.max(n);
+            (from, to) = (from.min(at), to.max(end));
+            kinds |= if h.site == 0 { u32::MAX } else { 1 | 1 << h.site };
+        }
+        for i in 0..needed {
+            let a = self.path[i];
+            self.ask(a);
+        }
+        for h in all {
+            if h.p != p && self.meets(kinds, h.site) {
+                let q = self.given(h.p);
+                let (first, end) = (h.at as i64, h.at as i64 + h.t.bytes() as i64);
+                self.apart(Ask::Apart { p, from, to, low: q, high: q, first, end });
+            }
+        }
+        for (b, i) in others {
+            let s = &self.code.blocks[*b][*i];
+            if !self.meets(kinds, s.site) {
+                continue;
+            }
+            let (q, at, t) = match (&s.op, s.out) {
+                (Op::Load(q, at), Some(out)) => (*q, *at, self.code.type_of(out)),
+                (Op::Store(v, q, at), _) => (*q, *at, self.code.type_of(*v)),
+                _ => return false,
+            };
+            self.work = WORK;
+            // Sums that are not larger than these fit as well.
+            let Some(high) = self.most(q, *b, *i) else { return false };
+            let low = self.lowest(q, *b, *i);
+            let (first, end) = (at as i64, at as i64 + t.bytes() as i64);
+            if first < 0 {
+                return false;
+            }
+            self.apart(Ask::Apart { p, from, to, low, high, first, end });
+        }
+        self.asks.len() <= MANY
+    }
+
+    /// Whether memory of a kind may be the same as that of others.
+    fn meets(&self, kinds: u32, site: u32) -> bool {
+        site == 0 || kinds >> site & 1 == 1
+    }
+
+    /// Asks this together with others about the same addresses.
+    fn apart(&mut self, new: Ask) {
+        let Ask::Apart { p, from, to, low, high, first, end } = new else { return };
+        for a in self.asks.iter_mut() {
+            if let Ask::Apart { p: q, low: l, high: h, first: f, end: e, .. } = a {
+                if *q == p && *l == low && *h == high {
+                    (*f, *e) = ((*f).min(first), (*e).max(end));
+                    return;
+                }
+            }
+        }
+        self.asks.push(Ask::Apart { p, from, to, low, high, first, end });
+    }
+
+    /// A number that a value is not below at step `at` of a block, where it is known that the value
+    /// fits.
+    fn lowest(&mut self, v: Value, b: usize, at: usize) -> usize {
+        if self.stays(v) {
+            return self.given(v);
+        }
+        let zero = self.add(Term::Number(0));
+        if self.work == 0 {
+            return zero;
+        }
+        self.work -= 1;
+        let code = self.code;
+        if let Some(i) = code.blocks[b][..at].iter().rposition(|s| s.out == Some(v)) {
+            let (x, y, op) = match &code.blocks[b][i].op {
+                Op::One(One::Copy | One::UExtend, x) => return self.lowest(*x, b, i),
+                // Small types can wrap and still have a largest value.
+                _ if code.type_of(v) != Type::I64 => return zero,
+                Op::Two(op @ (Two::Add | Two::Mul), x, y) => (*x, *y, *op),
+                Op::Two(Two::Shl, x, n) => {
+                    let Some(n) = code.known(*n) else { return zero };
+                    if n >= 64 {
+                        return zero;
+                    }
+                    let (x, n) = (self.lowest(*x, b, i), self.add(Term::Number(1 << n)));
+                    return self.smaller(Two::Mul, x, n);
+                }
+                _ => return zero,
+            };
+            let (x, y) = (self.lowest(x, b, i), self.lowest(y, b, i));
+            return self.smaller(op, x, y);
+        }
+        if b != self.head {
+            return match &self.before[b][..] {
+                [p] => self.lowest(v, *p, code.blocks[*p].len() - 1),
+                _ => zero,
+            };
+        }
+        let before = self.before;
+        for p in &before[b] {
+            if self.inside[*p] && !self.grows(v, v, *p, code.blocks[*p].len() - 1) {
+                return zero;
+            }
+        }
+        self.given(v)
+    }
+
+    /// The sum or the product of two numbers, where that of larger ones is known to fit.
+    fn smaller(&mut self, op: Two, x: usize, y: usize) -> usize {
+        let t = match (op, self.terms[x], self.terms[y]) {
+            (Two::Add, Term::Number(0), _) => return y,
+            (Two::Add, _, Term::Number(0)) => return x,
+            (Two::Mul, Term::Number(1), _) => return y,
+            (Two::Mul, _, Term::Number(1)) => return x,
+            (Two::Mul, Term::Number(0), _) => return x,
+            (Two::Mul, _, Term::Number(0)) => return y,
+            (Two::Add, _, _) => Term::Sum(x, y),
+            _ => Term::Product(x, y),
+        };
+        self.add(t)
+    }
+
+    /// Whether a value is at least what the variable `first` was at the start of the turn.
+    fn grows(&mut self, v: Value, first: Value, b: usize, at: usize) -> bool {
+        if self.work == 0 {
+            return false;
+        }
+        self.work -= 1;
+        let code = self.code;
+        if let Some(i) = code.blocks[b][..at].iter().rposition(|s| s.out == Some(v)) {
+            return match &code.blocks[b][i].op {
+                Op::One(One::Copy | One::UExtend, x) => self.grows(*x, first, b, i),
+                Op::Two(
+                    Two::Add,
+                    x,
+                    y,
+                ) => {
+                    self.fits(*x, *y, b, i)
+                        && (self.grows(*x, first, b, i) || self.grows(*y, first, b, i))
+                }
+                _ => false,
+            };
+        }
+        if b == self.head {
+            return v == first;
+        }
+        let before = self.before;
+        let mut holds = true;
+        for p in &before[b] {
+            holds = holds && self.inside[*p] && self.grows(v, first, *p, code.blocks[*p].len() - 1);
+        }
+        holds
     }
 
     /// Asks a question of the first turn before the loop, if that can be done.
