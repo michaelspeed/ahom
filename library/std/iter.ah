@@ -2,6 +2,8 @@
 
 pub use super::super::{DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, IntoIterator};
 pub use super::super::{Iterator, Product, Sum};
+pub use super::super::{Chain, Cloned, Enumerate, Filter, FilterMap, FlatMap, Flatten, Map, Once};
+pub use super::super::{Rev, Scan, Skip, SkipWhile, Take, TakeWhile, Zip};
 
 /// Every `step`-th item, from the first on.
 #[derive(Clone)]
@@ -277,6 +279,11 @@ impl<T: Clone> Iterator for Repeat<T> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         (usize::MAX, None)
     }
+}
+
+/// Pairs of the items of both, until one of them ends.
+pub fn zip<A: IntoIterator, B: IntoIterator>(a: A, b: B) -> Zip<A::Iter, B::Iter> {
+    a.into_iter().zip(b)
 }
 
 /// An iterator without items.

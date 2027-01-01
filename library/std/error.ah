@@ -1,12 +1,42 @@
 //! What went wrong, of any kind.
 
+use super::any::{Any, TypeId};
+
 /// An error that can stand beside others in a `Box<dyn Error>`. `?` turns each of them into one.
 ///
 /// It may not refer to anything that ends, so that it can go up through every caller.
-pub trait Error: Display + Debug + Owned {
+pub trait Error: Display + Debug + Any + Owned {
     /// The error behind this one, if there is one.
     fn source(&self) -> Option<&dyn Error> {
         None
+    }
+}
+
+impl dyn Error {
+    /// Whether the error is a `T`.
+    pub fn is<T: Error>(&self) -> bool {
+        self.type_id() == TypeId::of::<T>()
+    }
+
+    /// The error itself, if it is a `T`.
+    pub fn downcast_ref<T: Error>(&self) -> Option<&T> {
+        let any: &dyn Any = self;
+        any.downcast_ref::<T>()
+    }
+
+    /// The error itself to change it, if it is a `T`.
+    pub fn downcast_mut<T: Error>(&mut self) -> Option<&mut T> {
+        let any: &mut dyn Any = self;
+        any.downcast_mut::<T>()
+    }
+
+    /// Takes the error out of its box if it is a `T`, and gives the box back if not.
+    pub fn downcast<T: Error>(self: Box<Self>) -> Result<Box<T>, Box<dyn Error>> {
+        if !self.is::<T>() {
+            return Err(self);
+        }
+        let any: Box<dyn Any> = self;
+        any.downcast::<T>().map_err(|_| unreachable())
     }
 }
 

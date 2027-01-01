@@ -2603,6 +2603,15 @@ pub mod std {
 
     pub mod net;
 
+    /// For `type Result<T> = std::result::Result<T, MyError>`.
+    pub mod result {
+        pub use super::super::Result;
+    }
+
+    pub mod option {
+        pub use super::super::Option;
+    }
+
     /// What the operators mean.
     pub mod ops {
         pub use super::super::{Add, BitAnd, BitOr, BitXor, Div, Mul, Neg, Not, Rem, Shl, Shr, Sub};

@@ -46,3 +46,46 @@ fn main() {
 }
 
 //= [2, 4, 6] Some(6)
+
+//# of_whole_numbers: run
+fn main() {
+    let all = [3i32, -4];
+    println(
+        "{all.map(i32::abs):?} {all.iter().copied().fold(0, i32::wrapping_add)} {u8::checked_add(250, 9):?} {i32::pow(2, 5)}",
+    );
+    let over = all.into_iter().reduce(i32::wrapping_mul);
+    println("{over:?}");
+}
+
+//= [3, 4] -1 None 32
+//= Some(-12)
+
+//# modules_as_in_rust: run
+type Result<T> = std::result::Result<T, String>;
+
+fn half(n: i32) -> Result<i32> {
+    if n % 2 == 0 { Ok(n / 2) } else { Err("odd".to_string()) }
+}
+
+struct Names {
+    all: Vec<String>,
+}
+
+impl IntoIterator for Names {
+    type Item = (usize, String);
+    type Iter = std::iter::Enumerate<Items<String>>;
+
+    fn into_iter(self) -> Self::Iter {
+        self.all.into_iter().enumerate()
+    }
+}
+
+fn main() {
+    println("{half(4):?} {half(3):?} {std::iter::zip([1, 2], "ab".chars()).collect::<Vec<_>>():?}");
+    for (i, n) in (Names { all: ["a".to_string()].into() }) {
+        println("{i} {n}");
+    }
+}
+
+//= Ok(2) Err("odd") [(1, 'a'), (2, 'b')]
+//= 0 a

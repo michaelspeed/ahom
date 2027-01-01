@@ -3301,3 +3301,485 @@ impl f32 {
         (0.5 * (2.0 * x / (1.0 - x)).ln_1p()) as f32
     }
 }
+
+// Functions of whole numbers that the compiler has as methods, for paths such as `i32::pow`.
+
+impl i8 {
+    pub fn pow(self, by: u32) -> i8 {
+        self.pow(by)
+    }
+
+    pub fn abs(self) -> i8 {
+        self.abs()
+    }
+
+    pub fn wrapping_add(self, by: i8) -> i8 {
+        self.wrapping_add(by)
+    }
+
+    pub fn wrapping_sub(self, by: i8) -> i8 {
+        self.wrapping_sub(by)
+    }
+
+    pub fn wrapping_mul(self, by: i8) -> i8 {
+        self.wrapping_mul(by)
+    }
+
+    pub fn checked_add(self, by: i8) -> Option<i8> {
+        self.checked_add(by)
+    }
+
+    pub fn checked_sub(self, by: i8) -> Option<i8> {
+        self.checked_sub(by)
+    }
+
+    pub fn checked_mul(self, by: i8) -> Option<i8> {
+        self.checked_mul(by)
+    }
+
+    pub fn checked_div(self, by: i8) -> Option<i8> {
+        self.checked_div(by)
+    }
+
+    pub fn checked_rem(self, by: i8) -> Option<i8> {
+        self.checked_rem(by)
+    }
+}
+
+impl i16 {
+    pub fn pow(self, by: u32) -> i16 {
+        self.pow(by)
+    }
+
+    pub fn abs(self) -> i16 {
+        self.abs()
+    }
+
+    pub fn wrapping_add(self, by: i16) -> i16 {
+        self.wrapping_add(by)
+    }
+
+    pub fn wrapping_sub(self, by: i16) -> i16 {
+        self.wrapping_sub(by)
+    }
+
+    pub fn wrapping_mul(self, by: i16) -> i16 {
+        self.wrapping_mul(by)
+    }
+
+    pub fn checked_add(self, by: i16) -> Option<i16> {
+        self.checked_add(by)
+    }
+
+    pub fn checked_sub(self, by: i16) -> Option<i16> {
+        self.checked_sub(by)
+    }
+
+    pub fn checked_mul(self, by: i16) -> Option<i16> {
+        self.checked_mul(by)
+    }
+
+    pub fn checked_div(self, by: i16) -> Option<i16> {
+        self.checked_div(by)
+    }
+
+    pub fn checked_rem(self, by: i16) -> Option<i16> {
+        self.checked_rem(by)
+    }
+}
+
+impl i32 {
+    pub fn pow(self, by: u32) -> i32 {
+        self.pow(by)
+    }
+
+    pub fn abs(self) -> i32 {
+        self.abs()
+    }
+
+    pub fn wrapping_add(self, by: i32) -> i32 {
+        self.wrapping_add(by)
+    }
+
+    pub fn wrapping_sub(self, by: i32) -> i32 {
+        self.wrapping_sub(by)
+    }
+
+    pub fn wrapping_mul(self, by: i32) -> i32 {
+        self.wrapping_mul(by)
+    }
+
+    pub fn checked_add(self, by: i32) -> Option<i32> {
+        self.checked_add(by)
+    }
+
+    pub fn checked_sub(self, by: i32) -> Option<i32> {
+        self.checked_sub(by)
+    }
+
+    pub fn checked_mul(self, by: i32) -> Option<i32> {
+        self.checked_mul(by)
+    }
+
+    pub fn checked_div(self, by: i32) -> Option<i32> {
+        self.checked_div(by)
+    }
+
+    pub fn checked_rem(self, by: i32) -> Option<i32> {
+        self.checked_rem(by)
+    }
+}
+
+impl i64 {
+    pub fn pow(self, by: u32) -> i64 {
+        self.pow(by)
+    }
+
+    pub fn abs(self) -> i64 {
+        self.abs()
+    }
+
+    pub fn wrapping_add(self, by: i64) -> i64 {
+        self.wrapping_add(by)
+    }
+
+    pub fn wrapping_sub(self, by: i64) -> i64 {
+        self.wrapping_sub(by)
+    }
+
+    pub fn wrapping_mul(self, by: i64) -> i64 {
+        self.wrapping_mul(by)
+    }
+
+    pub fn checked_add(self, by: i64) -> Option<i64> {
+        self.checked_add(by)
+    }
+
+    pub fn checked_sub(self, by: i64) -> Option<i64> {
+        self.checked_sub(by)
+    }
+
+    pub fn checked_mul(self, by: i64) -> Option<i64> {
+        self.checked_mul(by)
+    }
+
+    pub fn checked_div(self, by: i64) -> Option<i64> {
+        self.checked_div(by)
+    }
+
+    pub fn checked_rem(self, by: i64) -> Option<i64> {
+        self.checked_rem(by)
+    }
+}
+
+impl i128 {
+    pub fn pow(self, by: u32) -> i128 {
+        self.pow(by)
+    }
+
+    pub fn abs(self) -> i128 {
+        self.abs()
+    }
+
+    pub fn wrapping_add(self, by: i128) -> i128 {
+        self.wrapping_add(by)
+    }
+
+    pub fn wrapping_sub(self, by: i128) -> i128 {
+        self.wrapping_sub(by)
+    }
+
+    pub fn wrapping_mul(self, by: i128) -> i128 {
+        self.wrapping_mul(by)
+    }
+
+    pub fn checked_add(self, by: i128) -> Option<i128> {
+        self.checked_add(by)
+    }
+
+    pub fn checked_sub(self, by: i128) -> Option<i128> {
+        self.checked_sub(by)
+    }
+
+    pub fn checked_mul(self, by: i128) -> Option<i128> {
+        self.checked_mul(by)
+    }
+
+    pub fn checked_div(self, by: i128) -> Option<i128> {
+        self.checked_div(by)
+    }
+
+    pub fn checked_rem(self, by: i128) -> Option<i128> {
+        self.checked_rem(by)
+    }
+}
+
+impl isize {
+    pub fn pow(self, by: u32) -> isize {
+        self.pow(by)
+    }
+
+    pub fn abs(self) -> isize {
+        self.abs()
+    }
+
+    pub fn wrapping_add(self, by: isize) -> isize {
+        self.wrapping_add(by)
+    }
+
+    pub fn wrapping_sub(self, by: isize) -> isize {
+        self.wrapping_sub(by)
+    }
+
+    pub fn wrapping_mul(self, by: isize) -> isize {
+        self.wrapping_mul(by)
+    }
+
+    pub fn checked_add(self, by: isize) -> Option<isize> {
+        self.checked_add(by)
+    }
+
+    pub fn checked_sub(self, by: isize) -> Option<isize> {
+        self.checked_sub(by)
+    }
+
+    pub fn checked_mul(self, by: isize) -> Option<isize> {
+        self.checked_mul(by)
+    }
+
+    pub fn checked_div(self, by: isize) -> Option<isize> {
+        self.checked_div(by)
+    }
+
+    pub fn checked_rem(self, by: isize) -> Option<isize> {
+        self.checked_rem(by)
+    }
+}
+
+impl u8 {
+    pub fn pow(self, by: u32) -> u8 {
+        self.pow(by)
+    }
+
+    pub fn wrapping_add(self, by: u8) -> u8 {
+        self.wrapping_add(by)
+    }
+
+    pub fn wrapping_sub(self, by: u8) -> u8 {
+        self.wrapping_sub(by)
+    }
+
+    pub fn wrapping_mul(self, by: u8) -> u8 {
+        self.wrapping_mul(by)
+    }
+
+    pub fn checked_add(self, by: u8) -> Option<u8> {
+        self.checked_add(by)
+    }
+
+    pub fn checked_sub(self, by: u8) -> Option<u8> {
+        self.checked_sub(by)
+    }
+
+    pub fn checked_mul(self, by: u8) -> Option<u8> {
+        self.checked_mul(by)
+    }
+
+    pub fn checked_div(self, by: u8) -> Option<u8> {
+        self.checked_div(by)
+    }
+
+    pub fn checked_rem(self, by: u8) -> Option<u8> {
+        self.checked_rem(by)
+    }
+}
+
+impl u16 {
+    pub fn pow(self, by: u32) -> u16 {
+        self.pow(by)
+    }
+
+    pub fn wrapping_add(self, by: u16) -> u16 {
+        self.wrapping_add(by)
+    }
+
+    pub fn wrapping_sub(self, by: u16) -> u16 {
+        self.wrapping_sub(by)
+    }
+
+    pub fn wrapping_mul(self, by: u16) -> u16 {
+        self.wrapping_mul(by)
+    }
+
+    pub fn checked_add(self, by: u16) -> Option<u16> {
+        self.checked_add(by)
+    }
+
+    pub fn checked_sub(self, by: u16) -> Option<u16> {
+        self.checked_sub(by)
+    }
+
+    pub fn checked_mul(self, by: u16) -> Option<u16> {
+        self.checked_mul(by)
+    }
+
+    pub fn checked_div(self, by: u16) -> Option<u16> {
+        self.checked_div(by)
+    }
+
+    pub fn checked_rem(self, by: u16) -> Option<u16> {
+        self.checked_rem(by)
+    }
+}
+
+impl u32 {
+    pub fn pow(self, by: u32) -> u32 {
+        self.pow(by)
+    }
+
+    pub fn wrapping_add(self, by: u32) -> u32 {
+        self.wrapping_add(by)
+    }
+
+    pub fn wrapping_sub(self, by: u32) -> u32 {
+        self.wrapping_sub(by)
+    }
+
+    pub fn wrapping_mul(self, by: u32) -> u32 {
+        self.wrapping_mul(by)
+    }
+
+    pub fn checked_add(self, by: u32) -> Option<u32> {
+        self.checked_add(by)
+    }
+
+    pub fn checked_sub(self, by: u32) -> Option<u32> {
+        self.checked_sub(by)
+    }
+
+    pub fn checked_mul(self, by: u32) -> Option<u32> {
+        self.checked_mul(by)
+    }
+
+    pub fn checked_div(self, by: u32) -> Option<u32> {
+        self.checked_div(by)
+    }
+
+    pub fn checked_rem(self, by: u32) -> Option<u32> {
+        self.checked_rem(by)
+    }
+}
+
+impl u64 {
+    pub fn pow(self, by: u32) -> u64 {
+        self.pow(by)
+    }
+
+    pub fn wrapping_add(self, by: u64) -> u64 {
+        self.wrapping_add(by)
+    }
+
+    pub fn wrapping_sub(self, by: u64) -> u64 {
+        self.wrapping_sub(by)
+    }
+
+    pub fn wrapping_mul(self, by: u64) -> u64 {
+        self.wrapping_mul(by)
+    }
+
+    pub fn checked_add(self, by: u64) -> Option<u64> {
+        self.checked_add(by)
+    }
+
+    pub fn checked_sub(self, by: u64) -> Option<u64> {
+        self.checked_sub(by)
+    }
+
+    pub fn checked_mul(self, by: u64) -> Option<u64> {
+        self.checked_mul(by)
+    }
+
+    pub fn checked_div(self, by: u64) -> Option<u64> {
+        self.checked_div(by)
+    }
+
+    pub fn checked_rem(self, by: u64) -> Option<u64> {
+        self.checked_rem(by)
+    }
+}
+
+impl u128 {
+    pub fn pow(self, by: u32) -> u128 {
+        self.pow(by)
+    }
+
+    pub fn wrapping_add(self, by: u128) -> u128 {
+        self.wrapping_add(by)
+    }
+
+    pub fn wrapping_sub(self, by: u128) -> u128 {
+        self.wrapping_sub(by)
+    }
+
+    pub fn wrapping_mul(self, by: u128) -> u128 {
+        self.wrapping_mul(by)
+    }
+
+    pub fn checked_add(self, by: u128) -> Option<u128> {
+        self.checked_add(by)
+    }
+
+    pub fn checked_sub(self, by: u128) -> Option<u128> {
+        self.checked_sub(by)
+    }
+
+    pub fn checked_mul(self, by: u128) -> Option<u128> {
+        self.checked_mul(by)
+    }
+
+    pub fn checked_div(self, by: u128) -> Option<u128> {
+        self.checked_div(by)
+    }
+
+    pub fn checked_rem(self, by: u128) -> Option<u128> {
+        self.checked_rem(by)
+    }
+}
+
+impl usize {
+    pub fn pow(self, by: u32) -> usize {
+        self.pow(by)
+    }
+
+    pub fn wrapping_add(self, by: usize) -> usize {
+        self.wrapping_add(by)
+    }
+
+    pub fn wrapping_sub(self, by: usize) -> usize {
+        self.wrapping_sub(by)
+    }
+
+    pub fn wrapping_mul(self, by: usize) -> usize {
+        self.wrapping_mul(by)
+    }
+
+    pub fn checked_add(self, by: usize) -> Option<usize> {
+        self.checked_add(by)
+    }
+
+    pub fn checked_sub(self, by: usize) -> Option<usize> {
+        self.checked_sub(by)
+    }
+
+    pub fn checked_mul(self, by: usize) -> Option<usize> {
+        self.checked_mul(by)
+    }
+
+    pub fn checked_div(self, by: usize) -> Option<usize> {
+        self.checked_div(by)
+    }
+
+    pub fn checked_rem(self, by: usize) -> Option<usize> {
+        self.checked_rem(by)
+    }
+}
