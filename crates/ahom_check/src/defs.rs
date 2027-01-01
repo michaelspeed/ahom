@@ -2001,7 +2001,7 @@ impl<'a> Checker<'a> {
             }
             Ty::Box(t) => cap != Cap::Copy && self.has(t, cap, params),
             Ty::Range(_) => matches!(cap, Cap::Clone | Cap::Debug | Cap::Eq),
-            Ty::Iter(_) => false,
+            Ty::Iter(t) => cap == Cap::Clone && self.has(t, cap, params),
             Ty::Ref(false, _) if matches!(cap, Cap::Copy | Cap::Clone) => true,
             Ty::Ref(true, _) if matches!(cap, Cap::Copy | Cap::Clone) => false,
             Ty::Ref(_, t) => self.has(t, cap, params),

@@ -628,6 +628,21 @@ impl<'c, 'a> Body<'c, 'a> {
         }
     }
 
+    /// Whether an `impl` fits where its trait gets a number whose type is open. A reference is none.
+    fn takes_number(&self, s: &Source, tr: &TraitRef) -> bool {
+        let Source::Impl(i, _) = s else { return true };
+        let of = self.ck.trait_impls[*i].of_trait.as_ref().unwrap();
+        of.args.iter().zip(&tr.args).all(|(own, given)| self.may_be(own, given))
+    }
+
+    fn may_be(&self, own: &Ty, given: &Ty) -> bool {
+        match (own, self.at(given)) {
+            (Ty::Ref(..), Ty::Infer(v)) => self.vars[v].kind == VarKind::Any,
+            (Ty::Tuple(a), Ty::Tuple(b)) => a.iter().zip(&b).all(|(a, b)| self.may_be(a, b)),
+            _ => true,
+        }
+    }
+
     fn pursue(&mut self, g: Goal) -> Result<(), Goal> {
         let (ty, tr, span) = match &g {
             Goal::Holds(p, span) => (self.full(&p.ty), self.full_ref(&p.tr), *span),
@@ -636,9 +651,13 @@ impl<'c, 'a> Body<'c, 'a> {
         let ty = self.ck.normalize(&ty);
         let source = match self.ck.solve(&ty, &tr) {
             Answer::Yes(s) => s,
-            Answer::Maybe(found) => {
+            Answer::Maybe(mut found) => {
+                if found.len() > 1 {
+                    found.retain(|s| self.takes_number(s, &tr));
+                }
                 // With one candidate left, its shape is what the open types must be.
-                let open = tr.args.iter().any(Ty::is_open) || (FN..=FN_ONCE).contains(&tr.id);
+                let call = (FN..=FN_ONCE).contains(&tr.id);
+                let open = call || ty.is_open() || tr.args.iter().any(Ty::is_open);
                 match &found[..] {
                     [s] if open && !matches!(ty, Ty::Infer(_)) => self.commit(s, &ty, &tr, span),
                     _ => {}
