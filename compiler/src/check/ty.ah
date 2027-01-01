@@ -152,9 +152,9 @@ pub enum Ty {
     /// What a function returns as `impl Trait`. Only the function itself knows more.
     Opaque(usize, Vec<Ty>),
     /// `dyn Trait<args, Name = Type>`.
-    Dyn(TraitRef, Vec<(String, Ty)>),
+    Dyn(Box<TraitRef>, Vec<(String, Ty)>),
     /// `<T as Trait>::Name`, where `T` is not known well enough to say more.
-    Assoc(Box<Ty>, TraitRef, String),
+    Assoc(Box<Ty>, Box<TraitRef>, String),
     /// A type that inference has not found yet.
     Infer(usize),
     /// Follows a reported error, and fits everywhere so that it causes no more of them.
@@ -222,12 +222,12 @@ impl Ty {
             Ty::Dyn(tr, assoc) => {
                 let args = tr.args.iter().map(|t| t.map(f)).collect();
                 let assoc = assoc.iter().map(|(n, t)| (n.clone(), t.map(f))).collect();
-                Ty::Dyn(TraitRef { id: tr.id, args }, assoc)
+                Ty::Dyn(Box::new(TraitRef { id: tr.id, args }), assoc)
             }
             Ty::Assoc(t, tr, name) => {
                 let t = Box::new(t.map(f));
                 let args = tr.args.iter().map(|t| t.map(f)).collect();
-                Ty::Assoc(t, TraitRef { id: tr.id, args }, name.clone())
+                Ty::Assoc(t, Box::new(TraitRef { id: tr.id, args }), name.clone())
             }
             _ => self.clone(),
         }

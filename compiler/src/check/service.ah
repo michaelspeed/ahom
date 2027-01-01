@@ -66,7 +66,7 @@ fn with_self(item: &Item) -> Item {
 impl Checker {
     pub fn service_ty(&self, service: usize) -> Ty {
         let id = self.services[service].of;
-        Ty::Dyn(TraitRef { id, args: Vec::new() }, Vec::new()).shared()
+        Ty::Dyn(Box::new(TraitRef { id, args: Vec::new() }), Vec::new()).shared()
     }
 
     /// Keeps the functions that a service or layer may hold, and says what is wrong with the others.

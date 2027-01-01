@@ -3455,7 +3455,7 @@ impl Checker {
                     self.error("E0207", name.span, message);
                     return Ty::Error;
                 }
-                Ty::Assoc(Box::new(on), tr, name.name.clone())
+                Ty::Assoc(Box::new(on), Box::new(tr), name.name.clone())
             }
             TypeKind::Never => Ty::Never,
             TypeKind::Known(id) => {
@@ -3793,7 +3793,7 @@ impl Checker {
                 "impl {bounds.join(" + ")}"
             }
             Ty::Dyn(tr, assoc) => {
-                let p = Pred { ty: Ty::Error, tr: tr.clone(), assoc: assoc.clone() };
+                let p = Pred { ty: Ty::Error, tr: (**tr).clone(), assoc: assoc.clone() };
                 "dyn {self.show_bound(&p)}"
             }
             Ty::Assoc(t, _, n) => "{self.show(t)}::{n}",

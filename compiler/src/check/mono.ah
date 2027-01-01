@@ -890,7 +890,7 @@ impl Mono {
                     let assoc = assoc.collect();
                     let up = TraitRef { id: p.tr.id, args };
                     let table = self.table(&up, &ty);
-                    above.push((Ty::Dyn(up, assoc), table));
+                    above.push((Ty::Dyn(Box::new(up), assoc), table));
                 }
                 self.w.above[at] = above;
             }
@@ -941,7 +941,7 @@ impl Mono {
             *at = match &from {
                 Ty::Dyn(low, _) => {
                     if !self.w.lifted.contains(low) {
-                        self.w.lifted.push(low.clone());
+                        self.w.lifted.push((**low).clone());
                     }
                     let above = self.ck.above(low);
                     let i = above.iter().position(|p| self.same(&p.tr, &tr));

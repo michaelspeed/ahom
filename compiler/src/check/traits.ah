@@ -208,7 +208,7 @@ impl Checker {
                         tr,
                         name,
                     ) if **on == p.ty
-                        && *tr
+                        && **tr
                             == p.tr => {
                         p.assoc.iter().find(|(n, _)| n == name).map(|(_, t)| t.clone())
                     }
@@ -236,7 +236,7 @@ impl Checker {
                 self.elaborate(bounds)
             }
             Ty::Dyn(tr, assoc) => {
-                let p = Pred { ty: ty.clone(), tr: tr.clone(), assoc: assoc.clone() };
+                let p = Pred { ty: ty.clone(), tr: (**tr).clone(), assoc: assoc.clone() };
                 self.elaborate(self.split(p))
             }
             _ => Vec::new(),
@@ -526,7 +526,7 @@ impl Checker {
                 Ty::Iter(t) | Ty::Range(t) if tr.id == ITERATOR => (**t).clone(),
                 _ => ty.clone(),
             },
-            _ => Ty::Assoc(Box::new(ty.clone()), tr.clone(), name.to_string()),
+            _ => Ty::Assoc(Box::new(ty.clone()), Box::new(tr.clone()), name.to_string()),
         }
     }
 
@@ -783,7 +783,7 @@ impl Checker {
         let env = self.elaborate(within.preds.clone());
         for p in env.iter().filter(|p| p.ty == base) {
             if self.assoc_names(p.tr.id).contains(&name.name.as_str()) {
-                return Ty::Assoc(Box::new(base), p.tr.clone(), name.name.clone());
+                return Ty::Assoc(Box::new(base), Box::new(p.tr.clone()), name.name.clone());
             }
         }
         if base != Ty::Error {
@@ -836,7 +836,11 @@ impl Checker {
                         let ty = self.ty(default, &mut within);
                         self.sized(&ty, default.span);
                     }
-                    let on = Ty::Assoc(Box::new(this.clone()), tr.clone(), t.name.name.clone());
+                    let on = Ty::Assoc(
+                        Box::new(this.clone()),
+                        Box::new(tr.clone()),
+                        t.name.name.clone(),
+                    );
                     let mut bounds = Vec::new();
                     self.bounds(&on, &t.bounds, &mut within, &mut bounds);
                     self.traits[id].assoc.push((t.name.name.clone(), bounds));
@@ -1277,7 +1281,7 @@ impl Checker {
         // The type itself is not known, so no bound can depend on it.
         let Some(p) = self.bound(&Ty::Error, one, within) else { return Ty::Error };
         self.dyn_checks.push((p.tr.id, p.assoc.iter().map(|a| a.0.clone()).collect(), span));
-        Ty::Dyn(p.tr, p.assoc)
+        Ty::Dyn(Box::new(p.tr), p.assoc)
     }
 
     /// Checks the uses of `dyn` once every trait is known.
@@ -1321,7 +1325,7 @@ impl Checker {
 
     /// The traits that a `dyn Trait` can become a `dyn` of, in order.
     pub fn above(&self, tr: &TraitRef) -> Vec<Pred> {
-        let this = Ty::Dyn(tr.clone(), Vec::new());
+        let this = Ty::Dyn(Box::new(tr.clone()), Vec::new());
         let mut out: Vec<Pred> = Vec::new();
         for p in self.own_bounds(&this) {
             if p.ty == this && p.tr.id != tr.id && !out.iter().any(|q| q.tr == p.tr) {
@@ -1333,7 +1337,7 @@ impl Checker {
 
     /// The functions in the table of a `dyn Trait`, in order.
     pub fn table(&self, tr: &TraitRef) -> Vec<(TraitRef, FnId)> {
-        let this = Ty::Dyn(tr.clone(), Vec::new());
+        let this = Ty::Dyn(Box::new(tr.clone()), Vec::new());
         let mut out = Vec::new();
         for p in self.own_bounds(&this) {
             let all = self.traits[p.tr.id].fns.iter();

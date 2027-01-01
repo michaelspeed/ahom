@@ -697,7 +697,7 @@ impl Body {
                 Ty::Assoc(on, tr, name) if on.is_open() || tr.args.iter().any(Ty::is_open) => {
                     vars.push(Var { kind: VarKind::Any, value: None, span });
                     let out = Ty::Infer(vars.len() - 1);
-                    let (ty, tr, name) = ((**on).clone(), tr.clone(), name.clone());
+                    let (ty, tr, name) = ((**on).clone(), (**tr).clone(), name.clone());
                     open.push(Goal::Is { ty, tr, name, out: out.clone(), span });
                     Some(out)
                 }
@@ -1206,7 +1206,7 @@ impl Body {
             _ => self.ck.shared_of(&to).expect("something that leads to a `dyn`"),
         };
         let Ty::Dyn(tr, assoc) = self.full(goal) else { panic("unreachable") };
-        self.goals.push(Goal::Holds(Pred { ty: inner.clone(), tr, assoc }, span));
+        self.goals.push(Goal::Holds(Pred { ty: inner.clone(), tr: *tr, assoc }, span));
         if !(match self.at(inner) {
                 Ty::Dyn(..) => true,
                 _ => false,
@@ -2482,7 +2482,7 @@ impl Body {
         }
         let span = iter.span;
         let tr = TraitRef { id: INTO_ITERATOR, args: Vec::new() };
-        let out = Ty::Assoc(Box::new(ty.clone()), tr.clone(), "Iter".to_string());
+        let out = Ty::Assoc(Box::new(ty.clone()), Box::new(tr.clone()), "Iter".to_string());
         self.require(&[Pred { ty: ty.clone(), tr, assoc: Vec::new() }], &[], span);
         let out = self.inst(&out, &[], span);
         let into = self.ck.traits[INTO_ITERATOR].function("into_iter");
@@ -2504,7 +2504,7 @@ impl Body {
                 }) {
             return None;
         }
-        let item = Ty::Assoc(Box::new(ty.clone()), tr.clone(), "Item".to_string());
+        let item = Ty::Assoc(Box::new(ty.clone()), Box::new(tr.clone()), "Item".to_string());
         self.require(&[Pred { ty, tr, assoc: Vec::new() }], &[], span);
         Some(self.inst(&item, &[], span))
     }

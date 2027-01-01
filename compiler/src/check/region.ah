@@ -732,7 +732,11 @@ impl Flow {
             id: tr.id,
             args: tr.args.iter().map(|t| self.ck.normalize(&t.subst(&inst.tys))).collect(),
         };
-        let whole = Ty::Assoc(Box::new(known.clone()), tr_known.clone(), name.to_string());
+        let whole = Ty::Assoc(
+            Box::new(known.clone()),
+            Box::new(tr_known.clone()),
+            name.to_string(),
+        );
         let n = self.slots(&self.ck.normalize(&whole)).len();
         if n == 0 {
             return Vec::new();
