@@ -86,3 +86,71 @@ fn main() {
 }
 
 //= 2 3 one one
+
+//# into_a_field: error E0409 only lasts for one call
+struct H<B> {
+    f: fn(&String) -> B,
+}
+
+fn p(s: &String) -> &str {
+    s.as_str()
+}
+
+fn c<B>(x: String, h: H<B>) -> B {
+    (h.f)(&x)
+}
+
+fn main() {
+    let mut h: H<&str> = H { f: |_| "x" };
+    h.f = p;
+    println(c("a".to_string(), h));
+}
+
+//# behind_a_field: error E0409 only lasts for one call
+struct H<B> {
+    f: fn(&String) -> B,
+}
+
+fn p(s: &String) -> &str {
+    s.as_str()
+}
+
+fn c<B>(x: String, h: H<B>) -> B {
+    (h.f)(&x)
+}
+
+fn main() {
+    let mut h: H<&str> = H { f: |_| "x" };
+    std::mem::replace(&mut h.f, p);
+    println(c("a".to_string(), h));
+}
+
+//# fields_that_may_change: run
+struct H<B> {
+    f: fn(&String) -> B,
+    all: Vec<fn(&String) -> B>,
+}
+
+impl<B> H<B> {
+    fn set(&mut self, f: fn(&String) -> B) {
+        self.f = f;
+        self.all.push(f);
+    }
+}
+
+struct K {
+    f: fn(&String) -> &str,
+}
+
+fn main() {
+    let mut h = H { f: String::len, all: Vec::new() };
+    h.f = |s| s.len() + 1;
+    h.all.push(String::len);
+    h.set(|s| s.len() * 5);
+    let mut k = K { f: |s| s.as_str() };
+    k.f = |s| &s[1..];
+    let s = "abc".to_string();
+    println("{(h.f)(&s)} {h.all.len()} {(k.f)(&s)}");
+}
+
+//= 15 2 bc

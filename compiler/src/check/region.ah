@@ -1522,6 +1522,27 @@ impl Flow {
         })
     }
 
+    /// The same for what gets into a part of a struct, as in `h.f = e`. Whoever can change the part
+    /// could put in anything that has its type, so `&mut h.f` counts as well.
+    pub fn part_gives_late(&mut self, place: &Expr, e: &Expr) -> bool {
+        let calls = place.ty.any(|t| match t {
+            Ty::Fn(..) => true,
+            Ty::Dyn(tr, _) => (FN..=FN_ONCE).contains(&tr.id),
+            _ => false,
+        });
+        let mut at = place;
+        while calls {
+            let (ExprKind::Field(inner, _) | ExprKind::Index(inner, _)) = &at.kind else { break };
+            if let (ExprKind::Field(_, i), Ty::Adt(id, tys)) = (&at.kind, &inner.ty)
+                && !self.ck.adts[*id].is_enum
+                    && self.gives_late(&self.ck.adts[*id].variants[0].fields[*i].ty, tys, e) {
+                return true;
+            }
+            at = inner;
+        }
+        false
+    }
+
     /// What is behind a reference lives at least as long as the reference.
     fn nested(&mut self, ty: &Ty, regs: &[Region]) {
         match ty {

@@ -558,10 +558,16 @@ impl Flow {
         }
         match &mut e.kind {
             ExprKind::Ref(m, inner) => {
+                if *m && self.part_gives_late(inner, inner) {
+                    self.short.push(inner.span);
+                }
                 let p = self.place(inner);
                 self.borrow(&p, *m, inner.span)
             }
             ExprKind::Assign(op, place, value) => {
+                if op.is_none() && self.part_gives_late(place, value) {
+                    self.short.push(value.span);
+                }
                 let v = self.value(value);
                 let held = self.hold(&v, span);
                 let p = self.place(place);
