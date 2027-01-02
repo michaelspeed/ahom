@@ -82,6 +82,10 @@ const MIXED: &str = "a value that is one of several references or closures";
 /// Functions that call each other deeper than this are not followed.
 const DEEPEST: usize = 24;
 
+/// After this many problems in a function, no more are looked for. It is not proved anyway, and the
+/// questions get harder the longer it goes on, up to some that the solver never answers.
+const ENOUGH: usize = 16;
+
 pub struct Exec<'a> {
     pub program: &'a Program,
     pub graph: &'a Graph,
@@ -278,6 +282,9 @@ impl<'a> Exec<'a> {
     }
 
     pub fn ask(&mut self, goal: &Term, mut problem: Problem, more: &[(String, Term)]) {
+        if self.problems.len() >= ENOUGH {
+            return;
+        }
         if let Some((span, name)) = &self.site
             && problem.span != *span
         {
@@ -313,6 +320,9 @@ impl<'a> Exec<'a> {
         }
         let same = |p: &&mut Problem| p.span == problem.span && p.message == problem.message;
         if self.problems.iter_mut().find(same).is_none() {
+            if self.problems.len() + 1 == ENOUGH {
+                problem = problem.help("no more problems were looked for in this function");
+            }
             self.problems.push(problem);
         }
     }
