@@ -1184,10 +1184,11 @@ impl<'c, 'a> Body<'c, 'a> {
         {
             let from = last.ident.span;
             match v {
-                // The `result` of a function is not declared anywhere, and has the place of its name.
+                // The `result` of a function and the `self` of a refined type are not declared
+                // anywhere, and have the place of something else.
                 Value::Local(id)
-                    if last.ident.name == "result"
-                        && self.ck.source(self.locals[id].span) != "result" => {}
+                    if matches!(last.ident.name.as_str(), "result" | "self")
+                        && !self.is_declared(id, &last.ident.name) => {}
                 Value::Local(id) => self.ck.note_link(from, self.locals[id].span, Kind::Variable),
                 Value::Fn(id, _) if p.segments.len() > 1 => self.ck.note_def(from, Def::Fn(id)),
                 Value::Const(id, _) if p.segments.len() > 1 => {
@@ -1197,6 +1198,12 @@ impl<'c, 'a> Body<'c, 'a> {
             }
         }
         v
+    }
+
+    /// Whether the place of a variable has its name, as in `self` or `&mut self`.
+    fn is_declared(&self, id: LocalId, name: &str) -> bool {
+        let text = self.ck.source(self.locals[id].span);
+        text.rsplit([' ', '&']).next() == Some(name)
     }
 
     fn lone_layer(&mut self, span: Span) -> Value {
