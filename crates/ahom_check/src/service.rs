@@ -281,6 +281,9 @@ impl<'a> Body<'_, 'a> {
             return None;
         };
         let found = self.ck.in_service(service, &name.ident.name);
+        if let Some(def) = found {
+            self.ck.note_def(name.ident.span, def);
+        }
         if found.is_none() {
             let message = format!("`{}` has no function `{}`", s.name, name.ident.name);
             let d =

@@ -187,14 +187,27 @@ impl Checker {
                 self.note_declared(at, kind_of(def));
             }
         };
-        // What was derived has no name of its own in the source.
-        (0..self.fns.len()).filter(
-            |i| self.fns[*i].derived.is_none(),
-        ).for_each(|i| note(Def::Fn(i)));
+        for (i, f) in self.fns.iter().enumerate() {
+            // What was derived has no name of its own in the source.
+            if f.derived.is_some() {
+                continue;
+            }
+            // A function of a layer has its name from the service.
+            let service = f.layer.and_then(|l| self.layers[l].service);
+            match service.and_then(|s| self.traits[self.services[s].of].fns.get(&f.name.as_str())) {
+                Some(of) => self.note_def(f.ast.name.span, Def::Fn(*of)),
+                None => note(Def::Fn(i)),
+            }
+        }
+        (0..self.layers.len()).for_each(|i| note(Def::Layer(i)));
         (0..self.consts.len()).for_each(|i| note(Def::Const(i)));
         (0..self.traits.len()).for_each(|i| note(Def::Trait(i)));
         (0..self.aliases.len()).for_each(|i| note(Def::Alias(i)));
         for (i, a) in self.adts.iter().enumerate() {
+            // The struct behind a layer is not in the source.
+            if self.layers.iter().any(|l| l.adt == i) {
+                continue;
+            }
             note(Def::Adt(i));
             for (j, v) in a.variants.iter().enumerate() {
                 if a.is_enum {
@@ -211,7 +224,7 @@ impl Checker {
             Def::Alias(id) => self.aliases[id].ast.name.span,
             Def::Trait(id) => self.traits[id].ast.name.span,
             Def::Service(id) => self.services[id].span,
-            Def::Layer(id) => self.layers[id].ast.path.span,
+            Def::Layer(id) => self.layers[id].ast.path.segments.last()?.ident.span,
             Def::Group(id) => self.groups[id].ast.name.span,
             Def::Attribute(id) => self.attributes[id].ast.name.span,
             Def::Fn(id) => self.fns[id].ast.name.span,

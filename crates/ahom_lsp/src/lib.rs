@@ -6,7 +6,7 @@ mod edit;
 mod fix;
 pub mod json;
 
-use ahom_check::Notes;
+use ahom_check::{Kind, Notes};
 use ahom_syntax::ast::{File, Item, ItemKind, TypeKind};
 use ahom_syntax::source::SourceFile;
 use ahom_syntax::{Diagnostic, FileId, SourceMap, Span, loader};
@@ -134,7 +134,10 @@ impl<W: Write> Server<W> {
             "textDocument/references" => self.at(path, params, Self::references),
             "textDocument/documentHighlight" => self.at(path, params, Self::highlights),
             "textDocument/prepareRename" => self.at(path, params, |_, p, file, at| {
-                edit::name_at(p, file, at).map(|s| range(p.map.file(file), s))
+                // What belongs to the language keeps its name.
+                let to = edit::target(p, file, at)?;
+                let name = edit::name_at(p, file, at)?;
+                is_real(p.map.file(to.file)).then(|| range(p.map.file(file), name))
             }),
             "textDocument/completion" => self.near(path, params, Self::completion),
             "textDocument/signatureHelp" => self.near(path, params, Self::signature),
@@ -331,16 +334,16 @@ impl<W: Write> Server<W> {
         let mut span = None;
         if let Some((from, to)) = link(&p.notes, file, at) {
             span = Some(from);
-            let (header, docs) = declaration(p.map.file(to.file), to);
-            let local = p.notes.types.iter().find(|t| t.0 == from || t.0 == to);
-            match local {
-                Some((s, ty)) if !is_item(&header) => {
-                    let name = &p.map.file(s.file).text[s.lo as usize..s.hi as usize];
-                    parts.push(code(&format!("{name}: {ty}")));
-                }
-                _ => parts.push(code(&header)),
+            if is_variable(p, to) {
+                let of = |at: Span| p.notes.types.iter().find(|t| t.0 == at);
+                let name = &p.map.file(to.file).text[to.lo as usize..to.hi as usize];
+                let ty = of(to).or_else(|| of(from));
+                parts.push(code(&ty.map_or(name.to_string(), |(_, ty)| format!("{name}: {ty}"))));
+            } else {
+                let (header, docs) = declaration(p.map.file(to.file), to);
+                parts.push(code(&header));
+                parts.extend((!docs.is_empty()).then_some(docs));
             }
-            parts.extend((!docs.is_empty()).then_some(docs));
         } else {
             let (s, ty) = narrowest(p.notes.types.iter().map(|t| (t.0, &t.1)), file, at)?;
             span.replace(s);
@@ -429,35 +432,96 @@ fn location(p: &Program, s: Span) -> Option<Json> {
     is_real(f).then(|| map([("uri", uri.into()), ("range", range(f, s))]))
 }
 
-fn is_item(header: &str) -> bool {
-    let words = ["fn", "struct", "enum", "trait", "type", "const", "static", "service", "mod"];
-    header.split_whitespace().take(4).any(|w| words.contains(&w))
+/// Whether a variable is declared at a place. Those have no header and no comments.
+fn is_variable(p: &Program, at: Span) -> bool {
+    p.notes.kinds.iter().any(|(s, kind)| *s == at && *kind == Kind::Variable)
 }
 
-/// What stands before the body of an item, and the comments above it.
+/// Words in front of the name of an item.
+const ITEMS: [&str; 10] =
+    ["fn", "struct", "enum", "trait", "type", "const", "static", "mod", "service", "layer"];
+
+/// What the declaration of something says, without the body of an item, and the comments above it.
+/// This is for all but variables.
 fn declaration(f: &SourceFile, name: Span) -> (String, String) {
     let text = &f.text;
-    let start = text[..name.lo as usize].rfind('\n').map_or(0, |i| i + 1);
-    let mut depth = 0;
-    let end = text[name.hi as usize..].char_indices().find(|(_, c)| {
-        match c {
-            '(' | '[' => depth += 1,
-            ')' | ']' => depth -= 1,
-            _ => {}
+    let (lo, hi) = (name.lo as usize, name.hi as usize);
+    let start = text[..lo].rfind(['\n', '{', '}', ';']).map_or(0, |i| i + 1);
+    let header = if is_item(&text[start..lo]) {
+        // What follows the item does not matter.
+        let parsed = ahom_syntax::parser::parse(FileId(0), &text[start..]);
+        parsed.file.items.first().map(|i| head(i, &text[start..], hi - start))
+    } else {
+        None
+    };
+    (header.unwrap_or_else(|| member(text, lo, hi)), comments(f, name))
+}
+
+/// The comments above a declaration.
+fn comments(f: &SourceFile, name: Span) -> String {
+    let lo = name.lo as usize;
+    let start = f.line(lo).1;
+    // Those above `struct P { x: i32 }` are not about `x`.
+    if f.text[start..lo].contains('{') { String::new() } else { f.docs(lo) }
+}
+
+/// Whether the text in front of a name makes it the name of an item.
+fn is_item(before: &str) -> bool {
+    let mut left = before.trim_end();
+    // As in `layer Store::memory`.
+    while let Some(path) = left.strip_suffix("::") {
+        left = path.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_').trim_end();
+    }
+    left.split_whitespace().last().is_some_and(|w| ITEMS.contains(&w))
+}
+
+/// An item without its attributes and its body. Its name ends at `name`.
+fn head(item: &Item, text: &str, name: usize) -> String {
+    let start = item.attrs.last().map_or(item.span.lo, |a| a.span.hi) as usize;
+    let end = item.span.hi as usize;
+    let open = |from: usize| text[from..end].find('{').map_or(end, |i| from + i);
+    let end = match &item.kind {
+        ItemKind::Fn(x) => x.body.as_ref().map_or(end, |b| b.span.lo as usize),
+        ItemKind::Layer(x) => {
+            let params = x.params.iter().flatten().last().map(|p| p.span);
+            open(x.clauses.last().map(|c| c.span).or(params).map_or(name, |s| s.hi as usize))
         }
-        depth < 0
-            || depth == 0 && matches!(c, '{' | ';' | ',' | '\n') && *c != '\n'
-            || *c == '\n' && depth == 0 && !text[start..].trim_start().contains("fn ")
-    });
-    let end = end.map_or(text.len(), |(i, _)| name.hi as usize + i);
+        ItemKind::Const(x) | ItemKind::Static(x) if text[start..end].trim().contains('\n') => {
+            x.ty.span.hi as usize
+        }
+        ItemKind::Const(_) | ItemKind::Static(_) | ItemKind::TypeAlias(_) => end,
+        _ => open(name),
+    };
     let header = text[start..end].trim();
+    let header = header.strip_suffix(';').unwrap_or(header);
     // Lines after the first one keep their layout, but not the one of what is around them.
-    let indent = text[start..].len() - text[start..].trim_start().len();
+    let indent = text.len() - text.trim_start().len();
     let lines = header.lines().map(|l| {
         let own = l.len() - l.trim_start().len();
-        &l[own.min(indent)..]
+        l[own.min(indent)..].trim_end()
     });
-    (lines.collect::<Vec<_>>().join("\n"), f.docs(name.lo as usize))
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// A field or a variant with its type. Its name is between `lo` and `hi`.
+fn member(text: &str, lo: usize, hi: usize) -> String {
+    let start = text[..lo].rfind(['\n', '{', ',']).map_or(0, |i| i + 1);
+    let mut depth = 0;
+    let mut last = ' ';
+    let end = text[hi..].char_indices().find(|(i, c)| {
+        let over = depth == 0 && (matches!(c, ',' | '\n') || text[hi + i..].starts_with("//"));
+        match c {
+            '(' | '[' | '{' | '<' => depth += 1,
+            '>' if last == '-' => {}
+            ')' | ']' | '}' | '>' => depth -= 1,
+            _ => {}
+        }
+        last = *c;
+        over || depth < 0
+    });
+    let end = end.map_or(text.len(), |(i, _)| hi + i);
+    // A longer one goes over several lines.
+    text[start..end].split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn diagnostic(d: &Diagnostic, m: &SourceMap) -> Json {
@@ -499,6 +563,18 @@ fn symbols(items: &[Item], f: &SourceFile) -> Json {
             ItemKind::TypeAlias(x) => (&x.name, 5, None),
             ItemKind::Const(x) | ItemKind::Static(x) => (&x.name, 14, None),
             ItemKind::Mod(x) => (&x.name, 2, x.items.as_ref()),
+            ItemKind::Service(x) => (&x.name, 11, Some(&x.fns)),
+            ItemKind::Layer(x) => {
+                let name = &f.text[x.path.span.lo as usize..x.path.span.hi as usize];
+                let at = x.path.segments.last().map_or(x.path.span, |s| s.ident.span);
+                out.push(symbol(name, 5, item.span, at, Some(&x.fns), f));
+                continue;
+            }
+            ItemKind::Test(x) => {
+                let name = &f.text[x.name.span.lo as usize..x.name.span.hi as usize];
+                out.push(symbol(&format!("test {name}"), 12, item.span, x.name.span, None, f));
+                continue;
+            }
             ItemKind::Impl(x) => {
                 let text = |s: Span| f.text[s.lo as usize..s.hi as usize].to_string();
                 let name = match &x.of_trait {

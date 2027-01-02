@@ -2367,7 +2367,8 @@ fn given(item: Expr, span: Span) -> ExprKind {
 fn formed(value: Expr, form: &Form) -> Expr {
     let span = value.span;
     let at = |kind: ExprKind| Expr { kind, span };
-    let ident = |name: &str| Ident { name: name.to_string(), span };
+    // These names are not in the source, so they have no place of their own there.
+    let ident = |name: &str| Ident { name: name.to_string(), span: Span { hi: span.lo, ..span } };
     let path = |names: &[&str], within| {
         let segments = names
             .iter()
@@ -2384,7 +2385,12 @@ fn formed(value: Expr, form: &Form) -> Expr {
     };
     let count = |c: &Count| match c {
         Count::Given(n) => number(*n),
-        Count::Name(n) => path(&[n.as_str()], None),
+        Count::Name(name, span) => {
+            let ident = Ident { name: name.clone(), span: *span };
+            let segments = Vec::from([Segment { ident, args: Vec::new() }]);
+            let path = Path { global: false, segments, span: *span, within: None };
+            Expr { kind: ExprKind::Path(path), span: *span }
+        }
     };
     // No source can have this name.
     let shown = || path(&["the value"], None);

@@ -517,6 +517,153 @@ fn text_has_colours() {
     assert_eq!(data, wanted.concat());
 }
 
+const SHOP: &str = r#"/// A place.
+struct Point { x: i32, y: Vec<(i32, u8)> }
+
+struct Size {
+    /// How wide.
+    pub wide: HashMap<i32, String>, // in metres
+    high: fn(i32) -> i32
+}
+
+enum Shape {
+    Dot,
+    Line(i32, i32),
+    Named { name: String },
+}
+
+/// Keeps things.
+service Store {
+    /// Gets one.
+    fn load(key: i32) -> i32;
+}
+
+/// Always the same.
+layer Store::fixed(n: i32) {
+    fn load(key: i32) -> i32 { n + key }
+}
+
+fn tell(text: &str) needs { Stdio } { println(text); }
+
+mod linear {
+    pub const BYTE: u8 = 7;
+}
+
+fn main() {
+    let big = 3;
+    let p = Point { x: big, y: Vec::new() };
+    let s = Size { wide: HashMap::new(), high: |n| n };
+    let all = [Shape::Dot, Shape::Line(p.x, 1), Shape::Named { name: "a".to_string() }];
+    provide { Store::fixed(3) } {
+        tell("{Store::load(big)} {all.len()} {linear::BYTE}");
+    }
+}
+
+test "adds" {
+    assert(1 + 1 == 2);
+}
+"#;
+
+/// A declaration is shown as a whole, without its neighbours and without its body.
+#[test]
+fn declarations_are_shown_as_a_whole() {
+    let text = &format!("use std::collections::HashMap;\n\n{SHOP}");
+    let mut s = Session::new("whole", &[("a.ah", text)]);
+    s.open("a.ah", text);
+    let wanted = [
+        ("x: big", "x: i32", ""),
+        ("y: Vec::new", "y: Vec<(i32, u8)>", ""),
+        ("wide: HashMap::new", "pub wide: HashMap<i32, String>", "How wide."),
+        ("high: |n|", "high: fn(i32) -> i32", ""),
+        ("Dot, Shape", "Dot", ""),
+        ("Line(p", "Line(i32, i32)", ""),
+        ("Named { name: \"", "Named { name: String }", ""),
+        ("Point { x: big", "struct Point", "A place."),
+        ("tell(\"", "fn tell(text: &str) needs { Stdio }", ""),
+        ("text); }", "text: &str", ""),
+        ("big, y", "big: i32", ""),
+        ("Store::load(big", "service Store", "Keeps things."),
+        ("load(big", "fn load(key: i32) -> i32", "Gets one."),
+        ("fixed(3", "layer Store::fixed(n: i32)", "Always the same."),
+        ("BYTE}", "pub const BYTE: u8 = 7", ""),
+    ];
+    let ids = wanted.map(|(at, ..)| s.about("hover", "a.ah", text, at));
+    let a = s.end();
+    assert_eq!(a.errors("a.ah"), [Vec::<String>::new()]);
+    for (id, (at, header, docs)) in ids.into_iter().zip(wanted) {
+        let docs = if docs.is_empty() { String::new() } else { format!("\n\n{docs}") };
+        assert_eq!(a.hover(id), format!("```ahom\n{header}\n```{docs}"), "{at}");
+    }
+}
+
+/// The functions of a service, and its layers, have names like all others.
+#[test]
+fn services_have_names() {
+    let text = &format!("use std::collections::HashMap;\n\n{SHOP}");
+    let mut s = Session::new("services", &[("a.ah", text)]);
+    s.open("a.ah", text);
+    let document = map([("textDocument", s.document("a.ah", ""))]);
+    let outline = s.ask("textDocument/documentSymbol", document);
+    let load = s.about("definition", "a.ah", text, "load(big");
+    let fixed = s.about("definition", "a.ah", text, "fixed(3");
+    let uses = s.about("references", "a.ah", text, "load(key: i32) -> i32 { n");
+    let own = s.about("prepareRename", "a.ah", text, "load(big");
+    let foreign = s.about("prepareRename", "a.ah", text, "println(");
+    let a = s.end();
+    let line = |what: &str| text[..text.find(what).unwrap()].matches('\n').count();
+    let (declared, made) = (line("fn load(key: i32) -> i32;"), line("fn load(key: i32) -> i32 {"));
+    assert_eq!(a.place(a.to(load)).1, declared);
+    assert_eq!(a.place(a.to(fixed)).1, line("layer Store"));
+    let uses: Vec<_> = a.to(uses).list().iter().map(|l| a.place(l).1).collect();
+    assert_eq!(uses, [declared, made, line("load(big")]);
+    assert_eq!(a.to(own).get("start.line").num(), Some(line("load(big")));
+    assert_eq!(a.to(foreign), &Json::Null);
+    let names = |all: &Json| -> Vec<String> {
+        all.list().iter().map(|s| s.get("name").str().unwrap().to_string()).collect()
+    };
+    let wanted = [
+        "Point", "Size", "Shape", "Store", "Store::fixed", "tell", "linear", "main", "test \"adds\"",
+    ];
+    assert_eq!(names(a.to(outline)), wanted);
+    for i in [3, 4] {
+        assert_eq!(names(a.to(outline).list()[i].get("children")), ["load"]);
+    }
+}
+
+/// Words that only mean something in certain places.
+#[test]
+fn words_have_colours_where_they_are_words() {
+    let text = "mod linear;\nfn f(a: &str, service: i32) -> &str from a {\n    \
+                let Some(x) = service else {\n    derive::x\n}\n\
+                service Clock {\n";
+    let mut s = Session::new("words", &[("a.ah", text)]);
+    s.open("a.ah", text);
+    let document = map([("textDocument", s.document("a.ah", ""))]);
+    let id = s.ask("textDocument/semanticTokens/full", document);
+    let a = s.end();
+    let data: Vec<usize> = a.to(id).get("data").list().iter().map(|n| n.num().unwrap()).collect();
+    let lines: Vec<&str> = text.lines().collect();
+    let (mut line, mut column) = (0, 0);
+    let mut found = Vec::new();
+    for t in data.chunks(5) {
+        column = if t[0] > 0 { t[1] } else { column + t[1] };
+        line += t[0];
+        let word = &lines[line][column..column + t[2]];
+        if ["linear", "from", "service", "derive"].contains(&word) {
+            found.push((word, t[3]));
+        }
+    }
+    let wanted = [
+        ("linear", 7),
+        ("service", 7),
+        ("from", 0),
+        ("service", 7),
+        ("derive", 7),
+        ("service", 0),
+    ];
+    assert_eq!(found, wanted);
+}
+
 /// Needs the solver Z3, and does nothing without it.
 #[test]
 fn failed_proofs_are_shown() {

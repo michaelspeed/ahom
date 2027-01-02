@@ -6,9 +6,11 @@ use super::{
     Depth,
     Program,
     Server,
+    comments,
     declaration,
     file_of,
     is_real,
+    is_variable,
     link,
     narrowest,
     parts,
@@ -119,6 +121,9 @@ impl Server {
         let Tok::Ident { .. } = name.tok else { return None };
         let (p, id) = self.with_mark(path, at)?;
         let to = link(&p.notes, id, name.span.lo)?.1;
+        if is_variable(&p, to) {
+            return None;
+        }
         let (header, docs) = declaration(p.map.file(to.file), to);
         let (label, params) = parameters(&header)?;
         let params: Vec<
@@ -236,7 +241,7 @@ impl Server {
         let mut all: Vec<
             (u32, u32, usize),
         > = lexed.comments.iter().map(|c| (c.span.lo, c.span.hi, 3)).collect();
-        paint(&lexed.tokens, &kinds, &mut all);
+        paint(&text, &lexed.tokens, &kinds, &mut all);
         all.sort();
         let file = SourceFile::new(String::new(), text);
         let mut out = Vec::new();
@@ -322,9 +327,9 @@ fn item(p: &Program, c: &Choice) -> Json {
     if !c.detail.is_empty() {
         out.push(("detail", json::text(&c.detail)));
     }
-    if let Some((file, lo, hi)) = c.at {
+    if let Some((file, lo, hi)) = c.at && c.kind != Kind::Variable {
         let span = Span::new(FileId(file), lo as usize, hi as usize);
-        let docs = declaration(p.map.file(span.file), span).1;
+        let docs = comments(p.map.file(span.file), span);
         if !docs.is_empty() {
             let docs = map([("kind", json::text("markdown")), ("value", Json::Str(docs))]);
             out.push(("documentation", docs));
@@ -397,7 +402,62 @@ fn is_capital(c: char) -> bool {
     }
 }
 
-fn paint(tokens: &[Token], kinds: &HashMap<(u32, u32), Kind>, out: &mut Vec<(u32, u32, usize)>) {
+/// Whether a name that stands for nothing else is a word of the language here.
+fn is_word(tokens: &[Token], i: usize) -> bool {
+    let Tok::Ident { name, .. } = &tokens[i].tok else { return false };
+    let next = tokens.get(i + 1).map(|t| &t.tok);
+    let before = i.checked_sub(1).map(|i| &tokens[i].tok);
+    let followed = |marks: &[&str]| next.is_some_and(|t| marks.iter().any(|m| is(t, m)));
+    let word = |t: Option<&Tok>, any: &[&str]| match t {
+        Some(Tok::Ident { name, raw: false }) => any.contains(&name.as_str()),
+        _ => false,
+    };
+    // Something that has a value or is a type ends before it.
+    let behind = match before {
+        Some(
+            Tok::Ident { name, raw },
+        ) => {
+            *raw
+                || !RESERVED.contains(&name.as_str())
+                || ["self", "Self", "true", "false"].contains(&name.as_str())
+        }
+        Some(Tok::P(_)) => before.is_some_and(|t| [")", "]", ">", "?"].iter().any(|m| is(t, m))),
+        Some(Tok::Label(_)) | None => false,
+        Some(_) => true,
+    };
+    let named = match next {
+        Some(Tok::Ident { name, raw }) => *raw || !RESERVED.contains(&name.as_str()),
+        _ => false,
+    };
+    match name.as_str() {
+        "is" => (behind || before.is_some_and(|t| is(t, "}}")))
+            && !followed(&[".", ",", ")", "=", ";", "}}"]),
+        "from" => behind && (named || word(next, &["self"]) || followed(&["{{"])),
+        "gen" => word(next, &["fn", "move"]) || followed(&["{{"]) && !behind,
+        "yield" => !behind && !followed(&[":", "::", ".", ",", ")", "=", ";", "}}"]),
+        "service" | "layer" | "module" | "attribute" => named && !word(next, &["is"]),
+        "test" => match next {
+            Some(Tok::Str(_) | Tok::RawStr(_)) => true,
+            _ => false,
+        },
+        "linear" => word(next, &["struct"]),
+        n if WORDS.contains(
+            &n,
+        ) => {
+            !followed(&["(", ":", "::", ".", ",", ")", "=", ";"])
+                && !word(before, &["mod", "fn", "let", "mut"])
+        }
+        _ => false,
+    }
+}
+
+/// Finds the colours of tokens in a text.
+fn paint(
+    text: &str,
+    tokens: &[Token],
+    kinds: &HashMap<(u32, u32), Kind>,
+    out: &mut Vec<(u32, u32, usize)>,
+) {
     for (i, t) in tokens.iter().enumerate() {
         let s = t.span;
         let colour = match &t.tok {
@@ -407,7 +467,7 @@ fn paint(tokens: &[Token], kinds: &HashMap<(u32, u32), Kind>, out: &mut Vec<(u32
                 for p in parts {
                     let StrTok::Expr { tokens, .. } = p else { continue };
                     let mut inner = Vec::new();
-                    paint(tokens, kinds, &mut inner);
+                    paint(text, tokens, kinds, &mut inner);
                     for part in inner {
                         if part.0 > from {
                             out.push((from, part.0, 1));
@@ -422,14 +482,14 @@ fn paint(tokens: &[Token], kinds: &HashMap<(u32, u32), Kind>, out: &mut Vec<(u32
                 continue;
             }
             Tok::RawStr(_) | Tok::Bytes(_) | Tok::Char(_) => 1,
+            // `b'x'` is a number as well.
+            Tok::Int { .. } if text[s.lo as usize..].starts_with("b'") => 1,
             Tok::Int { .. } | Tok::Float { .. } => 2,
             Tok::Ident { name, raw } => {
                 let next = tokens.get(i + 1).map(|t| &t.tok);
                 let after = i.checked_sub(1).map(|i| &tokens[i].tok);
                 let calls = next.is_some_and(|t| is(t, "("));
                 let part = after.is_some_and(|t| is(t, ".") || is(t, "::"));
-                let marks = ["(", ":", ".", ",", ")", "="];
-                let plain = next.is_some_and(|t| marks.iter().any(|m| is(t, m)));
                 match kinds.get(&(s.lo, s.hi)) {
                     _ if !raw && RESERVED.contains(&name.as_str()) => 0,
                     Some(Kind::Variable) => 7,
@@ -440,7 +500,7 @@ fn paint(tokens: &[Token], kinds: &HashMap<(u32, u32), Kind>, out: &mut Vec<(u32
                     Some(Kind::Trait | Kind::Service) => 6,
                     Some(Kind::Variant | Kind::Constant) => 9,
                     Some(Kind::Module) => 10,
-                    None if WORDS.contains(&name.as_str()) && !part && !plain => { 0 }
+                    None if !raw && !part && is_word(tokens, i) => 0,
                     None if part && calls => 11,
                     None if calls => 4,
                     None if name.chars().next().is_some_and(|c| is_capital(c)) => 5,
