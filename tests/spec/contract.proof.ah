@@ -632,31 +632,3 @@ fn wide() -> usize {
 fn main() {
     println("{wide()}");
 }
-
-//# enough_problems: error E0701 no more problems were looked for in this function
-#[verified]
-fn many(a: [i32; 20]) -> i32 {
-    let b0 = a[0] + 1;
-    let b1 = a[1] + 2;
-    let b2 = a[2] + 3;
-    let b3 = a[3] + 4;
-    let b4 = a[4] + 5;
-    let b5 = a[5] + 6;
-    let b6 = a[6] + 7;
-    let b7 = a[7] + 8;
-    let b8 = a[8] + 9;
-    let b9 = a[9] + 10;
-    let b10 = a[10] + 11;
-    let b11 = a[11] + 12;
-    let b12 = a[12] + 13;
-    let b13 = a[13] + 14;
-    let b14 = a[14] + 15;
-    let b15 = a[15] + 16;
-    let b16 = a[16] + 17;
-    let b17 = a[17] + 18;
-    let b18 = a[18] + 19;
-    let b19 = a[19] + 20;
-    b0
-}
-
-fn main() {}

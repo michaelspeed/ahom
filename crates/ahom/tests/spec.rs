@@ -1946,6 +1946,28 @@ fn both_provers_agree() {
     assert!(!only.is_empty() || files.len() > 500 && proved > 500);
 }
 
+/// A function that fails often enough is given up, and says so.
+#[test]
+fn hopeless_proofs_come_to_an_end() {
+    let Some(z3) = ahom_verify::find().filter(|_| !cfg!(windows)) else { return };
+    let f = Folder::new("hopeless");
+    let adds: String = (0..20).map(|i| format!("    let _b{i} = a[{i}] + 1;\n")).collect();
+    f.write("a.ah", &format!("fn many(a: [i32; 20]) {{\n{adds}}}\n\nfn main() {{}}\n"));
+    let path = f.0.join("a.ah");
+    let wanted = proof_text(&path, &z3, &ahom_verify::Cache::open(None));
+    let ran = Command::new(ahomc())
+        .args(["dev", "prove"])
+        .arg(&path)
+        .env("AHOM_STD", library_of_both())
+        .env("AHOM_Z3", &z3)
+        .env("AHOM_CACHE", f.0.join("cache"))
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), wanted);
+    assert_eq!(wanted.matches("error[E0701]").count(), 16, "{wanted}");
+    assert_eq!(wanted.matches("no more problems were looked for").count(), 1, "{wanted}");
+}
+
 /// The place where two texts stop to be the same, with a little of what follows.
 fn first_difference(theirs: &str, ours: &str) -> String {
     let at = theirs.chars().zip(ours.chars()).take_while(|(a, b)| a == b).count();

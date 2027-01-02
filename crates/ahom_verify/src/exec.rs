@@ -82,8 +82,9 @@ const MIXED: &str = "a value that is one of several references or closures";
 /// Functions that call each other deeper than this are not followed.
 const DEEPEST: usize = 24;
 
-/// After this many problems in a function, no more are looked for. It is not proved anyway, and the
-/// questions get harder the longer it goes on, up to some that the solver never answers.
+/// After this many questions about a function that the solver did not answer with yes, no more are
+/// asked. It is not proved anyway, and the questions get harder the longer it goes on, up to some that
+/// the solver never answers. The same place can fail many times, such as in each turn of a loop.
 const ENOUGH: usize = 16;
 
 pub struct Exec<'a> {
@@ -117,6 +118,8 @@ pub struct Exec<'a> {
     pub turns: usize,
     pub writes: Vec<Write>,
     pub problems: Vec<Problem>,
+    /// How many questions failed.
+    failed: usize,
     /// The function to prove.
     pub root: FnId,
     /// What its `decreases` gave at the start.
@@ -160,6 +163,7 @@ impl<'a> Exec<'a> {
             turns: 0,
             writes: Vec::new(),
             problems: Vec::new(),
+            failed: 0,
             root,
             measure: None,
             inputs: Vec::new(),
@@ -282,7 +286,7 @@ impl<'a> Exec<'a> {
     }
 
     pub fn ask(&mut self, goal: &Term, mut problem: Problem, more: &[(String, Term)]) {
-        if self.problems.len() >= ENOUGH {
+        if self.failed >= ENOUGH {
             return;
         }
         if let Some((span, name)) = &self.site
@@ -320,10 +324,12 @@ impl<'a> Exec<'a> {
         }
         let same = |p: &&mut Problem| p.span == problem.span && p.message == problem.message;
         if self.problems.iter_mut().find(same).is_none() {
-            if self.problems.len() + 1 == ENOUGH {
-                problem = problem.help("no more problems were looked for in this function");
-            }
             self.problems.push(problem);
+        }
+        self.failed += 1;
+        if self.failed == ENOUGH {
+            let text = "no more problems were looked for in this function";
+            self.problems.last_mut().unwrap().notes.push((None, text.into()));
         }
     }
 
