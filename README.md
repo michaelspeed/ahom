@@ -136,17 +136,19 @@ Formatter, tests, benchmarks, proofs, packages with permissions, documentation, 
 
 Ahom writes machine code itself. No C, no LLVM, and no virtual machine is involved. Milliseconds, less is better:
 
-| Program | Ahom | Rust | Node.js |
-|---|--:|--:|--:|
-| Decimal arithmetic on structs | 70 | 65 | 114 |
-| Function calls | 259 | 210 | 559 |
-| Matrix product | 51 | 38 | 93 |
-| Making and splitting strings | 39 | 29 | 64 |
-| Hash map, one million changes | 18 | 13 | 68 |
-| Loops over a list of bools | 106 | 71 | 512 |
-| Heap sort, one million numbers | 94 | 56 | 172 |
+| Program | Ahom | Rust | C++ | Node.js | Python |
+|---|--:|--:|--:|--:|--:|
+| Function calls | 103 | 210 | 169 | 568 | 6438 |
+| Loops over a list of bools | 61 | 72 | 45 | 530 | 2461 |
+| Heap sort, one million numbers | 54 | 56 | 54 | 173 | 2271 |
+| Matrix product | 36 | 39 | 31 | 94 | 2430 |
+| Decimal arithmetic on structs | 68 | 64 | 72 | 114 | 5045 |
+| Hash map, one million changes | 12 | 13 | 8 | 69 | 106 |
+| Making and splitting strings | 26 | 28 | 14 | 64 | 76 |
 
-These are small programs, measured with [hyperfine](https://github.com/sharkdp/hyperfine) on an Apple M4 on 31 December 2026, with the start of the program included. Ahom checks every index and every overflow in them. The Rust ones are optimized builds, in which overflow is not checked.
+These are small programs, measured with [hyperfine](https://github.com/sharkdp/hyperfine) on an Apple M4 on 1 January 2027, with the start of the program included. Ahom checks every index and every overflow in them. The Rust and C++ ones are optimized builds, in which overflow is not checked.
+
+Checking is quick as well: `ahom check` reads the compiler and the library that it uses, 92,600 lines, in 0.43 seconds. In the editor, a change in it takes a hundredth of a second.
 
 The compiler is written in Ahom, too. It builds itself, and what comes out builds the same bytes again.
 
