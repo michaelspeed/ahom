@@ -111,6 +111,9 @@ pub fn report(program: &Program, outcomes: Result<Vec<Outcome>, String>, missing
     r
 }
 
+/// What the last problem says if the solver had no more time.
+const TIME_UP: &str = "the time for this function was up, so the rest of it was not looked at";
+
 /// How many functions are proved at the same time.
 const TASKS: usize = 4;
 
@@ -204,6 +207,9 @@ fn attempt(
     let mut x = Exec::new(program, graph, solver, id);
     x.edges = edges.then(|| Vec::new());
     let ended = x.prove(proof);
+    if x.solver.late && let Some(last) = x.problems.last_mut() {
+        last.notes.push((None, TIME_UP.to_string()));
+    }
     Attempt {
         ended,
         broken: x.solver.broken.take(),
