@@ -35,31 +35,60 @@ pub fn of_words(a: Name, b: Name) -> i32 {
     order_words(a.ptr, a.len, b.ptr, b.len)
 }
 
+/// The bytes of a text with at most 8 of them, as a number. Some may be in there twice, but those
+/// that come first in the text come first here too.
+fn few(p: *const u8, n: usize) -> u64 {
+    unsafe {
+        if n >= 4 {
+            let high = *(p.add(n - 4) as *const u32) as u64;
+            *(p as *const u32) as u64 | high.wrapping_mul(1 << 32)
+        } else if n > 0 {
+            let (middle, last) = (*p.add(n / 2) as u64, *p.add(n - 1) as u64);
+            *p as u64 | middle.wrapping_mul(1 << 8) | last.wrapping_mul(1 << 16)
+        } else {
+            0
+        }
+    }
+}
+
+/// The order of two different numbers of `few`.
+fn by_first(x: u64, y: u64) -> i32 {
+    let at = (x ^ y).trailing_zeros() & 56;
+    by(x >> at & 255, y >> at & 255)
+}
+
 #[export_name = "ahom_order_words"]
 fn order_words(p: *const u8, len: usize, q: *const u8, other: usize) -> i32 {
     let n = if len < other { len } else { other };
     unsafe {
+        if n <= 8 {
+            let (x, y) = (few(p, n), few(q, n));
+            return if x != y { by_first(x, y) } else { by(len, other) };
+        }
         // Most texts differ early on.
-        let (
-            x,
-            y,
-        ) = if n >= 8 {
-            (*(p as *const u64), *(q as *const u64))
-        } else {
-            (rest(p, n), rest(q, n))
-        };
+        let (x, y) = (*(p as *const u64), *(q as *const u64));
         if x != y {
-            let at = (x ^ y).trailing_zeros() & 56;
-            return by(x >> at & 255, y >> at & 255);
+            return by_first(x, y);
         }
-        if n > 8 {
-            let o = memcmp(p.add(8), q.add(8), n - 8);
-            if o != 0 {
-                return if o < 0 { -1 } else { 1 };
-            }
+        if n <= 16 {
+            let (x, y) = (*(p.add(n - 8) as *const u64), *(q.add(n - 8) as *const u64));
+            return if x != y { by_first(x, y) } else { by(len, other) };
         }
+        order_rest(p, len, q, other)
     }
-    by(len, other)
+}
+
+/// The same for texts that begin with the same 8 bytes.
+fn order_rest(p: *const u8, len: usize, q: *const u8, other: usize) -> i32 {
+    let n = if len < other { len } else { other };
+    let o = unsafe { memcmp(p.add(8), q.add(8), n - 8) };
+    if o < 0 {
+        -1
+    } else if o > 0 {
+        1
+    } else {
+        by(len, other)
+    }
 }
 
 /// -1, 0, 1 or `NONE`. `n` and `m` are the lengths, where the values have no own ones.

@@ -342,3 +342,160 @@ fn main() {
 }
 
 //= true
+
+//# every_length: run
+#[derive(Clone, Debug, Eq)]
+struct Large {
+    name: String,
+    key: u32,
+    at: usize,
+    more: [u64; 4],
+}
+
+fn numbers(n: usize, kinds: u64, seed: u64) -> Vec<u64> {
+    let mut x = seed;
+    (0..n).map(|_| {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (x >> 33) % kinds
+    }).collect()
+}
+
+/// Whether the keys are in order, and equal ones in the order that they had.
+fn stable<K: Ord>(all: &[(K, usize)]) -> bool {
+    all.windows(2).all(|w| w[0].0 < w[1].0 || w[0].0 == w[1].0 && w[0].1 < w[1].1)
+}
+
+fn main() {
+    let mut count = 0;
+    for n in (0usize..70).chain([100, 129, 500, 3000]) {
+        for kinds in [1, 2, 5, 1000, 1 << 30] {
+            let v = numbers(n, kinds, n as u64 + 7);
+            let all: Vec<
+                (u64, usize),
+            > = v.iter().copied().enumerate().map(|(i, x)| (x, i)).collect();
+            let mut a = all.clone();
+            a.sort_by(|x, y| x.0.cmp(&y.0));
+            assert(stable(&a));
+            let mut b = all.clone();
+            b.sort_by_key(|x| x.0);
+            assert(a == b);
+            let mut b = all.clone();
+            b.sort_by_key(|x| Reverse(x.0));
+            let back: Vec<(Reverse<u64>, usize)> = b.iter().map(|x| (Reverse(x.0), x.1)).collect();
+            assert(stable(&back));
+            let mut c: Vec<(String, usize)> = all.iter().map(|x| ("k{x.0}", x.1)).collect();
+            let mut d = c.clone();
+            c.sort_by_key(|x| x.0.clone());
+            d.sort_by(|x, y| x.0.cmp(&y.0));
+            assert(stable(&c) && c == d);
+            let mut f: Vec<
+                (f64, usize),
+            > = all.iter().map(|x| (x.0 as f64 / 4.0 - 8.0, x.1)).collect();
+            f.sort_by(|x, y| x.0.cmp(&y.0));
+            assert(f.iter().map(|x| x.1).eq(a.iter().map(|x| x.1)));
+            let mut l: Vec<
+                Large,
+            > = all
+                .iter()
+                .map(|x| Large { name: "n{x.0}", key: x.0 as u32, at: x.1, more: [x.0; 4] })
+                .collect();
+            l.sort_by_key(|x| x.key);
+            assert(l.iter().map(|x| x.at).eq(a.iter().map(|x| x.1)));
+            assert(l.iter().all(|x| x.name == "n{x.key}" && x.more == [x.key as u64; 4]));
+            let mut u = v.clone();
+            u.sort_unstable_by_key(|x| *x);
+            assert(u.iter().eq(a.iter().map(|x| &x.0)));
+            count += 1;
+        }
+    }
+    println("{count}");
+}
+//= 370
+
+//# orders_that_contradict_themselves: run
+// What comes out has no order, but every item is there once.
+fn main() {
+    for n in [3usize, 20, 40, 200, 2000] {
+        let mut v: Vec<String> = (0..n).map(|i| "{i}").collect();
+        let mut x = 5u32;
+        v.sort_by(|_, _| {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            if x >> 30 == 0 {
+                Ordering::Less
+            } else if x >> 30 == 1 {
+                Ordering::Equal
+            } else {
+                Ordering::Greater
+            }
+        });
+        let mut all: Vec<usize> = v.iter().map(|s| s.parse().unwrap()).collect();
+        all.sort();
+        assert(all == (0..n).collect::<Vec<usize>>());
+        let mut x = 5u32;
+        v.sort_by_key(|_| {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            x >> 29
+        });
+        let mut all: Vec<usize> = v.iter().map(|s| s.parse().unwrap()).collect();
+        all.sort();
+        assert(all == (0..n).collect::<Vec<usize>>());
+    }
+    println("all there");
+}
+//= all there
+
+//# floats: run
+fn main() {
+    let nan = f64::NAN;
+    println("{1.0.cmp(&2.0):?} {2.0.cmp(&1.0):?} {1.0.cmp(&1.0):?} {0.0.cmp(&-0.0):?}");
+    println("{nan.cmp(&1.0):?} {1.0.cmp(&nan):?} {nan.cmp(&nan):?} {f32::NAN.cmp(&1f32):?}");
+    println("{f64::INFINITY.cmp(&f64::MAX):?} {(-1f32).cmp(&1f32):?}");
+    let mut v = [2.5, -1.0, 0.0, 9.0, -7.5, 2.0].to_vec();
+    v.sort_by(|a, b| a.cmp(b));
+    println("{v:?}");
+    v.sort_by(|a, b| b.cmp(a));
+    println("{v:?}");
+}
+//= Less Greater Equal Equal
+//= Equal Equal Equal Equal
+//= Greater Less
+//= [-7.5, -1.0, 0.0, 2.0, 2.5, 9.0]
+//= [9.0, 2.5, 2.0, 0.0, -1.0, -7.5]
+
+//# order_of_texts: run
+fn sign(o: Ordering) -> i32 {
+    o as i32
+}
+
+// Byte by byte, as the order is meant.
+fn slowly(a: &str, b: &str) -> Ordering {
+    let (x, y) = (a.as_bytes(), b.as_bytes());
+    for i in 0..x.len().min(y.len()) {
+        if x[i] != y[i] {
+            return if x[i] < y[i] { Ordering::Less } else { Ordering::Greater };
+        }
+    }
+    x.len().cmp(&y.len())
+}
+
+fn main() {
+    let (mut pairs, mut less) = (0, 0);
+    for n in 0usize..40 {
+        let a: String = (0..n).map(|i| (97 + (i * 7 % 23) as u8) as char).collect();
+        for m in 0..n + 1 {
+            for c in ["", "\u{0}", "a", "~", "é", "aa", "zz~~zz~~zz"] {
+                let b = "{&a[..m]}{c}";
+                let c = "{b}{&a[m..]}";
+                for (x, y) in [(&a, &b), (&b, &a), (&a, &c), (&c, &a), (&b, &c), (&b, &b.clone())] {
+                    let o = x.cmp(y);
+                    assert(o == slowly(x, y));
+                    assert((x == y) == (o == Ordering::Equal) && (x < y) == (o == Ordering::Less));
+                    pairs += 1;
+                    less += (o == Ordering::Less) as i32;
+                }
+            }
+        }
+    }
+    println("{pairs} {less}");
+}
+//= 34440 16078
