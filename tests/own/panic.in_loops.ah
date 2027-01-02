@@ -309,8 +309,75 @@ fn main() {
     let f: fn(&mut Vec<u64>, &Vec<u64>, usize) = copy;
     let mut list = Vec::from([1, 2]);
     let at = &mut list as *mut Vec<u64>;
-    unsafe { f(&mut *at, &*at, 8) };
+    unsafe { f(&mut *at, &*at, 2) };
+    println("{list:?}");
+    unsafe { f(&mut *at, &*at, 4) };
+    println("{list:?}");
+    unsafe { f(&mut *at, &*at, 12) };
     println("{list:?}");
 }
 
-//= [1, 2, 3, 5, 7, 10, 13, 17, 21, 26]
+//= [1, 2, 3, 5]
+//= [1, 2, 3, 5, 5, 7, 9, 12]
+//= [1, 2, 3, 5, 5, 7, 9, 12, 9, 11, 13, 16, 17, 20, 23, 27, 25, 28, 31, 35]
+
+//# lists_read_while_another_grows: run
+fn size(list: &Vec<u64>) -> usize {
+    list.len()
+}
+
+// The own list is in memory, since others get its address, and changes while the loop runs.
+fn own_list(out: &mut Vec<u64>, size: fn(&Vec<u64>) -> usize) -> usize {
+    let mut own = Vec::from([1, 2, 3]);
+    let before = size(&own);
+    for i in 0..6 {
+        out.push(own[i % own.len()]);
+        if i == 2 {
+            own = Vec::from([7, 8, 9, 10]);
+        }
+    }
+    before + size(&own)
+}
+
+fn two_grow(a: &mut Vec<u64>, b: &mut Vec<u64>, from: &Vec<u64>, n: usize) {
+    for i in 0..n {
+        a.push(from[i]);
+        b.push(from[i] * 10 + from.len() as u64);
+    }
+}
+
+fn parts(all: &mut Vec<Vec<u64>>, n: usize) {
+    for i in 0..n {
+        let x = all[0][i];
+        all[1].push(x + 1);
+    }
+}
+
+fn itself(all: &mut Vec<Vec<u64>>, to: usize, from: usize, n: usize) {
+    for i in 0..n {
+        let x = all[from][i] + all[from].len() as u64;
+        all[to].push(x);
+    }
+}
+
+fn main() {
+    let mut out = Vec::new();
+    let f: fn(&mut Vec<u64>, fn(&Vec<u64>) -> usize) -> usize = own_list;
+    println("{f(&mut out, size)} {out:?}");
+    let f: fn(&mut Vec<u64>, &mut Vec<u64>, &Vec<u64>, usize) = two_grow;
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    f(&mut a, &mut b, &out, 5);
+    println("{a:?} {b:?}");
+    let mut all = Vec::from([a, b]);
+    let f: fn(&mut Vec<Vec<u64>>, usize) = parts;
+    f(&mut all, 5);
+    println("{all:?}");
+    let f: fn(&mut Vec<Vec<u64>>, usize, usize, usize) = itself;
+    f(&mut all, 0, 0, 3);
+    println("{all[0]:?}");
+}
+
+//= 7 [1, 2, 3, 10, 7, 8]
+//= [1, 2, 3, 10, 7] [16, 26, 36, 106, 76]
+//= [[1, 2, 3, 10, 7], [16, 26, 36, 106, 76, 2, 3, 4, 11, 8]]
+//= [1, 2, 3, 10, 7, 6, 8, 10]

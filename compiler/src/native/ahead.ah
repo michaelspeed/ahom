@@ -21,7 +21,20 @@
 
 use crate::check::repeat;
 use std::collections::HashMap;
-use crate::native::code::{Block, Code, IntCC, One, Op, RARE, StackSlot, Step, Two, Type, Value};
+use crate::native::code::{
+    Block,
+    Code,
+    IntCC,
+    LIST,
+    One,
+    Op,
+    RARE,
+    StackSlot,
+    Step,
+    Two,
+    Type,
+    Value,
+};
 use crate::native::improve::{after, comes_from, gates, rounds, writes};
 use crate::native::low;
 use crate::native::reach::{mask, opposite};
@@ -35,6 +48,8 @@ const WORK: usize = 300;
 /// How many places in memory can be in variables, and how many of these may change.
 const HELD: usize = 8;
 const CHANGED: usize = 4;
+/// How many lists may get longer in a loop that reads others.
+const LISTS: usize = 2;
 
 /// A number that is known before the loop. Those with parts have them by their places in the list.
 #[derive(Copy, Clone, Eq)]
@@ -621,6 +636,7 @@ impl Look {
                 changes |= if own { 1 } else { s.changes() };
             }
         }
+        let lists = self.longer(blocks);
         // Variables that still are what they were before the loop.
         let mut old = repeat(&true, self.own.len());
         let mut b = self.head;
@@ -655,6 +671,25 @@ impl Look {
                     Op::One(..) | Op::Two(..) | Op::Data(_) if first => {}
                     Op::StackAddr(..) => {}
                     Op::Load(..) if same && sure && changes >> s.site & 1 == 0 => {
+                        self.reads.push((b, i));
+                        needed = self.asks.len();
+                    }
+                    // This is the same too if no list that gets longer is there.
+                    Op::Load(
+                        p,
+                        at,
+                    ) if same
+                        && sure
+                        && s.site == LIST
+                        && !lists.is_empty()
+                        && lists.iter().all(|l| l.0 != *p) => {
+                        let low = self.given(*p);
+                        let first = *at as i64;
+                        let end = first + code.type_of(out).bytes() as i64;
+                        for (p, from, to) in &lists {
+                            let (p, from, to) = (*p, *from, *to);
+                            self.apart(Ask::Apart { p, from, to, low, high: low, first, end });
+                        }
                         self.reads.push((b, i));
                         needed = self.asks.len();
                     }
@@ -704,6 +739,38 @@ impl Look {
         }
         self.path = self.asks.clone();
         self.asks.truncate(needed);
+    }
+
+    /// The lists that get more items in the loop: where each is, and the part of it that changes. This
+    /// is empty if the loop may also change others, or at places that are not known before it.
+    fn longer(&mut self, blocks: &[usize]) -> Vec<(Value, i64, i64)> {
+        let code = self.code;
+        let none: Vec<(Value, i64, i64)> = Vec::new();
+        if code.raw || !blocks.iter().any(|b| makes_room(&code.blocks[*b])) {
+            return none;
+        }
+        let mut out: Vec<(Value, i64, i64)> = Vec::new();
+        for b in blocks {
+            let room = makes_room(&code.blocks[*b]);
+            for s in &code.blocks[*b] {
+                let (v, p, at) = match &s.op {
+                    _ if s.changes() >> LIST & 1 == 0 => continue,
+                    Op::Store(v, p, at) => (*v, *p, *at as i64),
+                    // That is the copy of the list for the runtime.
+                    Op::Call(..) | Op::StackStore(..) if room => continue,
+                    _ => return none,
+                };
+                if !self.stays(p) || at < 0 {
+                    return none;
+                }
+                let end = at + code.type_of(v).bytes() as i64;
+                match out.iter().position(|l| l.0 == p) {
+                    Some(i) => (out[i].1, out[i].2) = (out[i].1.min(at), out[i].2.max(end)),
+                    None => out.push((p, at, end)),
+                }
+            }
+        }
+        if out.len() > LISTS { none } else { out }
     }
 
     /// Whether block `b` only makes room in a list and then goes to `to`.
