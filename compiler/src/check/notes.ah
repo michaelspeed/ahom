@@ -26,7 +26,10 @@ impl Notes {
         self.links.append(&mut more.links);
         self.declared.append(&mut more.declared);
         self.kinds.append(&mut more.kinds);
-        self.choices.append(&mut more.choices);
+        // The marked place can be looked at several times. What was found first counts.
+        if self.choices.is_empty() {
+            self.choices = more.choices;
+        }
     }
 }
 
@@ -64,7 +67,13 @@ impl Book {
             });
             Choice { at, ..c.clone() }
         };
-        self.parts.iter().flat_map(|p| &p.choices).map(now)
+        // The same as in `append`.
+        self.parts
+            .iter()
+            .find(|p| !p.choices.is_empty())
+            .into_iter()
+            .flat_map(|p| &p.choices)
+            .map(now)
     }
 }
 
