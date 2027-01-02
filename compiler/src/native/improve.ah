@@ -117,6 +117,9 @@ fn choose(code: &mut Code) {
             continue;
         }
         let Op::Int(..) = &steps[n - 2].op else { continue };
+        if either(code, &ways, b, (on, yes, no)) {
+            continue;
+        }
         let goes = |from: Block, to: Block| match code.blocks[from.0 as usize].last() {
             Some(Step { op: Op::Jump(n), .. }) => ways[from.0 as usize] == 1 && *n == to,
             _ => false,
@@ -168,6 +171,32 @@ fn choose(code: &mut Code) {
         code.blocks[b].push(Step { op: Op::Jump(rest), out: None, site: 0 });
         code.blocks[side.0 as usize].clear();
     }
+}
+
+/// Does the same where both ways only copy a value to the same place.
+fn either(code: &mut Code, ways: &[u32], b: usize, way: (Value, Block, Block)) -> bool {
+    let (on, yes, no) = way;
+    let copies = |from: Block| match &code.blocks[from.0 as usize][..] {
+        [
+            Step { op: Op::One(One::Copy, v), out: Some(out), .. },
+            Step { op: Op::Jump(to), .. },
+        ] if ways[from.0 as usize] == 1 => Some((*v, *out, *to)),
+        _ => None,
+    };
+    let (Some((x, out, to)), Some((y, other, end))) = (copies(yes), copies(no)) else {
+        return false;
+    };
+    if out != other || to != end || out == on || yes == no || code.type_of(out).is_float() {
+        return false;
+    }
+    let steps = &mut code.blocks[b];
+    steps.pop();
+    steps.push(Step { op: Op::Select(on, x, y), out: Some(out), site: 0 });
+    answer(code, b);
+    code.blocks[b].push(Step { op: Op::Jump(to), out: None, site: 0 });
+    code.blocks[yes.0 as usize].clear();
+    code.blocks[no.0 as usize].clear();
+    true
 }
 
 /// A choice between 1 and 0 at the end of a block is the answer itself.
@@ -1318,6 +1347,7 @@ const HOLDS: u64 = 3;
 const DATA: u64 = 4;
 const STEADY: u64 = 5;
 const STACK: u64 = 6;
+const CUT: u64 = 7;
 const ONE: u64 = 100;
 const TWO: u64 = 200;
 const INT: u64 = 300;
@@ -1847,6 +1877,40 @@ pub fn after(steps: &[Step]) -> [Option<Block>; 2] {
     }
 }
 
+/// A number that fits comes back as it was from a smaller type. So the question whether it has
+/// changed on the way, which each conversion asks, needs no answer then.
+fn uncut(code: &Code, s: &mut Step, seen: &mut Seen, lasting: &[bool]) {
+    let Some(out) = s.out else { return };
+    let Op::One(op, v) = &s.op else { return };
+    let (op, v) = (*op, *v);
+    let steady = |v: Value| lasting.get(v.0 as usize).copied().unwrap_or(false);
+    match op {
+        One::Reduce if steady(v) && steady(out) => seen.add(key(CUT, out.0 as u64, 0, 0), v),
+        One::UExtend | One::SExtend => {
+            let most = reach::mask(code.type_of(v));
+            if op == One::SExtend {
+                if seen.limits(code, v, seen.version(code, v)).most() > most / 2 {
+                    return;
+                }
+                // There is no sign.
+                s.op = Op::One(One::UExtend, v);
+            }
+            if !steady(v) {
+                return;
+            }
+            let Some(whole) = seen.find(key(CUT, v.0 as u64, 0, 0)) else { return };
+            let fits = seen.limits(code, whole, 0).most() <= most;
+            if fits && code.type_of(whole) == code.type_of(out) {
+                s.op = Op::One(One::Copy, whole);
+                if steady(out) {
+                    seen.same[out.0 as usize] = Some(whole);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Works out the limits of what a step gives. A question whose answer they tell is replaced by it.
 fn find_limits(code: &mut Code, s: &mut Step, seen: &mut Seen, lasting: &[bool]) -> Option<Reach> {
     let out = s.out?;
@@ -1902,6 +1966,7 @@ fn plainly(cc: IntCC, a: Value, b: Value) -> (IntCC, Value, Value, bool) {
 fn look(code: &mut Code, steps: &mut [Step], seen: &mut Seen, lasting: &[bool]) {
     for s in steps.iter_mut() {
         s.rename(|v| seen.same.get(v.0 as usize).copied().flatten().unwrap_or(v));
+        uncut(code, s, seen, lasting);
         let reach = find_limits(code, s, seen, lasting);
         // A value for a key: known ones by their bits, and variables with their version.
         let part = |v: Value| match code.known(v) {

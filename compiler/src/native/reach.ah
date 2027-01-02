@@ -22,6 +22,11 @@ fn top(t: Type) -> u64 {
 }
 
 impl Reach {
+    /// The largest number that it can be, without a sign.
+    pub fn most(&self) -> u64 {
+        self.hi
+    }
+
     pub fn all(t: Type) -> Reach {
         Reach { lo: 0, hi: mask(t), low: 0, high: mask(t) }
     }
@@ -153,6 +158,7 @@ pub fn fits(op: Two, signed: bool, a: Reach, b: Reach, t: Type) -> bool {
 pub fn result(op: &Op, t: Type, of: &dyn Fn(Value) -> Reach) -> Option<Reach> {
     match op {
         Op::One(One::Copy, v) => Some(of(*v)),
+        Op::One(One::Zeros, _) => Some(Reach::between(0, 64, t)),
         Op::One(One::UExtend, v) => {
             let r = of(*v);
             Some(Reach::between(r.lo, r.hi, t))

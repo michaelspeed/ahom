@@ -1,0 +1,47 @@
+//# at_the_limits: run
+//# Only conversions of numbers that are known to fit may go without a question.
+use std::sync::catch_panic;
+
+fn tries(n: u64) -> Vec<Option<i64>> {
+    let low = n & 0xff;
+    let half = n & 0x7f;
+    let more = (n & 1) as i64 - (n >> 1 & 1) as i64;
+    Vec::from([
+        catch_panic(|| low as i8 as i64).ok(),
+        catch_panic(|| half as i8 as i64).ok(),
+        catch_panic(|| low as u8 as i8 as i64).ok(),
+        catch_panic(|| (n >> 32) as u32 as i32 as i64).ok(),
+        catch_panic(|| (n >> 33) as u32 as i32 as i64).ok(),
+        catch_panic(|| n.leading_zeros() as i8 as i64 + n.trailing_zeros() as i64).ok(),
+        catch_panic(|| more as u8 as i64).ok(),
+        catch_panic(|| more as i8 as i64).ok(),
+        catch_panic(|| (n % 300) as u8 as i64).ok(),
+        catch_panic(|| if n > 99 { n as i32 as i64 } else { n as i8 as i64 }).ok(),
+    ])
+}
+
+fn smaller(a: i32, b: i32) -> i32 {
+    let mut out = 5;
+    out = if a < b { a } else { b };
+    out
+}
+
+fn main() {
+    for n in [0, 127, 128, 255, 2, 1 << 31, (1 << 63) + 1, u64::MAX] {
+        println("{tries(n):?}");
+    }
+    println("{smaller(1, 2)} {smaller(2, 1)} {smaller(-1, 0)}");
+    let mut all = [Some(3u64), None];
+    println("{std::mem::replace(&mut all[0], None):?} {std::mem::replace(&mut all[1], Some(9)):?} {all:?}");
+}
+
+//= [Some(0), Some(0), Some(0), Some(0), Some(0), Some(128), Some(0), Some(0), Some(0), Some(0)]
+//= [Some(127), Some(127), Some(127), Some(0), Some(0), Some(57), Some(0), Some(0), Some(127), Some(127)]
+//= [None, Some(0), None, Some(0), Some(0), Some(63), Some(0), Some(0), Some(128), Some(128)]
+//= [None, Some(127), None, Some(0), Some(0), Some(56), Some(0), Some(0), Some(255), Some(255)]
+//= [Some(2), Some(2), Some(2), Some(0), Some(0), Some(63), None, Some(-1), Some(2), Some(2)]
+//= [Some(0), Some(0), Some(0), Some(0), Some(0), Some(63), Some(0), Some(0), Some(248), None]
+//= [Some(1), Some(1), Some(1), None, Some(1073741824), Some(0), Some(1), Some(1), Some(9), None]
+//= [None, Some(127), None, None, Some(2147483647), Some(0), Some(0), Some(0), Some(15), None]
+//= 1 1 -1
+//= Some(3) None [None, Some(9)]

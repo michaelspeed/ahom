@@ -661,7 +661,7 @@ impl Gen {
                 let (size, align) = (self.int(l.get().size as i64), self.int(l.get().align as i64));
                 let p = self.rt("alloc", &[size, align]);
                 let x = self.held(es, &args, 0);
-                self.copy(x.0, At::Mem(p, 0), l.get().size);
+                self.copy_value(x.0, At::Mem(p, 0), &es[0].ty);
                 self.store(out, p);
                 return Ok(self.unit(want));
             }
@@ -682,9 +682,10 @@ impl Gen {
                     self.store(at, args[1]);
                     old
                 } else {
-                    let size = self.size(ty);
-                    self.copy(at, out, size);
-                    self.copy(x.0, at, size);
+                    // Part by part, as a processor has to wait if it reads more at once than was
+                    // written just before.
+                    self.copy_value(at, out, ty);
+                    self.copy_value(x.0, at, ty);
                     return Ok(self.unit(want));
                 }
             }
