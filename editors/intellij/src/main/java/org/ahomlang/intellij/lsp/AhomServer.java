@@ -35,7 +35,7 @@ public final class AhomServer implements LspIntegrationProvider {
             @NotNull Project project, @NotNull VirtualFile file, @NotNull LspClientStarter starter) {
         // The IDE only asks for projects that somebody trusts.
         if (isAhom(file) && AhomCommand.find() != null) {
-            starter.ensureClientStarted(new Descriptor(project));
+            starter.ensureClientStarted(new AhomDescriptor(project));
         }
     }
 
@@ -59,8 +59,8 @@ public final class AhomServer implements LspIntegrationProvider {
         }
     }
 
-    private static final class Descriptor extends ProjectWideLspClientDescriptor {
-        Descriptor(Project project) {
+    private static final class AhomDescriptor extends ProjectWideLspClientDescriptor {
+        AhomDescriptor(Project project) {
             super(project, "Ahom");
         }
 

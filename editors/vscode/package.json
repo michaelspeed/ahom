@@ -341,7 +341,7 @@
   },
   "scripts": {
     "test": "node ../test/extension.js",
-    "package": "vsce package"
+    "package": "vsce package --skip-license"
   },
   "dependencies": {
     "vscode-languageclient": "^9.0.1"
