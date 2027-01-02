@@ -1,80 +1,323 @@
 {
   "name": "Ahom",
   "scopeName": "source.ahom",
-  "patterns": [
-    {
-      "include": "#all"
-    }
-  ],
+  "patterns": [{ "include": "#code" }],
   "repository": {
-    "all": {
+    "code": {
+      "patterns": [
+        { "include": "#comments" },
+        { "include": "#attributes" },
+        { "include": "#strings" },
+        { "include": "#numbers" },
+        { "include": "#labels" },
+        { "include": "#declarations" },
+        { "include": "#words" },
+        { "include": "#types" },
+        { "include": "#calls" },
+        { "include": "#operators" },
+        { "include": "#punctuation" }
+      ]
+    },
+    "comments": {
+      "patterns": [
+        { "name": "comment.line.documentation.ahom", "match": "//[/!].*$" },
+        { "name": "comment.line.double-slash.ahom", "match": "//.*$" },
+        { "include": "#block-comment" }
+      ]
+    },
+    "block-comment": {
+      "name": "comment.block.ahom",
+      "begin": "/\\*",
+      "end": "\\*/",
+      "patterns": [{ "include": "#block-comment" }]
+    },
+    "attributes": {
+      "name": "meta.attribute.ahom",
+      "begin": "(#)(\\[)\\s*([\\p{L}_][\\p{L}\\p{N}_]*(?:::[\\p{L}_][\\p{L}\\p{N}_]*)*)?",
+      "beginCaptures": {
+        "1": { "name": "punctuation.definition.attribute.ahom" },
+        "2": { "name": "punctuation.brackets.attribute.ahom" },
+        "3": { "name": "entity.other.attribute-name.ahom" }
+      },
+      "end": "\\]",
+      "endCaptures": { "0": { "name": "punctuation.brackets.attribute.ahom" } },
+      "patterns": [
+        { "include": "#comments" },
+        { "include": "#strings" },
+        { "include": "#numbers" },
+        { "include": "#square" },
+        { "include": "#words" },
+        { "include": "#types" },
+        { "include": "#operators" },
+        { "include": "#punctuation" }
+      ]
+    },
+    "strings": {
       "patterns": [
         {
-          "name": "comment.line.double-slash.ahom",
-          "match": "//.*$"
+          "name": "string.quoted.other.raw.ahom",
+          "begin": "(?<![\\p{L}\\p{N}_])r(#*)\"",
+          "beginCaptures": { "0": { "name": "punctuation.definition.string.begin.ahom" } },
+          "end": "\"\\1",
+          "endCaptures": { "0": { "name": "punctuation.definition.string.end.ahom" } }
         },
         {
-          "name": "comment.block.ahom",
-          "begin": "/\\*",
-          "end": "\\*/"
+          "name": "string.quoted.double.byte.ahom",
+          "begin": "(?<![\\p{L}\\p{N}_])b\"",
+          "beginCaptures": { "0": { "name": "punctuation.definition.string.begin.ahom" } },
+          "end": "\"",
+          "endCaptures": { "0": { "name": "punctuation.definition.string.end.ahom" } },
+          "patterns": [{ "include": "#escapes" }]
         },
         {
-          "name": "string.quoted.other.ahom",
-          "begin": "r(#*)\"",
-          "end": "\"\\1"
+          "name": "string.quoted.double.ahom",
+          "begin": "\"",
+          "beginCaptures": { "0": { "name": "punctuation.definition.string.begin.ahom" } },
+          "end": "\"",
+          "endCaptures": { "0": { "name": "punctuation.definition.string.end.ahom" } },
+          "patterns": [
+            { "include": "#escapes" },
+            { "name": "constant.character.escape.brace.ahom", "match": "\\{\\{|\\}\\}" },
+            { "include": "#insertion" },
+            { "name": "invalid.illegal.brace.ahom", "match": "\\}" }
+          ]
         },
         {
-          "include": "#text"
-        },
-        {
-          "name": "string.quoted.single.ahom",
-          "match": "'(\\\\.[^']*|[^\\\\'])'"
-        },
-        {
-          "name": "constant.numeric.ahom",
-          "match": "\\b[0-9][0-9a-zA-Z_]*(\\.[0-9][0-9_]*)?"
-        },
-        {
-          "name": "keyword.control.ahom",
-          "match": "\\b(as|break|catch|const|continue|crate|defer|dyn|else|enum|errdefer|extern|fail|false|fn|for|ghost|if|impl|in|let|loop|match|mod|move|mut|provide|pub|race|return|scope|self|Self|static|struct|super|trait|true|try|type|unsafe|use|where|while)\\b"
-        },
-        {
-          "name": "keyword.other.ahom",
-          "match": "\\b(requires|ensures|modifies|invariant|decreases|example|edge|needs|fails|service|layer|test|linear|derive)\\b(?!\\s*[(:.,=)])|\\b(module|attribute|yield|is)\\b(?=\\s+[A-Za-z_])|\\bgen\\b(?=\\s+(fn|move)\\b|\\s*\\{)|\\byield\\b(?=\\s+[^\\s=.,:)])|\\b(imports|exports|controllers)\\b(?=\\s*\\{)"
-        },
-        {
-          "name": "support.type.ahom",
-          "match": "\\b([iu](8|16|32|64|128|size)|f32|f64|bool|char|str)\\b"
-        },
-        {
-          "name": "entity.name.type.ahom",
-          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
-        },
-        {
-          "name": "entity.name.function.ahom",
-          "match": "\\b[a-z_][A-Za-z0-9_]*(?=\\s*(::<[^>]*>)?\\()"
+          "name": "string.quoted.single.char.ahom",
+          "match": "(?:(?<![\\p{L}\\p{N}_])b)?'(?:(\\\\(?:u\\{[0-9a-fA-F]*\\}|x[0-9a-fA-F]{2}|.))|[^\\\\'])'",
+          "captures": { "1": { "name": "constant.character.escape.ahom" } }
         }
       ]
     },
-    "text": {
-      "name": "string.quoted.double.ahom",
-      "begin": "\"",
-      "end": "\"",
+    "escapes": {
       "patterns": [
         {
           "name": "constant.character.escape.ahom",
-          "match": "\\\\(u\\{[0-9a-fA-F]+\\}|.)|\\{\\{|\\}\\}"
+          "match": "\\\\(?:u\\{[0-9a-fA-F]+\\}|x[0-9a-fA-F]{2}|[nrt0\\\\\"'])"
+        },
+        { "name": "constant.character.escape.line.ahom", "match": "\\\\$" },
+        { "name": "invalid.illegal.escape.ahom", "match": "\\\\." }
+      ]
+    },
+    "insertion": {
+      "name": "meta.interpolation.ahom",
+      "contentName": "meta.embedded.expression.ahom",
+      "begin": "\\{",
+      "beginCaptures": { "0": { "name": "punctuation.section.interpolation.begin.ahom" } },
+      "end": "\\}",
+      "endCaptures": { "0": { "name": "punctuation.section.interpolation.end.ahom" } },
+      "patterns": [
+        { "name": "keyword.operator.path.ahom", "match": "::" },
+        { "name": "constant.other.format.ahom", "match": ":[^}\\n]*(?=\\})" },
+        { "include": "#nested" },
+        { "include": "#code" }
+      ]
+    },
+    "nested": {
+      "patterns": [{ "include": "#curly" }, { "include": "#round" }, { "include": "#square" }]
+    },
+    "curly": {
+      "begin": "\\{",
+      "end": "\\}",
+      "patterns": [{ "include": "#nested" }, { "include": "#code" }]
+    },
+    "round": {
+      "begin": "\\(",
+      "end": "\\)",
+      "patterns": [{ "include": "#nested" }, { "include": "#code" }]
+    },
+    "square": {
+      "begin": "\\[",
+      "end": "\\]",
+      "patterns": [{ "include": "#nested" }, { "include": "#code" }]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.ahom",
+          "match": "(?<![\\p{L}\\p{N}_])(?:0x[0-9a-fA-F_]+?|0o[0-7_]+|0b[01_]+)((?:[iu](?:8|16|32|64|128|size))?)(?![\\p{L}\\p{N}_])",
+          "captures": { "1": { "name": "storage.type.numeric.ahom" } }
         },
         {
-          "name": "meta.interpolation.ahom",
-          "begin": "\\{",
-          "end": "\\}",
-          "patterns": [
-            {
-              "include": "#all"
-            }
-          ]
+          "name": "constant.numeric.ahom",
+          "match": "(?<![\\p{L}\\p{N}_])[0-9][0-9_]*(?:\\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9][0-9_]*)?((?:[iu](?:8|16|32|64|128|size)|f32|f64)?)(?![\\p{L}\\p{N}_])",
+          "captures": { "1": { "name": "storage.type.numeric.ahom" } }
         }
+      ]
+    },
+    "labels": {
+      "name": "entity.name.label.ahom",
+      "match": "'[\\p{L}_][\\p{L}\\p{N}_]*(?!')"
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "comment": "gen fn name",
+          "match": "\\b(?:(gen)\\s+)?(fn)\\s+((?:r#)?[\\p{L}_][\\p{L}\\p{N}_]*)",
+          "captures": {
+            "1": { "name": "storage.modifier.ahom" },
+            "2": { "name": "storage.type.function.ahom" },
+            "3": { "name": "entity.name.function.ahom" }
+          }
+        },
+        {
+          "comment": "attribute name(..) -> Type",
+          "match": "\\b(attribute)\\s+([\\p{L}_][\\p{L}\\p{N}_]*)(?=\\s*\\()",
+          "captures": {
+            "1": { "name": "storage.type.attribute.ahom" },
+            "2": { "name": "entity.name.function.ahom" }
+          }
+        },
+        {
+          "match": "\\b(?:(linear)\\s+)?(struct|enum|trait|type)\\s+([\\p{L}_][\\p{L}\\p{N}_]*)",
+          "captures": {
+            "1": { "name": "storage.modifier.ahom" },
+            "2": { "name": "storage.type.ahom" },
+            "3": { "name": "entity.name.type.ahom" }
+          }
+        },
+        {
+          "match": "\\b(service|module)\\s+(?!(?:as|is|in)\\b)([\\p{L}_][\\p{L}\\p{N}_]*)",
+          "captures": {
+            "1": { "name": "storage.type.ahom" },
+            "2": { "name": "entity.name.type.ahom" }
+          }
+        },
+        {
+          "comment": "layer Service::name",
+          "match": "\\b(layer)\\s+((?:[\\p{L}_][\\p{L}\\p{N}_]*::)*)([\\p{L}_][\\p{L}\\p{N}_]*)(::)([\\p{L}_][\\p{L}\\p{N}_]*)",
+          "captures": {
+            "1": { "name": "storage.type.ahom" },
+            "2": { "name": "entity.name.namespace.ahom" },
+            "3": { "name": "entity.name.type.ahom" },
+            "4": { "name": "keyword.operator.path.ahom" },
+            "5": { "name": "entity.name.function.ahom" }
+          }
+        },
+        {
+          "match": "\\b(mod)\\s+([\\p{L}_][\\p{L}\\p{N}_]*)",
+          "captures": {
+            "1": { "name": "storage.type.ahom" },
+            "2": { "name": "entity.name.namespace.ahom" }
+          }
+        },
+        {
+          "comment": "test \"what it shows\"",
+          "match": "(?<![\\p{L}\\p{N}_.])test(?=\\s*(?:\"|r#*\"))",
+          "name": "storage.type.test.ahom"
+        },
+        {
+          "comment": "edge name: condition => outcome",
+          "match": "(?<![\\p{L}\\p{N}_.])(edge)\\s+([\\p{L}_][\\p{L}\\p{N}_]*)(?=\\s*:|\\s+provide\\b)",
+          "captures": {
+            "1": { "name": "keyword.other.contract.ahom" },
+            "2": { "name": "entity.name.label.edge.ahom" }
+          }
+        }
+      ]
+    },
+    "words": {
+      "patterns": [
+        { "comment": "a reserved word as a name", "match": "\\br#[\\p{L}_][\\p{L}\\p{N}_]*" },
+        { "name": "constant.language.ahom", "match": "(?<![\\p{L}\\p{N}_])(?:true|false)(?![\\p{L}\\p{N}_])" },
+        {
+          "name": "variable.language.ahom",
+          "match": "(?<![\\p{L}\\p{N}_])(?:self|Self|super|crate)(?![\\p{L}\\p{N}_])"
+        },
+        {
+          "name": "keyword.control.ahom",
+          "match": "(?<![\\p{L}\\p{N}_])(?:break|catch|continue|defer|else|errdefer|fail|for|if|in|loop|match|provide|race|return|scope|try|while)(?![\\p{L}\\p{N}_])"
+        },
+        { "name": "keyword.operator.word.ahom", "match": "(?<![\\p{L}\\p{N}_])as(?![\\p{L}\\p{N}_])" },
+        {
+          "name": "storage.type.ahom",
+          "match": "(?<![\\p{L}\\p{N}_])(?:const|enum|fn|impl|let|mod|static|struct|trait|type|use)(?![\\p{L}\\p{N}_])"
+        },
+        {
+          "name": "storage.modifier.ahom",
+          "match": "(?<![\\p{L}\\p{N}_])(?:dyn|extern|ghost|move|mut|pub|unsafe|where)(?![\\p{L}\\p{N}_])"
+        },
+        {
+          "comment": "These and the following words are names in other places. Two names never follow each other.",
+          "name": "keyword.other.contract.ahom",
+          "match": "(?<![\\p{L}\\p{N}_.])(?:requires|ensures|decreases|invariant|example)(?=\\s+(?!(?:as|is|in)\\b)(?:[\\p{L}\\p{N}_!(\\[\"'|*]|[&-]\\S))"
+        },
+        { "name": "keyword.other.contract.ahom", "match": "(?<![\\p{L}\\p{N}_.])modifies(?=\\s*\\{)" },
+        {
+          "name": "keyword.other.effect.ahom",
+          "match": "(?<![\\p{L}\\p{N}_.])(?<!\\bif )(?<!\\bwhile )(?<!\\bmatch )(?<!\\bin )(?:needs|fails)(?=\\s*\\{|\\s+(?!(?:as|is|in)\\b)[\\p{L}_(])"
+        },
+        {
+          "name": "keyword.other.origin.ahom",
+          "match": "(?<![\\p{L}\\p{N}_.])(?<!\\bif )(?<!\\bwhile )(?<!\\bmatch )(?<!\\bin )from(?=\\s*\\{|\\s+(?!(?:as|is|in)\\b)[\\p{L}_])"
+        },
+        {
+          "name": "keyword.control.ahom",
+          "match": "(?<![\\p{L}\\p{N}_.])(?<!\\bif )(?<!\\bwhile )(?<!\\bmatch )(?<!\\bin )gen(?=\\s*\\{|\\s+move\\b)"
+        },
+        {
+          "name": "keyword.control.ahom",
+          "match": "(?<![\\p{L}\\p{N}_.])yield(?=\\s+(?!(?:as|is|in)\\b)(?:[\\p{L}\\p{N}_!(\\[\"'|*]|[&-]\\S))"
+        },
+        {
+          "name": "keyword.operator.word.ahom",
+          "match": "(?<=[\\p{L}\\p{N}_)\\]}?\"'] )is(?=\\s+(?:[\\p{L}\\p{N}_(\\[\"'|]|[&-]\\S))"
+        },
+        { "name": "storage.modifier.ahom", "match": "(?<![\\p{L}\\p{N}_.])linear(?=\\s+struct\\b)" },
+        {
+          "name": "keyword.other.module.ahom",
+          "match": "(?<![\\p{L}\\p{N}_.])(?<!\\bif )(?<!\\bwhile )(?<!\\bmatch )(?<!\\bin )(?:imports|exports|controllers|derive)(?=\\s*\\{)"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "support.type.primitive.ahom",
+          "match": "(?<![\\p{L}\\p{N}_.])(?:[iu](?:8|16|32|64|128|size)|f32|f64|bool|char|str)(?![\\p{L}\\p{N}_(])"
+        },
+        { "name": "constant.other.caps.ahom", "match": "(?<![\\p{L}\\p{N}_])[A-Z][A-Z0-9]*_[A-Z0-9_]*(?![\\p{L}\\p{N}_])" },
+        { "name": "entity.name.type.ahom", "match": "(?<![\\p{L}\\p{N}_])\\p{Lu}[\\p{L}\\p{N}_]*" }
+      ]
+    },
+    "calls": {
+      "patterns": [
+        {
+          "name": "support.function.contract.ahom",
+          "match": "(?<![\\p{L}\\p{N}_.])(?:old|forall|exists)(?=\\()"
+        },
+        {
+          "name": "entity.name.function.call.ahom",
+          "match": "(?<![\\p{L}\\p{N}_])[\\p{L}_][\\p{L}\\p{N}_]*(?=\\s*(?:::\\s*<[^();]*>)?\\()"
+        },
+        {
+          "match": "(?<![\\p{L}\\p{N}_])([\\p{L}_][\\p{L}\\p{N}_]*)(::)(?!<)",
+          "captures": {
+            "1": { "name": "entity.name.namespace.ahom" },
+            "2": { "name": "keyword.operator.path.ahom" }
+          }
+        },
+        { "comment": "other names", "match": "[\\p{L}_][\\p{L}\\p{N}_]*" }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        { "name": "keyword.operator.path.ahom", "match": "::" },
+        { "name": "keyword.operator.arrow.ahom", "match": "==>|->|=>" },
+        { "name": "keyword.operator.assignment.ahom", "match": "(?:<<|>>|[-+*/%&|^])=" },
+        { "name": "keyword.operator.comparison.ahom", "match": "==|!=|<=|>=" },
+        { "name": "keyword.operator.range.ahom", "match": "\\.\\.=?" },
+        { "name": "keyword.operator.logical.ahom", "match": "&&|\\|\\||!" },
+        { "name": "keyword.operator.question.ahom", "match": "\\?" },
+        { "name": "keyword.operator.ahom", "match": "[-+*/%&|^<>=@]" }
+      ]
+    },
+    "punctuation": {
+      "patterns": [
+        { "name": "punctuation.terminator.ahom", "match": ";" },
+        { "name": "punctuation.separator.ahom", "match": "[,:]" },
+        { "name": "punctuation.accessor.ahom", "match": "\\." },
+        { "name": "punctuation.brackets.ahom", "match": "[(){}\\[\\]]" }
       ]
     }
   }

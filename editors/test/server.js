@@ -174,7 +174,7 @@ async function main() {
   const items = choices.items || choices;
   check("completion", ["sides", "corners"].every((n) => items.some((i) => i.label === n)), items);
 
-  const missing = PROGRAM.replace("fn main() {", "fn main() {\n    let m: BTreeMap<i32, i32> = BTreeMap::new();");
+  const missing = PROGRAM.replace("fn main() {", "fn main() {\n    let t = read_text(\"x\");");
   change(missing);
   const errors = await c.errors(uri);
   check("the code of an error", /^E\d{4}$/.test(errors[0].code), errors);
