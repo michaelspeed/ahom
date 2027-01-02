@@ -24,3 +24,84 @@ fn main() {
 //= [5, 1, 2, 3, 4]
 //= [5, 1, 2] [3, 4]
 //= [] [3, 4, 5, 1, 2]
+
+//# like_a_list: run
+// A `VecDeque` has to do what a list does, wherever its first item is.
+use std::collections::VecDeque;
+
+fn same(q: &VecDeque<String>, all: &[String]) {
+    assert_eq(q.len(), all.len());
+    assert(q.iter().eq(all.iter()));
+    assert(q.iter().rev().eq(all.iter().rev()));
+    assert_eq(q.front(), all.first());
+    assert_eq(q.back(), all.last());
+    assert_eq(q.get(all.len()), None);
+}
+
+fn main() {
+    let mut random = 5u64;
+    let mut next = |n: u64| {
+        random = random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (random >> 33) % n
+    };
+    for round in 0..40u64 {
+        let mut q: VecDeque<String> = VecDeque::new();
+        let mut all: Vec<String> = Vec::new();
+        for step in 0..200 {
+            let x = "{step}";
+            // Each round likes other steps.
+            match if next(3) == 0 { round % 8 } else { next(12) } {
+                0..4 => {
+                    q.push_back(x.clone());
+                    all.push(x);
+                }
+                4 | 5 => {
+                    q.push_front(x.clone());
+                    all.insert(0, x);
+                }
+                6
+                | 7 => assert_eq(
+                    q.pop_front(),
+                    if all.is_empty() { None } else { Some(all.remove(0)) },
+                ),
+                8 => assert_eq(q.pop_back(), all.pop()),
+                9 if next(20) == 0 => {
+                    q.clear();
+                    all.clear();
+                }
+                9 if next(4) == 0 => q.reserve(next(9) as usize),
+                9 if !all.is_empty() => {
+                    let (i, j) = (next(all.len() as u64) as usize, next(all.len() as u64) as usize);
+                    q.swap(i, j);
+                    all.swap(i, j);
+                }
+                10 => {
+                    for s in q.iter_mut() {
+                        s.push('.');
+                    }
+                    for s in all.iter_mut() {
+                        s.push('.');
+                    }
+                    q = q.clone();
+                }
+                11 => {
+                    let at = next(all.len() as u64 + 1) as usize;
+                    q.insert(at, x.clone());
+                    all.insert(at, x);
+                    let to = at + next((all.len() - at) as u64) as usize;
+                    assert(q.range(at..to).eq(all[at..to].iter()));
+                }
+                _ => {
+                    let n = next(all.len() as u64 + 1) as usize;
+                    let got: Vec<String> = q.drain(0..n).collect();
+                    assert(got == all.drain(0..n).collect::<Vec<String>>());
+                }
+            }
+            same(&q, &all);
+        }
+        assert(q.into_iter().eq(all.into_iter()));
+    }
+    println("done");
+}
+
+//= done

@@ -166,7 +166,9 @@ fn main() {
     println("{numbers.join(", ")}");
     println("{all.map(|k| name(k)).to_vec().join(", ")}");
     let mut seen = Vec::new();
-    println("{choose(Held::A(Loud("x"), 3), 4, &mut seen)} {choose(Held::A(Loud("y"), 9), 0, &mut seen)}");
+    println(
+        "{choose(Held::A(Loud("x"), 3), 4, &mut seen)} {choose(Held::A(Loud("y"), 9), 0, &mut seen)}",
+    );
     println("{choose(Held::B(Loud("z")), 4, &mut seen)} {choose(Held::C, 1, &mut seen)} {seen:?}");
     println("{LOG.get():?}");
 }

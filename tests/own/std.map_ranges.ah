@@ -44,3 +44,179 @@ fn main() {
 //= inf -inf true 1.7976931348623157e308 true
 //= Greater Less Less true false
 //= [1, 2] [] [9] 8
+
+//# like_a_sorted_list: run
+// A `BTreeMap` has to do what a sorted list of its entries does, whatever its parts are.
+use std::collections::{BTreeMap, Bound};
+use std::sync::Lock;
+
+trait Key: Ord + Clone + Debug {
+    fn key(n: u64) -> Self;
+}
+
+impl Key for u64 {
+    fn key(n: u64) -> u64 {
+        n
+    }
+}
+
+impl Key for String {
+    fn key(n: u64) -> String {
+        "{n:05}"
+    }
+}
+
+impl Key for (u8, u32, String) {
+    fn key(n: u64) -> (u8, u32, String) {
+        ((n / 1000) as u8, (n / 10) as u32, "{n}")
+    }
+}
+
+fn same<K: Key>(m: &BTreeMap<K, u64>, all: &[(K, u64)]) {
+    assert_eq(m.len(), all.len());
+    assert(m.iter().map(|e| (e.0.clone(), *e.1)).eq(all.iter().cloned()));
+    assert(m.iter().rev().map(|e| *e.1).eq(all.iter().rev().map(|e| e.1)));
+    assert_eq(m.iter().len(), all.len());
+    assert_eq(m.first().map(|e| *e.1), all.first().map(|e| e.1));
+    assert_eq(m.last().map(|e| *e.1), all.last().map(|e| e.1));
+}
+
+fn check<K: Key>(seed: u64, steps: usize, most: u64) {
+    let mut random = seed;
+    let mut next = |n: u64| {
+        random = random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (random >> 33) % n
+    };
+    let mut m: BTreeMap<K, u64> = BTreeMap::new();
+    let mut all: Vec<(K, u64)> = Vec::new();
+    for step in 0..steps {
+        let k = K::key(next(most));
+        let at = all.partition_point(|e| e.0 < k);
+        let there = at < all.len() && all[at].0 == k;
+        // First it grows, and then it gets smaller.
+        let what = if step < steps / 2 { next(8) } else { next(8) + 4 };
+        match what {
+            0..6 => {
+                let v = step as u64;
+                let old = m.insert(k.clone(), v);
+                assert_eq(old, if there { Some(all[at].1) } else { None });
+                if there { all[at].1 = v } else { all.insert(at, (k, v)) }
+            }
+            6 => {
+                *m.entry(k.clone()).or_insert(7) += 1;
+                if there { all[at].1 += 1 } else { all.insert(at, (k, 8)) }
+            }
+            7 => {
+                assert_eq(m.get(&k).copied(), if there { Some(all[at].1) } else { None });
+                assert_eq(m.last_before(&k).map(|e| *e.1), all[..at].last().map(|e| e.1));
+                assert(
+                    m
+                        .starting_at(&k)
+                        .map(|e| *e.1)
+                        .take(40)
+                        .eq(all[at..].iter().map(|e| e.1).take(40)),
+                );
+                let end = K::key(next(most));
+                let to = all.partition_point(|e| e.0 < end);
+                if at <= to {
+                    let some = m.range((Bound::Included(k.clone()), Bound::Excluded(end.clone())));
+                    assert_eq(some.len(), to - at);
+                    assert(some.rev().map(|e| *e.1).eq(all[at..to].iter().rev().map(|e| e.1)));
+                    for e in m.range_mut((Bound::Included(k), Bound::Excluded(end))) {
+                        *e.1 += 1;
+                    }
+                    for e in all[at..to].iter_mut() {
+                        e.1 += 1;
+                    }
+                }
+            }
+            _ => {
+                assert_eq(m.remove(&k), if there { Some(all.remove(at).1) } else { None });
+                for _ in 0..4 {
+                    // These are there.
+                    if !all.is_empty() {
+                        let (k, v) = all.remove(next(all.len() as u64) as usize);
+                        assert_eq(m.remove(&k), Some(v));
+                    }
+                }
+                if next(3) == 0 && !all.is_empty() {
+                    assert_eq(m.pop_first().map(|e| e.1), Some(all.remove(0).1));
+                    assert_eq(m.pop_last().map(|e| e.1), all.pop().map(|e| e.1));
+                }
+            }
+        }
+        if step % (steps / 20) == 0 {
+            same(&m, &all);
+            let mut copy = m.clone();
+            same(&copy, &all);
+            copy.retain(|_, v| v % 3 == 0);
+            let mut some: Vec<(K, u64)> = all.iter().filter(|e| e.1 % 3 == 0).cloned().collect();
+            same(&copy, &some);
+            let middle = K::key(most / 2);
+            let high = copy.split_off(&middle);
+            let at = some.partition_point(|e| e.0 < middle);
+            same(&high, &some.split_off(at));
+            same(&copy, &some);
+            for e in copy.values_mut() {
+                *e += 1;
+            }
+            for e in some.iter_mut() {
+                e.1 += 1;
+            }
+            assert(copy.into_entries() == some);
+        }
+    }
+    same(&m, &all);
+    while let Some(e) = m.pop_first() {
+        assert_eq(e.1, all.remove(0).1);
+    }
+    assert(all.is_empty() && m.is_empty() && m.first().is_none());
+    m.insert(K::key(1), 1);
+    assert_eq(m.len(), 1);
+}
+
+/// Its text can change while it is in a map.
+struct Named {
+    n: u64,
+    name: Lock<String>,
+}
+
+impl Eq for Named {
+    fn eq(&self, other: &Named) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Ord for Named {
+    fn cmp(&self, other: &Named) -> Ordering {
+        assert_eq(self.name.get(), "name {self.n}");
+        assert_eq(other.name.get(), "name {other.n}");
+        self.n.cmp(&other.n)
+    }
+}
+
+fn main() {
+    check::<u64>(1, 9000, 90000);
+    check::<String>(2, 2000, 700);
+    check::<(u8, u32, String)>(3, 1500, 3000);
+    let mut ordered: BTreeMap<u64, u64> = BTreeMap::new();
+    for i in 0..5000u64 {
+        ordered.insert(i, i);
+    }
+    for i in (5000..7000u64).rev() {
+        ordered.insert(i, i);
+    }
+    assert(ordered.iter().all(|e| e.0 == e.1) && ordered.keys().copied().eq(0..7000));
+    assert((0..7000u64).all(|i| ordered.get(&i) == Some(&i)));
+    let mut names = BTreeMap::new();
+    for n in 0..200u64 {
+        names.insert(Named { n, name: Lock::new("name {n}") }, n);
+    }
+    for k in names.keys() {
+        k.name.set("name {k.n}");
+    }
+    assert((0..200u64).all(|n| names.contains_key(&Named { n, name: Lock::new("name {n}") })));
+    println("done");
+}
+
+//= done

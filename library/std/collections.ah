@@ -952,19 +952,275 @@ impl<T: Debug> Debug for HashSet<T> {
 // Sorted
 
 /// No part of a `BTreeMap` holds more entries than this.
-const MOST: usize = 128;
+const MOST: usize = 32;
+/// No more parts than this are next to each other.
+const FEW: usize = 64;
 
 /// Finds values by their keys, and keeps the entries in the order of the keys.
 ///
-/// The entries are in parts, so that a new one only moves the few after it. No part is empty.
+/// The entries are in parts, so that a new one only moves the few after it. No part is empty, and a
+/// place is the number of a part, as `Parts` has it, and the position in it.
 pub struct BTreeMap<K, V> {
-    parts: Vec<Vec<(K, V)>>,
+    parts: Parts<K, V>,
     len: usize,
+}
+
+/// The parts of a `BTreeMap` in groups, so that a new part only moves the few after it as well. The
+/// number of a part is that of its group times `FEW`, plus its position there.
+struct Parts<K, V> {
+    groups: Vec<Group<K, V>>,
+    lows: Lows<K>,
+}
+
+struct Group<K, V> {
+    parts: Vec<Vec<(K, V)>>,
+    lows: Lows<K>,
+}
+
+impl<K, V> Parts<K, V> {
+    fn new() -> Parts<K, V> {
+        Parts { groups: Vec::new(), lows: Lows::new() }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.groups.is_empty()
+    }
+
+    fn part(&self, part: usize) -> &Vec<(K, V)> from self {
+        &self.groups[part / FEW].parts[part % FEW]
+    }
+
+    fn part_mut(&mut self, part: usize) -> &mut Vec<(K, V)> from self {
+        &mut self.groups[part / FEW].parts[part % FEW]
+    }
+
+    fn clear(&mut self) {
+        self.lows.shorten(0);
+        self.groups.clear();
+    }
+
+    /// The number after all others.
+    fn end(&self) -> usize {
+        self.groups.len() * FEW
+    }
+
+    fn next(&self, part: usize) -> usize {
+        let more = part % FEW + 1 < self.groups[part / FEW].parts.len();
+        if more { part + 1 } else { (part / FEW + 1) * FEW }
+    }
+
+    /// The one before a number, if there is one.
+    fn before(&self, part: usize) -> Option<usize> {
+        if part % FEW > 0 {
+            return Some(part - 1);
+        }
+        let group = (part / FEW).checked_sub(1)?;
+        Some(group * FEW + self.groups[group].parts.len() - 1)
+    }
+
+    fn last(&self) -> Option<usize> {
+        self.before(self.end())
+    }
+
+    /// Sets the first key of a part, before or after that is there.
+    fn starts_with(&mut self, part: usize, key: &K) {
+        let group = part / FEW;
+        self.groups[group].lows.set(part % FEW, key);
+        if part % FEW == 0 {
+            self.lows.set(group, key);
+        }
+    }
+
+    /// Adds a part at the end.
+    fn push(&mut self, new: Vec<(K, V)>) {
+        match self.last() {
+            Some(part) => {
+                self.insert_after(part, new);
+            }
+            None => self.groups.push(Group { parts: Vec::from([new]), lows: Lows::new() }),
+        }
+    }
+
+    /// Adds a part after another one. Gives the numbers that both have then.
+    fn insert_after(&mut self, part: usize, new: Vec<(K, V)>) -> (usize, usize) {
+        let (mut group, mut at) = (part / FEW, part % FEW);
+        if self.groups[group].parts.len() == FEW {
+            let is_last = at == FEW - 1 && group + 1 == self.groups.len();
+            if is_last {
+                let fresh = Group { parts: Vec::from([new]), lows: Lows::new() };
+                self.add_group(group + 1, fresh);
+                return (part, (group + 1) * FEW);
+            }
+            let rest = self.groups[group].parts.split_off(FEW / 2);
+            self.groups[group].lows.shorten(FEW / 2);
+            let fresh = Group { lows: Lows::of(&rest), parts: rest };
+            self.add_group(group + 1, fresh);
+            if at >= FEW / 2 {
+                (group, at) = (group + 1, at - FEW / 2);
+            }
+        }
+        let g = &mut self.groups[group];
+        if g.parts.len() == 1 {
+            g.lows = Lows::of(&g.parts);
+        }
+        g.lows.insert(at + 1, &new[0].0);
+        g.parts.insert(at + 1, new);
+        (group * FEW + at, group * FEW + at + 1)
+    }
+
+    fn add_group(&mut self, at: usize, new: Group<K, V>) {
+        if self.groups.len() == 1 {
+            self.lows = Lows::of(&self.groups[0].parts[..1]);
+        }
+        self.lows.insert(at, &new.parts[0][0].0);
+        self.groups.insert(at, new);
+    }
+
+    /// Sets what is known of the first key of a part after that is gone.
+    fn starts_with_own(&mut self, part: usize) {
+        let (group, at) = (part / FEW, part % FEW);
+        let g = &mut self.groups[group];
+        let key = &g.parts[at][0].0;
+        g.lows.set(at, key);
+        if at == 0 {
+            self.lows.set(group, key);
+        }
+    }
+
+    /// Takes a part out that has no entries any more.
+    fn remove_empty(&mut self, part: usize) {
+        let (group, at) = (part / FEW, part % FEW);
+        let g = &mut self.groups[group];
+        g.parts.remove(at);
+        g.lows.remove(at);
+        if g.parts.is_empty() {
+            self.groups.remove(group);
+            self.lows.remove(group);
+        } else if at == 0 {
+            self.lows.set(group, &g.parts[0][0].0);
+        }
+    }
+}
+
+impl<K: Ord, V> Parts<K, V> {
+    /// The last part that starts with a key that is not larger, or the first part.
+    fn find(&self, key: &K) -> usize {
+        let quick = if host_native() { self.lows.find(key) } else { None };
+        let group = quick.unwrap_or_else(|| {
+            self.groups.partition_point(|g| g.parts[0][0].0 <= *key).max(1) - 1
+        });
+        let g = &self.groups[group];
+        let quick = if host_native() { g.lows.find(key) } else { None };
+        let at = quick.unwrap_or_else(|| {
+            g.parts.partition_point(|p| p[0].0 <= *key).max(1) - 1
+        });
+        group * FEW + at
+    }
+}
+
+/// The first keys of many parts, next to each other, so that a search for a part does not have to
+/// load something from each one that it asks. If there is only one part, this can be empty.
+///
+/// These are the same bits as in the parts, which still own the keys. So the list always stays
+/// empty for the rest of the world, and nothing in it ends. Only native programs have this, and only
+/// for keys for which `is_small` holds.
+struct Lows<K> {
+    all: Vec<K>,
+    len: usize,
+}
+
+/// Whether the same bits can be in two places. In a `Lock`, the value can change, and what was there
+/// before ends. Then the other place would hold something that is gone. But a `Lock` takes 16 bytes
+/// besides its value, so there is none with a value in something as small as this.
+fn is_small<K>() -> bool {
+    size_of::<K>() <= 16
+}
+
+impl<K> Lows<K> {
+    fn new() -> Lows<K> {
+        Lows { all: Vec::new(), len: 0 }
+    }
+
+    fn of<V>(parts: &[Vec<(K, V)>]) -> Lows<K> {
+        let mut out = Lows::new();
+        for (i, p) in parts.iter().enumerate() {
+            out.insert(i, &p[0].0);
+        }
+        out
+    }
+
+    /// Sets the key of a part that is there already.
+    fn set(&mut self, at: usize, key: &K) {
+        if host_native() && at < self.len {
+            unsafe { self.all.as_mut_ptr().add(at).write((key as *const K).read()) };
+        }
+    }
+
+    /// Makes a place for a new part.
+    fn insert(&mut self, at: usize, key: &K) {
+        if host_native() {
+            if !is_small::<K>() {
+                return;
+            }
+            assert(at <= self.len);
+            if self.len == self.all.capacity() {
+                let mut all: Vec<K> = Vec::with_capacity((2 * self.len).max(4));
+                let (from, to) = (self.all.as_ptr(), all.as_mut_ptr());
+                for i in 0..self.len {
+                    unsafe { to.add(i).write(from.add(i).read()) };
+                }
+                self.all = all;
+            }
+            let p = self.all.as_mut_ptr();
+            for i in (at..self.len).rev() {
+                unsafe { p.add(i + 1).write(p.add(i).read()) };
+            }
+            self.len += 1;
+            self.set(at, key);
+        }
+    }
+
+    fn remove(&mut self, at: usize) {
+        if host_native() && at < self.len {
+            let p = self.all.as_mut_ptr();
+            for i in at + 1..self.len {
+                unsafe { p.add(i - 1).write(p.add(i).read()) };
+            }
+            self.len -= 1;
+        }
+    }
+
+    fn shorten(&mut self, len: usize) {
+        self.len = self.len.min(len);
+    }
+}
+
+impl<K: Ord> Lows<K> {
+    /// The last part that starts with a key that is not larger, or the first part. Gives nothing if
+    /// the keys are not here.
+    fn find(&self, key: &K) -> Option<usize> {
+        if !is_small::<K>() {
+            return None;
+        }
+        let p = self.all.as_ptr();
+        let (mut at, mut n) = (0usize, self.len);
+        while n > 1 {
+            let half = n / 2;
+            // Both are below the length. There is no jump here, as nobody could guess it.
+            at = if *key < *unsafe { &*p.add(at.wrapping_add(half)) } {
+                at
+            } else {
+                at.wrapping_add(half)
+            };
+            n = n.wrapping_sub(half);
+        }
+        Some(at)
+    }
 }
 
 impl<K, V> BTreeMap<K, V> {
     pub fn new() -> BTreeMap<K, V> {
-        BTreeMap { parts: Vec::new(), len: 0 }
+        BTreeMap { parts: Parts::new(), len: 0 }
     }
 
     pub fn len(&self) -> usize {
@@ -982,7 +1238,7 @@ impl<K, V> BTreeMap<K, V> {
 
     /// The keys and values, the smallest key first.
     pub fn iter(&self) -> Sorted<K, V> {
-        between(&self.parts, (0, 0), (self.parts.len(), 0))
+        between(&self.parts, (0, 0), (self.parts.end(), 0))
     }
 
     pub fn keys(&self) -> SortedKeys<K, V> {
@@ -992,7 +1248,7 @@ impl<K, V> BTreeMap<K, V> {
     /// The keys in their order, and the values to change them.
     pub fn iter_mut(&mut self) -> Items<(&K, &mut V)> {
         let mut out = Vec::with_capacity(self.len);
-        for part in self.parts.iter_mut() {
+        for part in self.parts.groups.iter_mut().flat_map(|g| g.parts.iter_mut()) {
             for (k, v) in part.iter_mut() {
                 out.push((&*k, v));
             }
@@ -1016,13 +1272,13 @@ impl<K, V> BTreeMap<K, V> {
 
     /// The entry with the largest key.
     pub fn last(&self) -> Option<(&K, &V)> {
-        let (e, _) = self.parts.last()?.split_last()?;
+        let (e, _) = self.parts.part(self.parts.last()?).split_last()?;
         Some((&e.0, &e.1))
     }
 
     /// The keys and values themselves.
     pub fn into_entries(self) -> Vec<(K, V)> {
-        self.parts.into_iter().flatten().collect()
+        self.parts.groups.into_iter().flat_map(|g| g.parts).flatten().collect()
     }
 }
 
@@ -1036,18 +1292,13 @@ impl<K: Ord, V> BTreeMap<K, V> {
 
     /// The part and the place in it where a key is, or where it belongs.
     fn find(&self, key: &K) -> (usize, usize, bool) {
-        let part = self.parts.partition_point(|p| p[p.len() - 1].0 < *key);
-        if part == self.parts.len() {
-            // After all others, and so at the end of the last part.
-            return if part == 0 {
-                (0, 0, false)
-            } else {
-                (part - 1, self.parts[part - 1].len(), false)
-            };
+        if self.parts.is_empty() {
+            return (0, 0, false);
         }
-        let p = &self.parts[part];
-        let at = p.partition_point(|e| e.0 < *key);
-        (part, at, p[at].0 == *key)
+        let part = self.parts.find(key);
+        let p = self.parts.part(part);
+        let at = first_from(p, key);
+        (part, at, at < p.len() && p[at].0 == *key)
     }
 
     pub fn contains_key(&self, key: &K) -> bool {
@@ -1056,19 +1307,19 @@ impl<K: Ord, V> BTreeMap<K, V> {
 
     pub fn get(&self, key: &K) -> Option<&V> from self {
         let (part, at, found) = self.find(key);
-        if found { Some(&self.parts[part][at].1) } else { None }
+        if found { Some(&self.parts.part(part)[at].1) } else { None }
     }
 
     pub fn get_mut(&mut self, key: &K) -> Option<&mut V> from self {
         let (part, at, found) = self.find(key);
-        if found { Some(&mut self.parts[part][at].1) } else { None }
+        if found { Some(&mut self.parts.part_mut(part)[at].1) } else { None }
     }
 
     /// Sets the value of a key, and returns the one that it had.
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
         let (part, at, found) = self.find(&key);
         if found {
-            return Some(replace(&mut self.parts[part][at].1, value));
+            return Some(replace(&mut self.parts.part_mut(part)[at].1, value));
         }
         self.add(part, at, key, value);
         None
@@ -1078,25 +1329,34 @@ impl<K: Ord, V> BTreeMap<K, V> {
     fn add(&mut self, part: usize, at: usize, key: K, value: V) -> (usize, usize) {
         self.len += 1;
         if self.parts.is_empty() {
-            self.parts.push(Vec::new());
+            self.parts.push(Vec::from([(key, value)]));
+            return (0, 0);
         }
-        let p = &mut self.parts[part];
-        p.insert(at, (key, value));
-        if p.len() <= MOST {
-            return (part, at);
+        let (mut part, mut at) = (part, at);
+        if self.parts.part(part).len() == MOST {
+            // The new part gets all its room at once.
+            let mut rest = Vec::with_capacity(MOST);
+            if at == MOST && self.parts.next(part) == self.parts.end() {
+                // Keys that come in order leave full parts behind.
+                rest.push((key, value));
+                return (self.parts.insert_after(part, rest).1, 0);
+            }
+            rest.append(&mut self.parts.part_mut(part).split_off(MOST / 2));
+            let (low, high) = self.parts.insert_after(part, rest);
+            (part, at) = if at <= MOST / 2 { (low, at) } else { (high, at - MOST / 2) };
         }
-        // Keys that come in order leave full parts behind.
-        let cut = if at == MOST { MOST } else { MOST / 2 };
-        let rest = p.split_off(cut);
-        self.parts.insert(part + 1, rest);
-        if at < cut { (part, at) } else { (part + 1, at - cut) }
+        if at == 0 {
+            self.parts.starts_with(part, &key);
+        }
+        self.parts.part_mut(part).insert(at, (key, value));
+        (part, at)
     }
 
     /// The value of a key. If it has none yet, it gets what `f` gives.
     pub fn get_or_insert_with<F: FnOnce() -> V>(&mut self, key: K, f: F) -> &mut V from self {
         let (part, at, found) = self.find(&key);
         let (part, at) = if found { (part, at) } else { self.add(part, at, key, f()) };
-        &mut self.parts[part][at].1
+        &mut self.parts.part_mut(part)[at].1
     }
 
     /// The place of a key, to fill it if it is empty: `m.entry(k).or_insert(0)`.
@@ -1119,14 +1379,24 @@ impl<K: Ord, V> BTreeMap<K, V> {
     }
 
     fn take_at(&mut self, part: usize, at: usize) -> (K, V) {
-        let e = self.parts[part].remove(at);
+        let p = self.parts.part_mut(part);
+        let e = p.remove(at);
+        let n = p.len();
         self.len -= 1;
-        let n = self.parts[part].len();
         if n == 0 {
-            self.parts.remove(part);
-        } else if part + 1 < self.parts.len() && n + self.parts[part + 1].len() <= MOST / 2 {
-            let mut next = self.parts.remove(part + 1);
-            self.parts[part].append(&mut next);
+            self.parts.remove_empty(part);
+            return e;
+        }
+        if at == 0 {
+            self.parts.starts_with_own(part);
+        }
+        // The next one joins this, if both are in the same group.
+        let group = &mut self.parts.groups[part / FEW];
+        let after = part % FEW + 1;
+        if after < group.parts.len() && n + group.parts[after].len() <= MOST / 2 {
+            let mut next = group.parts.remove(after);
+            group.lows.remove(after);
+            self.parts.part_mut(part).append(&mut next);
         }
         e
     }
@@ -1136,29 +1406,20 @@ impl<K: Ord, V> BTreeMap<K, V> {
         if self.len == 0 {
             return None;
         }
-        self.len -= 1;
-        let e = self.parts[0].remove(0);
-        if self.parts[0].is_empty() {
-            self.parts.remove(0);
-        }
-        Some(e)
+        Some(self.take_at(0, 0))
     }
 
     /// Takes the entry with the largest key out.
     pub fn pop_last(&mut self) -> Option<(K, V)> {
-        let last = self.parts.last_mut()?;
-        let e = last.pop();
-        if last.is_empty() {
-            self.parts.pop();
-        }
-        self.len -= 1;
-        e
+        let part = self.parts.last()?;
+        Some(self.take_at(part, self.parts.part(part).len() - 1))
     }
 
     /// Keeps the entries for which `f` holds.
     pub fn retain<F: FnMut(&K, &V) -> bool>(&mut self, mut f: F) {
         self.len = 0;
-        for mut p in replace(&mut self.parts, Vec::new()) {
+        let all = replace(&mut self.parts, Parts::new());
+        for mut p in all.groups.into_iter().flat_map(|g| g.parts) {
             p.retain(|e| f(&e.0, &e.1));
             if !p.is_empty() {
                 self.len += p.len();
@@ -1183,10 +1444,10 @@ impl<K: Ord, V> BTreeMap<K, V> {
     fn place(&self, key: &K, after: bool) -> (usize, usize) {
         let (part, at, found) = self.find(key);
         let at = if after && found { at + 1 } else { at };
-        if part == self.parts.len() {
-            (part, 0)
-        } else if at == self.parts[part].len() {
-            (part + 1, 0)
+        if self.parts.is_empty() {
+            (0, 0)
+        } else if at == self.parts.part(part).len() {
+            (self.parts.next(part), 0)
         } else {
             (part, at)
         }
@@ -1195,18 +1456,16 @@ impl<K: Ord, V> BTreeMap<K, V> {
     /// The entries whose keys are not smaller than `key`, in their order.
     pub fn starting_at(&self, key: &K) -> Sorted<K, V> from self {
         let (part, at) = self.place(key, false);
-        between(&self.parts, (part, at), (self.parts.len(), 0))
+        between(&self.parts, (part, at), (self.parts.end(), 0))
     }
 
     /// The entry with the largest key that is smaller than `key`.
     pub fn last_before(&self, key: &K) -> Option<(&K, &V)> from self {
         let (part, at, _) = self.find(key);
         let e = if at > 0 {
-            &self.parts[part][at - 1]
-        } else if part > 0 {
-            self.parts[part - 1].last()?
+            &self.parts.part(part)[at - 1]
         } else {
-            return None;
+            self.parts.part(self.parts.before(part)?).last()?
         };
         Some((&e.0, &e.1))
     }
@@ -1266,7 +1525,11 @@ impl<K: Ord, V> BTreeMap<K, V> {
     pub fn range_mut<R: KeyRange<K>>(&mut self, keys: R) -> Items<(&K, &mut V)> from self {
         let (from, end) = self.places(keys);
         let mut out = Vec::new();
-        for (i, part) in self.parts.iter_mut().enumerate() {
+        let groups = self.parts.groups.iter_mut().enumerate();
+        for (i, part) in groups.flat_map(|g| {
+            let group = g.0;
+            g.1.parts.iter_mut().enumerate().map(move |p| (group * FEW + p.0, p.1))
+        }) {
             if i < from.0 || i > end.0 {
                 continue;
             }
@@ -1290,10 +1553,30 @@ impl<K: Ord, V> BTreeMap<K, V> {
         let to = match end {
             Bound::Included(key) => self.place(&key, true),
             Bound::Excluded(key) => self.place(&key, false),
-            Bound::Unbounded => (self.parts.len(), 0),
+            Bound::Unbounded => (self.parts.end(), 0),
         };
         (from, to)
     }
+}
+
+/// Where the first entry is whose key is not smaller than `key`.
+fn first_from<K: Ord, V>(part: &[(K, V)], key: &K) -> usize {
+    if host_native() && !part.is_empty() {
+        let p = part.as_ptr();
+        let (mut at, mut n) = (0usize, part.len());
+        while n > 1 {
+            let half = n / 2;
+            // Both are below the length. There is no jump here, as nobody could guess it.
+            at = if unsafe { &*p.add(at.wrapping_add(half)) }.0 < *key {
+                at.wrapping_add(half)
+            } else {
+                at
+            };
+            n = n.wrapping_sub(half);
+        }
+        return if unsafe { &*p.add(at) }.0 < *key { at.wrapping_add(1) } else { at };
+    }
+    part.partition_point(|e| e.0 < *key)
 }
 
 /// What `BTreeMap::entry` gives.
@@ -1324,20 +1607,20 @@ pub mod btree_map {
     impl<K: Ord, V> OccupiedEntry<K, V> {
         /// The key that the map has.
         pub fn key(&self) -> &K {
-            &self.map.parts[self.part][self.at].0
+            &self.map.parts.part(self.part)[self.at].0
         }
 
         pub fn get(&self) -> &V {
-            &self.map.parts[self.part][self.at].1
+            &self.map.parts.part(self.part)[self.at].1
         }
 
         pub fn get_mut(&mut self) -> &mut V {
-            &mut self.map.parts[self.part][self.at].1
+            &mut self.map.parts.part_mut(self.part)[self.at].1
         }
 
         /// The value, for as long as the map is borrowed.
         pub fn into_mut(self) -> &mut V {
-            &mut self.map.parts[self.part][self.at].1
+            &mut self.map.parts.part_mut(self.part)[self.at].1
         }
 
         /// Sets the value, and returns the one that was there.
@@ -1367,7 +1650,7 @@ pub mod btree_map {
         /// Puts a value in, and returns the place where it is.
         pub fn insert(self, value: V) -> &mut V {
             let (part, at) = self.map.add(self.part, self.at, self.key, value);
-            &mut self.map.parts[part][at].1
+            &mut self.map.parts.part_mut(part)[at].1
         }
     }
 
@@ -1458,7 +1741,11 @@ impl<K, V> Default for BTreeMap<K, V> {
 
 impl<K: Clone, V: Clone> Clone for BTreeMap<K, V> {
     fn clone(&self) -> BTreeMap<K, V> {
-        BTreeMap { parts: self.parts.clone(), len: self.len }
+        let mut out = BTreeMap { parts: Parts::new(), len: self.len };
+        for p in self.parts.groups.iter().flat_map(|g| g.parts.iter()) {
+            out.parts.push(p.clone());
+        }
+        out
     }
 }
 
@@ -1504,7 +1791,7 @@ impl<K, V> IntoIterator for &mut BTreeMap<K, V> {
 
 #[derive(Clone)]
 pub struct Sorted<K, V> {
-    parts: &Vec<Vec<(K, V)>>,
+    parts: &Parts<K, V>,
     part: usize,
     /// The entries of this part that belong to it, and the place of the next one there.
     now: Option<&[(K, V)]>,
@@ -1515,15 +1802,12 @@ pub struct Sorted<K, V> {
 }
 
 /// The entries from one place up to another one.
-fn between<
-    K,
-    V,
->(parts: &Vec<Vec<(K, V)>>, from: (usize, usize), end: (usize, usize)) -> Sorted<K, V> {
+fn between<K, V>(parts: &Parts<K, V>, from: (usize, usize), end: (usize, usize)) -> Sorted<K, V> {
     let ((part, at), (to, to_at)) = (from, end);
     if part > to || part == to && at >= to_at {
         return Sorted { parts, part: to, now: None, at: 0, to, to_at: 0 };
     }
-    let now = if part < to { &parts[part][..] } else { &parts[to][..to_at] };
+    let now = if part < to { &parts.part(part)[..] } else { &parts.part(to)[..to_at] };
     Sorted { parts, part, now: Some(now), at, to, to_at }
 }
 
@@ -1531,13 +1815,13 @@ impl<K, V> Sorted<K, V> {
     /// Goes on to the next part, if there is one.
     fn go_on(&mut self) -> bool {
         let parts = self.parts;
-        if self.part >= self.to || self.part + 1 == self.to && self.to_at == 0 {
+        if self.part >= self.to || parts.next(self.part) == self.to && self.to_at == 0 {
             return false;
         }
-        self.part += 1;
+        self.part = parts.next(self.part);
         self.at = 0;
-        let end = if self.part < self.to { parts[self.part].len() } else { self.to_at };
-        self.now = Some(&parts[self.part][..end]);
+        let end = if self.part < self.to { parts.part(self.part).len() } else { self.to_at };
+        self.now = Some(&parts.groups[self.part / FEW].parts[self.part % FEW][..end]);
         true
     }
 }
@@ -1568,17 +1852,17 @@ impl<K, V> DoubleEndedIterator for Sorted<K, V> {
             if self.part >= self.to {
                 return None;
             }
-            self.to -= 1;
-            self.to_at = parts[self.to].len();
+            self.to = parts.before(self.to)?;
+            self.to_at = parts.part(self.to).len();
         }
         if self.part == self.to && self.at >= self.to_at {
             return None;
         }
         self.to_at -= 1;
         if self.part == self.to {
-            self.now = Some(&parts[self.to][..self.to_at]);
+            self.now = Some(&parts.groups[self.to / FEW].parts[self.to % FEW][..self.to_at]);
         }
-        let e = &parts[self.to][self.to_at];
+        let e = &parts.part(self.to)[self.to_at];
         Some((&e.0, &e.1))
     }
 }
@@ -1589,7 +1873,11 @@ impl<K, V> ExactSizeIterator for Sorted<K, V> {
         if self.part >= self.to {
             return here;
         }
-        let whole: usize = self.parts[self.part + 1..self.to].iter().map(|p| p.len()).sum();
+        let (mut whole, mut part) = (0, self.parts.next(self.part));
+        while part < self.to {
+            whole += self.parts.part(part).len();
+            part = self.parts.next(part);
+        }
         here + whole + self.to_at
     }
 }
@@ -1845,13 +2133,15 @@ impl<T> IntoIterator for &BTreeSet<T> {
 /// The items stand in `slots` from `first` on, and go on at the start after the end.
 pub struct VecDeque<T> {
     slots: Vec<Option<T>>,
+    /// Where the end is. The slots before it that nothing came to yet are not there.
+    size: usize,
     first: usize,
     len: usize,
 }
 
 impl<T> VecDeque<T> {
     pub fn new() -> VecDeque<T> {
-        VecDeque { slots: Vec::new(), first: 0, len: 0 }
+        VecDeque { slots: Vec::new(), size: 0, first: 0, len: 0 }
     }
 
     /// The same as `new`. Room is made when it is needed.
@@ -1881,7 +2171,7 @@ impl<T> VecDeque<T> {
 
     fn slot(&self, i: usize) -> usize {
         let at = self.first.wrapping_add(i);
-        let n = self.slots.len();
+        let n = self.size;
         if at < n { at } else { at.wrapping_sub(n) }
     }
 
@@ -1895,18 +2185,26 @@ impl<T> VecDeque<T> {
 
     /// Makes sure that one more item fits.
     fn grow(&mut self) {
-        if self.len < self.slots.len() {
+        if self.len < self.size {
             return;
         }
         // Those before the first one come after the last one now.
-        let n = self.len;
-        self.slots.reserve(n.max(4));
+        self.size = (2 * self.len).max(4);
+        self.slots.reserve(self.size - self.slots.len());
+        if host_native() && self.first <= self.slots.len() {
+            let (p, n) = (self.slots.as_mut_ptr(), self.slots.len());
+            for i in 0..self.first {
+                unsafe {
+                    p.add(n + i).write(p.add(i).read());
+                    p.add(i).write(None);
+                }
+            }
+            unsafe { set_len(&mut self.slots, n + self.first) };
+            return;
+        }
         for i in 0..self.first {
             let x = self.slots[i].take();
             self.slots.push(x);
-        }
-        for _ in self.first..n.max(4) {
-            self.slots.push(None);
         }
     }
 
@@ -1914,13 +2212,20 @@ impl<T> VecDeque<T> {
         self.grow();
         // There is room for more than `len` items.
         let at = self.slot(self.len);
-        *self.room(at) = Some(x);
+        if at == self.slots.len() {
+            self.slots.push(Some(x));
+        } else {
+            *self.room(at) = Some(x);
+        }
         self.len += 1;
     }
 
     pub fn push_front(&mut self, x: T) {
         self.grow();
-        self.first = if self.first == 0 { self.slots.len() - 1 } else { self.first - 1 };
+        self.first = if self.first == 0 { self.size - 1 } else { self.first - 1 };
+        while self.slots.len() <= self.first {
+            self.slots.push(None);
+        }
         self.slots[self.first] = Some(x);
         self.len += 1;
     }
@@ -1978,7 +2283,7 @@ impl<T> VecDeque<T> {
     /// The items from one position up to another one.
     fn between(&self, from: usize, to: usize) -> Queued<T> {
         // How many stand in `slots` before these go on at the start.
-        let before = self.slots.len() - self.first;
+        let before = self.size - self.first;
         let (a, b) = (from.min(before), to.min(before));
         let now = &self.slots[self.first + a..self.first + b];
         Queued { now, at: 0, later: &self.slots[from - a..to - b] }
@@ -2173,7 +2478,7 @@ impl<T> Default for VecDeque<T> {
 
 impl<T: Clone> Clone for VecDeque<T> {
     fn clone(&self) -> VecDeque<T> {
-        VecDeque { slots: self.slots.clone(), first: self.first, len: self.len }
+        VecDeque { slots: self.slots.clone(), size: self.size, first: self.first, len: self.len }
     }
 }
 
@@ -2781,8 +3086,8 @@ impl<K: Ord, V> BTreeMap<K, V> {
         if self.len == 0 {
             return None;
         }
-        let part = self.parts.len() - 1;
-        let at = self.parts[part].len() - 1;
+        let part = self.parts.last()?;
+        let at = self.parts.part(part).len() - 1;
         Some(btree_map::OccupiedEntry { map: self, part, at })
     }
 
@@ -2792,7 +3097,7 @@ impl<K: Ord, V> BTreeMap<K, V> {
         if !found {
             return None;
         }
-        let e = &self.parts[part][at];
+        let e = &self.parts.part(part)[at];
         Some((&e.0, &e.1))
     }
 
@@ -2867,6 +3172,7 @@ impl<T> VecDeque<T> {
         }
         self.first = 0;
         self.len = items.len();
+        self.size = self.len;
         self.slots = items;
     }
 
@@ -2913,14 +3219,12 @@ impl<T> VecDeque<T> {
 
     /// Makes room for more items.
     pub fn reserve(&mut self, more: usize) {
-        if self.len + more <= self.slots.len() {
+        if self.len + more <= self.size {
             return;
         }
         self.in_order();
         self.slots.reserve(more);
-        for _ in 0..more {
-            self.slots.push(None);
-        }
+        self.size += more;
     }
 
     /// Removes an item, and puts the last one in its place.
