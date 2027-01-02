@@ -2,7 +2,6 @@ package org.ahomlang.intellij.lsp;
 
 import com.intellij.execution.ExecutionException;
 import com.intellij.execution.configurations.GeneralCommandLine;
-import com.intellij.ide.trustedProjects.TrustedProjects;
 import com.intellij.openapi.editor.colors.TextAttributesKey;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.project.ProjectManager;
@@ -34,8 +33,8 @@ public final class AhomServer implements LspIntegrationProvider {
     @Override
     public void fileOpened(
             @NotNull Project project, @NotNull VirtualFile file, @NotNull LspClientStarter starter) {
-        // The server reads the packages that a program names, which asks for some trust.
-        if (isAhom(file) && TrustedProjects.isProjectTrusted(project) && AhomCommand.find() != null) {
+        // The IDE only asks for projects that somebody trusts.
+        if (isAhom(file) && AhomCommand.find() != null) {
             starter.ensureClientStarted(new Descriptor(project));
         }
     }

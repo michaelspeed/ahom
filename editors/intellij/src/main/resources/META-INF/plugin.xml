@@ -40,8 +40,10 @@
         implementationClass="org.jetbrains.plugins.textmate.language.syntax.highlighting.TextMateEditorHighlighterProvider"/>
     <lang.syntaxHighlighterFactory language="Ahom"
         implementationClass="org.jetbrains.plugins.textmate.language.syntax.highlighting.TextMateSyntaxHighlighterFactory"/>
-    <braceMatcher filetype="Ahom" implementationClass="org.jetbrains.plugins.textmate.editor.TextMateBraceMatcher"/>
+    <braceMatcher filetype="Ahom" implementationClass="org.ahomlang.intellij.lang.AhomBraces"/>
     <quoteHandler fileType="Ahom" className="org.ahomlang.intellij.lang.AhomQuotes"/>
+    <typedHandler implementation="org.ahomlang.intellij.lang.AhomClosing"/>
+    <enterBetweenBracesDelegate language="Ahom" implementationClass="org.ahomlang.intellij.lang.AhomBetween"/>
     <lang.commenter language="Ahom" implementationClass="org.ahomlang.intellij.lang.AhomCommenter"/>
     <lang.foldingBuilder language="Ahom" implementationClass="org.ahomlang.intellij.lang.AhomFolding"/>
     <lineIndentProvider implementation="org.ahomlang.intellij.lang.AhomIndent"/>

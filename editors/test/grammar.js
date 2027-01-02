@@ -13,7 +13,7 @@ const { Registry, parseRawGrammar, INITIAL } = from("vscode-textmate");
 
 const GRAMMAR = path.join(__dirname, "../vscode/syntaxes/ahom.tmLanguage.json");
 
-// A line, and for some of its parts a piece of the scope that they need. `-` means none of its own.
+// A line, and for some of its parts a piece of the scope that they need. `-` means an ordinary name.
 const SAMPLES = [
   ['println("a {x:>5} {{b}} {y.z:?}");', [["x", "embedded"], [":>5", "format"], ["{{", "escape"], ["b", "string"], [":?", "format"]]],
   ['"{if a { "q" } else { m::<u8>() }:02x} end"', [["if", "keyword"], ["q", "string.quoted"], [":02x", "format"], [" end", "string"]]],
@@ -108,7 +108,7 @@ function samples(grammar) {
       const found = at(tokens, column).scopes;
       const fits =
         scope === "-"
-          ? kind(found) === "code"
+          ? found.at(-1) === "variable.other.ahom"
           : found.slice(1).some((s) => s.includes(scope)) && at(tokens, column + part.length - 1).scopes.slice(1).some((s) => s.includes(scope));
       if (!fits) {
         bad++;

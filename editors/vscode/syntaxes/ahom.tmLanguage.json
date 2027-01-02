@@ -36,11 +36,11 @@
       "begin": "(#)(\\[)\\s*([\\p{L}_][\\p{L}\\p{N}_]*(?:::[\\p{L}_][\\p{L}\\p{N}_]*)*)?",
       "beginCaptures": {
         "1": { "name": "punctuation.definition.attribute.ahom" },
-        "2": { "name": "punctuation.brackets.attribute.ahom" },
+        "2": { "name": "punctuation.brackets.square.begin.ahom" },
         "3": { "name": "entity.other.attribute-name.ahom" }
       },
       "end": "\\]",
-      "endCaptures": { "0": { "name": "punctuation.brackets.attribute.ahom" } },
+      "endCaptures": { "0": { "name": "punctuation.brackets.square.end.ahom" } },
       "patterns": [
         { "include": "#comments" },
         { "include": "#strings" },
@@ -118,17 +118,23 @@
     },
     "curly": {
       "begin": "\\{",
+      "beginCaptures": { "0": { "name": "punctuation.brackets.curly.begin.ahom" } },
       "end": "\\}",
+      "endCaptures": { "0": { "name": "punctuation.brackets.curly.end.ahom" } },
       "patterns": [{ "include": "#nested" }, { "include": "#code" }]
     },
     "round": {
       "begin": "\\(",
+      "beginCaptures": { "0": { "name": "punctuation.brackets.round.begin.ahom" } },
       "end": "\\)",
+      "endCaptures": { "0": { "name": "punctuation.brackets.round.end.ahom" } },
       "patterns": [{ "include": "#nested" }, { "include": "#code" }]
     },
     "square": {
       "begin": "\\[",
+      "beginCaptures": { "0": { "name": "punctuation.brackets.square.begin.ahom" } },
       "end": "\\]",
+      "endCaptures": { "0": { "name": "punctuation.brackets.square.end.ahom" } },
       "patterns": [{ "include": "#nested" }, { "include": "#code" }]
     },
     "numbers": {
@@ -218,7 +224,7 @@
     },
     "words": {
       "patterns": [
-        { "comment": "a reserved word as a name", "match": "\\br#[\\p{L}_][\\p{L}\\p{N}_]*" },
+        { "comment": "a reserved word as a name", "name": "variable.other.ahom", "match": "\\br#[\\p{L}_][\\p{L}\\p{N}_]*" },
         { "name": "constant.language.ahom", "match": "(?<![\\p{L}\\p{N}_])(?:true|false)(?![\\p{L}\\p{N}_])" },
         {
           "name": "variable.language.ahom",
@@ -297,7 +303,7 @@
             "2": { "name": "keyword.operator.path.ahom" }
           }
         },
-        { "comment": "other names", "match": "[\\p{L}_][\\p{L}\\p{N}_]*" }
+        { "comment": "other names", "name": "variable.other.ahom", "match": "[\\p{L}_][\\p{L}\\p{N}_]*" }
       ]
     },
     "operators": {
@@ -317,7 +323,12 @@
         { "name": "punctuation.terminator.ahom", "match": ";" },
         { "name": "punctuation.separator.ahom", "match": "[,:]" },
         { "name": "punctuation.accessor.ahom", "match": "\\." },
-        { "name": "punctuation.brackets.ahom", "match": "[(){}\\[\\]]" }
+        { "name": "punctuation.brackets.curly.begin.ahom", "match": "\\{" },
+        { "name": "punctuation.brackets.curly.end.ahom", "match": "\\}" },
+        { "name": "punctuation.brackets.round.begin.ahom", "match": "\\(" },
+        { "name": "punctuation.brackets.round.end.ahom", "match": "\\)" },
+        { "name": "punctuation.brackets.square.begin.ahom", "match": "\\[" },
+        { "name": "punctuation.brackets.square.end.ahom", "match": "\\]" }
       ]
     }
   }
