@@ -6,30 +6,43 @@ pub fn part<T>(list: &[T], range: Range<usize>) -> Option<&[T]> {
     if from <= to && to <= list.len() { Some(&list[from..to]) } else { None }
 }
 
+/// How items are compared while they are sorted.
+struct Order<L, P> {
+    /// Whether the first one belongs before the second one.
+    less: L,
+    /// Moves the items below the one at this place to the front, or those that are not above it, and
+    /// gives their number.
+    part: P,
+}
+
 /// Sorts a list. Items move as they are in memory. One with long sorted parts is put together from
 /// these, and any other one is divided again and again.
-fn sort_items<T, F: FnMut(&T, &T) -> bool>(list: &mut [T], less: F) {
-    let mut less = less;
+fn sort_items<
+    T,
+    L: FnMut(&T, &T) -> bool,
+    P: FnMut(*mut T, *mut T, usize, usize, bool) -> usize,
+>(list: &mut [T], order: Order<L, P>) {
+    let mut order = order;
     let n = list.len();
     let p = list.as_mut_ptr();
     if n <= SHORT {
-        return unsafe { sort_short(p, n, &mut less) };
+        return unsafe { sort_short(p, n, &mut order) };
     }
     // It owns no items, only room for them.
     let mut spare: Vec<T> = Vec::with_capacity(n.max(2 * SMALL));
     let other = spare.as_mut_ptr();
     // Large items are better not moved often.
     let mut breaks = 0;
-    if size_of::<T>() <= 16 {
+    if size_of::<T>() <= 64 {
         for i in 1..n {
-            breaks += less(unsafe { &*p.add(i) }, unsafe { &*p.add(i - 1) }) as usize;
+            breaks += (order.less)(unsafe { &*p.add(i) }, unsafe { &*p.add(i - 1) }) as usize;
         }
     }
     unsafe {
         if breaks < n / 16 {
-            sort_runs(p, other, n, &mut less);
+            sort_runs(p, other, n, &mut order);
         } else {
-            divide(p, other, n, 2 * n.ilog2(), &mut less);
+            divide(p, other, n, 2 * n.ilog2(), &mut order);
         }
     }
 }
@@ -40,8 +53,17 @@ const SHORT: usize = 16;
 /// Lists with so many small items are sorted by putting small groups together.
 const SMALL: usize = 32;
 
-/// Copies items as they are in memory.
+extern "C" {
+    fn memmove(to: *mut u8, from: *const u8, n: usize) -> *mut u8;
+}
+
+/// Copies items as they are in memory. Both places may overlap.
 unsafe fn copy_items<T>(from: *const T, to: *mut T, n: usize) {
+    unsafe { memmove(to as *mut u8, from as *const u8, n.wrapping_mul(size_of::<T>())) };
+}
+
+/// The same for what are mostly few items, each of them by itself.
+unsafe fn copy_few<T>(from: *const T, to: *mut T, n: usize) {
     unsafe {
         let mut i: usize = 0;
         while i.wrapping_add(4) <= n {
@@ -64,20 +86,24 @@ fn either(first: usize, a: usize, b: usize) -> usize {
 }
 
 /// Puts four items of `from` into `to` in their order.
-unsafe fn sort_four<T, F: FnMut(&T, &T) -> bool>(from: *const T, to: *mut T, less: &mut F) {
+unsafe fn sort_four<
+    T,
+    L: FnMut(&T, &T) -> bool,
+    P: FnMut(*mut T, *mut T, usize, usize, bool) -> usize,
+>(from: *const T, to: *mut T, order: &mut Order<L, P>) {
     unsafe {
         // First two pairs, then the least and the largest one, then the two that are left.
-        let one = less(&*from.add(1), &*from) as usize;
-        let two = less(&*from.add(3), &*from.add(2)) as usize;
+        let one = (order.less)(&*from.add(1), &*from) as usize;
+        let two = (order.less)(&*from.add(3), &*from.add(2)) as usize;
         let (a, b) = (one, one ^ 1);
         let (c, d) = (2usize.wrapping_add(two), 3usize.wrapping_sub(two));
-        let three = less(&*from.add(c), &*from.add(a)) as usize;
-        let four = less(&*from.add(d), &*from.add(b)) as usize;
+        let three = (order.less)(&*from.add(c), &*from.add(a)) as usize;
+        let four = (order.less)(&*from.add(d), &*from.add(b)) as usize;
         let least = either(three, c, a);
         let largest = either(four, b, d);
         let left = either(three, a, either(four, c, b));
         let right = either(four, d, either(three, b, c));
-        let five = less(&*from.add(right), &*from.add(left)) as usize;
+        let five = (order.less)(&*from.add(right), &*from.add(left)) as usize;
         to.write(from.add(least).read());
         to.add(1).write(from.add(either(five, right, left)).read());
         to.add(2).write(from.add(either(five, left, right)).read());
@@ -88,19 +114,20 @@ unsafe fn sort_four<T, F: FnMut(&T, &T) -> bool>(from: *const T, to: *mut T, les
 /// Puts the two sorted halves of `from` together in `to`, from both ends at the same time.
 unsafe fn merge_halves<
     T,
-    F: FnMut(&T, &T) -> bool,
->(from: *const T, to: *mut T, n: usize, less: &mut F) {
+    L: FnMut(&T, &T) -> bool,
+    P: FnMut(*mut T, *mut T, usize, usize, bool) -> usize,
+>(from: *const T, to: *mut T, n: usize, order: &mut Order<L, P>) {
     unsafe {
         let half = n / 2;
         let (mut a, mut b, mut at) = (0usize, half, 0usize);
         let (mut x, mut y, mut end) = (half.wrapping_sub(1), n.wrapping_sub(1), n.wrapping_sub(1));
         while at < half {
-            let second = less(&*from.add(b), &*from.add(a)) as usize;
+            let second = (order.less)(&*from.add(b), &*from.add(a)) as usize;
             to.add(at).write(from.add(either(second, b, a)).read());
             b = b.wrapping_add(second);
             a = a.wrapping_add(1).wrapping_sub(second);
             at = at.wrapping_add(1);
-            let first = less(&*from.add(y), &*from.add(x)) as usize;
+            let first = (order.less)(&*from.add(y), &*from.add(x)) as usize;
             to.add(end).write(from.add(either(first, x, y)).read());
             x = x.wrapping_sub(first);
             y = y.wrapping_sub(1).wrapping_add(first);
@@ -115,7 +142,7 @@ unsafe fn merge_halves<
         // With an order that contradicts itself, both ends may have taken the same item. Then all
         // of them stay as they are.
         if a != x.wrapping_add(1) || b != y.wrapping_add(1) {
-            copy_items(from, to, n);
+            copy_few(from, to, n);
         }
     }
 }
@@ -123,10 +150,11 @@ unsafe fn merge_halves<
 /// Sorts up to `SMALL` items. `spare` has room for twice as many.
 unsafe fn sort_small<
     T,
-    F: FnMut(&T, &T) -> bool,
->(p: *mut T, spare: *mut T, n: usize, less: &mut F) {
+    L: FnMut(&T, &T) -> bool,
+    P: FnMut(*mut T, *mut T, usize, usize, bool) -> usize,
+>(p: *mut T, spare: *mut T, n: usize, order: &mut Order<L, P>) {
     if n < 8 {
-        return unsafe { sort_short(p, n, less) };
+        return unsafe { sort_short(p, n, order) };
     }
     unsafe {
         let half = n / 2;
@@ -136,18 +164,18 @@ unsafe fn sort_small<
             let mut done: usize = 4;
             if n >= 16 {
                 let other = spare.add(n);
-                sort_four(from, other, less);
-                sort_four(from.add(4), other.add(4), less);
-                merge_halves(other, to, 8, less);
+                sort_four(from, other, order);
+                sort_four(from.add(4), other.add(4), order);
+                merge_halves(other, to, 8, order);
                 done = 8;
             } else {
-                sort_four(from, to, less);
+                sort_four(from, to, order);
             }
             while done < size {
                 // Each of the others moves to its place.
                 let x = from.add(done);
                 let mut j = done;
-                while j > 0 && less(&*x, &*to.add(j.wrapping_sub(1))) {
+                while j > 0 && (order.less)(&*x, &*to.add(j.wrapping_sub(1))) {
                     to.add(j).write(to.add(j.wrapping_sub(1)).read());
                     j = j.wrapping_sub(1);
                 }
@@ -155,16 +183,22 @@ unsafe fn sort_small<
                 done = done.wrapping_add(1);
             }
         }
-        merge_halves(spare, p, n, less);
+        // A panic in a comparison must find every item in the list, so that one is written last.
+        merge_halves(spare, spare.add(n), n, order);
+        copy_items(spare.add(n), p, n);
     }
 }
 
-unsafe fn sort_short<T, F: FnMut(&T, &T) -> bool>(p: *mut T, n: usize, less: &mut F) {
+unsafe fn sort_short<
+    T,
+    L: FnMut(&T, &T) -> bool,
+    P: FnMut(*mut T, *mut T, usize, usize, bool) -> usize,
+>(p: *mut T, n: usize, order: &mut Order<L, P>) {
     unsafe {
         for i in 1..n {
             let at = p.add(i);
             let mut j = i;
-            while j > 0 && less(&*at, &*p.add(j - 1)) {
+            while j > 0 && (order.less)(&*at, &*p.add(j - 1)) {
                 j -= 1;
             }
             if j < i {
@@ -182,44 +216,51 @@ unsafe fn sort_short<T, F: FnMut(&T, &T) -> bool>(p: *mut T, n: usize, less: &mu
 /// items keep their order. After too many bad choices, this leaves the rest to `sort_runs`.
 unsafe fn divide<
     T,
-    F: FnMut(&T, &T) -> bool,
->(p: *mut T, spare: *mut T, n: usize, tries: u32, less: &mut F) {
+    L: FnMut(&T, &T) -> bool,
+    P: FnMut(*mut T, *mut T, usize, usize, bool) -> usize,
+>(p: *mut T, spare: *mut T, n: usize, tries: u32, order: &mut Order<L, P>) {
     let (mut p, mut n, mut tries) = (p, n, tries);
-    let small = size_of::<T>() <= 24;
+    // Both ends of two halves may look at the same item, whose comparison could change what it owns. A
+    // `Lock` is larger than this.
+    let small = size_of::<T>() <= 16;
     let most = if small { SMALL } else { SHORT };
     unsafe {
         while n > most {
             if tries == 0 {
-                return sort_runs(p, spare, n, less);
+                return sort_runs(p, spare, n, order);
             }
             tries -= 1;
-            let middle = &*p.add(pick(p, n, less));
-            let mut low = part_by(p, spare, n, |x| less(x, middle));
+            let middle = pick(p, n, order);
+            let mut low = (order.part)(p, spare, n, middle, false);
             if low == 0 {
                 // It is the least one. So are all that are equal to it, which are done then.
-                let middle = &*p.add(pick(p, n, less));
-                low = part_by(p, spare, n, |x| !less(middle, x));
+                let middle = pick(p, n, order);
+                low = (order.part)(p, spare, n, middle, true);
             } else {
-                divide(p, spare, low, tries, less);
+                divide(p, spare, low, tries, order);
             }
             p = p.add(low);
             n -= low;
         }
         if small {
-            sort_small(p, spare, n, less);
+            sort_small(p, spare, n, order);
         } else {
-            sort_short(p, n, less);
+            sort_short(p, n, order);
         }
     }
 }
 
 /// The place of an item that is probably near the middle.
-unsafe fn pick<T, F: FnMut(&T, &T) -> bool>(p: *mut T, n: usize, less: &mut F) -> usize {
+unsafe fn pick<
+    T,
+    L: FnMut(&T, &T) -> bool,
+    P: FnMut(*mut T, *mut T, usize, usize, bool) -> usize,
+>(p: *mut T, n: usize, order: &mut Order<L, P>) -> usize {
     let mut of = |a: usize, b: usize, c: usize| unsafe {
-        let x = less(&*p.add(a), &*p.add(b));
-        if x != less(&*p.add(a), &*p.add(c)) {
+        let x = (order.less)(&*p.add(a), &*p.add(b));
+        if x != (order.less)(&*p.add(a), &*p.add(c)) {
             a
-        } else if x == less(&*p.add(b), &*p.add(c)) {
+        } else if x == (order.less)(&*p.add(b), &*p.add(c)) {
             b
         } else {
             c
@@ -233,20 +274,39 @@ unsafe fn pick<T, F: FnMut(&T, &T) -> bool>(p: *mut T, n: usize, less: &mut F) -
     of(a, b, c)
 }
 
-/// Moves the items for which `first` holds to the front, and gives their number.
-unsafe fn part_by<T, F: FnMut(&T) -> bool>(p: *mut T, spare: *mut T, n: usize, first: F) -> usize {
+/// Moves the items for which `first` holds to the front, and gives their number. For the one at
+/// `middle`, which the others are compared with, the answer is known. It moves last, because a
+/// comparison may change it, if it has a `Lock`.
+unsafe fn part_by<
+    T,
+    F: FnMut(&T) -> bool,
+>(p: *mut T, spare: *mut T, n: usize, middle: usize, answer: bool, first: F) -> usize {
     let mut first = first;
     unsafe {
-        let mut low: usize = 0;
-        for i in 0..n {
-            // Nobody can guess the answer, so there is no jump for it. The others go to the end, the
-            // last one first.
-            let yes = first(&*p.add(i)) as usize;
-            let back = (n - 1).wrapping_sub(i) & yes.wrapping_sub(1);
-            spare.add(low.wrapping_add(back)).write(p.add(i).read());
-            low = low.wrapping_add(yes);
+        let (mut low, mut i): (usize, usize) = (0, 0);
+        let mut place = spare;
+        for end in [middle, n] {
+            while i < end {
+                // Nobody can guess the answer, so there is no jump for it. The others go to the end,
+                // the last one first.
+                let yes = first(&*p.add(i)) as usize;
+                let back = (n - 1).wrapping_sub(i) & yes.wrapping_sub(1);
+                spare.add(low.wrapping_add(back)).write(p.add(i).read());
+                low = low.wrapping_add(yes);
+                i = i.wrapping_add(1);
+            }
+            if end < n {
+                place = spare.add(if answer { low } else { low.wrapping_add(n - 1 - middle) });
+                low = low.wrapping_add(answer as usize);
+                i = i.wrapping_add(1);
+            }
         }
-        copy_items(spare, p, low);
+        place.write(p.add(middle).read());
+        if low >= 64 {
+            copy_items(spare, p, low)
+        } else {
+            copy_few(spare, p, low)
+        }
         let mut from = n;
         let mut i = low;
         while i.wrapping_add(4) <= n {
@@ -267,60 +327,51 @@ unsafe fn part_by<T, F: FnMut(&T) -> bool>(p: *mut T, spare: *mut T, n: usize, f
 }
 
 /// Sorts short runs, and then puts two and two of them together, back and forth.
-unsafe fn sort_runs<T, F: FnMut(&T, &T) -> bool>(p: *mut T, other: *mut T, n: usize, less: &mut F) {
+unsafe fn sort_runs<
+    T,
+    L: FnMut(&T, &T) -> bool,
+    P: FnMut(*mut T, *mut T, usize, usize, bool) -> usize,
+>(p: *mut T, other: *mut T, n: usize, order: &mut Order<L, P>) {
     let run = 8;
     for start in (0..n).step_by(run) {
-        unsafe { sort_short(p.add(start), run.min(n - start), less) };
+        unsafe { sort_short(p.add(start), run.min(n - start), order) };
     }
-    let mut from = p;
     let mut width = run;
     while width < n {
-        let to = if from as usize == p as usize { other } else { p };
         let mut start = 0;
-        while start < n {
-            let middle = (start + width).min(n);
-            let end = (middle + width).min(n);
-            unsafe { merge(from, to, start, middle, end, less) };
+        while n - start > width {
+            let (middle, end) = (start + width, (start + 2 * width).min(n));
+            unsafe { merge(p, other, start, middle, end, order) };
             start = end;
         }
-        from = to;
         width *= 2;
-    }
-    if from as usize != p as usize {
-        for i in 0..n {
-            unsafe { p.add(i).write(from.add(i).read()) };
-        }
     }
 }
 
-/// Puts two sorted parts of `from` together in `to`.
+/// Puts two sorted parts of a list together. They go to `other` first, so that a panic in a
+/// comparison finds every item in the list.
 unsafe fn merge<
     T,
-    F: FnMut(&T, &T) -> bool,
->(from: *mut T, to: *mut T, start: usize, middle: usize, end: usize, less: &mut F) {
+    L: FnMut(&T, &T) -> bool,
+    P: FnMut(*mut T, *mut T, usize, usize, bool) -> usize,
+>(p: *mut T, other: *mut T, start: usize, middle: usize, end: usize, order: &mut Order<L, P>) {
     unsafe {
+        if !(order.less)(&*p.add(middle), &*p.add(middle - 1)) {
+            return;
+        }
         let (mut a, mut b, mut at) = (start, middle, start);
-        if middle < end && less(&*from.add(middle), &*from.add(middle - 1)) {
-            while a < middle && b < end {
-                // Nobody can guess which one is next, so there is no jump for it.
-                let second = less(&*from.add(b), &*from.add(a)) as usize;
-                let next = a ^ (a ^ b) & 0usize.wrapping_sub(second);
-                to.add(at).write(from.add(next).read());
-                b = b.wrapping_add(second);
-                a = a.wrapping_add(1).wrapping_sub(second);
-                at = at.wrapping_add(1);
-            }
+        while a < middle && b < end {
+            // Nobody can guess which one is next, so there is no jump for it.
+            let second = (order.less)(&*p.add(b), &*p.add(a)) as usize;
+            let next = a ^ (a ^ b) & 0usize.wrapping_sub(second);
+            other.add(at).write(p.add(next).read());
+            b = b.wrapping_add(second);
+            a = a.wrapping_add(1).wrapping_sub(second);
+            at = at.wrapping_add(1);
         }
-        while a < middle {
-            to.add(at).write(from.add(a).read());
-            a += 1;
-            at += 1;
-        }
-        while b < end {
-            to.add(at).write(from.add(b).read());
-            b += 1;
-            at += 1;
-        }
+        // What is left of the second part is in its place already.
+        copy_items(p.add(a), p.add(at), middle - a);
+        copy_items(other.add(start), p.add(start), at - start);
     }
 }
 
@@ -328,7 +379,18 @@ impl<T> [T] {
     /// Puts the items in the order that `f` gives. Equal items keep theirs.
     pub fn sort_by<F: FnMut(&T, &T) -> Ordering>(&mut self, mut f: F) {
         if host_native() {
-            return sort_items(self, |a, b| f(a, b) == Ordering::Less);
+            let f = &mut f as *mut F;
+            return sort_items(self, Order {
+                less: move |a, b| unsafe { (*f)(a, b) } == Ordering::Less,
+                part: move |p: *mut T, spare: *mut T, n: usize, at: usize, equal: bool| unsafe {
+                    let middle = &*p.add(at);
+                    if equal {
+                        part_by(p, spare, n, at, equal, |x| (*f)(middle, x) != Ordering::Less)
+                    } else {
+                        part_by(p, spare, n, at, equal, |x| (*f)(x, middle) == Ordering::Less)
+                    }
+                },
+            });
         }
         // The order is found first, so a panic in `f` leaves the items alone.
         let n = self.len();
@@ -375,7 +437,19 @@ impl<T> [T] {
     /// Puts the items in the order of what `f` gives for them.
     pub fn sort_by_key<K: Ord, F: FnMut(&T) -> K>(&mut self, mut f: F) {
         if host_native() {
-            return sort_items(self, |a, b| f(a).cmp(&f(b)) == Ordering::Less);
+            let f = &mut f as *mut F;
+            return sort_items(self, Order {
+                less: move |a, b| unsafe { (*f)(a).cmp(&(*f)(b)) } == Ordering::Less,
+                part: move |p: *mut T, spare: *mut T, n: usize, at: usize, equal: bool| unsafe {
+                    // The key of the one in the middle is made only once.
+                    let middle = (*f)(&*p.add(at));
+                    if equal {
+                        part_by(p, spare, n, at, equal, |x| middle.cmp(&(*f)(x)) != Ordering::Less)
+                    } else {
+                        part_by(p, spare, n, at, equal, |x| (*f)(x).cmp(&middle) == Ordering::Less)
+                    }
+                },
+            });
         }
         self.sort_by(|a, b| f(a).cmp(&f(b)));
     }
@@ -712,6 +786,21 @@ impl<T> Vec<T> {
     pub fn drain(&mut self, range: Range<usize>) -> Items<T> {
         let (from, to) = range.within(self.len());
         assert(from <= to && to <= self.len());
+        if host_native() {
+            let n = self.len();
+            if to - from == n {
+                return replace(self, Vec::new()).into_iter();
+            }
+            let mut out = Vec::with_capacity(to - from);
+            let (p, q) = (self.as_mut_ptr(), out.as_mut_ptr());
+            unsafe {
+                copy_items(p.add(from), q, to - from);
+                copy_items(p.add(to), p.add(from), n - to);
+                set_len(self, n - (to - from));
+                set_len(&mut out, to - from);
+            }
+            return out.into_iter();
+        }
         let mut rest = self.split_off(from);
         let mut after = rest.split_off(to - from);
         self.append(&mut after);
@@ -751,10 +840,8 @@ impl<T> Vec<T> {
         if host_native() {
             let (old, n) = (self.len(), other.len());
             let (p, q) = (self.as_mut_ptr(), other.as_mut_ptr());
-            for i in 0..n {
-                unsafe { p.add(old + i).write(q.add(i).read()) };
-            }
             unsafe {
+                copy_items(q, p.add(old), n);
                 set_len(other, 0);
                 set_len(self, old + n);
             }
@@ -792,10 +879,8 @@ impl<T> Vec<T> {
         if host_native() && at < n {
             out.reserve(n - at);
             let (p, q) = (self.as_mut_ptr(), out.as_mut_ptr());
-            for i in at..n {
-                unsafe { q.add(i - at).write(p.add(i).read()) };
-            }
             unsafe {
+                copy_items(p.add(at), q, n - at);
                 set_len(self, at);
                 set_len(&mut out, n - at);
             }
@@ -917,9 +1002,7 @@ impl<T: Clone> Vec<T> {
 
     /// Makes the list `n` items long: leaves out the last ones, or adds copies of `x`.
     pub fn resize(&mut self, n: usize, x: T) {
-        while self.len() > n {
-            self.pop();
-        }
+        self.truncate(n);
         self.reserve(n - self.len());
         let old = self.len();
         while self.len() < n {
@@ -1088,7 +1171,7 @@ impl<T> [T] {
     }
 
     pub fn sort_unstable_by_key<K: Ord, F: FnMut(&T) -> K>(&mut self, mut f: F) {
-        self.sort_by(|a, b| f(a).cmp(&f(b)));
+        self.sort_by_key(|x| f(x));
     }
 }
 
