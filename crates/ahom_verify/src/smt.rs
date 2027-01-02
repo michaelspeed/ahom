@@ -19,6 +19,11 @@ const EFFORT: u32 = 6_000_000;
 const LITTLE: u32 = 300_000;
 /// Only for a question that makes little progress for its effort.
 const PATIENCE: u32 = 120_000;
+/// After so many seconds, the solver ends itself. In some steps it looks at no other limit. What is
+/// left to ask about a function then counts as too hard.
+const LONGEST: &str = "-T:300";
+/// What the solver says then.
+const LATE: &str = "timeout";
 
 pub enum Answer {
     Proved,
@@ -107,6 +112,8 @@ pub struct Solver<'a> {
     opened: Vec<Option<usize>>,
     /// Something is wrong with the solver, or with what it was sent. Nothing is proved after that.
     pub broken: Option<String>,
+    /// The solver ended because its time was up, so it knows nothing any more.
+    late: bool,
 }
 
 fn mix(h: (u64, u64), text: &str) -> (u64, u64) {
@@ -129,6 +136,7 @@ impl<'a> Solver<'a> {
             hashes: vec![(1, 2)],
             opened: Vec::new(),
             broken: None,
+            late: false,
         };
         // The version is part of the hash, because a new one may encode programs in another way.
         s.send(&format!("; ahom {}", env!("CARGO_PKG_VERSION")));
@@ -176,7 +184,7 @@ impl<'a> Solver<'a> {
         if self.cache.known.contains(&key) {
             return Answer::Proved;
         }
-        if self.broken.is_some() {
+        if self.late || self.broken.is_some() {
             return Answer::Unknown;
         }
         match self.query(effort, goal, shown) {
@@ -186,7 +194,11 @@ impl<'a> Solver<'a> {
             }
             Ok(a) => a,
             Err(message) => {
-                self.broken = Some(message);
+                if message == LATE {
+                    self.late = true;
+                } else {
+                    self.broken = Some(message);
+                }
                 Answer::Unknown
             }
         }
@@ -196,7 +208,7 @@ impl<'a> Solver<'a> {
         if self.process.is_none() {
             let z3 = self.z3.ok_or("the solver Z3 is missing")?;
             let mut child = Command::new(z3)
-                .args(["-in", "-smt2"])
+                .args([LONGEST, "-in", "-smt2"])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
@@ -238,14 +250,15 @@ impl<'a> Solver<'a> {
         const END: &str = "--ahom--";
         let p = self.process.as_mut().unwrap();
         let gone = |_| "the solver ended".to_string();
-        p.input.write_all(text.as_bytes()).map_err(gone)?;
-        p.input.write_all(format!("(echo \"{END}\")\n").as_bytes()).map_err(gone)?;
-        p.input.flush().map_err(gone)?;
+        // If it is gone already, the last thing that it said tells why.
+        let _ = p.input.write_all(format!("{text}(echo \"{END}\")\n").as_bytes());
+        let _ = p.input.flush();
         let mut out = String::new();
         loop {
             let at = out.len();
             if p.output.read_line(&mut out).map_err(gone)? == 0 {
-                return Err("the solver ended".into());
+                let late = out.trim_end().ends_with(LATE);
+                return Err(if late { LATE } else { "the solver ended" }.into());
             }
             if out[at..].trim() == END {
                 out.truncate(at);
