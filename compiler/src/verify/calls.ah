@@ -215,12 +215,7 @@ impl<Z: Fn() -> Started> Exec<Z> {
                 let p = self.place(&taken, st, fr)?;
                 let v = self.read(st, &p, e.span)?;
                 let goal = implies(&st.path, &implies(&self.term(&v, e.span)?, &no()));
-                let before = self.problems.len();
-                if goal != "true" {
-                    self.ask(&goal, Problem::new(e.span, "this may be reached"), &[]);
-                }
-                may = self.problems.len() > before;
-                self.problems.truncate(before);
+                may = goal != "true" && !self.certain(&goal);
             }
             if let Some(all) = &mut self.edges {
                 all.push((e.span, may));
@@ -907,14 +902,11 @@ impl<Z: Fn() -> Started> Exec<Z> {
             }
             frames.push(fr);
         }
-        let nothing = Problem::new(proof.span, "no arguments fit what `{f.name}` requires");
-        let count = self.problems.len();
-        self.ask(&no(), nothing.clone(), &[]);
-        if self.problems.len() == count {
-            self.problems.push(nothing);
+        if self.certain(&no()) {
+            let text = "no arguments fit what `{f.name}` requires";
+            self.problems.push(Problem::new(proof.span, text));
             return Ok(());
         }
-        self.problems.truncate(count);
         for (c, fr) in f.contracts.iter().zip(&frames) {
             if let Some(d) = &c.decreases {
                 let now = self.measure(d, &st, &fr.clone(), true)?;

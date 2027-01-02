@@ -1965,7 +1965,7 @@ fn hopeless_proofs_come_to_an_end() {
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&ran.stdout), wanted);
     assert_eq!(wanted.matches("error[E0701]").count(), 16, "{wanted}");
-    assert_eq!(wanted.matches("no more problems were looked for").count(), 1, "{wanted}");
+    assert_eq!(wanted.matches("help: no more problems were looked for").count(), 1, "{wanted}");
 }
 
 /// The place where two texts stop to be the same, with a little of what follows.

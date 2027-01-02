@@ -215,6 +215,41 @@ fn h(a: u64, b: u64) -> u64
 
 fn main() {}
 
+//# is_said_after_many_problems: proves note: edge `deep` of `g` was not reached from `h`
+fn g(n: u64) -> u64
+    edge deep: n == 987654321987 => result == 0
+{
+    if n == 987654321987 { 0 } else { n }
+}
+
+fn h(a: u64, b: u64, xs: &[i32; 20]) -> u64
+    requires a < 1000000 && b < 1000000 && a > 900000 && b > 900000
+{
+    let _a0 = xs[0] + 1;
+    let _a1 = xs[1] + 1;
+    let _a2 = xs[2] + 1;
+    let _a3 = xs[3] + 1;
+    let _a4 = xs[4] + 1;
+    let _a5 = xs[5] + 1;
+    let _a6 = xs[6] + 1;
+    let _a7 = xs[7] + 1;
+    let _a8 = xs[8] + 1;
+    let _a9 = xs[9] + 1;
+    let _a10 = xs[10] + 1;
+    let _a11 = xs[11] + 1;
+    let _a12 = xs[12] + 1;
+    let _a13 = xs[13] + 1;
+    let _a14 = xs[14] + 1;
+    let _a15 = xs[15] + 1;
+    let _a16 = xs[16] + 1;
+    let _a17 = xs[17] + 1;
+    let _a18 = xs[18] + 1;
+    let _a19 = xs[19] + 1;
+    g(a * b)
+}
+
+fn main() {}
+
 //# in_a_constant: error E0411 this call breaks the edge `one` of `c`
 const fn c(n: i32) -> i32
     edge one: n == 1 => result == 2

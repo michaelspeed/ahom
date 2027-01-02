@@ -854,15 +854,11 @@ impl<'a> Exec<'a> {
             }
             frames.push(fr);
         }
-        let nothing =
-            Problem::new(proof.span, format!("no arguments fit what `{}` requires", f.name));
-        let count = self.problems.len();
-        self.ask(&no(), nothing.clone(), &[]);
-        if self.problems.len() == count {
-            self.problems.push(nothing);
+        if self.certain(&no()) {
+            let text = format!("no arguments fit what `{}` requires", f.name);
+            self.problems.push(Problem::new(proof.span, text));
             return Ok(());
         }
-        self.problems.truncate(count);
         for (c, fr) in f.contracts.iter().zip(&frames) {
             if let Some(d) = &c.decreases {
                 let now = self.measure(d, &st, &fr.clone(), true)?;

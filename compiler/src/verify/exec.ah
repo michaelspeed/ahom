@@ -330,6 +330,14 @@ impl<Z: Fn() -> Started> Exec<Z> {
         self.say(&whole);
     }
 
+    /// Whether something is true for sure. It is no problem if not, so it does not count as one.
+    pub fn certain(&mut self, goal: &Term) -> bool {
+        match self.solver.ask(goal, &[]) {
+            Answer::Proved => true,
+            _ => false,
+        }
+    }
+
     pub fn ask(&mut self, goal: &Term, mut problem: Problem, more: &[(String, Term)]) {
         if self.failed >= ENOUGH {
             return;
