@@ -23,6 +23,11 @@ const EFFORT: u32 = 6_000_000;
 const LITTLE: u32 = 300_000;
 /// Only for a question that makes little progress for its effort.
 const PATIENCE: u32 = 120_000;
+/// After so many seconds, the solver ends itself. In some steps it looks at no other limit. What is
+/// left to ask about a function then counts as too hard.
+const LONGEST: &str = "-T:300";
+/// What the solver says then.
+const LATE: &str = "timeout";
 
 /// The version of the compiler, which is the one of the package.
 const VERSION: &str = "0.2.1";
@@ -126,6 +131,8 @@ pub struct Solver<Z> {
     opened: Vec<Option<usize>>,
     /// Something is wrong with the solver, or with what it was sent. Nothing is proved after that.
     pub broken: Option<String>,
+    /// The solver ended because its time was up, so it knows nothing any more.
+    late: bool,
 }
 
 /// SipHash-1-3 without a key, which the compiler in Rust uses too. So each of them can use what
@@ -207,7 +214,7 @@ fn mix(h: (u64, u64), text: &str) -> (u64, u64) {
 /// Starts the solver.
 pub fn launch(z3: Option<&str>) -> Started needs { Programs } {
     let z3 = z3.ok_or("the solver Z3 is missing".to_string())?;
-    let process = Programs::start(&Command::new(z3, &["-in", "-smt2"])) catch {
+    let process = Programs::start(&Command::new(z3, &[LONGEST, "-in", "-smt2"])) catch {
         e => return Err("cannot start {z3}: {e}"),
     };
     Ok(process)
@@ -223,6 +230,7 @@ impl<Z: Fn() -> Started> Solver<Z> {
             hashes: Vec::from([(1, 2)]),
             opened: Vec::new(),
             broken: None,
+            late: false,
         };
         // The version is part of the hash, because a new one may encode programs in another way.
         s.send(&"; ahom {VERSION}");
@@ -274,7 +282,7 @@ impl<Z: Fn() -> Started> Solver<Z> {
         if self.cache.known.contains(&key) {
             return Answer::Proved;
         }
-        if self.broken.is_some() {
+        if self.late || self.broken.is_some() {
             return Answer::Unknown;
         }
         match self.query(effort, goal, shown) {
@@ -284,7 +292,11 @@ impl<Z: Fn() -> Started> Solver<Z> {
             }
             Ok(a) => a,
             Err(message) => {
-                self.broken = Some(message);
+                if message == LATE {
+                    self.late = true;
+                } else {
+                    self.broken = Some(message);
+                }
                 Answer::Unknown
             }
         }
@@ -327,13 +339,17 @@ impl<Z: Fn() -> Started> Solver<Z> {
     fn exchange(&mut self, text: &str) -> Result<String, String> {
         const END: &str = "--ahom--";
         let p = self.process.as_mut().unwrap();
+        // If it is gone already, the last thing that it said tells why.
+        let _ = try { p.write("{text}(echo \"{END}\")\n".as_bytes())? };
         let said = try {
-            p.write("{text}(echo \"{END}\")\n".as_bytes())?;
             let mut out: Vec<u8> = Vec::new();
             loop {
                 let more = p.read(1 << 16)?;
                 if more.is_empty() {
-                    break None;
+                    let late = String::from_utf8(
+                        &out,
+                    ).is_some_and(|s| s.trim_end().ends_with(LATE));
+                    break if late { Err(LATE) } else { Err("the solver ended") };
                 }
                 out.extend(more);
                 if out.last() != Some(&10) {
@@ -345,11 +361,11 @@ impl<Z: Fn() -> Started> Solver<Z> {
                 let at = lines.rfind("\n").map_or(0, |i| i + 1);
                 if lines[at..] == END {
                     all.truncate(at);
-                    break Some(all);
+                    break Ok(all);
                 }
             }
         };
-        said.ok().flatten().ok_or("the solver ended".to_string())
+        said.unwrap_or(Err("the solver ended")).map_err(|e| e.to_string())
     }
 }
 
