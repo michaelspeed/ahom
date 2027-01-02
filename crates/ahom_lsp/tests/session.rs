@@ -545,12 +545,18 @@ layer Store::fixed(n: i32) {
 
 fn tell(text: &str) needs { Stdio } { println(text); }
 
+fn next(n: i32) -> i32
+    ensures result > n
+{
+    n + 1
+}
+
 mod linear {
     pub const BYTE: u8 = 7;
 }
 
 fn main() {
-    let big = 3;
+    let big = next(2);
     let p = Point { x: big, y: Vec::new() };
     let s = Size { wide: HashMap::new(), high: |n| n };
     let all = [Shape::Dot, Shape::Line(p.x, 1), Shape::Named { name: "a".to_string() }];
@@ -581,6 +587,7 @@ fn declarations_are_shown_as_a_whole() {
         ("Point { x: big", "struct Point", "A place."),
         ("tell(\"", "fn tell(text: &str) needs { Stdio }", ""),
         ("text); }", "text: &str", ""),
+        ("next(2", "fn next(n: i32) -> i32\n    ensures result > n", ""),
         ("big, y", "big: i32", ""),
         ("Store::load(big", "service Store", "Keeps things."),
         ("load(big", "fn load(key: i32) -> i32", "Gets one."),
@@ -622,7 +629,16 @@ fn services_have_names() {
         all.list().iter().map(|s| s.get("name").str().unwrap().to_string()).collect()
     };
     let wanted = [
-        "Point", "Size", "Shape", "Store", "Store::fixed", "tell", "linear", "main", "test \"adds\"",
+        "Point",
+        "Size",
+        "Shape",
+        "Store",
+        "Store::fixed",
+        "tell",
+        "next",
+        "linear",
+        "main",
+        "test \"adds\"",
     ];
     assert_eq!(names(a.to(outline)), wanted);
     for i in [3, 4] {

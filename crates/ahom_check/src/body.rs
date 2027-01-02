@@ -1184,6 +1184,10 @@ impl<'c, 'a> Body<'c, 'a> {
         {
             let from = last.ident.span;
             match v {
+                // The `result` of a function is not declared anywhere, and has the place of its name.
+                Value::Local(id)
+                    if last.ident.name == "result"
+                        && self.ck.source(self.locals[id].span) != "result" => {}
                 Value::Local(id) => self.ck.note_link(from, self.locals[id].span, Kind::Variable),
                 Value::Fn(id, _) if p.segments.len() > 1 => self.ck.note_def(from, Def::Fn(id)),
                 Value::Const(id, _) if p.segments.len() > 1 => {
