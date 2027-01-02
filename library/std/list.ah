@@ -1171,7 +1171,7 @@ impl<T> [T] {
     }
 
     pub fn sort_unstable_by_key<K: Ord, F: FnMut(&T) -> K>(&mut self, mut f: F) {
-        self.sort_by_key(f);
+        self.sort_by_key(|x| f(x));
     }
 }
 
