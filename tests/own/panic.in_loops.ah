@@ -58,3 +58,326 @@ fn main() {
 //= 3: true [1, 18]
 //= 4: false [1, 18]
 //= 5: false [1, 18]
+
+//# a_list_grows_in_a_loop: run
+use std::sync::catch_panic;
+
+// Called by their addresses, so that they stay functions of their own, without the raw pointers of
+// the code that looks at the list after a panic.
+fn until_bad(out: &mut Vec<usize>, list: &[usize]) {
+    for i in 0..list.len() {
+        out.push(100 / list[i]);
+    }
+}
+
+fn past_the_end(out: &mut Vec<usize>, list: &[usize]) {
+    for i in 0..1000 {
+        out.push(list[i] + 1);
+    }
+}
+
+fn counted(out: &mut Vec<usize>, list: &[usize]) {
+    let mut room: u8 = 250;
+    for i in 0..list.len() {
+        out.push(i);
+        room += 1;
+    }
+    out.push(room as usize);
+}
+
+fn main() {
+    let all: [fn(&mut Vec<usize>, &[usize]); 3] = [until_bad, past_the_end, counted];
+    for f in all {
+        for n in [0, 1, 4, 5, 9] {
+            let mut out: Vec<usize> = Vec::from([7]);
+            let at = &mut out as *mut Vec<usize> as usize;
+            let mut list: Vec<usize> = (1..n + 1).collect();
+            if n == 9 {
+                list[7] = 0;
+            }
+            let ended = catch_panic(move || f(unsafe { &mut *(at as *mut Vec<usize>) }, &list));
+            println("{n}: {ended.is_ok()} {out.len()} {out:?}");
+            out.push(1);
+            println("{out.len()} {out[out.len() - 1]}");
+        }
+    }
+}
+
+//= 0: true 1 [7]
+//= 2 1
+//= 1: true 2 [7, 100]
+//= 3 1
+//= 4: true 5 [7, 100, 50, 33, 25]
+//= 6 1
+//= 5: true 6 [7, 100, 50, 33, 25, 20]
+//= 7 1
+//= 9: false 8 [7, 100, 50, 33, 25, 20, 16, 14]
+//= 9 1
+//= 0: false 1 [7]
+//= 2 1
+//= 1: false 2 [7, 2]
+//= 3 1
+//= 4: false 5 [7, 2, 3, 4, 5]
+//= 6 1
+//= 5: false 6 [7, 2, 3, 4, 5, 6]
+//= 7 1
+//= 9: false 10 [7, 2, 3, 4, 5, 6, 7, 8, 1, 10]
+//= 11 1
+//= 0: true 2 [7, 250]
+//= 3 1
+//= 1: true 3 [7, 0, 251]
+//= 4 1
+//= 4: true 6 [7, 0, 1, 2, 3, 254]
+//= 7 1
+//= 5: true 7 [7, 0, 1, 2, 3, 4, 255]
+//= 8 1
+//= 9: false 7 [7, 0, 1, 2, 3, 4, 5]
+//= 8 1
+
+//# ways_out_of_a_loop_that_adds: run
+fn to_break(out: &mut Vec<u64>, list: &[u64]) -> Option<u64> {
+    for i in 0..list.len() {
+        if list[i] == 0 {
+            break;
+        }
+        out.push(list[i]);
+    }
+    Some(out.len() as u64)
+}
+
+fn to_return(out: &mut Vec<u64>, list: &[u64]) -> Option<u64> {
+    let mut i = 0;
+    loop {
+        out.push(i as u64);
+        if i == list.len() {
+            return Some(out[i]);
+        }
+        i += 1;
+    }
+}
+
+fn to_question(out: &mut Vec<u64>, list: &[u64]) -> Option<u64> {
+    for i in 0..list.len() {
+        out.push(list[i].checked_sub(1)?);
+    }
+    None
+}
+
+fn sometimes(out: &mut Vec<u64>, list: &[u64]) -> Option<u64> {
+    for i in 0..list.len() {
+        if list[i] % 2 == 1 {
+            continue;
+        }
+        out.push(list[i]);
+        out.push(out[out.len() - 1] + 1);
+    }
+    out.pop()
+}
+
+fn main() {
+    let list = [1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 11, 12];
+    let all: [fn(
+        &mut Vec<u64>,
+        &[u64],
+    ) -> Option<u64>; 4] = [to_break, to_return, to_question, sometimes];
+    for f in all {
+        for n in [0, 3, 12] {
+            let mut out = Vec::new();
+            println("{f(&mut out, &list[..n]):?} {out:?}");
+        }
+    }
+}
+
+//= Some(0) []
+//= Some(3) [1, 2, 3]
+//= Some(9) [1, 2, 3, 4, 5, 6, 7, 8, 9]
+//= Some(0) [0]
+//= Some(3) [0, 1, 2, 3]
+//= Some(12) [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+//= None []
+//= None [0, 1, 2]
+//= None [0, 1, 2, 3, 4, 5, 6, 7, 8]
+//= None []
+//= Some(3) [2]
+//= Some(13) [2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 12]
+
+//# items_move_while_a_loop_adds: run
+fn own_items(list: &mut Vec<u64>, n: usize) {
+    for i in 0..n {
+        list.push(list[i] + list[list.len() - 1]);
+        list[0] += 1;
+        list[i + 1] += list[0];
+    }
+}
+
+fn lists(all: &mut Vec<Vec<u64>>, n: usize) {
+    for i in 0..n {
+        all[i % 2].push(i as u64);
+        let first = all[0].len() as u64;
+        all[1].push(first);
+    }
+}
+
+fn both(a: &mut Vec<u64>, b: &mut Vec<u64>, n: usize) {
+    for i in 0..n {
+        a.push(b.len() as u64);
+        b.push(a[i] * 2);
+    }
+}
+
+struct Inner {
+    count: u64,
+    items: Vec<u64>,
+    last: u64,
+}
+
+fn inside(to: &mut Inner, from: &Inner) {
+    for i in 0..from.items.len() {
+        to.items.push(from.items[i] + to.last);
+        to.count += 1;
+        to.last = from.items[i] + from.count;
+    }
+}
+
+fn empty(list: &mut Vec<()>, n: usize) {
+    for _ in 0..n {
+        list.push(());
+    }
+}
+
+fn texts(list: &mut Vec<String>, from: &Vec<String>) {
+    for i in 0..from.len() {
+        list.push(from[i].clone());
+    }
+}
+
+gen fn slowly(list: &mut Vec<u64>, n: u64) -> usize {
+    for i in 0..n {
+        list.push(i);
+        yield list.len();
+        list[0] += 1;
+    }
+}
+
+fn main() {
+    let f: fn(&mut Vec<u64>, usize) = own_items;
+    let mut list = Vec::from([1]);
+    f(&mut list, 9);
+    println("{list:?}");
+    let f: fn(&mut Vec<Vec<u64>>, usize) = lists;
+    let mut all = Vec::from([Vec::new(), Vec::new()]);
+    f(&mut all, 7);
+    println("{all:?}");
+    let f: fn(&mut Vec<u64>, &mut Vec<u64>, usize) = both;
+    let (mut a, mut b) = (Vec::new(), Vec::from([5]));
+    f(&mut a, &mut b, 6);
+    println("{a:?} {b:?}");
+    let f: fn(&mut Inner, &Inner) = inside;
+    let from = Inner { count: 3, items: Vec::from([1, 2, 3, 4, 5, 6]), last: 0 };
+    let mut to = Inner { count: 0, items: Vec::new(), last: 9 };
+    f(&mut to, &from);
+    println("{to.count} {to.items:?} {to.last}");
+    let f: fn(&mut Vec<()>, usize) = empty;
+    let mut none = Vec::new();
+    f(&mut none, 100);
+    println("{none.len()}");
+    let f: fn(&mut Vec<String>, &Vec<String>) = texts;
+    let mut words = Vec::new();
+    f(&mut words, &"a b c d e f".split(" ").map(|w| w.to_string()).collect());
+    println("{words:?}");
+    let mut list = Vec::new();
+    println("{slowly(&mut list, 6).collect::<Vec<usize>>():?} {list:?}");
+}
+
+//= [10, 4, 11, 26, 57, 120, 247, 502, 1013, 2036]
+//= [[0, 2, 4, 6], [1, 1, 1, 2, 3, 2, 3, 5, 3, 4]]
+//= [1, 2, 3, 4, 5, 6] [5, 2, 4, 6, 8, 10, 12]
+//= 6 [10, 6, 8, 10, 12, 14] 9
+//= 100
+//= ["a", "b", "c", "d", "e", "f"]
+//= [1, 2, 3, 4, 5, 6] [6, 1, 2, 3, 4, 5]
+
+//# one_list_by_two_names: run
+fn copy(to: &mut Vec<u64>, from: &Vec<u64>, n: usize) {
+    for i in 0..n {
+        to.push(from[i] + from.len() as u64);
+    }
+}
+
+// Safe code cannot do this. The loop asks before it starts, so it still works.
+fn main() {
+    let f: fn(&mut Vec<u64>, &Vec<u64>, usize) = copy;
+    let mut list = Vec::from([1, 2]);
+    let at = &mut list as *mut Vec<u64>;
+    unsafe { f(&mut *at, &*at, 2) };
+    println("{list:?}");
+    unsafe { f(&mut *at, &*at, 4) };
+    println("{list:?}");
+    unsafe { f(&mut *at, &*at, 12) };
+    println("{list:?}");
+}
+
+//= [1, 2, 3, 5]
+//= [1, 2, 3, 5, 5, 7, 9, 12]
+//= [1, 2, 3, 5, 5, 7, 9, 12, 9, 11, 13, 16, 17, 20, 23, 27, 25, 28, 31, 35]
+
+//# lists_read_while_another_grows: run
+fn size(list: &Vec<u64>) -> usize {
+    list.len()
+}
+
+// The own list is in memory, since others get its address, and changes while the loop runs.
+fn own_list(out: &mut Vec<u64>, size: fn(&Vec<u64>) -> usize) -> usize {
+    let mut own = Vec::from([1, 2, 3]);
+    let before = size(&own);
+    for i in 0..6 {
+        out.push(own[i % own.len()]);
+        if i == 2 {
+            own = Vec::from([7, 8, 9, 10]);
+        }
+    }
+    before + size(&own)
+}
+
+fn two_grow(a: &mut Vec<u64>, b: &mut Vec<u64>, from: &Vec<u64>, n: usize) {
+    for i in 0..n {
+        a.push(from[i]);
+        b.push(from[i] * 10 + from.len() as u64);
+    }
+}
+
+fn parts(all: &mut Vec<Vec<u64>>, n: usize) {
+    for i in 0..n {
+        let x = all[0][i];
+        all[1].push(x + 1);
+    }
+}
+
+fn itself(all: &mut Vec<Vec<u64>>, to: usize, from: usize, n: usize) {
+    for i in 0..n {
+        let x = all[from][i] + all[from].len() as u64;
+        all[to].push(x);
+    }
+}
+
+fn main() {
+    let mut out = Vec::new();
+    let f: fn(&mut Vec<u64>, fn(&Vec<u64>) -> usize) -> usize = own_list;
+    println("{f(&mut out, size)} {out:?}");
+    let f: fn(&mut Vec<u64>, &mut Vec<u64>, &Vec<u64>, usize) = two_grow;
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    f(&mut a, &mut b, &out, 5);
+    println("{a:?} {b:?}");
+    let mut all = Vec::from([a, b]);
+    let f: fn(&mut Vec<Vec<u64>>, usize) = parts;
+    f(&mut all, 5);
+    println("{all:?}");
+    let f: fn(&mut Vec<Vec<u64>>, usize, usize, usize) = itself;
+    f(&mut all, 0, 0, 3);
+    println("{all[0]:?}");
+}
+
+//= 7 [1, 2, 3, 10, 7, 8]
+//= [1, 2, 3, 10, 7] [16, 26, 36, 106, 76]
+//= [[1, 2, 3, 10, 7], [16, 26, 36, 106, 76, 2, 3, 4, 11, 8]]
+//= [1, 2, 3, 10, 7, 6, 8, 10]

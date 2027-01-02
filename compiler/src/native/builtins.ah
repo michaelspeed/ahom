@@ -910,12 +910,20 @@ impl Gen {
         self.b.switch_to_block(full);
         // The runtime gets a copy, so that the list itself does not have to be in memory.
         let spare = self.slot_of(&Ty::String);
-        self.copy_value(At::Mem(list, 0), spare, &Ty::String);
+        for i in 0..3u64 {
+            let word = self.b.load(Type::I64, list, 8 * i as i32);
+            self.b.mark(LIST);
+            self.store(spare.add(8 * i), word);
+        }
         let align = self.layouts.of(&t).get().align;
         let args = [self.addr(spare), self.int(size as i64), self.int(align as i64)];
         self.b.site |= RARE;
         self.rt("vec_grow", &args);
-        self.copy_value(spare, At::Mem(list, 0), &Ty::String);
+        for i in 0..3u64 {
+            let word = self.load(spare.add(8 * i), Type::I64);
+            self.b.store(word, list, 8 * i as i32);
+            self.b.mark(LIST);
+        }
         self.b.jump(room, None);
         self.b.switch_to_block(room);
         let first = self.b.load(Type::I64, list, 0);

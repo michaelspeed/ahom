@@ -14,10 +14,27 @@
 //! What a loop changes at one place in memory, as in `sums[k] += list[i]`, is in a variable while it
 //! runs, if nothing else there can be at that place. Where that depends on numbers, there are more
 //! questions before the loop, and a third copy of it for when their answers are good too.
+//!
+//! The address, the room and the length of a list that a loop adds items to are such places as well.
+//! The block that gets more room for it, which hardly ever runs, writes them to memory and to the
+//! variables, so that only the length has to be written on the ways out.
 
 use crate::check::repeat;
 use std::collections::HashMap;
-use crate::native::code::{Block, Code, IntCC, One, Op, RARE, Step, Two, Type, Value};
+use crate::native::code::{
+    Block,
+    Code,
+    IntCC,
+    LIST,
+    One,
+    Op,
+    RARE,
+    StackSlot,
+    Step,
+    Two,
+    Type,
+    Value,
+};
 use crate::native::improve::{after, comes_from, gates, rounds, writes};
 use crate::native::low;
 use crate::native::reach::{mask, opposite};
@@ -31,6 +48,8 @@ const WORK: usize = 300;
 /// How many places in memory can be in variables, and how many of these may change.
 const HELD: usize = 8;
 const CHANGED: usize = 4;
+/// How many lists may get longer in a loop that reads others.
+const LISTS: usize = 2;
 
 /// A number that is known before the loop. Those with parts have them by their places in the list.
 #[derive(Copy, Clone, Eq)]
@@ -67,7 +86,10 @@ struct Held {
     at: i32,
     t: Type,
     site: u32,
+    /// Whether the loop writes it, apart from the blocks that make room in a list.
     changes: bool,
+    /// Whether these blocks write it. They do so in memory too.
+    grows: bool,
     /// Where the loop reads and writes it.
     uses: Vec<(usize, usize)>,
 }
@@ -318,19 +340,25 @@ fn hold(
         places.push((p, x.0));
     }
     let copies = another(code, made);
+    // Steps that come after one of a block, which keeps the places of the others until the end.
+    let mut more: Vec<(usize, usize, Step)> = Vec::new();
     for (h, place) in held.iter().zip(&places) {
         for (b, i) in &h.uses {
-            let s = &mut code.blocks[new_place(&copies, *b)][*i];
+            let b = new_place(&copies, *b);
+            let grows = makes_room(&code.blocks[b]);
+            let s = &mut code.blocks[b][*i];
             if let Op::Store(v, ..) = &s.op {
-                let v = *v;
-                s.op = Op::One(One::Copy, v);
-                s.out = Some(place.1);
-                s.site = 0;
+                let new = Step { op: Op::One(One::Copy, *v), out: Some(place.1), site: 0 };
+                if grows { more.push((b, *i, new)) } else { *s = new }
             } else {
                 s.op = Op::One(One::Copy, place.1);
                 s.site = 0;
             }
         }
+    }
+    more.sort_by_key(|m| m.1);
+    while let Some((b, i, s)) = more.pop() {
+        code.blocks[b].insert(i + 1, s);
     }
     // Each way out writes what changed, also those to the end of the program: somebody may look at
     // it after that.
@@ -359,6 +387,12 @@ fn hold(
     }
     code.switch_to_block(Block(last as u32));
     code.jump(Block(new_place(&copies, head) as u32), None);
+}
+
+/// Whether a block calls the runtime for more room in a list. That gets a copy of what the list
+/// consists of, and changes nothing else that the program knows of.
+fn makes_room(steps: &[Step]) -> bool {
+    steps.iter().any(|s| s.is_call() && s.site & RARE != 0)
 }
 
 fn jump(code: &mut Code, b: usize, to: Block) {
@@ -602,6 +636,7 @@ impl Look {
                 changes |= if own { 1 } else { s.changes() };
             }
         }
+        let lists = self.longer(blocks);
         // Variables that still are what they were before the loop.
         let mut old = repeat(&true, self.own.len());
         let mut b = self.head;
@@ -634,7 +669,27 @@ impl Look {
                 match &s.op {
                     Op::Two(Two::UDiv | Two::URem | Two::SDiv | Two::SRem, ..) => continue,
                     Op::One(..) | Op::Two(..) | Op::Data(_) if first => {}
+                    Op::StackAddr(..) => {}
                     Op::Load(..) if same && sure && changes >> s.site & 1 == 0 => {
+                        self.reads.push((b, i));
+                        needed = self.asks.len();
+                    }
+                    // This is the same too if no list that gets longer is there.
+                    Op::Load(
+                        p,
+                        at,
+                    ) if same
+                        && sure
+                        && s.site == LIST
+                        && !lists.is_empty()
+                        && lists.iter().all(|l| l.0 != *p) => {
+                        let low = self.given(*p);
+                        let first = *at as i64;
+                        let end = first + code.type_of(out).bytes() as i64;
+                        for (p, from, to) in &lists {
+                            let (p, from, to) = (*p, *from, *to);
+                            self.apart(Ask::Apart { p, from, to, low, high: low, first, end });
+                        }
                         self.reads.push((b, i));
                         needed = self.asks.len();
                     }
@@ -652,6 +707,15 @@ impl Look {
                     match (self.inside[x], self.inside[y]) {
                         (true, false) => (x, Some((*v, true, code.stops(y)))),
                         (false, true) => (y, Some((*v, false, code.stops(x)))),
+                        // A list may get more room first, and then it goes on in the same way.
+                        (true, true) if self.comes_back(x, y) => {
+                            self.forget_old(x, &mut old);
+                            (y, None)
+                        }
+                        (true, true) if self.comes_back(y, x) => {
+                            self.forget_old(y, &mut old);
+                            (x, None)
+                        }
                         _ => break,
                     }
                 }
@@ -677,7 +741,79 @@ impl Look {
         self.asks.truncate(needed);
     }
 
+    /// The lists that get more items in the loop: where each is, and the part of it that changes. This
+    /// is empty if the loop may also change others, or at places that are not known before it.
+    fn longer(&mut self, blocks: &[usize]) -> Vec<(Value, i64, i64)> {
+        let code = self.code;
+        let none: Vec<(Value, i64, i64)> = Vec::new();
+        if code.raw || !blocks.iter().any(|b| makes_room(&code.blocks[*b])) {
+            return none;
+        }
+        let mut out: Vec<(Value, i64, i64)> = Vec::new();
+        for b in blocks {
+            let room = makes_room(&code.blocks[*b]);
+            for s in &code.blocks[*b] {
+                let (v, p, at) = match &s.op {
+                    _ if s.changes() >> LIST & 1 == 0 => continue,
+                    Op::Store(v, p, at) => (*v, *p, *at as i64),
+                    // That is the copy of the list for the runtime.
+                    Op::Call(..) | Op::StackStore(..) if room => continue,
+                    _ => return none,
+                };
+                if !self.stays(p) || at < 0 {
+                    return none;
+                }
+                let end = at + code.type_of(v).bytes() as i64;
+                match out.iter().position(|l| l.0 == p) {
+                    Some(i) => (out[i].1, out[i].2) = (out[i].1.min(at), out[i].2.max(end)),
+                    None => out.push((p, at, end)),
+                }
+            }
+        }
+        if out.len() > LISTS { none } else { out }
+    }
+
+    /// Whether block `b` only makes room in a list and then goes to `to`.
+    fn comes_back(&self, b: usize, to: usize) -> bool {
+        let steps = self.steps(b);
+        makes_room(steps)
+            && match steps.last().map(|s| &s.op) {
+                Some(Op::Jump(n)) => n.0 as usize == to,
+                _ => false,
+            }
+    }
+
+    /// The variables that a block writes are not what they were before the loop.
+    fn forget_old(&self, b: usize, old: &mut [bool]) {
+        for s in self.steps(b) {
+            if let Some(v) = s.out {
+                old[v.0 as usize] = false;
+            }
+        }
+    }
+
     // Places in memory
+
+    /// Whether only the calls that make room in a list get the address of a piece of the stack.
+    fn is_spare(&self, slot: StackSlot) -> bool {
+        let mut addresses: Vec<Value> = Vec::new();
+        for s in self.code.blocks.iter().flat_map(|b| b.iter()) {
+            if let Op::StackAddr(own, _) = &s.op && *own == slot {
+                let Some(v) = s.out else { return false };
+                if !self.once(v) {
+                    return false;
+                }
+                addresses.push(v);
+            }
+        }
+        let mut spare = true;
+        for s in self.code.blocks.iter().flat_map(|b| b.iter()) {
+            if !s.is_call() || s.site & RARE == 0 {
+                s.reads(|v| spare = spare && !addresses.contains(&v));
+            }
+        }
+        spare
+    }
 
     /// Finds the places that can be in variables while the loop runs. What that needs is in `asks`.
     fn hold(&mut self, blocks: &[usize]) -> Vec<Held> {
@@ -690,6 +826,7 @@ impl Look {
         let mut all: Vec<Held> = Vec::new();
         let mut others: Vec<(usize, usize)> = Vec::new();
         for b in blocks {
+            let room = makes_room(&code.blocks[*b]);
             for (i, s) in code.blocks[*b].iter().enumerate() {
                 let (p, at, t, writes) = match &s.op {
                     Op::Load(p, at) => {
@@ -700,6 +837,10 @@ impl Look {
                         (*p, *at, code.type_of(out), false)
                     }
                     Op::Store(v, p, at) => (*p, *at, code.type_of(*v), true),
+                    Op::Call(..) if s.site & RARE != 0 => continue,
+                    Op::StackLoad(slot, _) | Op::StackStore(_, slot, _) if self.is_spare(*slot) => {
+                        continue;
+                    }
                     Op::Call(..) | Op::CallPtr(..) | Op::AtomicLoad(_) | Op::AtomicStore(..) => {
                         return none;
                     }
@@ -717,7 +858,8 @@ impl Look {
                 );
                 match found {
                     Some(n) => {
-                        all[n].changes = all[n].changes || writes;
+                        all[n].changes = all[n].changes || writes && !room;
+                        all[n].grows = all[n].grows || writes && room;
                         all[n].uses.push((*b, i));
                     }
                     None => all.push(Held {
@@ -725,7 +867,8 @@ impl Look {
                         at,
                         t,
                         site: s.site,
-                        changes: writes,
+                        changes: writes && !room,
+                        grows: writes && room,
                         uses: Vec::from([(*b, i)]),
                     }),
                 }
@@ -733,7 +876,9 @@ impl Look {
         }
         // Only one address after the other, each with all that it leads to.
         let mut out: Vec<Held> = Vec::new();
-        let addresses: Vec<Value> = all.iter().filter(|h| h.changes).map(|h| h.p).collect();
+        let addresses: Vec<
+            Value,
+        > = all.iter().filter(|h| h.changes || h.grows).map(|h| h.p).collect();
         let mut done: Vec<Value> = Vec::new();
         for p in addresses {
             if done.contains(&p) {
@@ -750,6 +895,7 @@ impl Look {
                             t: h.t,
                             site: h.site,
                             changes: h.changes,
+                            grows: h.grows,
                             uses: h.uses.clone(),
                         });
                     }
