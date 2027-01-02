@@ -20,7 +20,7 @@ const LITTLE: u32 = 300_000;
 /// Only for a question that makes little progress for its effort.
 const PATIENCE: u32 = 120_000;
 /// After so many seconds, the solver ends itself. In some steps it looks at no other limit. What is
-/// left to ask about a function then counts as too hard.
+/// left to ask about a function then counts as not proved.
 const LONGEST: &str = "-T:300";
 /// What the solver says then.
 const LATE: &str = "timeout";
@@ -113,7 +113,7 @@ pub struct Solver<'a> {
     /// Something is wrong with the solver, or with what it was sent. Nothing is proved after that.
     pub broken: Option<String>,
     /// The solver ended because its time was up, so it knows nothing any more.
-    late: bool,
+    pub late: bool,
 }
 
 fn mix(h: (u64, u64), text: &str) -> (u64, u64) {

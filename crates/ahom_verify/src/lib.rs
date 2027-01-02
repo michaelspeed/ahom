@@ -134,6 +134,10 @@ pub fn prove(program: &Program, z3: Option<&Path>, cache: &Cache) -> Result<Vec<
     found.into_iter().map(|f| f.1).collect()
 }
 
+/// What the last problem says if the solver had no more time.
+const TIME_UP: &str =
+    "the time for this function was up, so the rest of it was not looked at";
+
 fn one(
     program: &Program,
     graph: &graph::Graph,
@@ -152,6 +156,9 @@ fn one(
         return Err(message);
     }
     let mut problems = x.problems;
+    if x.solver.late && let Some(last) = problems.last_mut() {
+        last.notes.push((None, TIME_UP.into()));
+    }
     if proof.marks.total {
         let endless = graph::endless(program, graph, id);
         problems.extend(endless.into_iter().map(|(span, what)| Problem::new(span, what)));

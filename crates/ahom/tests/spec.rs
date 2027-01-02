@@ -1899,6 +1899,7 @@ fn both_provers_agree() {
         all.sort();
         all
     };
+    let slow = AtomicUsize::new(0);
     let check = |i: usize| {
         let (ours, theirs) = (f.0.join(format!("ours/{i}")), f.0.join(format!("theirs/{i}")));
         let cache = ahom_verify::Cache::open(Some(ours.join("proofs")));
@@ -1919,6 +1920,15 @@ fn both_provers_agree() {
             return (count, None);
         }
         let name = files[i].display();
+        // If the solver had no more time, the clock decides how far it came. Nothing is proved then.
+        let late = |s: &str| s.contains(TIME_UP);
+        if (late(&wanted) || late(&got)) && errors.is_empty() {
+            let failed = |s: &str| s.contains("\nfailed ");
+            assert!(failed(&wanted) && failed(&got), "{wanted}{got}");
+            println!("no time for all of {}", files[i].display());
+            slow.fetch_add(1, Relaxed);
+            return (count, None);
+        }
         let asked = if a == b { "" } else { "other questions were proved\n" };
         (count, Some(format!("--- {name}\n{asked}wanted:\n{wanted}got:\n{got}{errors}")))
     };
@@ -1943,7 +1953,47 @@ fn both_provers_agree() {
     println!("{} programs, {proved} proved functions, {asked} proved questions", files.len());
     let wrong: Vec<String> = found.into_iter().filter_map(|f| f.1).collect();
     assert!(wrong.is_empty(), "{} programs differ\n{}", wrong.len(), wrong.join("\n"));
+    assert!(slow.load(Relaxed) < 3, "too many proofs take longer than they may");
     assert!(!only.is_empty() || files.len() > 500 && proved > 500);
+}
+
+/// What the last problem of a function says if the solver had no more time.
+const TIME_UP: &str = "the time for this function was up";
+
+/// A solver that ends because its time is up is not broken, and proves nothing more.
+#[test]
+#[cfg(unix)]
+fn a_solver_can_run_out_of_time() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Folder::new("late");
+    let answers = r#"#!/bin/sh
+n=0
+while read -r line; do
+    case "$line" in
+    "(check-sat)")
+        n=$((n + 1))
+        if [ $n -gt 3 ]; then echo timeout; exit 1; fi
+        if [ $n -eq 1 ]; then echo unknown; else echo unsat; fi ;;
+    "(get-value"*) echo "()" ;;
+    "(echo "*) echo "--ahom--" ;;
+    esac
+done
+"#;
+    f.write("z3", answers);
+    let (z3, path) = (f.0.join("z3"), f.0.join("a.ah"));
+    std::fs::set_permissions(&z3, std::fs::Permissions::from_mode(0o755)).unwrap();
+    f.write("a.ah", "fn f(a: i32, b: i32, c: i32) -> i32 {\n    a + b + c + 1\n}\n\nfn main() {}\n");
+    let wanted = proof_text(&path, &z3, &ahom_verify::Cache::open(None));
+    let ran = Command::new(ahomc())
+        .args(["dev", "prove"])
+        .arg(&path)
+        .env("AHOM_STD", library_of_both())
+        .env("AHOM_Z3", &z3)
+        .env("AHOM_CACHE", f.0.join("cache"))
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), wanted);
+    assert!(wanted.contains("failed f<>") && wanted.contains(TIME_UP), "{wanted}");
 }
 
 /// A function that fails often enough is given up, and says so.
