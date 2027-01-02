@@ -50,6 +50,8 @@ jobs:
       - name: Pack
         run: |
           cp README.md ahom/
+          # There is no public warehouse yet, so the releases do not have its manager.
+          rm -f ahom/bin/awm ahom/bin/awm.exe
           tar czf "ahom-$TARGET.tar.gz" ahom
           if command -v sha256sum > /dev/null; then sum=sha256sum; else sum="shasum -a 256"; fi
           $sum "ahom-$TARGET.tar.gz" > "ahom-$TARGET.tar.gz.sha256"

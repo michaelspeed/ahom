@@ -25,7 +25,7 @@ const LITTLE: u32 = 300_000;
 const PATIENCE: u32 = 120_000;
 
 /// The version of the compiler, which is the one of the package.
-const VERSION: &str = "0.2.0";
+const VERSION: &str = "0.2.1";
 
 pub enum Answer {
     Proved,

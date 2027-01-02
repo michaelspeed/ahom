@@ -33,7 +33,7 @@ use std::sync::catch_panic;
 const MAX_MESSAGE: usize = 1 << 28;
 
 /// What the server is part of.
-const VERSION: &str = "0.2.0";
+const VERSION: &str = "0.2.1";
 
 /// Gives more bytes, or none at the end.
 pub type Input = &mut dyn FnMut() -> Vec<u8>;
