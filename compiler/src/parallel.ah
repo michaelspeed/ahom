@@ -81,6 +81,9 @@ pub fn in_order<F: Fn(usize)>(after: &[Vec<usize>], cost: &[usize], f: F) {
         left: usize,
     }
     let n = after.len();
+    if n == 0 {
+        return;
+    }
     let mut then: Vec<Vec<usize>> = (0..n).map(|_| Vec::new()).collect();
     for (i, all) in after.iter().enumerate() {
         all.iter().for_each(|b| then[*b].push(i));
