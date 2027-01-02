@@ -302,9 +302,7 @@ fn count(code: &mut Code, ways: &[u32], b: usize, way: (Value, Block, Block)) ->
     let plus = |side: Block, rest: Block| -> Option<(Value, usize)> {
         let (side, rest) = (side.0 as usize, rest.0 as usize);
         let [sum, over, last] = &code.blocks[side][..] else { return None };
-        let (Op::Two(op, n, one), Op::Over(_, _, _, _, v)) = (&sum.op, &over.op) else {
-            return None;
-        };
+        let Op::Two(op, n, one) = &sum.op else { return None };
         let Op::Branch(q, bad, then) = &last.op else { return None };
         let then = then.0 as usize;
         let [back, on] = &code.blocks[then][..] else { return None };
@@ -318,7 +316,7 @@ fn count(code: &mut Code, ways: &[u32], b: usize, way: (Value, Block, Block)) ->
         let fits = goes
             && (*op == Two::Add || *op == Two::Sub)
             && code.known(*one) == Some(1)
-            && sum.out == Some(*v)
+            && sum.makes_sum_of(&over.op)
             && over.out == Some(*q)
             && code.stops(bad.0 as usize)
             && ways[side] == 1

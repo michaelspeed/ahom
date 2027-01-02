@@ -692,11 +692,7 @@ impl Asm {
                 let joined = j + 1 < steps.len() && self.joins(&steps[j], &steps[j + 1]);
                 if let Some(Op::Over(op, signed, a, b, v)) = steps.get(j + 1).map(|s| &s.op) {
                     // Both are made in one go.
-                    let own = match &steps[j].op {
-                        Op::Two(..) => steps[j].out == Some(*v),
-                        _ => false,
-                    };
-                    if own {
+                    if steps[j].makes_sum_of(&steps[j + 1].op) {
                         self.checked(*op, *signed, *a, *b, self.target(*v));
                         self.done(*v);
                         self.flags = Some(*v);

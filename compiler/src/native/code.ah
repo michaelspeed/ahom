@@ -295,6 +295,18 @@ pub struct Step {
 }
 
 impl Step {
+    /// Whether this makes the sum that `over` asks about. Another step can have the same result, as
+    /// a sum with 0 is the other number.
+    pub fn makes_sum_of(&self, over: &Op) -> bool {
+        match (&self.op, over) {
+            (
+                Op::Two(op, x, y),
+                Op::Over(asked, _, a, b, v),
+            ) => { op == asked && x == a && y == b && self.out == Some(*v) }
+            _ => false,
+        }
+    }
+
     /// Calls `f` with each value that the step reads.
     pub fn reads<F: FnMut(Value)>(&self, f: F) {
         let mut f = f;

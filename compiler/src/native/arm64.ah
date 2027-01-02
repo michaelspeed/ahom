@@ -715,10 +715,7 @@ impl Asm {
                 if let Some(Op::Over(op, signed, a, b, v)) = steps.get(j + 1).map(|s| &s.op) {
                     // Both are made in one go.
                     let t = self.code.type_of(*a);
-                    let own = match &steps[j].op {
-                        Op::Two(..) => steps[j].out == Some(*v),
-                        _ => false,
-                    };
+                    let own = steps[j].makes_sum_of(&steps[j + 1].op);
                     if own && *op != Two::Mul && (t == Type::I64 || t == Type::I32) {
                         let v = steps[j].out.expect("it gives the result");
                         self.sum(*op, *signed, *a, *b, self.target(v));
