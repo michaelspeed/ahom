@@ -40,7 +40,10 @@ impl Vm {
             Value::Tuple(vs) => Value::Tuple(self.clone_values(vs, span)?),
             Value::Array(vs) => Value::Array(self.clone_values(vs, span)?),
             Value::Vec(vs) => Value::Vec(self.clone_values(vs, span)?),
-            Value::Box(v) => Value::Box(Box::new(self.clone_value(v, span)?)),
+            Value::Box(v) => {
+                self.nest(span)?;
+                Value::Box(Box::new(self.clone_value(v, span)?))
+            }
             Value::Iter(vs) => {
                 let left: Vec<Value> = vs.iter().cloned().collect();
                 Value::Iter(VecDeque::from(self.clone_values(&left, span)?))
@@ -50,6 +53,7 @@ impl Vm {
     }
 
     pub fn clone_values(&mut self, vs: &[Value], span: Span) -> Res<Vec<Value>> {
+        self.nest(span)?;
         let mut out = Vec::new();
         for v in vs {
             out.push(self.clone_value(v, span)?);
@@ -123,7 +127,10 @@ impl Vm {
                     }
                 }
             }
-            Value::Box(v) => self.text(v, debug, out, span)?,
+            Value::Box(v) => {
+                self.nest(span)?;
+                self.text(v, debug, out, span)?;
+            }
             Value::Ref(_) => {
                 let v = self.look(v, span)?;
                 self.text(&v, debug, out, span)?;
@@ -145,6 +152,7 @@ impl Vm {
     }
 
     fn items(&mut self, vs: &[Value], out: &mut String, span: Span) -> Res<()> {
+        self.nest(span)?;
         for (i, v) in vs.iter().enumerate() {
             if i > 0 {
                 out.push_str(", ");
@@ -181,7 +189,10 @@ impl Vm {
                     Value::Str(_) | Value::String(_),
                     Value::Str(_) | Value::String(_),
                 ) => { a.str().cmp(b.str()) }
-                (Value::Box(a), Value::Box(b)) => return self.order(a, b, eq, span),
+                (Value::Box(a), Value::Box(b)) => {
+                    self.nest(span)?;
+                    return self.order(a, b, eq, span);
+                }
                 (Value::Adt(adt, v, xs), Value::Adt(_, w, ys)) => {
                     if let Some(f) = self.glue(*adt, if eq { Cap::Eq } else { Cap::Ord }) {
                         let args = [a, b].iter().map(|v| Value::Ref(Place::new((*v).clone())));
@@ -211,6 +222,7 @@ impl Vm {
     }
 
     fn lists(&mut self, xs: &[Value], ys: &[Value], eq: bool, span: Span) -> Res<Option<Ordering>> {
+        self.nest(span)?;
         if eq && xs.len() != ys.len() {
             return Ok(None);
         }

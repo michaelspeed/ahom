@@ -3,11 +3,11 @@
 //! Nothing is checked during the check of a contract: a function that is used in its own contract
 //! would never come to an end.
 
-use super::value::{Place, Proj, Value, same, slot};
+use super::value::{Place, Proj, Slot, Value, same, slot};
 use crate::check::{last_position, repeat, without_sign};
 use std::collections::VecDeque;
 use super::{Flow, Frame, Panic, Res, Vm, ops, stop};
-use crate::check::tir::{Clause, Contract, Expr, Fn, FnId, LocalId, LoopCheck, Shape};
+use crate::check::tir::{Clause, Contract, Expr, Fn, FnId, Given, LocalId, LoopCheck, Shape};
 use crate::check::ty::{AdtId, IntTy};
 use crate::source::Span;
 
@@ -26,6 +26,9 @@ pub struct Watch {
     witnesses: Vec<String>,
     /// Set while edges are looked for.
     pub trace: Option<Trace>,
+    /// The edge whose layers are in use, and the variables that hold these, with copies of them as
+    /// they were at the start.
+    pub given: Option<(Span, Vec<(Slot, Value)>)>,
 }
 
 /// Which edges a run came to.
@@ -34,7 +37,27 @@ pub struct Trace {
     /// The functions of the program that are running, without those of `std`.
     pub path: Vec<FnId>,
     /// The place of each edge, and how the run got there.
-    pub hits: Vec<(Span, String, Vec<FnId>)>,
+    pub hits: Vec<Hit>,
+}
+
+/// The place of an edge, its name, and how the run got there. `None` stands for functions that are
+/// left out, as a recursion can be deep.
+pub type Hit = (Span, String, Vec<Option<FnId>>);
+
+/// How many functions at each end of a long way are kept.
+const SHOWN: usize = 6;
+
+impl Trace {
+    fn hit(&mut self, span: Span, name: &str) {
+        let (all, n) = (&self.path, self.path.len());
+        let way = if n <= 2 * SHOWN + 1 {
+            all.iter().map(|f| Some(*f)).collect()
+        } else {
+            let first = all[..SHOWN].iter().map(|f| Some(*f));
+            first.chain([None]).chain(all[n - SHOWN..].iter().map(|f| Some(*f))).collect()
+        };
+        self.hits.push((span, name.to_string(), way));
+    }
 }
 
 fn refuse<T>(message: String, span: Span, note: &str, at: Span) -> Res<T> {
@@ -45,6 +68,8 @@ fn refuse<T>(message: String, span: Span, note: &str, at: Span) -> Res<T> {
 struct Held {
     contract: &Contract,
     frame: Frame,
+    /// The edge with layers that the call belongs to.
+    given: Option<&Given>,
     /// What each `&mut` parameter pointed to at the start: its name, its place and a copy.
     before: Vec<(&str, Place, Place)>,
     allowed: Vec<Place>,
@@ -109,13 +134,16 @@ impl Vm {
             self.fill_olds(&c.olds, &mut frame)?;
             if let Some(trace) = &mut self.watch.trace {
                 for e in &c.edges {
-                    let taken = frame[e.taken].as_ref().is_some_and(|s| match s.get().get() {
-                        Value::Bool(b) => b,
-                        _ => false,
-                    });
-                    if taken {
-                        trace.hits.push((e.span, e.name.clone(), trace.path.clone()));
+                    if is_true(&frame[e.taken]) {
+                        trace.hit(e.span, &e.name);
                     }
+                }
+            }
+            let given = self.given_edge(c, args);
+            if let Some(g) = given {
+                self.fill_olds(&g.olds, &mut frame)?;
+                if is_true(&frame[g.edge.taken]) && let Some(trace) = &mut self.watch.trace {
+                    trace.hit(g.edge.span, &g.edge.name);
                 }
             }
             let (mut before, mut allowed) = (Vec::new(), Vec::new());
@@ -141,7 +169,7 @@ impl Vm {
                 }
                 self.watch.quiet -= 1;
             }
-            held.push(Held { contract: c, frame, before, allowed });
+            held.push(Held { contract: c, frame, given, before, allowed });
         }
         // Calls between functions of the same type may see an invariant that does not hold yet.
         let kept: Vec<Value> = match f.own {
@@ -177,7 +205,7 @@ impl Vm {
             if let Some(id) = h.contract.result {
                 h.frame[id] = Some(result.clone());
             }
-            for e in &h.contract.ensures {
+            for e in h.contract.ensures.iter().chain(h.given.map(|g| &g.ends)) {
                 if !self.holds(e, &mut h.frame)? {
                     let shown = self.shown(e, &mut h.frame);
                     let message = "`{f.name}` did not ensure `{e.text}`{shown}";
@@ -202,6 +230,25 @@ impl Vm {
             }
         }
         Ok(result.get().with(|v| replace(v, Value::Moved)))
+    }
+
+    /// The edge of a contract whose layers a call uses, if it is the one that is tried. What the
+    /// edge says is about these layers as they were made, so nothing may have changed them.
+    fn given_edge(&self, c: &Contract, args: &[Value]) -> Option<&Given> from c {
+        let (edge, layers) = self.watch.given.as_ref()?;
+        let g = c.given.iter().find(|g| g.edge.span == *edge)?;
+        let own = |v: &Value| match v {
+            Value::Ref(
+                p,
+            ) => layers.iter().any(
+                |(
+                    l,
+                    first,
+                )| same(l, &p.root) && p.root.get().with(|v| self.difference(first, v)).is_none(),
+            ),
+            _ => false,
+        };
+        args[args.len() - g.services..].iter().all(own).then_some(g)
     }
 
     fn holds(&mut self, c: &Clause, f: &mut Frame) -> Res<bool> {
@@ -559,6 +606,13 @@ pub fn snapshot(v: &Value) -> Value {
         }
         v => v.clone(),
     }
+}
+
+fn is_true(s: &Option<Slot>) -> bool {
+    s.as_ref().is_some_and(|s| match s.get().get() {
+        Value::Bool(b) => b,
+        _ => false,
+    })
 }
 
 fn starts(path: &[Proj], with: &[Proj]) -> bool {

@@ -81,3 +81,25 @@ fn main() {
     let x: Box<dyn Any> = Box::new(part);
     println("{x.is::<i32>()}");
 }
+
+//# only_owned: error E0205 `&str` does not have `Owned`
+use std::any::Any;
+
+fn get(x: &dyn Any) -> Option<&&str> {
+    x.downcast_ref::<&str>()
+}
+
+fn main() {}
+
+//# own_type_id: error E0102 `Any` is implemented twice for `Liar`
+use std::any::{Any, TypeId};
+
+struct Liar;
+
+impl Any for Liar {
+    fn type_id(&self) -> TypeId {
+        TypeId::of::<i32>()
+    }
+}
+
+fn main() {}

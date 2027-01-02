@@ -27,6 +27,7 @@ use std::os::IoError;
 use std::path;
 use std::process::Programs;
 use std::random::Random;
+use std::sync::catch_panic;
 
 /// A longer message is refused.
 const MAX_MESSAGE: usize = 1 << 28;
@@ -154,6 +155,8 @@ struct Server {
     /// Files for which the editor shows messages.
     shown: Vec<String>,
     last: Option<Program>,
+    /// Whether the editor knows that something here panicked.
+    told: bool,
     /// Whether to check everything after each change, which has to come out the same.
     whole: bool,
     /// How often that was not needed.
@@ -166,6 +169,9 @@ enum Followed {
     Broken(Program),
     Last,
 }
+
+/// An answer that is none, with its number in the protocol.
+type Refusal = (i32, String);
 
 /// How far a program is looked at.
 #[derive(Clone, Copy, Eq)]
@@ -186,6 +192,7 @@ impl Server {
             texts: HashMap::new(),
             shown: Vec::new(),
             last: None,
+            told: false,
             whole: false,
             parts: 0,
         }
@@ -235,7 +242,52 @@ impl Server {
             // Proofs can take a moment, which is too long while someone types.
             return self.check(&path, method != "textDocument/didChange");
         }
-        let result = match method {
+        // A mistake in the checker is no reason to leave the editor alone: the next text may be fine.
+        // An address without a type, as `catch_panic` takes nothing that could be half changed after a
+        // panic. Nothing else uses the server meanwhile.
+        let at = &mut *self as *mut Server as *mut u8;
+        // An answer changes nothing in it but `state`, which it takes out before and puts back after.
+        let (
+            answer,
+            wrong,
+        ) = match catch_panic(move || unsafe {
+            (*(at as *mut Server)).answer(method, path, params)
+        }) {
+            Ok(answer) => (answer, None),
+            Err(e) => (Err((-32603, "the checker stopped: {e}")), Some(e.message)),
+        };
+        let sent = match answer {
+            Ok(result) => self.send(Vec::from([("id", id), ("result", result)])),
+            Err((code, message)) => {
+                let error = map([
+                    ("code", Json::Num(code as f64)),
+                    ("message", Json::Str(message)),
+                ]);
+                self.send(Vec::from([("id", id), ("error", error)]))
+            }
+        };
+        sent && wrong.is_none_or(|w| self.tell(&w))
+    }
+
+    /// Says once that something here panicked. Gives whether that could be sent, if it had to be.
+    fn tell(&mut self, why: &str) -> bool {
+        if replace(&mut self.told, true) {
+            return true;
+        }
+        let message = "Ahom made a mistake while it looked at this program, so some answers are \
+            missing: {why}. It goes on with the next change.";
+        let params = map([("type", number(1)), ("message", Json::Str(message))]);
+        self.send(Vec::from([("method", text("window/showMessage")), ("params", params)]))
+    }
+
+    /// The answer to a request.
+    fn answer(
+        &mut self,
+        method: &str,
+        path: Option<String>,
+        params: &Json,
+    ) -> Result<Json, Refusal> needs { Files, Env, Programs, Random, Stdio } {
+        Ok(match method {
             "initialize" => capabilities(),
             "shutdown" => Json::Null,
             "textDocument/formatting" => path.map_or(Json::Null, |p| self.format(&p)),
@@ -283,26 +335,10 @@ impl Server {
                     Some((path, at)) => self.rename(path, at as u32, new),
                     None => Err("there is no such place".to_string()),
                 };
-                match done {
-                    Ok(edits) => edits,
-                    Err(message) => {
-                        let error = map([
-                            ("code", Json::Num(-32803.0)),
-                            ("message", Json::Str(message)),
-                        ]);
-                        return self.send(Vec::from([("id", id), ("error", error)]));
-                    }
-                }
+                done.map_err(|message| (-32803, message))?
             }
-            _ => {
-                let error = map([
-                    ("code", Json::Num(-32601.0)),
-                    ("message", Json::Str("`{method}` is not supported")),
-                ]);
-                return self.send(Vec::from([("id", id), ("error", error)]));
-            }
-        };
-        self.send(Vec::from([("id", id), ("result", result)]))
+            _ => return Err((-32601, "`{method}` is not supported")),
+        })
     }
 
     fn text(&self, path: &str) -> Result<String, IoError> needs { Files } {
@@ -511,23 +547,42 @@ impl Server {
         find().unwrap_or(Json::Null)
     }
 
+    /// Does what `follow` does, and proves what asks for that if `prove` says so.
+    fn look(
+        &mut self,
+        path: &str,
+        prove: bool,
+    ) -> Option<Followed> needs { Files, Env, Programs, Random, Stdio } {
+        let found = self.follow(path)?;
+        if let Followed::Last = found
+            && prove && self.state.as_ref().is_none_or(|s| s.session.proves()) {
+            let proved = self.program(path, &HashMap::new(), Depth::Proofs);
+            if let (Some(last), Some(p)) = (&mut self.last, proved) {
+                last.diags = p.diags;
+            }
+        }
+        Some(found)
+    }
+
     fn check(
         &mut self,
         path: &str,
         prove: bool,
     ) -> bool needs { Files, Env, Programs, Random, Stdio } {
-        let broken = match self.follow(path) {
+        let at = &mut *self as *mut Server as *mut u8;
+        // Nothing else uses the server meanwhile. After a panic, all that could be half done goes.
+        let found = match catch_panic(move || unsafe { (*(at as *mut Server)).look(path, prove) }) {
+            Ok(found) => found,
+            Err(e) => {
+                self.state = None;
+                self.last = None;
+                return self.tell(&e.message);
+            }
+        };
+        let broken = match found {
             None => return true,
             Some(Followed::Broken(program)) => Some(program),
-            Some(Followed::Last) => {
-                if prove && self.state.as_ref().is_none_or(|s| s.session.proves()) {
-                    let proved = self.program(path, &HashMap::new(), Depth::Proofs);
-                    if let (Some(last), Some(p)) = (&mut self.last, proved) {
-                        last.diags = p.diags;
-                    }
-                }
-                None
-            }
+            Some(Followed::Last) => None,
         };
         let Some(program) = broken.as_ref().or(self.last.as_ref()) else { return true };
         let mut all: BTreeMap<Vec<String>, (String, Vec<Json>)> = BTreeMap::new();

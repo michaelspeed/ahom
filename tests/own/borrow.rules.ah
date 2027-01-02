@@ -1,0 +1,105 @@
+//# windows_kept: run
+fn main() {
+    let v = Vec::from([1, 2, 4, 8]);
+    let mut best: Option<&[i32]> = None;
+    for w in v.windows(2) {
+        if best.is_none_or(|b| b[1] - b[0] < w[1] - w[0]) {
+            best = Some(w);
+        }
+    }
+    println("{best:?}");
+    let g: Vec<&[i32]> = v.chunk_by(|a, b| a * 2 == *b).collect();
+    println("{g:?}");
+}
+
+//= Some([4, 8])
+//= [[1, 2, 4, 8]]
+
+//# tasks_with_parts: run
+fn main() {
+    let mut v = Vec::from([1, 2, 3, 4]);
+    {
+        let (a, b) = v.split_at_mut(2);
+        a[0] += b[0];
+        scope {
+            spawn(|| a[1] = 9);
+            spawn(|| b[1] = 8);
+        }
+    }
+    println("{v:?}");
+}
+
+//= [4, 9, 3, 8]
+
+//# references_in_an_update: run
+fn p(s: &String) -> &str {
+    s.as_str()
+}
+
+struct P {
+    a: &str,
+    b: String,
+    n: i32,
+}
+
+fn main() {
+    let s = "x".to_string();
+    let p = P { a: &s, b: "b".to_string(), n: 1 };
+    let q = P { n: 2, ..p };
+    println("{q.a} {q.b} {q.n} {p.n}");
+}
+
+//= x b 2 1
+
+//# a_list_turned_around: run
+struct N {
+    next: Option<Box<N>>,
+    n: i32,
+}
+
+fn main() {
+    let mut head: Option<Box<N>> = None;
+    for i in 0..4 {
+        head = Some(Box::new(N { next: std::mem::replace(&mut head, None), n: i }));
+    }
+    let mut out = None;
+    while let Some(mut n) = head {
+        head = n.next.take();
+        n.next = out;
+        out = Some(n);
+    }
+    let mut at = &out;
+    let mut s = String::new();
+    while let Some(n) = at {
+        s.push_str(&"{n.n} ");
+        at = &n.next;
+    }
+    println(s.trim());
+}
+
+//= 0 1 2 3
+
+//# a_cursor_that_changes: run
+struct N {
+    next: Option<Box<N>>,
+    n: i32,
+}
+
+fn main() {
+    let mut head = N { next: None, n: 0 };
+    {
+        let mut at = &mut head;
+        for i in 1..4 {
+            at = at.next.insert(Box::new(N { next: None, n: i }));
+        }
+        at.n = 9;
+    }
+    let mut at = Some(&head);
+    while let Some(n) = at {
+        print("{n.n} ");
+        at = n.next.as_deref();
+    }
+    println("");
+}
+
+//= 0 1 2 9 

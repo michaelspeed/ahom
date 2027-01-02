@@ -144,7 +144,8 @@ pub struct Body {
     closures: Vec<usize>,
     /// Closures that are used in a way that asks for a certain kind.
     pub kinds: Vec<(usize, KindOf, Span)>,
-    /// Closures with traits such as `Owned`, which depend on what they use.
+    /// Traits of types with closures in them. Some depend on what a closure uses, such as `Owned`
+    /// and `Copy`, which is only known at the end of a body.
     pub marks: Vec<(Ty, TraitRef, Span)>,
     /// Inside a contract, which only looks at values.
     pub pure: bool,
@@ -734,7 +735,7 @@ impl Body {
         }
     }
 
-    fn full_ref(&self, tr: &TraitRef) -> TraitRef {
+    pub fn full_ref(&self, tr: &TraitRef) -> TraitRef {
         TraitRef { id: tr.id, args: tr.args.iter().map(|t| self.full(t)).collect() }
     }
 
@@ -809,13 +810,7 @@ impl Body {
             }
         };
         self.commit(&source, &ty, &tr, span);
-        if self.ck.is_mark(tr.id)
-                && ty.any(
-                    |t| (match t {
-                        Ty::Closure(..) => true,
-                        _ => false,
-                    }),
-                ) {
+        if !is_call(tr.id) && (holds_closure(&ty) || tr.args.iter().any(holds_closure)) {
             self.marks.push((ty.clone(), tr.clone(), span));
         }
         if is_call(tr.id) {
@@ -1075,6 +1070,16 @@ impl Body {
             }
             _ => None,
         };
+        if let (Ty::Box(goal), Ty::Box(inner)) = (&to, &from)
+            && let (Ty::Slice(of), Ty::Array(one, _)) = (self.at(goal), self.at(inner)) {
+            let span = e.span;
+            // `Box<[Box<dyn Shape>]>` is made where the items are made.
+            if !self.unify(&of, &one) {
+                self.mismatch(span, wanted, &from);
+                return self.err(span);
+            }
+            return mk(ExprKind::Unsize(Box::new(e)), to, span);
+        }
         if let Some((goal, inner)) = ends && let Ty::Dyn(..) = self.at(&goal) {
             self.close_number(&inner);
             if self.up(&inner, &goal)
@@ -4745,7 +4750,7 @@ impl Body {
 
 /// Whether operators on a type come from traits.
 /// What a closure gives may not be known yet, which its type does not show.
-fn holds_closure(ty: &Ty) -> bool {
+pub fn holds_closure(ty: &Ty) -> bool {
     ty.any(|t| match t {
         Ty::Closure(..) => true,
         _ => false,

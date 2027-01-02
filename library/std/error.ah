@@ -1,9 +1,12 @@
 //! What went wrong, of any kind.
 
+use super::any::Any;
+
 /// An error that can stand beside others in a `Box<dyn Error>`. `?` turns each of them into one.
 ///
-/// It may not refer to anything that ends, so that it can go up through every caller.
-pub trait Error: Display + Debug + Owned {
+/// It may not refer to anything that ends, so that it can go up through every caller. `is`,
+/// `downcast_ref`, `downcast_mut` and `downcast` find out which one a `dyn Error` is.
+pub trait Error: Display + Debug + Any + Owned {
     /// The error behind this one, if there is one.
     fn source(&self) -> Option<&dyn Error> {
         None

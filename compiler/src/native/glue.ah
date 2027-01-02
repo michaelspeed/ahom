@@ -3,6 +3,7 @@
 
 use crate::check::ty::{Cap, IntTy, Ty};
 use crate::native::code::{Block, FloatCC, IntCC, Type, Value};
+use crate::native::data::holds_any;
 use crate::native::frame::{At, Gen};
 use crate::native::layout::{captured, is_unsized, reg};
 
@@ -46,6 +47,17 @@ type Each = &mut dyn FnMut(&mut Gen, usize, &[Ty]);
 
 impl Gen {
     pub fn glue(&mut self, what: Glue, ty: &Ty) -> Result<(), String> {
+        let deep = match ty {
+            Ty::Adt(id, _) => self.cx.nested[*id],
+            Ty::Closure(id, _) => {
+                let all = self.cx.layouts.captures.get().get(id).map_or(&[][..], |c| c);
+                all.iter().any(|c| holds_any(&captured(c)))
+            }
+            _ => false,
+        };
+        if deep {
+            self.look_deep();
+        }
         match what {
             Glue::End => self.ender(ty),
             Glue::Copy => self.copier(ty),

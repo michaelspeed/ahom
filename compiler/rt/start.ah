@@ -10,6 +10,7 @@ use crate::world::{COUNT, Local, World, me, world};
 extern "C" {
     fn ahom_start() -> i64;
     fn exit(status: i32) -> !;
+    fn ahom_raw_stack() -> usize;
 }
 
 #[export_name = "main"]
@@ -190,6 +191,13 @@ pub fn stop(message: &str, loc: *const Loc) -> ! {
 pub fn stop_call(message: &str) -> ! {
     let Some((file, line, column)) = crate::sites::last_call() else { stop(message, nowhere()) };
     stop(message, &Loc { file, line, column })
+}
+
+/// Before the parts of a value that may nest as deep as the program likes.
+pub fn look_deep() {
+    if unsafe { ahom_raw_stack() } < crate::world::me().floor {
+        stop("the stack is full; this value nests too deeply", nowhere());
+    }
 }
 
 /// Stops the program, although somebody may catch panics.

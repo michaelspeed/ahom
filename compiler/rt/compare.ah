@@ -2,6 +2,7 @@
 
 use crate::memory::{copy, give_back, obtain};
 use crate::number::number;
+use crate::start::look_deep;
 use crate::text::{ends, words};
 use crate::types::*;
 use crate::values::{Target, has, is_list, items, parts, target, variant};
@@ -84,6 +85,7 @@ fn order(d: *const Desc, a: P, b: P, n: usize, m: usize, eq: bool) -> i32 {
             CHAR => by(*(a as *const u32), *(b as *const u32)),
             STR | STRING => of_words(words(d, a, n), words(d, b, m)),
             BOX | REF => {
+                look_deep();
                 let (x, y) = (target(d, a), target(d, b));
                 order(x.d, x.p, y.p, x.n, y.n, eq)
             }

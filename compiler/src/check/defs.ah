@@ -1323,6 +1323,13 @@ impl Checker {
             }
             self.consts[id].out = Some(body);
         }
+        for id in 0..self.fns.len() {
+            let Some(mut c) = self.fns[id].contract.take() else { continue };
+            for g in &mut c.given {
+                crate::check::flow::check_body(self, shared, &mut g.layers.make, found);
+            }
+            self.fns[id].contract = Some(c);
+        }
         let mut examples = take(&mut self.examples);
         for e in examples.iter_mut().filter_map(|e| e.body.as_mut()) {
             crate::check::flow::check_body(self, shared, e, found);
@@ -3214,6 +3221,12 @@ impl Checker {
                 })
                     && self.has(t, cap, params)
             }
+            Ty::Box(t) if cap == Cap::Clone => match &**t {
+                // The box is what makes a copy of them possible.
+                Ty::Str => true,
+                Ty::Slice(t) => self.has(t, cap, params),
+                t => self.has(t, cap, params),
+            },
             Ty::Box(t) => cap != Cap::Copy && self.has(t, cap, params),
             Ty::Range(_) => (match cap {
                 Cap::Clone | Cap::Debug | Cap::Eq => true,

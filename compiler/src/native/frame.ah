@@ -1102,6 +1102,23 @@ impl Gen {
         }
     }
 
+    /// Before something that is done for each part of a value, which may have parts that are as deep
+    /// as the stack.
+    pub fn look_deep(&mut self) {
+        if self.cx.is_runtime {
+            return;
+        }
+        let sp = self.b.stack_pointer(false);
+        let p = self.task();
+        let floor = self.b.steady(p, Known::Floor as i32 * 8);
+        let full = self.b.icmp(IntCC::UnsignedLessThan, sp, floor);
+        self.guard(full, |g| {
+            let (p, n) = g.text("the stack is full; this value nests too deeply");
+            let nowhere = g.int(0);
+            g.rt("panic", &[p, n, nowhere]);
+        });
+    }
+
     /// Before a call that may lead to the library: a panic there is shown at this place.
     pub fn seen_from(&mut self, span: Span) {
         if self.cx.sites_at.is_none() || self.cx.map.file(span.file).name.starts_with("<") {

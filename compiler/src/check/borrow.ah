@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use crate::check::repeat;
-use crate::check::flow::{Act, DEREF, Flow, INDEX, Kind, UNBOX, UNNAMED};
+use crate::check::flow::{Act, DEREF, Flow, INDEX, Kind, UNBOX, UNNAMED, apart_items, is_item};
 use crate::check::region::Region;
 use crate::diag::Diagnostic;
 use crate::source::Span;
@@ -49,10 +49,10 @@ impl Act {
     /// Whether the act needs what the variable holds.
     fn uses(&self) -> bool {
         match self.kind {
-            Kind::Copy | Kind::Move(_) | Kind::Look | Kind::Borrow(_) => true,
+            Kind::Copy | Kind::Move(_) | Kind::Take(_) | Kind::Look | Kind::Borrow(_) => true,
             Kind::Hold | Kind::Drop => true,
             Kind::Write => !self.path.is_empty(),
-            Kind::Declare | Kind::End | Kind::Spent | Kind::Peek => false,
+            Kind::Declare | Kind::End | Kind::Torn(_) | Kind::Spent | Kind::Peek => false,
         }
     }
 
@@ -308,7 +308,7 @@ impl Flow {
                 // The old value is gone, and with it what was borrowed through it.
                 for (l, loan) in self.loans.iter().enumerate() {
                     let same = loan.root == act.root && loan.path.starts_with(&act.path);
-                    if same && !act.path.contains(&INDEX) {
+                    if same && !act.path.iter().any(|s| *s == INDEX || is_item(*s)) {
                         s.unset(l);
                     }
                 }
@@ -371,10 +371,10 @@ impl Flow {
         }
         let special = |s: usize| (match s {
             UNBOX | DEREF | INDEX => true,
-            _ => false,
+            _ => is_item(s),
         });
         for (a, b) in act.path.iter().zip(&loan.path) {
-            if a != b && !special(*a) && !special(*b) {
+            if a != b && !special(*a) && !special(*b) || apart_items(*a, *b) {
                 return false;
             }
         }
@@ -383,11 +383,11 @@ impl Flow {
             Kind::Copy => loan.mutable,
             Kind::Look => loan.mutable && inside,
             Kind::Borrow(other) => loan.mutable || self.loans[other].mutable,
-            Kind::Move(_) | Kind::Spent => true,
+            Kind::Move(_) | Kind::Take(_) | Kind::Spent => true,
             // What a reference leads to stays when the reference is replaced or ends.
             Kind::Write | Kind::End => inside || !loan.path[act.path.len()..].contains(&DEREF),
             // The variable itself ends right after it.
-            Kind::Hold | Kind::Declare | Kind::Drop | Kind::Peek => false,
+            Kind::Hold | Kind::Declare | Kind::Drop | Kind::Torn(_) | Kind::Peek => false,
         }
     }
 
@@ -436,7 +436,7 @@ impl Flow {
         }
         let what = match act.kind {
             Kind::Write => "changed",
-            Kind::Move(_) => "moved",
+            Kind::Move(_) | Kind::Take(_) => "moved",
             Kind::Borrow(other) if self.loans[other].mutable => "borrowed as `&mut`",
             Kind::Borrow(_) => "borrowed",
             _ => "used",

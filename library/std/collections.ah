@@ -431,10 +431,10 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
     }
 
     /// Keeps the entries for which `f` holds.
-    pub fn retain<F: FnMut(&K, &V) -> bool>(&mut self, mut f: F) {
+    pub fn retain<F: FnMut(&K, &mut V) -> bool>(&mut self, mut f: F) {
         for e in self.items.iter_mut() {
             let gone = match e {
-                Some(e) => !f(&e.key, &e.value),
+                Some(e) => !f(&e.key, &mut e.value),
                 None => false,
             };
             if gone {
@@ -1416,11 +1416,11 @@ impl<K: Ord, V> BTreeMap<K, V> {
     }
 
     /// Keeps the entries for which `f` holds.
-    pub fn retain<F: FnMut(&K, &V) -> bool>(&mut self, mut f: F) {
+    pub fn retain<F: FnMut(&K, &mut V) -> bool>(&mut self, mut f: F) {
         self.len = 0;
         let all = replace(&mut self.parts, Parts::new());
         for mut p in all.groups.into_iter().flat_map(|g| g.parts) {
-            p.retain(|e| f(&e.0, &e.1));
+            p.retain_mut(|e| f(&e.0, &mut e.1));
             if !p.is_empty() {
                 self.len += p.len();
                 self.parts.push(p);
@@ -2701,7 +2701,7 @@ impl<T: Hash> Hash for &T {
     }
 }
 
-impl<T: Hash> Hash for Box<T> {
+impl<T: Hash + ?Sized> Hash for Box<T> {
     fn hash(&self, into: &mut Hasher) {
         (**self).hash(into);
     }
@@ -3378,5 +3378,112 @@ impl<K: Hash + Eq, V, F: FnMut(&K, &mut V) -> bool> Iterator for Extracted<K, V,
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         (0, Some(self.map.len))
+    }
+}
+
+// Collections as keys, and in an order. They compare like the lists of their items.
+
+impl<T: Ord> Ord for VecDeque<T> {
+    fn cmp(&self, other: &VecDeque<T>) -> Ordering {
+        self.iter().cmp(other.iter())
+    }
+}
+
+impl<T: Ord> Ord for BTreeSet<T> {
+    fn cmp(&self, other: &BTreeSet<T>) -> Ordering {
+        self.iter().cmp(other.iter())
+    }
+}
+
+impl<K: Ord, V: Ord> Ord for BTreeMap<K, V> {
+    fn cmp(&self, other: &BTreeMap<K, V>) -> Ordering {
+        self.iter().cmp(other.iter())
+    }
+}
+
+impl<T: Hash> Hash for VecDeque<T> {
+    fn hash(&self, into: &mut Hasher) {
+        into.add(self.len() as u64);
+        for x in self.iter() {
+            x.hash(into);
+        }
+    }
+}
+
+impl<T: Hash> Hash for BTreeSet<T> {
+    fn hash(&self, into: &mut Hasher) {
+        into.add(self.len() as u64);
+        for x in self.iter() {
+            x.hash(into);
+        }
+    }
+}
+
+impl<K: Hash, V: Hash> Hash for BTreeMap<K, V> {
+    fn hash(&self, into: &mut Hasher) {
+        into.add(self.len() as u64);
+        for (k, v) in self.iter() {
+            k.hash(into);
+            v.hash(into);
+        }
+    }
+}
+
+impl<T: Hash, const N: usize> Hash for [T; N] {
+    fn hash(&self, into: &mut Hasher) {
+        for x in self {
+            x.hash(into);
+        }
+    }
+}
+
+impl<T: Hash, E: Hash> Hash for Result<T, E> {
+    fn hash(&self, into: &mut Hasher) {
+        match self {
+            Ok(x) => {
+                into.add(0);
+                x.hash(into);
+            }
+            Err(e) => {
+                into.add(1);
+                e.hash(into);
+            }
+        }
+    }
+}
+
+impl Hash for Ordering {
+    fn hash(&self, into: &mut Hasher) {
+        into.add(*self as u64);
+    }
+}
+
+impl<A: Hash, B: Hash, C: Hash, D: Hash> Hash for (A, B, C, D) {
+    fn hash(&self, into: &mut Hasher) {
+        self.0.hash(into);
+        self.1.hash(into);
+        self.2.hash(into);
+        self.3.hash(into);
+    }
+}
+
+impl<A: Hash, B: Hash, C: Hash, D: Hash, E: Hash> Hash for (A, B, C, D, E) {
+    fn hash(&self, into: &mut Hasher) {
+        self.0.hash(into);
+        self.1.hash(into);
+        self.2.hash(into);
+        self.3.hash(into);
+        self.4.hash(into);
+    }
+}
+
+impl<A: Hash, B: Hash, C: Hash, D: Hash, E: Hash, F: Hash> Hash for (A, B, C, D, E, F) {
+    fn hash(&self, into: &mut Hasher) {
+        self.0.hash(into);
+        self.1.hash(into);
+        self.2.hash(into);
+        self.3.hash(into);
+        self.4.hash(into);
+        self.5.hash(into);
     }
 }

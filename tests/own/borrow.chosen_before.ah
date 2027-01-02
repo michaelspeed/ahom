@@ -913,3 +913,262 @@ fn keep<A: Owned, B>(b: &B, f: fn(&B) -> A, g: fn(&B) -> &B) -> &static B {
 }
 
 fn main() {}
+
+//# by_a_function_that_gets_one: error E0409 only lasts for one call
+use std::sync::Lock;
+
+fn p(s: &String) -> &str {
+    s.as_str()
+}
+
+fn show(s: &str) needs { Stdio } {
+    let z = "ijklmnop-short-lived".to_string();
+    println("{s} {z}");
+}
+
+fn d<B>(f: &dyn Fn(&dyn Fn(fn(&String) -> B))) -> B {
+    let mut out = Lock::new(None);
+    {
+        let x = "abcdefgh-short-lived".to_string();
+        f(
+            &|g| {
+                let r = g(&x);
+                out.with(|o| *o = Some(r));
+            },
+        );
+    }
+    out.into_inner().unwrap()
+}
+
+fn main() {
+    show(d(&|k| k(p)));
+}
+
+//# by_a_function_value: error E0409 only lasts for one call
+fn p(s: &String) -> &str {
+    s.as_str()
+}
+
+fn show(s: &str) needs { Stdio } {
+    let z = "ijklmnop-short-lived".to_string();
+    println("{s} {z}");
+}
+
+fn take<B>(f: fn(&String) -> B) -> B {
+    let x = "abcdefgh-short-lived".to_string();
+    f(&x)
+}
+
+fn main() {
+    let t: fn(fn(&String) -> &str) -> &str = take;
+    show(t(p));
+}
+
+//# by_a_function_value_in_map: error E0409 only lasts for one call
+fn p(s: &String) -> &str {
+    s.as_str()
+}
+
+fn show(s: &str) needs { Stdio } {
+    let z = "ijklmnop-short-lived".to_string();
+    println("{s} {z}");
+}
+
+fn take<B>(f: fn(&String) -> B) -> B {
+    let x = "abcdefgh-short-lived".to_string();
+    f(&x)
+}
+
+fn main() {
+    let all: Vec<&str> = [p].into_iter().map(take).collect();
+    show(all[0]);
+}
+
+//# by_a_bound_that_is_no_function: error E0409 only lasts for one call
+fn p(s: &String) -> &str {
+    s.as_str()
+}
+
+fn show(s: &str) needs { Stdio } {
+    let z = "ijklmnop-short-lived".to_string();
+    println("{s} {z}");
+}
+
+fn take<B, I: Into<fn(&String) -> B>>(f: I) -> B {
+    let x = "abcdefgh-short-lived".to_string();
+    (f.into())(&x)
+}
+
+fn main() {
+    show(take::<&str, fn(&String) -> &str>(p));
+}
+
+//# by_a_trait_function_value: error E0409 only lasts for one call
+fn p(s: &String) -> &str {
+    s.as_str()
+}
+
+fn show(s: &str) needs { Stdio } {
+    let z = "ijklmnop-short-lived".to_string();
+    println("{s} {z}");
+}
+
+trait R {
+    fn run<B>(f: fn(&String) -> B) -> B;
+}
+
+struct A;
+
+impl R for A {
+    fn run<B>(f: fn(&String) -> B) -> B {
+        let x = "abcdefgh-short-lived".to_string();
+        f(&x)
+    }
+}
+
+fn main() {
+    let k: fn(fn(&String) -> &str) -> &str = A::run;
+    show(k(p));
+}
+
+//# by_a_function_value_of_an_impl: error E0409 only lasts for one call
+fn p(s: &String) -> &str {
+    s.as_str()
+}
+
+fn show(s: &str) needs { Stdio } {
+    let z = "ijklmnop-short-lived".to_string();
+    println("{s} {z}");
+}
+
+struct G<B> {
+    b: Option<B>,
+}
+
+impl<B> G<B> {
+    fn run(f: fn(&String) -> B) -> B {
+        let x = "abcdefgh-short-lived".to_string();
+        f(&x)
+    }
+}
+
+fn main() {
+    let k: fn(fn(&String) -> &str) -> &str = G::<&str>::run;
+    show(k(p));
+}
+
+//# a_variant_over_references: run
+fn main() {
+    let s = "abc".to_string();
+    let v: Vec<Option<&str>> = [s.as_str()].into_iter().map(Some).collect();
+    println("{v:?}");
+}
+
+//= [Some("abc")]
+
+//# functions_of_values_over_references: run
+fn longest<T: Ord>(a: T, b: T) -> T {
+    if a > b { a } else { b }
+}
+
+fn main() {
+    let v = ["a".to_string(), "b".to_string()];
+    let r = v.iter().map(|s| s.as_str()).reduce(longest);
+    println("{r:?}");
+    let m = v.iter().reduce(std::cmp::max);
+    println("{m:?}");
+}
+
+//= Some("b")
+//= Some("b")
+
+//# functions_that_get_functions_as_values: run
+fn take<B>(f: fn(&String) -> B) -> B {
+    f(&"abc".to_string())
+}
+
+fn main() {
+    let all: Vec<usize> = [String::len].into_iter().map(take).collect();
+    println("{all:?}");
+    let t: fn(fn(&String) -> usize) -> usize = take;
+    println("{t(|s| s.len() + 1)}");
+}
+
+//= [3]
+//= 4
+
+//# a_function_that_gets_functions: run
+fn d<B>(f: &dyn Fn(&dyn Fn(fn(&String) -> B)) -> i32) -> i32 {
+    f(
+        &|g| {
+            g(&"abc".to_string());
+        },
+    )
+}
+
+fn main() {
+    println("{d(&|k| { k(String::len); k(|s| s.len() + 1); 5 })}");
+}
+
+//= 5
+
+//# handlers_in_a_list: run
+struct App<S> {
+    all: Vec<Box<dyn Fn(&S, &str) -> String>>,
+}
+
+impl<S> App<S> {
+    fn on(self, f: impl Fn(&S, &str) -> String + Owned) -> App<S> {
+        let mut a = self;
+        a.all.push(Box::new(f));
+        a
+    }
+
+    fn run(&self, s: &S, t: &str) -> Vec<String> {
+        self.all.iter().map(|f| f(s, t)).collect()
+    }
+}
+
+fn hello(s: &i32, t: &str) -> String {
+    "{s} {t}"
+}
+
+fn main() {
+    let a = App { all: Vec::new() }.on(hello).on(|s, t| t.repeat(*s as usize));
+    println("{a.run(&2, "x"):?}");
+}
+
+//= ["2 x", "xx"]
+
+//# a_setter_for_functions: run
+use std::sync::Lock;
+
+struct S {
+    at: Lock<Option<fn(&String) -> usize>>,
+}
+
+impl S {
+    fn setter(&self) -> Box<dyn Fn(fn(&String) -> usize)> {
+        Box::new(move |f| self.at.set(Some(f)))
+    }
+}
+
+fn main() {
+    let s = S { at: Lock::new(None) };
+    (s.setter())(String::len);
+    println("{(s.at.get().unwrap())(&"abcd".to_string())}");
+}
+
+//= 4
+
+//# a_bound_of_a_value: run
+fn take<I: Into<String>>(f: I) -> String {
+    f.into()
+}
+
+fn main() {
+    let s = "abc".to_string();
+    println("{take(s.as_str())} {[s.as_str()].into_iter().map(take).collect::<Vec<String>>():?}");
+}
+
+//= abc ["abc"]

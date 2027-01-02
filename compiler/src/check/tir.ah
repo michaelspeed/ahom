@@ -291,6 +291,8 @@ pub struct Contract {
     pub ensures: Vec<Clause>,
     /// Their conditions are among `olds`, and their outcomes among `ensures`.
     pub edges: Vec<Edge>,
+    /// Edges with layers of their own. They mean nothing while the program runs.
+    pub given: Vec<Given>,
     pub modifies: Option<Modifies>,
     pub decreases: Option<Clause>,
 }
@@ -304,6 +306,36 @@ pub struct Edge {
     pub taken: LocalId,
 }
 
+/// An edge that only says something about calls with certain layers.
+#[derive(Clone, Debug)]
+pub struct Given {
+    pub edge: Edge,
+    pub olds: Vec<(LocalId, Expr)>,
+    pub ends: Clause,
+    /// How many services the function uses. They are its last arguments.
+    pub services: usize,
+    pub layers: Layers,
+}
+
+/// Code that makes layers, and the variables in which it leaves each service.
+#[derive(Clone, Debug)]
+pub struct Layers {
+    pub make: Expr,
+    pub locals: usize,
+    pub offers: Vec<(usize, LocalId)>,
+}
+
+/// The layers that a function is tried with.
+#[derive(Clone, Debug)]
+pub struct Trying {
+    /// The edge that they belong to.
+    pub edge: Span,
+    pub make: Expr,
+    pub locals: usize,
+    /// The variables with what the function uses, in the order of its parameters.
+    pub services: Vec<LocalId>,
+}
+
 /// A function that is tried with its own edges and with those of the functions that it calls.
 #[derive(Clone, Debug)]
 pub struct EdgeCheck {
@@ -313,6 +345,7 @@ pub struct EdgeCheck {
     pub id: Result<FnId, String>,
     /// The function that each edge belongs to, its name and its place.
     pub edges: Vec<(String, String, Span)>,
+    pub with: Option<Trying>,
 }
 
 #[derive(Clone, Debug)]

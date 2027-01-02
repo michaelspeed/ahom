@@ -76,6 +76,7 @@ pub fn check_contract(ck: &mut Checker, id: FnId) -> Option<Contract> {
         result: None,
         ensures: Vec::new(),
         edges: Vec::new(),
+        given: Vec::new(),
         modifies: None,
         decreases: None,
     };
@@ -90,6 +91,8 @@ pub fn check_contract(ck: &mut Checker, id: FnId) -> Option<Contract> {
         let place = mk(ExprKind::Local(local), params[*i].clone(), span);
         out.requires.push(b.refinement(*alias, place, &name));
     }
+    // Edges that only say something about calls with their own layers.
+    let mut apart: Vec<tir::Edge> = Vec::new();
     for c in &ast.clauses {
         match &c.kind {
             ClauseKind::Requires(e) => {
@@ -113,12 +116,15 @@ pub fn check_contract(ck: &mut Checker, id: FnId) -> Option<Contract> {
                     b.error("E0002", c.span, "a second `modifies`; list all places in one");
                 }
             }
-            ClauseKind::Edge(name, when, _) => {
-                if out.edges.iter().any(|e| e.name == name.name) {
+            ClauseKind::Edge(name, when, _) | ClauseKind::EdgeWith(_, name, when, _) => {
+                if out.edges.iter().chain(&apart).any(|e| e.name == name.name) {
                     b.error("E0102", name.span, "a second edge with the name `{name.name}`");
                 }
                 let edge = b.edge(name, when);
-                out.edges.push(edge);
+                match &c.kind {
+                    ClauseKind::Edge(..) => out.edges.push(edge),
+                    _ => apart.push(edge),
+                }
             }
             _ => {}
         }
@@ -126,7 +132,7 @@ pub fn check_contract(ck: &mut Checker, id: FnId) -> Option<Contract> {
     b.can_old = true;
     let promises = ast.clauses.iter().any(
         |c| (match c.kind {
-            ClauseKind::Ensures(_) | ClauseKind::Edge(..) => true,
+            ClauseKind::Ensures(_) | ClauseKind::Edge(..) | ClauseKind::EdgeWith(..) => true,
             _ => false,
         }),
     );
@@ -167,9 +173,72 @@ pub fn check_contract(ck: &mut Checker, id: FnId) -> Option<Contract> {
         let c = b.edge_end(&out.edges[i], end, whole);
         out.ensures.push(c);
     }
-    b.fin_contract(&mut out, pats);
+    // These come last, so that they can be told from the others afterwards.
+    let (first, mut olds) = (out.ensures.len(), Vec::new());
+    let ends = ast.clauses.iter().filter_map(|c| match &c.kind {
+        ClauseKind::EdgeWith(_, _, _, end) => Some(end),
+        _ => None,
+    });
+    for (edge, end) in apart.iter().zip(ends) {
+        let from = b.locals.len();
+        let c = b.edge_end(edge, end, out.result.expect("it has an edge"));
+        out.ensures.push(c);
+        olds.push(from..b.locals.len());
+    }
+    b.fin_contract(&mut out, pats, &apart);
+    let ends = out.ensures.split_off(first);
+    let layers = ast.clauses.iter().filter_map(|c| match &c.kind {
+        ClauseKind::EdgeWith(layers, ..) => Some(layers),
+        _ => None,
+    });
+    for (((edge, ends), own), layers) in apart.into_iter().zip(ends).zip(olds).zip(layers) {
+        let taken = edge.taken;
+        let (
+            mine,
+            others,
+        ) = take(&mut out.olds).into_iter().partition(|o| o.0 == taken || own.contains(&o.0));
+        out.olds = others;
+        let layers = edge_layers(ck, id, &edge, layers);
+        let services = ck.fns[id].needs.len();
+        out.given.push(tir::Given { edge, olds: mine, ends, services, layers });
+    }
     drop_repeats(ck, before);
     Some(out)
+}
+
+/// The layers of an edge. They see what the function's module sees, but not its arguments.
+fn edge_layers(ck: &mut Checker, id: FnId, edge: &tir::Edge, layers: &[ast::Expr]) -> tir::Layers {
+    let (module, needs, name) = (ck.fns[id].module, ck.fns[id].needs.clone(), &edge.name);
+    ck.enter(&[]);
+    let mut b = Body::new(ck, module, Vec::new(), None, None, Some(Vec::new()));
+    b.scopes.push(Vec::new());
+    let (mut made, mut bound, mut stmts) = (Vec::new(), Vec::new(), Vec::new());
+    let before = b.ck.diags.len();
+    for e in layers {
+        b.provided(e, &mut made, &mut bound, &mut stmts);
+    }
+    let asks = |d: &&mut Diagnostic| d.code == "E0501" && d.message.contains(" needs `");
+    for d in b.ck.diags[before..].iter_mut().filter(asks) {
+        d.message = d.message.replace("this function does not", "the edge does not provide before");
+        d.notes.clear();
+    }
+    if needs.is_empty() {
+        b.error("E0501", edge.span, "this function uses no services, so its edges need no layers");
+    }
+    for n in &needs {
+        // A layer that is wrong has been said to be.
+        if b.ck.diags.len() == before && !b.services.iter().any(|s| s.0 == *n) {
+            let service = b.ck.services[*n].name.clone();
+            let message = "the edge `{name}` does not provide `{service}`, which the function uses";
+            b.error("E0501", edge.span, message);
+        }
+    }
+    let mut offers = b.services.clone();
+    offers.reverse();
+    let make = mk(ExprKind::Block(stmts, None), Ty::unit(), edge.span);
+    let mut body = tir::Body { locals: 0, ty: Ty::unit(), expr: make };
+    b.finish(&mut [], &mut body);
+    tir::Layers { make: body.expr, locals: body.locals, offers }
 }
 
 /// A function that fails gives no value. Then a condition about one is as `failed` says.
@@ -231,11 +300,12 @@ pub fn check_invariants(ck: &mut Checker, id: AdtId) -> Option<Contract> {
         result: None,
         ensures: Vec::new(),
         edges: Vec::new(),
+        given: Vec::new(),
         modifies: None,
         decreases: None,
     };
     let kind = tir::PatKind::Bind(this, tir::Bind::Move, None);
-    b.fin_contract(&mut out, Vec::from([tir::Pat { kind, ty, span }]));
+    b.fin_contract(&mut out, Vec::from([tir::Pat { kind, ty, span }]), &[]);
     Some(out)
 }
 
@@ -550,11 +620,11 @@ impl Body {
         Some(tir::LoopCheck { invariants, decreases, last })
     }
 
-    fn fin_contract(&mut self, c: &mut Contract, mut pats: Vec<tir::Pat>) {
+    fn fin_contract(&mut self, c: &mut Contract, mut pats: Vec<tir::Pat>, apart: &[tir::Edge]) {
         self.settle_all();
         self.fin_params(&mut pats);
         c.params = pats;
-        let taken: Vec<LocalId> = c.edges.iter().map(|e| e.taken).collect();
+        let taken: Vec<LocalId> = c.edges.iter().chain(apart).map(|e| e.taken).collect();
         for clause in c.requires.iter_mut().chain(&mut c.ensures) {
             self.fin_clause(clause);
             // Whether the call belongs to an edge is not something that the program wrote.

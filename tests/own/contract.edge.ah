@@ -265,3 +265,486 @@ fn a(n: i32) -> i32
 }
 
 fn main() {}
+
+//# with_layers: passes
+use std::collections::HashMap;
+
+service Store {
+    fn get(id: i32) -> Option<String>;
+    fn put(id: i32, name: String);
+}
+
+layer Store::memory(mut all: HashMap<i32, String>) {
+    fn get(id: i32) -> Option<String> {
+        all.get(&id).cloned()
+    }
+
+    fn put(id: i32, name: String) {
+        all.insert(id, name);
+    }
+}
+
+fn one() -> HashMap<i32, String> {
+    HashMap::from([(1, "Ada".to_string())])
+}
+
+enum Missing {
+    User(i32),
+}
+
+fn name(id: i32) -> String needs { Store } fails { Missing }
+    edge missing provide { Store::memory(HashMap::new()) }: id == 1 => fails Missing::User(_)
+    edge known provide { Store::memory(one()) }: id == 1 => result == "Ada"
+{
+    match Store::get(id) {
+        Some(n) => n,
+        None => fail Missing::User(id),
+    }
+}
+
+fn greet(id: i32) -> String needs { Store } {
+    try { "hi {name(id)?}" } catch {
+        _ => "who?".to_string(),
+    }
+}
+
+fn main() {}
+
+//# with_layers_breaks_a_caller: fails edge `missing` breaks in greet > name with id = 1
+use std::collections::HashMap;
+
+service Store {
+    fn get(id: i32) -> Option<String>;
+    fn put(id: i32, name: String);
+}
+
+layer Store::memory(mut all: HashMap<i32, String>) {
+    fn get(id: i32) -> Option<String> {
+        all.get(&id).cloned()
+    }
+
+    fn put(id: i32, name: String) {
+        all.insert(id, name);
+    }
+}
+
+fn one() -> HashMap<i32, String> {
+    HashMap::from([(1, "Ada".to_string())])
+}
+
+enum Missing {
+    User(i32),
+}
+
+fn name(id: i32) -> String needs { Store } fails { Missing }
+    edge missing provide { Store::memory(HashMap::new()) }: id == 1 => fails Missing::User(_)
+    edge known provide { Store::memory(one()) }: id == 1 => result == "Ada"
+{
+    match Store::get(id) {
+        Some(n) => n,
+        None => fail Missing::User(id),
+    }
+}
+
+fn greet(id: i32) -> String needs { Store } {
+    let r = try { name(id)? } catch {
+        _ => "".to_string(),
+    };
+    "{r.chars().next().unwrap()}"
+}
+
+fn main() {}
+
+//# with_layers_breaks_its_own: fails did not ensure `result == "Bob"` in its edge `known`
+use std::collections::HashMap;
+
+service Store {
+    fn get(id: i32) -> Option<String>;
+    fn put(id: i32, name: String);
+}
+
+layer Store::memory(mut all: HashMap<i32, String>) {
+    fn get(id: i32) -> Option<String> {
+        all.get(&id).cloned()
+    }
+
+    fn put(id: i32, name: String) {
+        all.insert(id, name);
+    }
+}
+
+fn one() -> HashMap<i32, String> {
+    HashMap::from([(1, "Ada".to_string())])
+}
+
+enum Missing {
+    User(i32),
+}
+
+fn name(id: i32) -> String needs { Store } fails { Missing }
+    edge missing provide { Store::memory(HashMap::new()) }: id == 1 => fails Missing::User(_)
+    edge known provide { Store::memory(one()) }: id == 1 => result == "Bob"
+{
+    match Store::get(id) {
+        Some(n) => n,
+        None => fail Missing::User(id),
+    }
+}
+
+fn main() {}
+
+//# with_layers_means_nothing_while_running: run
+use std::collections::HashMap;
+
+service Store {
+    fn get(id: i32) -> Option<String>;
+    fn put(id: i32, name: String);
+}
+
+layer Store::memory(mut all: HashMap<i32, String>) {
+    fn get(id: i32) -> Option<String> {
+        all.get(&id).cloned()
+    }
+
+    fn put(id: i32, name: String) {
+        all.insert(id, name);
+    }
+}
+
+fn one() -> HashMap<i32, String> {
+    HashMap::from([(1, "Ada".to_string())])
+}
+
+#[derive(Debug)]
+enum Missing {
+    User(i32),
+}
+
+fn name(id: i32) -> String needs { Store } fails { Missing }
+    edge missing provide { Store::memory(HashMap::new()) }: id == 1 => fails Missing::User(_)
+    edge known provide { Store::memory(one()) }: id == 1 => result == "Ada"
+{
+    match Store::get(id) {
+        Some(n) => n,
+        None => fail Missing::User(id),
+    }
+}
+
+fn main() fails { Missing } {
+    provide { Store::memory(HashMap::from([(1, "Bob".to_string())])) } {
+        println("{name(1)?}");
+    }
+}
+
+//= Bob
+
+//# with_layers_on_a_method: passes
+service Log2 {
+    fn note(s: &str);
+}
+
+layer Log2::into(out: &mut Vec<String>) {
+    fn note(s: &str) {
+        out.push(s.to_string());
+    }
+}
+
+layer Log2::none {
+    fn note(s: &str) {}
+}
+
+struct Cart {
+    n: i32,
+    seen: i32,
+}
+
+impl Cart {
+    fn take(&mut self, k: i32) -> bool needs { Log2 }
+        edge zero provide { Log2::none }: k == 0 => !result && self.seen == old(self.seen) + 1
+        edge big provide { Log2::into(&mut Vec::new()) }: k > 100 => !result
+        edge any: k == 5 => self.seen > old(self.seen) || self.seen == 2147483647
+    {
+        self.seen = self.seen.saturating_add(1);
+        Log2::note("x");
+        k > 0 && k < 100
+    }
+
+    fn both(&mut self, k: i32) -> bool needs { Log2 } {
+        self.take(k) && self.take(k)
+    }
+}
+
+fn main() {}
+
+//# with_layers_on_a_trait: fails edge `none` breaks in pick with self = B, n = 0
+use std::random::Random;
+
+trait Pick {
+    fn pick(&self, n: u64) -> u64 needs { Random }
+        edge none provide { Random::seeded(3) }: n == 0 => result == 0;
+}
+
+struct A;
+
+struct B;
+
+impl Pick for A {
+    fn pick(&self, n: u64) -> u64 needs { Random } {
+        if n == 0 { 0 } else { Random::next() % n }
+    }
+}
+
+impl Pick for B {
+    fn pick(&self, n: u64) -> u64 needs { Random } {
+        Random::next() % n
+    }
+}
+
+fn use_it(p: &A, n: u64) -> u64 needs { Random } {
+    10 / (1 + p.pick(n))
+}
+
+fn main() {}
+
+//# with_layers_of_a_module: passes
+service Store {
+    fn size() -> i32;
+}
+
+layer Store::fixed(n: i32) {
+    fn size() -> i32 {
+        n
+    }
+}
+
+module Full {
+    provide { Store::fixed(9) }
+    exports { Store }
+}
+
+fn room(n: i32) -> bool needs { Store }
+    edge full provide { Full }: n == 9 => !result
+{
+    n < Store::size()
+}
+
+fn main() {}
+
+//# with_layers_that_changed: passes
+service Store {
+    fn add(n: i32) -> i32;
+}
+
+layer Store::sum(mut all: i32) {
+    fn add(n: i32) -> i32 {
+        all += n;
+        all
+    }
+}
+
+fn twice(n: i32) -> i32 needs { Store }
+    edge first provide { Store::sum(0) }: n == 1 => result == 2
+{
+    Store::add(n);
+    Store::add(n)
+}
+
+fn four(n: i32) -> i32 needs { Store }
+    requires n > -1000 && n < 1000
+{
+    let a = twice(n);
+    let b = twice(n);
+    a + b
+}
+
+fn main() {}
+
+//# with_layers_of_layers: passes
+use std::random::Random;
+
+service Dice {
+    fn roll() -> u64;
+}
+
+layer Dice::random needs { Random } {
+    fn roll() -> u64 {
+        Random::next() % 6
+    }
+}
+
+fn f(n: u64) -> bool needs { Dice }
+    edge low provide { Random::seeded(1), Dice::random }: n == 7 => !result
+{
+    Dice::roll() > n
+}
+
+fn main() {}
+
+//# a_caller_uses_more: proves note: edge `known` of `name` was not reached from `greet`, because it uses `Stdio`, which the edge does not provide
+use std::collections::HashMap;
+
+service Store {
+    fn get(id: i32) -> Option<String>;
+    fn put(id: i32, name: String);
+}
+
+layer Store::memory(mut all: HashMap<i32, String>) {
+    fn get(id: i32) -> Option<String> {
+        all.get(&id).cloned()
+    }
+
+    fn put(id: i32, name: String) {
+        all.insert(id, name);
+    }
+}
+
+fn one() -> HashMap<i32, String> {
+    HashMap::from([(1, "Ada".to_string())])
+}
+
+enum Missing {
+    User(i32),
+}
+
+fn name(id: i32) -> String needs { Store } fails { Missing }
+    edge missing provide { Store::memory(HashMap::new()) }: id == 1 => fails Missing::User(_)
+    edge known provide { Store::memory(one()) }: id == 1 => result == "Ada"
+{
+    match Store::get(id) {
+        Some(n) => n,
+        None => fail Missing::User(id),
+    }
+}
+
+fn greet(id: i32) -> String needs { Store, Stdio } {
+    println("x");
+    try { name(id)? } catch {
+        _ => "".to_string(),
+    }
+}
+
+fn main() {}
+
+//# layers_without_services: error E0501 this function uses no services, so its edges need no layers
+use std::random::Random;
+
+fn f(n: i32) -> i32
+    edge a provide { Random::seeded(1) }: n == 1 => result == 1
+{
+    n
+}
+
+fn main() {}
+
+//# layers_miss_a_service: error E0501 the edge `missing` does not provide `Random`, which the function uses
+use std::random::Random;
+use std::collections::HashMap;
+
+service Store {
+    fn get(id: i32) -> Option<String>;
+    fn put(id: i32, name: String);
+}
+
+layer Store::memory(mut all: HashMap<i32, String>) {
+    fn get(id: i32) -> Option<String> {
+        all.get(&id).cloned()
+    }
+
+    fn put(id: i32, name: String) {
+        all.insert(id, name);
+    }
+}
+
+fn one() -> HashMap<i32, String> {
+    HashMap::from([(1, "Ada".to_string())])
+}
+
+enum Missing {
+    User(i32),
+}
+
+fn name(id: i32) -> String needs { Store, Random } fails { Missing }
+    edge missing provide { Store::memory(HashMap::new()) }: id == 1 => fails Missing::User(_)
+    edge known provide { Store::memory(one()) }: id == 1 => result == "Ada"
+{
+    match Store::get(id) {
+        Some(n) => n,
+        None => fail Missing::User(id),
+    }
+}
+
+fn main() {}
+
+//# layers_miss_a_service_of_a_layer: error E0501 `Dice::random` needs `Random`, which the edge does not provide before
+use std::random::Random;
+
+service Dice {
+    fn roll() -> u64;
+}
+
+layer Dice::random needs { Random } {
+    fn roll() -> u64 {
+        Random::next() % 6
+    }
+}
+
+fn f(n: u64) -> bool needs { Dice }
+    edge low provide { Dice::random }: n == 7 => !result
+{
+    Dice::roll() > n
+}
+
+fn main() {}
+
+//# layers_do_not_see_arguments: error E0101 `id` is not found
+use std::collections::HashMap;
+
+service Store {
+    fn get(id: i32) -> Option<String>;
+    fn put(id: i32, name: String);
+}
+
+layer Store::memory(mut all: HashMap<i32, String>) {
+    fn get(id: i32) -> Option<String> {
+        all.get(&id).cloned()
+    }
+
+    fn put(id: i32, name: String) {
+        all.insert(id, name);
+    }
+}
+
+fn one() -> HashMap<i32, String> {
+    HashMap::from([(1, "Ada".to_string())])
+}
+
+enum Missing {
+    User(i32),
+}
+
+fn name(id: i32) -> String needs { Store } fails { Missing }
+    edge missing provide {
+        Store::memory(HashMap::from([(id, "x".to_string())])),
+    }: id == 1 => fails Missing::User(_)
+    edge known provide { Store::memory(one()) }: id == 1 => result == "Ada"
+{
+    match Store::get(id) {
+        Some(n) => n,
+        None => fail Missing::User(id),
+    }
+}
+
+fn main() {}
+
+//# breaks_deep_in_a_recursion: fails edge `none` breaks in all > count > count > count > count > count > .. > count > count
+fn count(n: u64) -> u64
+    edge none: n == 0 => result == 0
+{
+    if n == 0 { 1 } else { count(n - 1) + 1 }
+}
+
+fn all() -> u64 {
+    count(100)
+}
+
+fn main() {}

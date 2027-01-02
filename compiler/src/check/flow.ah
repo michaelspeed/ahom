@@ -5,6 +5,7 @@
 //! acts that disturb something while it is borrowed.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use crate::check::finish::moving;
 use crate::check::repeat;
 use crate::check::defs::Checker;
 use crate::check::region::{has_calls, rest, Region, Regs, Shared, shares, Slot};
@@ -36,6 +37,21 @@ pub const UNBOX: usize = usize::MAX;
 pub const DEREF: usize = usize::MAX - 1;
 pub const INDEX: usize = usize::MAX - 2;
 
+/// Steps from here on lead to one item that a pattern such as `[a, .., b]` names. The pattern has a
+/// number of its own, as only the items of the same one are known to be different.
+const ITEMS: usize = 1 << 60;
+/// The most items that are told apart.
+const MANY_ITEMS: usize = 1 << 15;
+
+pub fn is_item(step: usize) -> bool {
+    step >> 60 == 1
+}
+
+/// Whether two steps lead to different items of one list.
+pub fn apart_items(a: usize, b: usize) -> bool {
+    is_item(a) && is_item(b) && a != b && a >> 16 == b >> 16
+}
+
 /// Variables from here on hold values that have no name in the source.
 pub const UNNAMED: LocalId = 1 << 32;
 
@@ -62,6 +78,10 @@ pub enum Kind {
     Hold,
     /// Code of the program runs because the value ends, unless it was moved away.
     Drop,
+    /// A pattern moves one item out of a list, and may move others. Holds the same as `Move`.
+    Take(bool),
+    /// The list that `Take` took from is not whole any more. What is left in it ends with it.
+    Torn(bool),
     /// A pattern took a linear value apart.
     Spent,
     /// The variable only looks at a linear value, while a guard decides.
@@ -118,6 +138,8 @@ pub struct Flow {
     pub ck: &Checker,
     pub shared: &Shared,
     pub blocks: Vec<Block>,
+    /// How many patterns for lists there were so far.
+    patterns: usize,
     at: usize,
     loops: Vec<Loop>,
     /// The variables that end with each block of the source around the current point.
@@ -215,6 +237,7 @@ impl Flow {
             blocks: Vec::from([Block::default()]),
             at: 0,
             loops: Vec::new(),
+            patterns: 0,
             scopes: Vec::from([Vec::new()]),
             fixed: BTreeSet::new(),
             diags: Vec::new(),
@@ -299,7 +322,7 @@ impl Flow {
 
     fn act(&mut self, kind: Kind, p: &Place, span: Span) {
         if (match kind {
-                Kind::Move(_) => true,
+                Kind::Move(_) | Kind::Take(_) => true,
                 _ => false,
             })
                 && self.guarded.contains(&p.root) {
@@ -418,7 +441,7 @@ impl Flow {
     fn part(&self, p: &Place, step: usize, regs: Regs) -> Place {
         let mut out = p.clone();
         out.path.push(step);
-        if p.exact == p.path.len() && step != DEREF && step != INDEX {
+        if p.exact == p.path.len() && step != DEREF && step != INDEX && !is_item(step) {
             out.exact += 1;
         }
         out.regs = regs;
@@ -463,6 +486,8 @@ impl Flow {
     fn read(&mut self, p: &Place, ty: &Ty, moves: bool, span: Span) -> Regs {
         let kind = if moves && p.exact == p.path.len() {
             Kind::Move(self.ck.has(ty, Cap::Clone, false))
+        } else if moves && is_item(p.path[p.exact]) {
+            Kind::Take(self.ck.has(ty, Cap::Clone, false))
         } else {
             Kind::Copy
         };
@@ -653,6 +678,10 @@ impl Flow {
                 }
                 let out = self.call(*id, targs, &vs, &tys, &ty);
                 self.returned(&ty, out)
+            }
+            ExprKind::FnValue(id, targs) => {
+                self.fn_value(*id, targs, span);
+                self.fresh(&ty)
             }
             ExprKind::Builtin(tir::Builtin::SizeOf, _) => Vec::new(),
             ExprKind::Builtin(b, args) => {
@@ -1289,7 +1318,15 @@ impl Flow {
                 let back = back.iter().flat_map(
                     |(middle, back)| middle.iter().map(|m| &**m).chain(back),
                 );
-                front.iter().chain(back).map(|s| (s, self.part(p, INDEX, p.regs.clone()))).collect()
+                let known = !p.path.contains(&INDEX);
+                self.patterns += 1;
+                let first = ITEMS | self.patterns << 16;
+                let each = front.iter().chain(back).enumerate();
+                each.map(|(i, s)| {
+                    // After an index, the same pattern can see the same items at another place.
+                    let step = if known { first | i.min(MANY_ITEMS) } else { INDEX };
+                    (s, self.part(p, step, p.regs.clone()))
+                }).collect()
             }
             _ => Vec::new(),
         }
@@ -1358,6 +1395,12 @@ impl Flow {
                 }
                 if whole {
                     self.act(Kind::Spent, p, pat.span);
+                }
+                if moves
+                    && let PatKind::Slice(..) = pat.kind
+                    && p.exact == p.path.len()
+                    && let Some((span, ty, _)) = moving(pat, false) {
+                    self.act(Kind::Torn(self.ck.has(&ty, Cap::Clone, false)), p, span);
                 }
             }
             PatKind::Or(ps) => {

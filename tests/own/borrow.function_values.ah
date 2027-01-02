@@ -1,0 +1,167 @@
+//# keeps_in_another: error E0409 can put what one parameter gives
+fn show(s: &str) needs { Stdio } {
+    let z = "ijklmnop-short-lived".to_string();
+    println("{s} {z}");
+}
+
+fn add<T>(v: &mut Vec<T>, x: T) {
+    v.push(x);
+}
+
+fn main() {
+    let f: fn(&mut Vec<&str>, &str) = add;
+    let mut v = Vec::new();
+    {
+        let s = "abcdefgh-short-lived".to_string();
+        f(&mut v, &s);
+    }
+    show(v[0]);
+}
+
+//# keeps_in_a_lock: error E0409 can put what one parameter gives
+use std::sync::Lock;
+
+fn show(s: &str) needs { Stdio } {
+    let z = "ijklmnop-short-lived".to_string();
+    println("{s} {z}");
+}
+
+fn put<T>(v: &Lock<Option<T>>, x: T) {
+    v.set(Some(x));
+}
+
+fn main() {
+    let f: fn(&Lock<Option<&str>>, &str) = put;
+    let v = Lock::new(None);
+    {
+        let s = "abcdefgh-short-lived".to_string();
+        f(&v, &s);
+    }
+    show(v.get().unwrap());
+}
+
+//# swaps: error E0409 can put what one parameter gives
+fn show(s: &str) needs { Stdio } {
+    let z = "ijklmnop-short-lived".to_string();
+    println("{s} {z}");
+}
+
+fn main() {
+    let f: fn(&mut &str, &mut &str) = std::mem::swap;
+    let mut a = "x";
+    {
+        let s = "abcdefgh-short-lived".to_string();
+        let mut b = s.as_str();
+        f(&mut a, &mut b);
+    }
+    show(a);
+}
+
+//# given_to_a_bound: error E0409 can put what one parameter gives
+fn show(s: &str) needs { Stdio } {
+    let z = "ijklmnop-short-lived".to_string();
+    println("{s} {z}");
+}
+
+fn put<T>(v: &mut Vec<T>, x: T) {
+    v.push(x);
+}
+
+fn ap<F: Fn(&mut Vec<&str>, &str)>(f: F) needs { Stdio } {
+    let mut v = Vec::new();
+    {
+        let s = "abcdefgh-short-lived".to_string();
+        f(&mut v, &s);
+    }
+    show(v[0]);
+}
+
+fn main() {
+    ap(put);
+}
+
+//# in_a_static: error E0409 can put what one parameter gives
+fn show(s: &str) needs { Stdio } {
+    let z = "ijklmnop-short-lived".to_string();
+    println("{s} {z}");
+}
+
+fn put<T>(v: &mut Vec<T>, x: T) {
+    v.push(x);
+}
+
+static Q: fn(&mut Vec<&str>, &str) = put;
+
+fn main() {
+    let mut v = Vec::new();
+    {
+        let s = "abcdefgh-short-lived".to_string();
+        Q(&mut v, &s);
+    }
+    show(v[0]);
+}
+
+//# a_closure_or_no_references: run
+fn add<T>(v: &mut Vec<T>, x: T) {
+    v.push(x);
+}
+
+fn ap<T, F: Fn(&mut Vec<T>, T)>(f: F, x: T) -> Vec<T> {
+    let mut v = Vec::new();
+    f(&mut v, x);
+    v
+}
+
+fn main() {
+    let s = "abc".to_string();
+    println("{ap(|v, x| add(v, x), s.as_str()):?} {ap(add, 3):?}");
+}
+
+//= ["abc"] [3]
+
+//# with_a_type_parameter: run
+fn add<T>(v: &mut Vec<T>, x: T) {
+    v.push(x);
+}
+
+fn outer<T: Clone>(x: &T) -> Vec<T> {
+    let f: fn(&mut Vec<T>, T) = add;
+    let mut v = Vec::new();
+    f(&mut v, x.clone());
+    v
+}
+
+fn main() {
+    println("{outer(&3):?} {outer(&"a"):?}");
+}
+
+//= [3] ["a"]
+
+//# swaps_owned: run
+fn ap<T>(a: &mut T, b: &mut T, f: fn(&mut T, &mut T)) {
+    f(a, b);
+}
+
+fn main() {
+    let (mut a, mut b) = (1, 2);
+    ap(&mut a, &mut b, std::mem::swap);
+    println("{a} {b}");
+    let (mut a, mut b) = ("a".to_string(), "b".to_string());
+    ap(&mut a, &mut b, std::mem::swap);
+    println("{a} {b}");
+}
+
+//= 2 1
+//= b a
+
+//# methods_as_values: run
+fn main() {
+    let v = ["a".to_string(), "b".to_string()];
+    let r: Vec<&str> = v.iter().map(String::as_str).collect();
+    println("{r:?}");
+    let t: Vec<&str> = r.iter().copied().map(str::trim).collect();
+    println("{t:?}");
+}
+
+//= ["a", "b"]
+//= ["a", "b"]

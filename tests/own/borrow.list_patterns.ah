@@ -1,0 +1,195 @@
+//# two_patterns: error E0407 while it is borrowed as `&mut`
+fn main() {
+    let mut v = [1, 2];
+    let r = &mut v;
+    let [a, ..] = r;
+    let [.., b] = r;
+    *a = 3;
+    *b = 4;
+}
+
+//# kept_in_a_loop: error E0407 while it is borrowed as `&mut`
+fn main() {
+    let mut v = [1, 2, 3];
+    let s = &mut v;
+    let mut k: Vec<&mut i32> = Vec::new();
+    for i in 0..2 {
+        let [a, b, _] = s;
+        k.push(a);
+        k.push(b);
+    }
+    println("{k:?}");
+}
+
+//# windows_that_overlap: error E0407 while it is borrowed as `&mut`
+fn main() {
+    let mut v = Vec::from([1, 2, 3]);
+    let mut k: Vec<&mut i32> = Vec::new();
+    for i in 0..2 {
+        if let [a, b] = &mut v[i..i + 2] {
+            if i == 0 {
+                k.push(b);
+            } else {
+                k.push(a);
+            }
+        }
+    }
+    *k[0] = 9;
+    *k[1] = 8;
+    println("{k:?}");
+}
+
+//# the_list_changes: error E0407 while it is borrowed as `&mut`
+fn main() {
+    let mut v = Vec::from(["abcdefgh-short-lived".to_string(), "abcdefgh-short-lived".to_string()]);
+    let [a, b] = &mut v[..] else { return };
+    v.clear();
+    a.push('x');
+    b.push('x');
+}
+
+//# an_item_by_index: error E0407 while it is borrowed as `&mut`
+fn main() {
+    let mut v = [1, 2, 3];
+    let r = &mut v;
+    let [a, ..] = r;
+    r[1] = 5;
+    *a = 5;
+}
+
+//# both_ends: run
+fn main() {
+    let mut v = Vec::from([1, 2, 3]);
+    let [a, .., b] = &mut v[..] else { return };
+    *a += 1;
+    *b += 1;
+    println("{v:?}");
+}
+
+//= [2, 2, 4]
+
+//# one_and_the_rest: run
+fn main() {
+    let mut v = Vec::from([1, 2, 3]);
+    let [a, rest @ ..] = &mut v[..] else { return };
+    *a += rest.len();
+    rest[0] = *a;
+    println("{v:?}");
+}
+
+//= [3, 3, 3]
+
+//# one_after_another: run
+fn all(s: &mut [i32]) -> Vec<&mut i32> {
+    let mut out = Vec::new();
+    let mut s = s;
+    while let [a, rest @ ..] = s {
+        out.push(a);
+        s = rest;
+    }
+    out
+}
+
+fn main() {
+    let mut v = [1, 2, 3];
+    for x in all(&mut v) {
+        *x *= 2;
+    }
+    println("{v:?}");
+}
+
+//= [2, 4, 6]
+
+//# from_both_ends: run
+fn rev(s: &mut [i32]) {
+    let mut s = s;
+    while let [a, mid @ .., b] = s {
+        std::mem::swap(a, b);
+        s = mid;
+    }
+}
+
+fn main() {
+    let mut v = [1, 2, 3, 4, 5];
+    rev(&mut v);
+    println("{v:?}");
+}
+
+//= [5, 4, 3, 2, 1]
+
+//# lists_in_lists: run
+fn main() {
+    let mut v = [[1, 2], [3, 4]];
+    let [[a, _], [_, b]] = &mut v;
+    std::mem::swap(a, b);
+    println("{v:?}");
+}
+
+//= [[4, 2], [3, 1]]
+
+//# texts: run
+struct H<B> {
+    f: fn(&String) -> B,
+    n: i32,
+}
+
+fn c<B>(h: &H<B>) -> B {
+    let x = "abcdefgh-short-lived".to_string();
+    (h.f)(&x)
+}
+
+fn main() {
+    let mut v = Vec::from(["abcdefgh-short-lived".to_string(), "b".to_string(), "c".to_string()]);
+    if let [a, .., c] = &mut v[..] {
+        a.push_str(c);
+        c.push_str(a);
+    }
+    println("{v:?}");
+}
+
+//= ["abcdefgh-short-livedc", "b", "cabcdefgh-short-livedc"]
+
+//# tasks: run
+struct H<B> {
+    f: fn(&String) -> B,
+    n: i32,
+}
+
+fn c<B>(h: &H<B>) -> B {
+    let x = "abcdefgh-short-lived".to_string();
+    (h.f)(&x)
+}
+
+fn main() {
+    let mut v = [1, 2, 3];
+    let [a, b, c] = &mut v;
+    scope {
+        spawn(|| *a += 1);
+        spawn(|| *b += 1);
+        *c += 1;
+    }
+    println("{v:?}");
+}
+
+//= [2, 3, 4]
+
+//# in_a_struct: run
+fn p(s: &String) -> &str {
+    s.as_str()
+}
+
+struct P {
+    l: [String; 2],
+    n: i32,
+}
+
+fn main() {
+    let mut p = P { l: ["a".to_string(), "b".to_string()], n: 1 };
+    let P { l: [a, b], n } = &mut p;
+    a.push_str(b);
+    b.push_str(a);
+    *n += 1;
+    println("{p.l:?} {p.n}");
+}
+
+//= ["ab", "bab"] 2

@@ -122,7 +122,11 @@ pub fn expand(item: &Item, id: AdtId, of: &TraitItem, code: &[Item], span: Span)
                 });
                 t.has_self = t.by_ref
                     || (match first {
-                        Some(ParamKind::SelfValue { .. } | ParamKind::SelfBox { .. } | ParamKind::SelfShared { .. }) => true,
+                        Some(
+                            ParamKind::SelfValue { .. }
+                            | ParamKind::SelfBox { .. }
+                            | ParamKind::SelfShared { .. },
+                        ) => true,
                         _ => false,
                     });
                 if let Some(b) = &mut f.body {
@@ -135,7 +139,11 @@ pub fn expand(item: &Item, id: AdtId, of: &TraitItem, code: &[Item], span: Span)
                         | ClauseKind::Decreases(e) = &mut c.kind {
                         walk::expr(e, &mut |e| t.expr(e));
                     }
-                    if let ClauseKind::Edge(_, when, end) = &mut c.kind {
+                    if let ClauseKind::EdgeWith(layers, ..) = &mut c.kind {
+                        layers.iter_mut().for_each(|e| walk::expr(e, &mut |e| t.expr(e)));
+                    }
+                    if let ClauseKind::Edge(_, when, end)
+                        | ClauseKind::EdgeWith(_, _, when, end) = &mut c.kind {
                         walk::expr(when, &mut |e| t.expr(e));
                         if let EdgeEnd::Holds(e) = end {
                             walk::expr(e, &mut |e| t.expr(e));
