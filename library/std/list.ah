@@ -40,8 +40,17 @@ const SHORT: usize = 16;
 /// Lists with so many small items are sorted by putting small groups together.
 const SMALL: usize = 32;
 
-/// Copies items as they are in memory.
+extern "C" {
+    fn memmove(to: *mut u8, from: *const u8, n: usize) -> *mut u8;
+}
+
+/// Copies items as they are in memory. Both places may overlap.
 unsafe fn copy_items<T>(from: *const T, to: *mut T, n: usize) {
+    unsafe { memmove(to as *mut u8, from as *const u8, n.wrapping_mul(size_of::<T>())) };
+}
+
+/// The same for what are mostly few items, each of them by itself.
+unsafe fn copy_few<T>(from: *const T, to: *mut T, n: usize) {
     unsafe {
         let mut i: usize = 0;
         while i.wrapping_add(4) <= n {
@@ -115,7 +124,7 @@ unsafe fn merge_halves<
         // With an order that contradicts itself, both ends may have taken the same item. Then all
         // of them stay as they are.
         if a != x.wrapping_add(1) || b != y.wrapping_add(1) {
-            copy_items(from, to, n);
+            copy_few(from, to, n);
         }
     }
 }
@@ -246,7 +255,7 @@ unsafe fn part_by<T, F: FnMut(&T) -> bool>(p: *mut T, spare: *mut T, n: usize, f
             spare.add(low.wrapping_add(back)).write(p.add(i).read());
             low = low.wrapping_add(yes);
         }
-        copy_items(spare, p, low);
+        copy_few(spare, p, low);
         let mut from = n;
         let mut i = low;
         while i.wrapping_add(4) <= n {
@@ -712,6 +721,21 @@ impl<T> Vec<T> {
     pub fn drain(&mut self, range: Range<usize>) -> Items<T> {
         let (from, to) = range.within(self.len());
         assert(from <= to && to <= self.len());
+        if host_native() {
+            let n = self.len();
+            if to - from == n {
+                return replace(self, Vec::new()).into_iter();
+            }
+            let mut out = Vec::with_capacity(to - from);
+            let (p, q) = (self.as_mut_ptr(), out.as_mut_ptr());
+            unsafe {
+                copy_items(p.add(from), q, to - from);
+                copy_items(p.add(to), p.add(from), n - to);
+                set_len(self, n - (to - from));
+                set_len(&mut out, to - from);
+            }
+            return out.into_iter();
+        }
         let mut rest = self.split_off(from);
         let mut after = rest.split_off(to - from);
         self.append(&mut after);
@@ -751,10 +775,8 @@ impl<T> Vec<T> {
         if host_native() {
             let (old, n) = (self.len(), other.len());
             let (p, q) = (self.as_mut_ptr(), other.as_mut_ptr());
-            for i in 0..n {
-                unsafe { p.add(old + i).write(q.add(i).read()) };
-            }
             unsafe {
+                copy_items(q, p.add(old), n);
                 set_len(other, 0);
                 set_len(self, old + n);
             }
@@ -792,10 +814,8 @@ impl<T> Vec<T> {
         if host_native() && at < n {
             out.reserve(n - at);
             let (p, q) = (self.as_mut_ptr(), out.as_mut_ptr());
-            for i in at..n {
-                unsafe { q.add(i - at).write(p.add(i).read()) };
-            }
             unsafe {
+                copy_items(p.add(at), q, n - at);
                 set_len(self, at);
                 set_len(&mut out, n - at);
             }
@@ -917,9 +937,7 @@ impl<T: Clone> Vec<T> {
 
     /// Makes the list `n` items long: leaves out the last ones, or adds copies of `x`.
     pub fn resize(&mut self, n: usize, x: T) {
-        while self.len() > n {
-            self.pop();
-        }
+        self.truncate(n);
         self.reserve(n - self.len());
         let old = self.len();
         while self.len() < n {

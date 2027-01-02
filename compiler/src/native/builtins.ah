@@ -581,8 +581,7 @@ impl Gen {
                     self.store(At::Mem(v, 16), zero);
                 } else {
                     let t = self.listed(&es[0].ty);
-                    let d = self.desc(&t);
-                    self.rt("vec_truncate", &[d, v, zero]);
+                    self.shorten(&t, v, zero);
                 }
                 return Ok(self.unit(want));
             }
@@ -606,8 +605,7 @@ impl Gen {
             B::Truncate => {
                 let args = self.consumed(es)?;
                 let t = self.listed(&es[0].ty);
-                let d = self.desc(&t);
-                self.rt("vec_truncate", &[d, args[0], args[1]]);
+                self.shorten(&t, args[0], args[1]);
                 return Ok(self.unit(want));
             }
             B::Reserve => {
@@ -837,6 +835,26 @@ impl Gen {
         };
         let (first, len, t) = self.items(p, &ty);
         (first, len, t.clone())
+    }
+
+    /// Keeps the first `n` items of a list, if it has more. Where nothing has to end, there is nothing
+    /// to do for each of the others.
+    fn shorten(&mut self, of: &Ty, list: Value, n: Value) {
+        if self.drops(of) {
+            let d = self.desc(of);
+            self.rt("vec_truncate", &[d, list, n]);
+            return;
+        }
+        let n = if self.b.known(n) == Some(0) {
+            n
+        } else {
+            let len = self.b.load(Type::I64, list, 16);
+            self.b.mark(LIST);
+            let fewer = self.b.icmp(IntCC::UnsignedLessThan, n, len);
+            self.b.select(fewer, n, len)
+        };
+        self.b.store(n, list, 16);
+        self.b.mark(LIST);
     }
 
     fn listed(&self, ty: &Ty) -> Ty {

@@ -1,0 +1,159 @@
+//# plain_items: run
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+
+#[derive(Clone, Copy, Debug)]
+enum Some3 {
+    A(u32),
+    B,
+    C(u8, u8),
+}
+
+fn lengths<T: Clone>(x: T) -> Vec<usize> {
+    let mut out = Vec::new();
+    for n in 0..40 {
+        for m in [0, 1, n / 2, n, n + 1] {
+            let mut v = Vec::new();
+            v.resize(n, x.clone());
+            v.truncate(m);
+            out.push(v.len());
+            v.push(x.clone());
+            out.push(v.len());
+            v.clear();
+            out.push(v.len());
+            v.push(x.clone());
+            out.push(v.len());
+        }
+    }
+    out
+}
+
+fn main() {
+    let a = lengths(7u8);
+    println("{a.len()} {a.iter().sum::<usize>()} {&a[400..440]:?}");
+    assert(a == lengths(()) && a == lengths([1u64; 9]) && a == lengths("ab"));
+    assert(
+        a == lengths(Some3::A(2)) && a == lengths(String::from("x")) && a == lengths((1u8, 2u32)),
+    );
+    let mut v: Vec<i32> = (0..30).collect();
+    v.truncate(usize::MAX);
+    v.truncate(4);
+    v.push(9);
+    println("{v:?}");
+    v.clear();
+    println("{v:?} {v.pop():?} {v.len()} {v.is_empty()}");
+    let mut all = [Some3::A(1), Some3::B, Some3::C(1, 2)].to_vec();
+    all.truncate(2);
+    println("{all:?}");
+    let mut m: HashMap<u32, u32> = (0..50).map(|x| (x, x)).collect();
+    m.clear();
+    println("{m.len()} {m.get(&3):?} {m.iter().count()}");
+    m.insert(3, 4);
+    println("{m:?}");
+    let mut s: HashSet<u32> = (0..50).collect();
+    s.clear();
+    s.insert(1);
+    println("{s:?}");
+    let mut q: VecDeque<u32> = (0..50).collect();
+    q.clear();
+    q.push_back(1);
+    q.push_front(0);
+    println("{q:?}");
+    let mut h: BinaryHeap<u32> = (0..50).collect();
+    h.clear();
+    h.push(1);
+    println("{h.pop():?} {h.pop():?}");
+}
+//= 800 4358 [0, 1, 0, 1, 1, 2, 0, 1, 10, 11, 0, 1, 20, 21, 0, 1, 20, 21, 0, 1, 0, 1, 0, 1, 1, 2, 0, 1, 10, 11, 0, 1, 21, 22, 0, 1, 21, 22, 0, 1]
+//= [0, 1, 2, 3, 9]
+//= [] None 0 true
+//= [A(1), B]
+//= 0 None 0
+//= {3: 4}
+//= {1}
+//= [0, 1]
+//= Some(1) None
+
+//# the_order_of_ends: run
+struct Loud {
+    n: u32,
+    log: *mut String,
+}
+
+impl Drop for Loud {
+    fn drop(&mut self) {
+        unsafe { (*self.log).push_str("{self.n} ") };
+    }
+}
+
+fn show(what: &str, log: *mut String) needs { Stdio } {
+    println("{unsafe { take(&mut *log) }}| {what}");
+}
+
+fn main() {
+    let mut text = String::new();
+    let log = &mut text as *mut String;
+    let list = |n: u32| -> Vec<Loud> { (0..n).map(|n| Loud { n, log }).collect() };
+    let mut v = list(5);
+    v.truncate(2);
+    show("truncate {v.len()}", log);
+    v.clear();
+    show("clear {v.len()}", log);
+    let mut v = list(6);
+    let out = v.drain(1..3);
+    show("out", log);
+    drop(out);
+    show("drain", log);
+    drop(v);
+    show("rest", log);
+    let mut v = list(4);
+    v.drain(..);
+    show("all {v.len()}", log);
+    let mut v = list(4);
+    v.drain(2..2);
+    show("none {v.len()}", log);
+    let back = v.split_off(3);
+    show("split {v.len()} {back.len()}", log);
+}
+//= 4 3 2 | truncate 2
+//= 1 0 | clear 0
+//= | out
+//= 1 2 | drain
+//= 0 3 4 5 | rest
+//= 0 1 2 3 | all 0
+//= | none 4
+//= | split 3 1
+
+//# parts_of_lists: run
+fn check<T: Clone + Eq + Debug>(make: fn(usize) -> T) -> usize {
+    let mut count = 0;
+    for n in 0usize..24 {
+        let all: Vec<T> = (0..n).map(make).collect();
+        for from in 0..n + 1 {
+            for to in from..n + 1 {
+                let mut v = all.clone();
+                let out: Vec<T> = v.drain(from..to).collect();
+                assert(out == all[from..to].to_vec());
+                assert(v == [&all[..from], &all[to..]].concat());
+                let mut w = all.clone();
+                let mut back = w.split_off(from);
+                w.append(&mut back);
+                assert(w == all && back.is_empty());
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+fn main() {
+    println(
+        "{check(|i| i as u8)} {check(|i| (i, "{i}"))} {check(|i| [i as u16; 5])} {check(|_| ())}",
+    );
+}
+//= 2600 2600 2600 2600
+
+//# drain_past_the_end: panic
+fn main() {
+    let mut v = [1, 2, 3].to_vec();
+    v.drain(2..4);
+}
