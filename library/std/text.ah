@@ -485,14 +485,8 @@ impl str {
     /// The text with the letters `a` to `z` made large.
     pub fn to_ascii_uppercase(&self) -> String {
         if host_native() {
-            let mut out = self.to_string();
-            let p = out.as_ptr() as *mut u8;
-            for i in 0..out.len() {
-                let b = unsafe { *p.add(i) };
-                if b >= 97 && b <= 122 {
-                    unsafe { *p.add(i) = b - 32 };
-                }
-            }
+            let out = self.to_string();
+            unsafe { turn_case(out.as_ptr() as *mut u8, out.len(), 97) };
             return out;
         }
         let mut out = String::with_capacity(self.len());
@@ -505,14 +499,8 @@ impl str {
     /// The text with the letters `A` to `Z` made small.
     pub fn to_ascii_lowercase(&self) -> String {
         if host_native() {
-            let mut out = self.to_string();
-            let p = out.as_ptr() as *mut u8;
-            for i in 0..out.len() {
-                let b = unsafe { *p.add(i) };
-                if b >= 65 && b <= 90 {
-                    unsafe { *p.add(i) = b + 32 };
-                }
-            }
+            let out = self.to_string();
+            unsafe { turn_case(out.as_ptr() as *mut u8, out.len(), 65) };
             return out;
         }
         let mut out = String::with_capacity(self.len());
@@ -740,6 +728,39 @@ impl DoubleEndedIterator for CharIndices {
         let n = self.rest.len() - c.len_utf8();
         self.rest = &self.rest[..n];
         Some((self.at + n, c))
+    }
+}
+
+/// Makes the 26 letters from `first` on large if they are small, and small if they are large.
+unsafe fn turn_case(p: *mut u8, len: usize, first: u64) {
+    let same = 0x0101_0101_0101_0101u64;
+    let (from, after) = ((128 - first) * same, (102 - first) * same);
+    // Eight bytes at once. Adding to the lower seven bits of each sets the highest one if the byte
+    // is at least that large, and never touches the next byte.
+    let turn = |at: usize| {
+        unsafe {
+            let p = p.add(at) as *mut u64;
+            let word = *p;
+            let low = word & 0x7f * same;
+            let letters = low.wrapping_add(from) & !low.wrapping_add(after) & !word & 0x80 * same;
+            *p = word ^ letters >> 2;
+        }
+    };
+    if len >= 8 {
+        for i in 0..len / 8 {
+            turn(i * 8);
+        }
+        // Those that are turned already are no longer among the letters.
+        turn(len - 8);
+        return;
+    }
+    for i in 0..len {
+        unsafe {
+            let b = *p.add(i) as u64;
+            if b >= first && b < first + 26 {
+                *p.add(i) = (b ^ 32) as u8;
+            }
+        }
     }
 }
 
@@ -1456,13 +1477,23 @@ impl str {
     /// Whether all characters are ASCII.
     pub fn is_ascii(&self) -> bool {
         if host_native() {
-            let p = self.as_ptr();
-            for i in 0..self.len() {
-                if unsafe { *p.add(i) } > 127 {
+            let (p, n) = (self.as_ptr(), self.len());
+            let high = 0x8080_8080_8080_8080u64;
+            if n < 8 {
+                for i in 0..n {
+                    if unsafe { *p.add(i) } > 127 {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            // Eight bytes at once, and the last ones are in two of these.
+            for i in 0..n / 8 {
+                if unsafe { *(p.add(i * 8) as *const u64) } & high != 0 {
                     return false;
                 }
             }
-            return true;
+            return unsafe { *(p.add(n - 8) as *const u64) } & high == 0;
         }
         self.bytes().all(|b| b < 128)
     }

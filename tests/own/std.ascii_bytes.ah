@@ -27,3 +27,34 @@ fn main() {
 //= control 33
 //= ascii 128
 //= Some("AZ{{[1") true
+
+//# case_at_all_lengths: run
+// Native code looks at eight bytes at once. Each one has to come out as it does alone.
+fn main() {
+    let all: Vec<char> = (0..300u32).filter_map(char::from_u32).collect();
+    let mut texts = 0;
+    for len in 0..40 {
+        for start in 0..all.len() {
+            let text: String = all
+                .iter()
+                .cycle()
+                .skip(start)
+                .step_by(len % 7 + 1)
+                .take(len)
+                .collect();
+            let upper: String = text.chars().map(|c| c.to_ascii_uppercase()).collect();
+            let lower: String = text.chars().map(|c| c.to_ascii_lowercase()).collect();
+            assert_eq(text.to_ascii_uppercase(), upper);
+            assert_eq(text.to_ascii_lowercase(), lower);
+            assert_eq(text.is_ascii(), text.chars().all(|c| c < '\u{80}'));
+            if text.is_ascii() {
+                assert_eq(text.to_uppercase(), upper);
+                assert_eq(text.to_lowercase(), lower);
+            }
+            texts += 1;
+        }
+    }
+    println("{texts}");
+}
+
+//= 12000
