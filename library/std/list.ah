@@ -183,7 +183,9 @@ unsafe fn sort_small<
                 done = done.wrapping_add(1);
             }
         }
-        merge_halves(spare, p, n, order);
+        // A panic in a comparison must find every item in the list, so that one is written last.
+        merge_halves(spare, spare.add(n), n, order);
+        copy_items(spare.add(n), p, n);
     }
 }
 
@@ -334,56 +336,42 @@ unsafe fn sort_runs<
     for start in (0..n).step_by(run) {
         unsafe { sort_short(p.add(start), run.min(n - start), order) };
     }
-    let mut from = p;
     let mut width = run;
     while width < n {
-        let to = if from as usize == p as usize { other } else { p };
         let mut start = 0;
-        while start < n {
-            let middle = (start + width).min(n);
-            let end = (middle + width).min(n);
-            unsafe { merge(from, to, start, middle, end, order) };
+        while n - start > width {
+            let (middle, end) = (start + width, (start + 2 * width).min(n));
+            unsafe { merge(p, other, start, middle, end, order) };
             start = end;
         }
-        from = to;
         width *= 2;
-    }
-    if from as usize != p as usize {
-        for i in 0..n {
-            unsafe { p.add(i).write(from.add(i).read()) };
-        }
     }
 }
 
-/// Puts two sorted parts of `from` together in `to`.
+/// Puts two sorted parts of a list together. They go to `other` first, so that a panic in a
+/// comparison finds every item in the list.
 unsafe fn merge<
     T,
     L: FnMut(&T, &T) -> bool,
     P: FnMut(*mut T, *mut T, usize, usize, bool) -> usize,
->(from: *mut T, to: *mut T, start: usize, middle: usize, end: usize, order: &mut Order<L, P>) {
+>(p: *mut T, other: *mut T, start: usize, middle: usize, end: usize, order: &mut Order<L, P>) {
     unsafe {
+        if !(order.less)(&*p.add(middle), &*p.add(middle - 1)) {
+            return;
+        }
         let (mut a, mut b, mut at) = (start, middle, start);
-        if middle < end && (order.less)(&*from.add(middle), &*from.add(middle - 1)) {
-            while a < middle && b < end {
-                // Nobody can guess which one is next, so there is no jump for it.
-                let second = (order.less)(&*from.add(b), &*from.add(a)) as usize;
-                let next = a ^ (a ^ b) & 0usize.wrapping_sub(second);
-                to.add(at).write(from.add(next).read());
-                b = b.wrapping_add(second);
-                a = a.wrapping_add(1).wrapping_sub(second);
-                at = at.wrapping_add(1);
-            }
+        while a < middle && b < end {
+            // Nobody can guess which one is next, so there is no jump for it.
+            let second = (order.less)(&*p.add(b), &*p.add(a)) as usize;
+            let next = a ^ (a ^ b) & 0usize.wrapping_sub(second);
+            other.add(at).write(p.add(next).read());
+            b = b.wrapping_add(second);
+            a = a.wrapping_add(1).wrapping_sub(second);
+            at = at.wrapping_add(1);
         }
-        while a < middle {
-            to.add(at).write(from.add(a).read());
-            a += 1;
-            at += 1;
-        }
-        while b < end {
-            to.add(at).write(from.add(b).read());
-            b += 1;
-            at += 1;
-        }
+        // What is left of the second part is in its place already.
+        copy_items(p.add(a), p.add(at), middle - a);
+        copy_items(other.add(start), p.add(start), at - start);
     }
 }
 

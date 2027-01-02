@@ -24,7 +24,6 @@ fn main() {
     }
     println("{wrong}");
 }
-
 //= 0
 
 //# numbers_of_all_sizes: run
@@ -51,7 +50,6 @@ fn main() {
     );
     println("{a[0]} {a[299]} {f[299]} {g[299] == u64::MAX} {h[0]} {d[0]}");
 }
-
 //= true true true true true true true true
 //= -125 125 250 true -62.5 -12499999999875
 
@@ -79,7 +77,6 @@ fn main() {
         println("{ENDS.load() == n * (n - 1) / 2}");
     }
 }
-
 //= 0 2 3 2
 //= true
 //= 0 2 3 6
@@ -170,7 +167,6 @@ fn main() {
     assert(v.iter().enumerate().all(|(i, x)| i as u64 == *x) && v == w);
     println("sorted");
 }
-
 //= sorted
 
 //# numbers_and_texts_of_all_shapes: run
@@ -237,7 +233,6 @@ fn main() {
     }
     println("sorted");
 }
-
 //= sorted
 
 //# items_that_change_while_they_are_compared: run
@@ -283,7 +278,6 @@ fn main() {
     let kept = boxed.iter().all(|b| b.last.with(|l| l.as_ref().is_some_and(|l| **l == b.key)));
     println("{(1..boxed.len()).all(|i| boxed[i - 1].key <= boxed[i].key)} {kept}");
 }
-
 //= true true
 //= true true
 
@@ -316,7 +310,6 @@ fn main() {
     }
     println("{fine}");
 }
-
 //= true
 
 //# an_order_that_contradicts_itself: run
@@ -340,7 +333,6 @@ fn main() {
     }
     println("{fine}");
 }
-
 //= true
 
 //# every_length: run
@@ -539,3 +531,119 @@ fn main() {
     println("all counted");
 }
 //= all counted
+
+//# a_panic_leaves_every_item_once: run
+use std::sync::{Atomic, Lock, Shared, catch_panic};
+
+type Drops = Shared<Lock<Vec<u32>>>;
+
+struct Small(Box<(u64, usize, Drops)>);
+
+struct Large {
+    of: (u64, usize, Drops),
+    more: [u64; 9],
+}
+
+impl Drop for Small {
+    fn drop(&mut self) {
+        self.0.2.with(|d| d[self.0.1] += 1);
+    }
+}
+
+impl Drop for Large {
+    fn drop(&mut self) {
+        self.of.2.with(|d| d[self.of.1] += 1);
+    }
+}
+
+fn keys(n: usize, shape: u64) -> Vec<u64> {
+    let mut x = 17u64;
+    (0..n as u64).map(|i| {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        if shape == 0 {
+            x >> 40
+        } else if shape == 1 {
+            if x >> 59 == 0 { 3 } else { i }
+        } else {
+            (x >> 40) % 5
+        }
+    }).collect()
+}
+
+// Stops the sort at one comparison after the other. Nobody but raw pointers sees the list then.
+fn check<T>(make: fn(u64, usize, Drops) -> T, key: fn(&T) -> u64, by_key: bool) -> usize {
+    let mut stopped = 0;
+    for n in [2usize, 7, 9, 20, 33, 70, 300] {
+        for shape in 0..3 {
+            let mut stop = 0u32;
+            loop {
+                let drops = Shared::new(Lock::new(Vec::filled(n, 0u32)));
+                let mut list: Vec<
+                    T,
+                > = keys(n, shape)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, k)| make(k, i, drops.clone()))
+                    .collect();
+                let at = &mut list as *mut Vec<T> as usize;
+                let asked = Shared::new(Atomic::new(0u32));
+                let out = catch_panic(move || {
+                    let v = unsafe { &mut *(at as *mut Vec<T>) };
+                    let ask = || if asked.fetch_add(1) == stop { panic("enough") };
+                    if by_key {
+                        v.sort_by_key(|p| {
+                            ask();
+                            key(p)
+                        })
+                    } else {
+                        v.sort_by(|p, q| {
+                            ask();
+                            key(p).cmp(&key(q))
+                        })
+                    }
+                });
+                drop(list);
+                assert(drops.with(|d| d.iter().all(|c| *c == 1)));
+                if out.is_ok() {
+                    break;
+                }
+                stopped += 1;
+                stop += if stop < 200 { 1 } else { 37 };
+            }
+        }
+    }
+    stopped
+}
+
+fn main() {
+    for by_key in [false, true] {
+        let small = check(|k, i, d| Small(Box::new((k, i, d))), |x| x.0.0, by_key);
+        let large = check(|k, i, d| Large { of: (k, i, d), more: [k; 9] }, |x| x.of.0, by_key);
+        println("{small > 1000} {large > 1000}");
+    }
+}
+//= true true
+//= true true
+
+//# numbers_that_are_none: run
+// They count as equal to all others, which is no order. Still every number is there once.
+fn main() {
+    for n in [3usize, 9, 20, 50, 400, 3000] {
+        for every in [2usize, 3, 10] {
+            let mut x = 5u32;
+            let mut v: Vec<(f64, usize)> = (0..n).map(|i| {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                (if i % every == 0 { f64::NAN } else { (x >> 8) as f64 }, i)
+            }).collect();
+            v.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut all: Vec<usize> = v.iter().map(|x| x.1).collect();
+            all.sort();
+            assert(all == (0..n).collect::<Vec<usize>>());
+            assert(v.iter().all(|x| x.0.is_nan() == (x.1 % every == 0)));
+            v.sort_by(|a, b| a.0.total_cmp(&b.0));
+            assert(v.windows(2).all(|w| w[0].0.total_cmp(&w[1].0) != Ordering::Greater));
+        }
+    }
+    println("all there");
+}
+//= all there
