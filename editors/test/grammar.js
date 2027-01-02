@@ -48,6 +48,9 @@ const SAMPLES = [
   ["test(1)", [["test", "function"]]],
   ['#[derive(Debug)] #[get("/")]', [["derive", "attribute-name"], ["Debug", "entity.name.type"], ["/", "string"]]],
   ["    invariant self.n > 0,", [["invariant", "contract"]]],
+  ["if !invariant || invariant != a && example && b - requires {", [["invariant", "-"], ["example", "-"], ["requires", "-"]]],
+  ["    requires *a > 0 ensures !b decreases -c", [["requires", "contract"], ["ensures", "contract"], ["decreases", "contract"]]],
+  ["for n in &needs { let Some(service) = service else { } }", [["needs", "-"], ["service", "-"]]],
   ["invariant: 1", [["invariant", "-"]]],
   ["0xff_u8 1_000i64 1.5e-3f32 0b1 x.0 1..2", [["0xff_", "numeric"], ["1_000", "numeric"], ["1.5e-3", "numeric"], ["..", "range"]]],
   ["r#type + 1", [["r#type", "-"]]],
@@ -199,6 +202,8 @@ async function main() {
           // The server takes these for names, and `b'x'` for a number.
           (want === "name" && ["gen", "yield", "is", "from"].includes(word)) ||
           (want === "number" && word.startsWith("b'")) ||
+          // It takes these for keywords in `derive::x`, `mod linear` and `service else`.
+          (want === "keyword" && got === "name" && /^(::|;| else)/.test(text.split("\n")[line].slice(column + word.length))) ||
           (want === "name" && got === "code") ||
           (want === "string" && ["code", "format"].includes(got) && token.scopes.some((s) => s.startsWith("string")));
         if (!fits && bad++ < 40) {

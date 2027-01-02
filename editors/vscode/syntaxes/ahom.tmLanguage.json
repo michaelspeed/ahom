@@ -183,7 +183,7 @@
           }
         },
         {
-          "match": "\\b(service|module)\\s+(?!(?:as|is|in)\\b)([\\p{L}_][\\p{L}\\p{N}_]*)",
+          "match": "\\b(service|module)\\s+(?!(?:as|is|in|else)\\b)([\\p{L}_][\\p{L}\\p{N}_]*)",
           "captures": {
             "1": { "name": "storage.type.ahom" },
             "2": { "name": "entity.name.type.ahom" }
@@ -246,24 +246,24 @@
         {
           "comment": "These and the following words are names in other places. Two names never follow each other.",
           "name": "keyword.other.contract.ahom",
-          "match": "(?<![\\p{L}\\p{N}_.])(?:requires|ensures|decreases|invariant|example)(?=\\s+(?!(?:as|is|in)\\b)(?:[\\p{L}\\p{N}_!(\\[\"'|*]|[&-]\\S))"
+          "match": "(?<![\\p{L}\\p{N}_.])(?:requires|ensures|decreases|invariant|example)(?=\\s+(?!(?:as|is|in|else)\\b)(?:[\\p{L}\\p{N}_(\\[\"']|!(?!=)|&(?!&)\\S|[*-](?!=)\\S))"
         },
         { "name": "keyword.other.contract.ahom", "match": "(?<![\\p{L}\\p{N}_.])modifies(?=\\s*\\{)" },
         {
           "name": "keyword.other.effect.ahom",
-          "match": "(?<![\\p{L}\\p{N}_.])(?<!\\bif )(?<!\\bwhile )(?<!\\bmatch )(?<!\\bin )(?:needs|fails)(?=\\s*\\{|\\s+(?!(?:as|is|in)\\b)[\\p{L}_(])"
+          "match": "(?<![\\p{L}\\p{N}_.])(?<!\\bif )(?<!\\bwhile )(?<!\\bmatch )(?<!\\bin )(?<!&)(?:needs|fails)(?=\\s*\\{|\\s+(?!(?:as|is|in|else)\\b)[\\p{L}_(])"
         },
         {
           "name": "keyword.other.origin.ahom",
-          "match": "(?<![\\p{L}\\p{N}_.])(?<!\\bif )(?<!\\bwhile )(?<!\\bmatch )(?<!\\bin )from(?=\\s*\\{|\\s+(?!(?:as|is|in)\\b)[\\p{L}_])"
+          "match": "(?<![\\p{L}\\p{N}_.])(?<!\\bif )(?<!\\bwhile )(?<!\\bmatch )(?<!\\bin )(?<!&)from(?=\\s*\\{|\\s+(?!(?:as|is|in|else)\\b)[\\p{L}_])"
         },
         {
           "name": "keyword.control.ahom",
-          "match": "(?<![\\p{L}\\p{N}_.])(?<!\\bif )(?<!\\bwhile )(?<!\\bmatch )(?<!\\bin )gen(?=\\s*\\{|\\s+move\\b)"
+          "match": "(?<![\\p{L}\\p{N}_.])(?<!\\bif )(?<!\\bwhile )(?<!\\bmatch )(?<!\\bin )(?<!&)gen(?=\\s*\\{|\\s+move\\b)"
         },
         {
           "name": "keyword.control.ahom",
-          "match": "(?<![\\p{L}\\p{N}_.])yield(?=\\s+(?!(?:as|is|in)\\b)(?:[\\p{L}\\p{N}_!(\\[\"'|*]|[&-]\\S))"
+          "match": "(?<![\\p{L}\\p{N}_.])yield(?=\\s+(?!(?:as|is|in|else)\\b)(?:[\\p{L}\\p{N}_(\\[\"']|!(?!=)|&(?!&)\\S|[*-](?!=)\\S))"
         },
         {
           "name": "keyword.operator.word.ahom",
@@ -272,7 +272,7 @@
         { "name": "storage.modifier.ahom", "match": "(?<![\\p{L}\\p{N}_.])linear(?=\\s+struct\\b)" },
         {
           "name": "keyword.other.module.ahom",
-          "match": "(?<![\\p{L}\\p{N}_.])(?<!\\bif )(?<!\\bwhile )(?<!\\bmatch )(?<!\\bin )(?:imports|exports|controllers|derive)(?=\\s*\\{)"
+          "match": "(?<![\\p{L}\\p{N}_.])(?<!\\bif )(?<!\\bwhile )(?<!\\bmatch )(?<!\\bin )(?<!&)(?:imports|exports|controllers|derive)(?=\\s*\\{)"
         }
       ]
     },
