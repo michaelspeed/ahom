@@ -1,0 +1,64 @@
+{
+  "Main function": { "prefix": "main", "description": "The function where a program starts", "body": ["fn main() {", "\t$0", "}"] },
+  "Function": { "prefix": "fn", "description": "A function", "body": ["fn ${1:name}(${2:x: i32}) -> ${3:i32} {", "\t${0:x}", "}"] },
+  "Function with a contract": {
+    "prefix": "fnc",
+    "description": "A function that says what it needs and promises",
+    "body": ["fn ${1:name}(${2:x: i32}) -> ${3:i32}", "\trequires ${4:x > 0}", "\tensures ${5:result >= x}", "{", "\t${0:x}", "}"]
+  },
+  "Edge": {
+    "prefix": "edge",
+    "description": "A kind of input that needs care, and what comes out for it",
+    "body": "edge ${1:empty}: ${2:xs.is_empty()} => ${3:result == 0}"
+  },
+  "Edge that fails": {
+    "prefix": "edgef",
+    "description": "A kind of input for which the function fails",
+    "body": "edge ${1:empty}: ${2:xs.is_empty()} => fails ${3:Problem::Empty}"
+  },
+  "Example": { "prefix": "example", "description": "A call and its result, which `ahom test` checks", "body": "example ${1:name(1)} == ${2:1}" },
+  "Test": { "prefix": "test", "description": "A test", "body": ["test \"${1:what it shows}\" {", "\tassert(${0:1 + 1 == 2});", "}"] },
+  "Test with made-up values": {
+    "prefix": "testp",
+    "description": "A test that runs with many made-up values",
+    "body": ["test \"${1:what it shows}\" (${2:n: u8}) {", "\tassert(${0:n <= 255});", "}"]
+  },
+  "Benchmark": {
+    "prefix": "bench",
+    "description": "A test that `ahom bench` measures",
+    "body": ["#[bench]", "test \"${1:what it measures}\" {", "\t${0:assert(1 + 1 == 2);}", "}"]
+  },
+  "Struct": { "prefix": "struct", "description": "A struct", "body": ["struct ${1:Name} {", "\t${2:field}: ${3:i32},$0", "}"] },
+  "Enum": { "prefix": "enum", "description": "An enum", "body": ["enum ${1:Name} {", "\t${2:First},$0", "}"] },
+  "Trait": { "prefix": "trait", "description": "A trait", "body": ["trait ${1:Name} {", "\tfn ${2:show}(&self) -> ${3:String};$0", "}"] },
+  "Impl": { "prefix": "impl", "description": "Functions of a type", "body": ["impl ${1:Name} {", "\t$0", "}"] },
+  "Impl of a trait": { "prefix": "implt", "description": "A trait for a type", "body": ["impl ${1:Trait} for ${2:Name} {", "\t$0", "}"] },
+  "Service": {
+    "prefix": "service",
+    "description": "What a program needs from outside",
+    "body": ["service ${1:Name} {", "\tfn ${2:get}(${3:id: i64}) -> ${4:i64};$0", "}"]
+  },
+  "Layer": {
+    "prefix": "layer",
+    "description": "One way to provide a service",
+    "body": ["layer ${1:Name}::${2:fixed}(${3:value: i64}) {", "\tfn ${4:get}(${5:id: i64}) -> ${6:i64} {", "\t\t${0:value}", "\t}", "}"]
+  },
+  "Provide": { "prefix": "provide", "description": "Runs a block with layers", "body": ["provide { ${1:Name::fixed(1)} } {", "\t$0", "}"] },
+  "Module": {
+    "prefix": "module",
+    "description": "A group of layers",
+    "body": ["module ${1:App} {", "\tprovide { ${2:Name::fixed(1)} }", "\texports { ${3:Name} }", "}"]
+  },
+  "Match": { "prefix": "match", "description": "A match", "body": ["match ${1:x} {", "\t${2:_} => ${0:{\\}},", "}"] },
+  "For": { "prefix": "for", "description": "A loop over items", "body": ["for ${1:x} in ${2:xs} {", "\t$0", "}"] },
+  "While": { "prefix": "while", "description": "A loop with a condition", "body": ["while ${1:true} {", "\t$0", "}"] },
+  "If let": { "prefix": "iflet", "description": "A block for one pattern", "body": ["if let ${1:Some(x)} = ${2:value} {", "\t$0", "}"] },
+  "Catch": {
+    "prefix": "catch",
+    "description": "Answers to the failures of a call",
+    "body": ["${1:call()} catch {", "\t${2:e} => ${0:{\\}},", "}"]
+  },
+  "Generator": { "prefix": "genfn", "description": "A function that gives one item after another", "body": ["gen fn ${1:name}(${2:n: i32}) -> ${3:i32} {", "\tyield ${0:n};", "}"] },
+  "Scope": { "prefix": "scope", "description": "Tasks that end before the block does", "body": ["scope {", "\tspawn(|| ${0:{\\}});", "}"] },
+  "Print": { "prefix": "p", "description": "Prints a line", "body": "println(\"{${1:x}}\");" }
+}

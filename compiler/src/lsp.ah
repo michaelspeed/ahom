@@ -8,6 +8,7 @@ pub mod json;
 pub mod trial;
 
 use crate::ast::{File, Item, ItemKind, TypeKind};
+use crate::check::choices::Kind;
 use crate::check::defs::again::{First, Session};
 use crate::check::derive::lasting;
 use crate::check::notes::Book;
@@ -34,6 +35,18 @@ const MAX_MESSAGE: usize = 1 << 28;
 
 /// What the server is part of.
 const VERSION: &str = "0.2.1";
+
+/// Questions that what is known about a whole program answers.
+const ABOUT_LAST: &[&str] = &[
+    "textDocument/hover",
+    "textDocument/definition",
+    "textDocument/references",
+    "textDocument/documentHighlight",
+    "textDocument/prepareRename",
+    "textDocument/codeAction",
+    "textDocument/inlayHint",
+    "textDocument/semanticTokens/full",
+];
 
 /// Gives more bytes, or none at the end.
 pub type Input = &mut dyn FnMut() -> Vec<u8>;
@@ -155,6 +168,9 @@ struct Server {
     /// Files for which the editor shows messages.
     shown: Vec<String>,
     last: Option<Program>,
+    /// Open files that no question has to check again before something changes, as that led to no
+    /// program.
+    hopeless: Vec<String>,
     /// Whether the editor knows that something here panicked.
     told: bool,
     /// Whether to check everything after each change, which has to come out the same.
@@ -192,6 +208,7 @@ impl Server {
             texts: HashMap::new(),
             shown: Vec::new(),
             last: None,
+            hopeless: Vec::new(),
             told: false,
             whole: false,
             parts: 0,
@@ -234,11 +251,12 @@ impl Server {
                 }
                 "textDocument/didSave" => {}
                 "textDocument/didClose" => {
-                    self.texts.remove(&path);
-                    return true;
+                    self.hopeless.clear();
+                    return self.close(&path);
                 }
                 _ => return true,
             }
+            self.hopeless.clear();
             // Proofs can take a moment, which is too long while someone types.
             return self.check(&path, method != "textDocument/didChange");
         }
@@ -246,7 +264,8 @@ impl Server {
         // An address without a type, as `catch_panic` takes nothing that could be half changed after a
         // panic. Nothing else uses the server meanwhile.
         let at = &mut *self as *mut Server as *mut u8;
-        // An answer changes nothing in it but `state`, which it takes out before and puts back after.
+        // An answer takes `state` out before it changes it, and puts it back after. It only replaces
+        // `last` as a whole.
         let (
             answer,
             wrong,
@@ -287,6 +306,9 @@ impl Server {
         path: Option<String>,
         params: &Json,
     ) -> Result<Json, Refusal> needs { Files, Env, Programs, Random, Stdio } {
+        if ABOUT_LAST.contains(&method) && let Some(path) = &path {
+            self.turn_to(path);
+        }
         Ok(match method {
             "initialize" => capabilities(),
             "shutdown" => Json::Null,
@@ -312,7 +334,10 @@ impl Server {
                 path,
                 params,
                 &|_, p, file, at| {
-                    edit::name_at(p, file, at).map(|s| range(p.map.file(file), s))
+                    // What belongs to the language keeps its name.
+                    let to = edit::target(p, file, at)?;
+                    let name = edit::name_at(p, file, at)?;
+                    is_real(p.map.file(to.file)).then(|| range(p.map.file(file), name))
                 },
             ),
             "textDocument/completion" => self.near(path, params, &|s, p, at| s.completion(p, at)),
@@ -486,8 +511,9 @@ impl Server {
         &mut self,
         path: &str,
     ) -> Option<Followed> needs { Files, Env, Programs, Random, Stdio } {
+        // Another program leaves this one as it is.
+        let l = self.load_again(path, self.state.as_ref()?, &HashMap::new())?;
         let mut state = self.state.take()?;
-        let l = self.load_again(path, &state, &HashMap::new())?;
         let last = self.last.as_mut()?;
         let (mut some, mut all) = (false, true);
         for (id, f) in l.map.files() {
@@ -525,6 +551,63 @@ impl Server {
         }
         self.state = Some(state);
         Some(Followed::Last)
+    }
+
+    /// Makes the program of an open file the last one, if it is not. Only one is kept, since each
+    /// takes much memory.
+    fn turn_to(&mut self, path: &str) needs { Files, Env, Programs, Random, Stdio } {
+        let known = self.last.as_ref().is_some_and(|p| file_of(&p.map, path).is_some());
+        if known
+                || self.hopeless.iter().any(|p| same(p, path))
+                || held(&self.texts, path).is_none() {
+            return;
+        }
+        // Before the check, since that could panic.
+        self.hopeless.push(path.to_string());
+        if let Some(Followed::Last) = self.follow(path) {
+            self.hopeless.retain(|p| !same(p, path));
+        }
+    }
+
+    /// An editor no longer shows a file. From now on, what is on the disk counts.
+    fn close(&mut self, path: &str) -> bool needs { Files, Env, Programs, Random, Stdio } {
+        let shown = held(&self.texts, path).cloned();
+        self.texts.retain(|p, _| !same(p, path));
+        let as_before = shown.is_some() && shown == self.text(path).ok();
+        if as_before && self.shown.is_empty() {
+            return true;
+        }
+        let names = |map: &SourceMap| -> Vec<
+            String,
+        > { map.files().filter(|(_, f)| is_real(f)).map(|(_, f)| f.name.clone()).collect() };
+        let last = self.last.as_ref().filter(|p| file_of(&p.map, path).is_some());
+        let mut files = last.map_or(Vec::new(), |p| names(&p.map));
+        files.extend(self.load(path, &HashMap::new()).map_or(Vec::new(), |(_, l)| names(&l.map)));
+        files.push(path.to_string());
+        let inside = |p: &str| files.iter().any(|f| same(f, p));
+        let open = self.texts.keys().find(|p| inside(p)).cloned();
+        // While another file of the program is open, this one counts as much as all that never were.
+        if let Some(open) = open {
+            if as_before {
+                return true;
+            }
+            // If the program does not hold it any more, the check says nothing about it.
+            return self.hide(&|p| same(p, path)) && self.check(&open, true);
+        }
+        self.hide(&inside)
+    }
+
+    /// Takes the messages of files out of the editor.
+    fn hide(&mut self, which: &dyn Fn(&str) -> bool) -> bool {
+        let (gone, left) = take(&mut self.shown).into_iter().partition(|p: &String| which(p));
+        self.shown = left;
+        gone.into_iter().all(|p: String| self.publish(&p, Vec::new()))
+    }
+
+    fn publish(&mut self, path: &str, diags: Vec<Json>) -> bool {
+        let params = map([("uri", Json::Str(to_uri(path))), ("diagnostics", Json::List(diags))]);
+        let method = text("textDocument/publishDiagnostics");
+        self.send(Vec::from([("method", method), ("params", params)]))
     }
 
     fn place(&self, path: &str, params: &Json) -> Option<usize> needs { Files } {
@@ -610,16 +693,11 @@ impl Server {
             if diags.is_empty() && !shown && !open {
                 continue;
             }
-            let params = map([
-                ("uri", Json::Str(to_uri(&path))),
-                ("diagnostics", Json::List(diags.clone())),
-            ]);
             self.shown.retain(|p| !same(p, &path));
             if !diags.is_empty() {
-                self.shown.push(path);
+                self.shown.push(path.clone());
             }
-            let method = text("textDocument/publishDiagnostics");
-            if !self.send(Vec::from([("method", method), ("params", params)])) {
+            if !self.publish(&path, diags) {
                 return false;
             }
         }
@@ -670,16 +748,16 @@ impl Server {
         let mut span = None;
         if let Some((from, to)) = link(&p.notes, file, at) {
             span = Some(from);
-            let (header, docs) = declaration(p.map.file(to.file), to);
-            let local = p.notes.types().find(|t| t.0 == from || t.0 == to);
-            match local {
-                Some((s, ty)) if !is_item(&header) => {
-                    let name = &p.map.file(s.file).text[s.lo as usize..s.hi as usize];
-                    parts.push(code(&"{name}: {ty}"));
-                }
-                _ => parts.push(code(&header)),
+            if is_variable(p, to) {
+                let types = || p.notes.types();
+                let ty = types().find(|t| t.0 == to).or_else(|| types().find(|t| t.0 == from));
+                let name = &p.map.file(to.file).text[to.lo as usize..to.hi as usize];
+                parts.push(code(&ty.map_or(name.to_string(), |(_, ty)| "{name}: {ty}")));
+            } else {
+                let (header, docs) = declaration(p.map.file(to.file), to);
+                parts.push(code(&header));
+                parts.extend((!docs.is_empty()).then_some(docs));
             }
-            parts.extend((!docs.is_empty()).then_some(docs));
         } else {
             let (s, ty) = narrowest(p.notes.types(), file, at)?;
             span.replace(s);
@@ -792,45 +870,110 @@ fn location(p: &Program, s: Span) -> Option<Json> {
     is_real(f).then(|| map([("uri", Json::Str(uri)), ("range", range(f, s))]))
 }
 
-fn is_item(header: &str) -> bool {
-    let words = ["fn", "struct", "enum", "trait", "type", "const", "static", "service", "mod"];
-    let all = spaced(header);
-    // These two are ordinary names in other places.
-    let first = all.iter().find(|w| !w.starts_with("pub"));
-    first.is_some_and(|w| ["module", "attribute"].contains(w))
-        || all.into_iter().take(4).any(|w| words.contains(&w))
+/// Whether a variable is declared at a place. Those have no header and no comments.
+fn is_variable(p: &Program, at: Span) -> bool {
+    p.notes.kinds().any(|(s, kind)| s == at && kind == Kind::Variable)
 }
 
-/// What stands before the body of an item, and the comments above it.
+/// Words in front of the name of an item.
+const ITEMS: &[&str] = &[
+    "fn",
+    "struct",
+    "enum",
+    "trait",
+    "type",
+    "const",
+    "static",
+    "mod",
+    "service",
+    "layer",
+    "module",
+    "attribute",
+];
+
+/// What the declaration of something says, without the body of an item, and the comments above it.
+/// This is for all but variables.
 fn declaration(f: &SourceFile, name: Span) -> (String, String) {
     let text = &f.text;
-    let start = text[..name.lo as usize].rfind("\n").map_or(0, |i| i + 1);
-    let mut depth = 0;
-    let end = text[name.hi as usize..].char_indices().find(|(_, c)| {
-        match c {
-            '(' | '[' => depth += 1,
-            ')' | ']' => depth -= 1,
-            _ => {}
+    let (lo, hi) = (name.lo as usize, name.hi as usize);
+    let start = text[..lo].rfind(|c: char| ['\n', '{', '}', ';'].contains(&c)).map_or(0, |i| i + 1);
+    let header = if is_item(&text[start..lo]) {
+        // What follows the item does not matter.
+        let parsed = parser::parse(FileId(0), &text[start..]);
+        parsed.file.items.first().map(|i| head(i, &text[start..], hi - start))
+    } else {
+        None
+    };
+    (header.unwrap_or_else(|| member(text, lo, hi)), comments(f, name))
+}
+
+/// The comments above a declaration.
+fn comments(f: &SourceFile, name: Span) -> String {
+    let lo = name.lo as usize;
+    let start = f.line(lo).1;
+    // Those above `struct P { x: i32 }` are not about `x`.
+    if f.text[start..lo].contains("{{") { String::new() } else { f.docs(lo) }
+}
+
+/// Whether the text in front of a name makes it the name of an item.
+fn is_item(before: &str) -> bool {
+    let mut left = before.trim_end();
+    // As in `layer Store::memory`.
+    while let Some(path) = left.strip_suffix("::") {
+        left = path.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_').trim_end();
+    }
+    spaced(left).last().is_some_and(|w| ITEMS.contains(w))
+}
+
+/// An item without its attributes and its body. Its name ends at `name`.
+fn head(item: &Item, text: &str, name: usize) -> String {
+    let start = item.attrs.last().map_or(item.span.lo, |a| a.span.hi) as usize;
+    let end = item.span.hi as usize;
+    let open = |from: usize| text[from..end].find("{{").map_or(end, |i| from + i);
+    let end = match &item.kind {
+        ItemKind::Fn(x) => x.body.as_ref().map_or(end, |b| b.span.lo as usize),
+        ItemKind::Attribute(x) => x.body.span.lo as usize,
+        ItemKind::Layer(x) => {
+            let params = x.params.iter().flat_map(|p| p).last().map(|p| p.span);
+            open(x.clauses.last().map(|c| c.span).or(params).map_or(name, |s| s.hi as usize))
         }
-        depth < 0
-            || depth == 0
-                && (match c {
-                    '{' | ';' | ',' | '\n' => true,
-                    _ => false,
-                })
-                && *c != '\n'
-            || *c == '\n' && depth == 0 && !text[start..].trim_start().contains("fn ")
-    });
-    let end = end.map_or(text.len(), |(i, _)| name.hi as usize + i);
+        ItemKind::Module(x) => open(x.clauses.last().map_or(name, |c| c.span.hi as usize)),
+        ItemKind::Const(x)
+        | ItemKind::Static(x) if text[start..end].trim().contains("\n") => { x.ty.span.hi as usize }
+        ItemKind::Const(_) | ItemKind::Static(_) | ItemKind::TypeAlias(_) => end,
+        _ => open(name),
+    };
     let header = text[start..end].trim();
+    let header = header.strip_suffix(";").unwrap_or(header);
     // Lines after the first one keep their layout, but not the one of what is around them.
-    let indent = text[start..].len() - text[start..].trim_start().len();
+    let indent = text.len() - text.trim_start().len();
     let lines = header.lines().map(|l| {
         let own = l.len() - l.trim_start().len();
-        &l[own.min(indent)..]
+        l[own.min(indent)..].trim_end()
     });
     let lines: Vec<&str> = lines.collect();
-    (lines.join("\n"), f.docs(name.lo as usize))
+    lines.join("\n")
+}
+
+/// A field or a variant with its type. Its name is between `lo` and `hi`.
+fn member(text: &str, lo: usize, hi: usize) -> String {
+    let start = text[..lo].rfind(|c: char| ['\n', '{', ','].contains(&c)).map_or(0, |i| i + 1);
+    let mut depth = 0;
+    let mut last = ' ';
+    let end = text[hi..].char_indices().find(|(i, c)| {
+        let over = depth == 0 && (*c == ',' || *c == '\n' || text[hi + *i..].starts_with("//"));
+        match c {
+            '(' | '[' | '{' | '<' => depth += 1,
+            '>' if last == '-' => {}
+            ')' | ']' | '}' | '>' => depth -= 1,
+            _ => {}
+        }
+        last = *c;
+        over || depth < 0
+    });
+    let end = end.map_or(text.len(), |(i, _)| hi + i);
+    // A longer one goes over several lines.
+    spaced(&text[start..end]).join(" ")
 }
 
 fn diagnostic(d: &Diagnostic, m: &SourceMap) -> Json {
@@ -874,6 +1017,18 @@ fn symbols(items: &[Item], f: &SourceFile) -> Json {
             ItemKind::Mod(x) => (&x.name, 2, x.items.as_ref()),
             ItemKind::Module(x) => (&x.name, 2, None),
             ItemKind::Attribute(x) => (&x.name, 12, None),
+            ItemKind::Service(x) => (&x.name, 11, Some(&x.fns)),
+            ItemKind::Layer(x) => {
+                let name = &f.text[x.path.span.lo as usize..x.path.span.hi as usize];
+                let at = x.path.segments.last().map_or(x.path.span, |s| s.ident.span);
+                out.push(symbol(name, 5, item.span, at, Some(&x.fns), f));
+                continue;
+            }
+            ItemKind::Test(x) => {
+                let name = &f.text[x.name.span.lo as usize..x.name.span.hi as usize];
+                out.push(symbol(&"test {name}", 12, item.span, x.name.span, None, f));
+                continue;
+            }
             ItemKind::Impl(x) => {
                 let text = |s: Span| f.text[s.lo as usize..s.hi as usize].to_string();
                 let name = match &x.of_trait {

@@ -2,7 +2,10 @@
 //! ones, and colours.
 
 use crate::json::{Json, map};
-use crate::{Depth, Program, Server, declaration, is_real, link, narrowest, range, to_uri};
+use crate::{
+    Depth, Program, Server, comments, declaration, is_real, is_variable, link, narrowest, range,
+    to_uri,
+};
 use ahom_check::{Choice, Kind, MARK};
 use ahom_syntax::lexer::{RESERVED, StrTok, Tok, Token, lex};
 use ahom_syntax::source::SourceFile;
@@ -87,6 +90,9 @@ impl<W: Write> Server<W> {
         }
         let (p, id) = self.with_mark(path, at)?;
         let to = link(&p.notes, id, name.span.lo)?.1;
+        if is_variable(&p, to) {
+            return None;
+        }
         let (header, docs) = declaration(p.map.file(to.file), to);
         let (label, params) = parameters(&header)?;
         let params: Vec<Json> = params.into_iter().map(|p| map([("label", p.into())])).collect();
@@ -272,9 +278,11 @@ fn item(p: &Program, c: &Choice) -> Json {
     if !c.detail.is_empty() {
         out.push(("detail".to_string(), c.detail.as_str().into()));
     }
-    if let Some((file, lo, hi)) = c.at {
+    if let Some((file, lo, hi)) = c.at
+        && c.kind != Kind::Variable
+    {
         let span = Span::new(FileId(file), lo as usize, hi as usize);
-        let docs = declaration(p.map.file(span.file), span).1;
+        let docs = comments(p.map.file(span.file), span);
         if !docs.is_empty() {
             let docs = map([("kind", "markdown".into()), ("value", docs.into())]);
             out.push(("documentation".to_string(), docs));
@@ -324,6 +332,40 @@ fn parameters(header: &str) -> Option<(String, Vec<String>)> {
     Some((line, out))
 }
 
+/// Whether a name that stands for nothing else is a word of the language here.
+fn is_word(tokens: &[Token], i: usize) -> bool {
+    let Tok::Ident { name, .. } = &tokens[i].tok else { return false };
+    let next = tokens.get(i + 1).map(|t| &t.tok);
+    let before = i.checked_sub(1).map(|i| &tokens[i].tok);
+    let followed = |marks: &[&str]| matches!(next, Some(Tok::P(p)) if marks.contains(p));
+    let word = |t: Option<&Tok>, any: &[&str]| {
+        matches!(t, Some(Tok::Ident { name, raw: false }) if any.contains(&name.as_str()))
+    };
+    let free = |name: &str, raw: bool| raw || !RESERVED.contains(&name);
+    // Something that has a value or is a type ends before it.
+    let behind = match before {
+        Some(Tok::Ident { name, raw }) => {
+            free(name, *raw) || ["self", "Self", "true", "false"].contains(&name.as_str())
+        }
+        Some(Tok::P(p)) => [")", "]", ">", ">>", "?"].contains(p),
+        Some(Tok::Label(_)) | None => false,
+        Some(_) => true,
+    };
+    let named = matches!(next, Some(Tok::Ident { name, raw }) if free(name, *raw));
+    match name.as_str() {
+        "from" => behind && (named || word(next, &["self"]) || followed(&["{"])),
+        "service" | "layer" => named && !word(next, &["is"]),
+        "test" => matches!(next, Some(Tok::Str(_) | Tok::RawStr(_))),
+        "linear" => word(next, &["struct"]),
+        // The language here has no `module` and no `attribute`.
+        n if WORDS.contains(&n) => {
+            !followed(&["(", ":", "::", ".", ",", ")", "=", ";"])
+                && !word(before, &["mod", "fn", "let", "mut"])
+        }
+        _ => false,
+    }
+}
+
 fn paint(tokens: &[Token], kinds: &HashMap<(u32, u32), Kind>, out: &mut Vec<(u32, u32, usize)>) {
     for (i, t) in tokens.iter().enumerate() {
         let s = t.span;
@@ -365,12 +407,7 @@ fn paint(tokens: &[Token], kinds: &HashMap<(u32, u32), Kind>, out: &mut Vec<(u32
                     Some(Kind::Trait | Kind::Service) => 6,
                     Some(Kind::Variant | Kind::Constant) => 9,
                     Some(Kind::Module) => 10,
-                    None if WORDS.contains(&name.as_str())
-                        && !part
-                        && !matches!(next, Some(Tok::P("(" | ":" | "." | "," | ")" | "="))) =>
-                    {
-                        0
-                    }
+                    None if !raw && !part && is_word(tokens, i) => 0,
                     None if part && calls => 11,
                     None if calls => 4,
                     None if name.starts_with(char::is_uppercase) => 5,

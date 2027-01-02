@@ -1,0 +1,9 @@
+{
+  "name": "ahom",
+  "contributes": {
+    "languages": [
+      { "id": "ahom", "aliases": ["Ahom"], "extensions": [".ah"], "configuration": "./language-configuration.json" }
+    ],
+    "grammars": [{ "language": "ahom", "scopeName": "source.ahom", "path": "./syntaxes/ahom.tmLanguage.json" }]
+  }
+}

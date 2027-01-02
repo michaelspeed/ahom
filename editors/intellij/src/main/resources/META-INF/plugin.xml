@@ -1,0 +1,72 @@
+<idea-plugin>
+  <id>org.ahom-lang.intellij</id>
+  <name>Ahom</name>
+  <version>0.2.1</version>
+  <vendor url="https://www.ahom-lang.org">Ahom</vendor>
+  <idea-version since-build="261.26222" until-build="262.*"/>
+
+  <description><![CDATA[
+    <p>Support for <a href="https://www.ahom-lang.org">Ahom</a>, a fast, native language with syntax like that of Rust.</p>
+    <ul>
+      <li>Errors while you type, with fixes such as a missing <code>use</code></li>
+      <li>Suggestions, types, comments, and the parameters of a call</li>
+      <li>Jumps to declarations and uses, new names in all files, and an outline</li>
+      <li>The standard layout, and colours for all words of the language</li>
+      <li>Run configurations, and icons beside <code>fn main</code> and tests that start them</li>
+      <li>Links from errors and panics in the console to the code</li>
+      <li>Live templates such as <code>fnc</code> for a function with a contract</li>
+    </ul>
+    <p>The plugin needs the <code>ahom</code> command, version 0.2.1 or newer. It looks for it in <code>PATH</code>
+    and in <code>~/.ahom/bin</code>. Another place can be set under <b>Settings | Languages &amp; Frameworks | Ahom</b>.</p>
+  ]]></description>
+
+  <change-notes><![CDATA[
+    <p><b>0.2.1</b></p>
+    <ul>
+      <li>The first version: language server, colours, run configurations, console links and live templates.</li>
+    </ul>
+  ]]></change-notes>
+
+  <depends>com.intellij.modules.platform</depends>
+  <depends>com.intellij.modules.lsp</depends>
+  <depends>org.jetbrains.plugins.textmate</depends>
+
+  <extensions defaultExtensionNs="com.intellij">
+    <fileType name="Ahom" language="Ahom" extensions="ah" fieldName="INSTANCE"
+              implementationClass="org.ahomlang.intellij.lang.AhomFileType"/>
+    <lang.parserDefinition language="Ahom" implementationClass="org.ahomlang.intellij.lang.AhomParserDefinition"/>
+    <textmate.bundleProvider implementation="org.ahomlang.intellij.lang.AhomBundle"/>
+    <editorHighlighterProvider filetype="Ahom"
+        implementationClass="org.jetbrains.plugins.textmate.language.syntax.highlighting.TextMateEditorHighlighterProvider"/>
+    <lang.syntaxHighlighterFactory language="Ahom"
+        implementationClass="org.jetbrains.plugins.textmate.language.syntax.highlighting.TextMateSyntaxHighlighterFactory"/>
+    <braceMatcher filetype="Ahom" implementationClass="org.ahomlang.intellij.lang.AhomBraces"/>
+    <quoteHandler fileType="Ahom" className="org.ahomlang.intellij.lang.AhomQuotes"/>
+    <typedHandler implementation="org.ahomlang.intellij.lang.AhomClosing"/>
+    <enterBetweenBracesDelegate language="Ahom" implementationClass="org.ahomlang.intellij.lang.AhomBetween"/>
+    <lang.commenter language="Ahom" implementationClass="org.ahomlang.intellij.lang.AhomCommenter"/>
+    <lang.foldingBuilder language="Ahom" implementationClass="org.ahomlang.intellij.lang.AhomFolding"/>
+    <lineIndentProvider implementation="org.ahomlang.intellij.lang.AhomIndent"/>
+    <enterHandlerDelegate implementation="org.ahomlang.intellij.lang.AhomEnter"/>
+
+    <platform.lsp.integrationProvider implementation="org.ahomlang.intellij.lsp.AhomServer"/>
+    <editorNotificationProvider implementation="org.ahomlang.intellij.lsp.AhomMissing"/>
+    <applicationService serviceImplementation="org.ahomlang.intellij.AhomSettings"/>
+    <applicationConfigurable parentId="language" id="org.ahom-lang.settings" displayName="Ahom"
+                             instance="org.ahomlang.intellij.AhomConfigurable"/>
+
+    <configurationType implementation="org.ahomlang.intellij.run.AhomConfigurationType"/>
+    <runConfigurationProducer implementation="org.ahomlang.intellij.run.AhomProducer"/>
+    <runLineMarkerContributor language="Ahom" implementationClass="org.ahomlang.intellij.run.AhomMarkers"/>
+
+    <liveTemplateContext contextId="AHOM" implementation="org.ahomlang.intellij.lang.AhomTemplates"/>
+    <defaultLiveTemplates file="liveTemplates/Ahom.xml"/>
+  </extensions>
+
+  <actions>
+    <action id="Ahom.RestartServer" class="org.ahomlang.intellij.lsp.AhomRestart" text="Restart Ahom Server"
+            description="Starts the language server for Ahom again" icon="/icons/ahom.svg">
+      <add-to-group group-id="ToolsMenu" anchor="last"/>
+    </action>
+  </actions>
+</idea-plugin>

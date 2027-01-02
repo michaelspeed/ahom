@@ -1,26 +1,110 @@
 {
   "name": "ahom",
   "displayName": "Ahom",
-  "description": "Errors, suggestions, layout and colours for the Ahom language",
+  "description": "Errors while you type, suggestions, running, testing and colours for the Ahom language",
   "version": "0.2.1",
   "publisher": "ahom",
   "private": true,
-  "engines": { "vscode": "^1.82.0" },
-  "categories": ["Programming Languages"],
+  "icon": "icon.png",
+  "galleryBanner": {
+    "color": "#1e1611",
+    "theme": "dark"
+  },
+  "homepage": "https://www.ahom-lang.org",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/michaelspeed/ahom.git",
+    "directory": "editors/vscode"
+  },
+  "bugs": {
+    "url": "https://github.com/michaelspeed/ahom/issues"
+  },
+  "keywords": [
+    "ahom",
+    "ah",
+    "language server",
+    "contracts",
+    "formatter"
+  ],
+  "categories": [
+    "Programming Languages",
+    "Formatters",
+    "Snippets",
+    "Linters"
+  ],
+  "engines": {
+    "vscode": "^1.82.0"
+  },
   "main": "./extension.js",
+  "activationEvents": [
+    "onLanguage:ahom",
+    "onTaskType:ahom",
+    "workspaceContains:ahom.toml"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Only colours and snippets work until the folder is trusted. The server and the commands start `ahom`, which reads the packages of the program.",
+      "restrictedConfigurations": [
+        "ahom.path"
+      ]
+    },
+    "virtualWorkspaces": {
+      "supported": "limited",
+      "description": "Only colours and snippets work, because `ahom` reads files from the disk."
+    }
+  },
   "contributes": {
     "languages": [
       {
         "id": "ahom",
-        "aliases": ["Ahom"],
-        "extensions": [".ah"],
-        "configuration": "./language-configuration.json"
+        "aliases": [
+          "Ahom"
+        ],
+        "extensions": [
+          ".ah"
+        ],
+        "configuration": "./language-configuration.json",
+        "icon": {
+          "light": "./icons/ah-file-light.svg",
+          "dark": "./icons/ah-file-dark.svg"
+        }
       }
     ],
     "grammars": [
-      { "language": "ahom", "scopeName": "source.ahom", "path": "./syntaxes/ahom.tmLanguage.json" }
+      {
+        "language": "ahom",
+        "scopeName": "source.ahom",
+        "path": "./syntaxes/ahom.tmLanguage.json"
+      },
+      {
+        "scopeName": "markdown.ahom.codeblock",
+        "path": "./syntaxes/ahom.markdown.json",
+        "injectTo": [
+          "text.html.markdown"
+        ],
+        "embeddedLanguages": {
+          "meta.embedded.block.ahom": "ahom"
+        }
+      }
     ],
-    "breakpoints": [{ "language": "ahom" }],
+    "snippets": [
+      {
+        "language": "ahom",
+        "path": "./snippets/ahom.json"
+      }
+    ],
+    "breakpoints": [
+      {
+        "language": "ahom"
+      }
+    ],
+    "configurationDefaults": {
+      "[ahom]": {
+        "editor.tabSize": 4,
+        "editor.insertSpaces": true
+      }
+    },
     "configuration": {
       "title": "Ahom",
       "properties": {
@@ -28,10 +112,241 @@
           "type": "string",
           "default": "ahom",
           "scope": "machine",
-          "description": "The `ahom` command to use"
+          "markdownDescription": "The `ahom` command to use. A plain name is looked for in `PATH`, and then in `~/.ahom/bin`, where the installer puts it."
+        },
+        "ahom.codeLens": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show what can be run above `fn main` and tests."
+        },
+        "ahom.trace.server": {
+          "type": "string",
+          "enum": [
+            "off",
+            "messages",
+            "verbose"
+          ],
+          "default": "off",
+          "scope": "window",
+          "description": "Write down what the editor and the server say to each other, in the output."
         }
       }
-    }
+    },
+    "commands": [
+      {
+        "command": "ahom.run",
+        "title": "Run",
+        "category": "Ahom",
+        "icon": "$(play)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "ahom.build",
+        "title": "Build",
+        "category": "Ahom",
+        "icon": "$(tools)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "ahom.check",
+        "title": "Check",
+        "category": "Ahom",
+        "icon": "$(check)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "ahom.test",
+        "title": "Test",
+        "category": "Ahom",
+        "icon": "$(beaker)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "ahom.verify",
+        "title": "Prove Contracts",
+        "category": "Ahom",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "ahom.runTest",
+        "title": "Run One Test",
+        "category": "Ahom"
+      },
+      {
+        "command": "ahom.runBench",
+        "title": "Measure One Test",
+        "category": "Ahom"
+      },
+      {
+        "command": "ahom.restartServer",
+        "title": "Restart Server",
+        "category": "Ahom"
+      },
+      {
+        "command": "ahom.showOutput",
+        "title": "Show Output",
+        "category": "Ahom"
+      }
+    ],
+    "menus": {
+      "editor/title/run": [
+        {
+          "command": "ahom.run",
+          "when": "resourceLangId == ahom",
+          "group": "navigation@1"
+        },
+        {
+          "command": "ahom.test",
+          "when": "resourceLangId == ahom",
+          "group": "navigation@2"
+        },
+        {
+          "command": "ahom.check",
+          "when": "resourceLangId == ahom",
+          "group": "navigation@3"
+        },
+        {
+          "command": "ahom.build",
+          "when": "resourceLangId == ahom",
+          "group": "navigation@4"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "ahom.run",
+          "when": "resourceLangId == ahom || ahom.active"
+        },
+        {
+          "command": "ahom.build",
+          "when": "resourceLangId == ahom || ahom.active"
+        },
+        {
+          "command": "ahom.check",
+          "when": "resourceLangId == ahom || ahom.active"
+        },
+        {
+          "command": "ahom.test",
+          "when": "resourceLangId == ahom || ahom.active"
+        },
+        {
+          "command": "ahom.verify",
+          "when": "resourceLangId == ahom || ahom.active"
+        },
+        {
+          "command": "ahom.restartServer",
+          "when": "resourceLangId == ahom || ahom.active"
+        },
+        {
+          "command": "ahom.showOutput",
+          "when": "resourceLangId == ahom || ahom.active"
+        },
+        {
+          "command": "ahom.runTest",
+          "when": "false"
+        },
+        {
+          "command": "ahom.runBench",
+          "when": "false"
+        }
+      ]
+    },
+    "taskDefinitions": [
+      {
+        "type": "ahom",
+        "required": [
+          "command"
+        ],
+        "properties": {
+          "command": {
+            "type": "string",
+            "enum": [
+              "run",
+              "build",
+              "check",
+              "test",
+              "bench",
+              "verify"
+            ],
+            "description": "What `ahom` does"
+          },
+          "path": {
+            "type": "string",
+            "description": "A file, or the folder of a package. Without it, the folder that is open"
+          },
+          "args": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "More arguments, such as `--only` and a name"
+          }
+        },
+        "when": "processExecutionSupported"
+      }
+    ],
+    "problemPatterns": [
+      {
+        "name": "ahom",
+        "patterns": [
+          {
+            "regexp": "^(error|warning)\\[(E\\d+)\\]: (.*)$",
+            "severity": 1,
+            "code": 2,
+            "message": 3
+          },
+          {
+            "regexp": "^\\s*--> (.+):(\\d+):(\\d+)$",
+            "file": 1,
+            "line": 2,
+            "column": 3
+          }
+        ]
+      },
+      {
+        "name": "ahom-panic",
+        "regexp": "^panic at (.+?\\.ah):(\\d+):(\\d+): (.*)$",
+        "file": 1,
+        "line": 2,
+        "column": 3,
+        "message": 4
+      }
+    ],
+    "problemMatchers": [
+      {
+        "name": "ahom",
+        "label": "Errors of Ahom",
+        "owner": "ahom",
+        "source": "ahom",
+        "applyTo": "closedDocuments",
+        "fileLocation": [
+          "autoDetect",
+          "${cwd}"
+        ],
+        "pattern": "$ahom"
+      },
+      {
+        "name": "ahom-panic",
+        "label": "Panics of Ahom",
+        "owner": "ahom-panic",
+        "source": "ahom",
+        "severity": "error",
+        "applyTo": "allDocuments",
+        "fileLocation": [
+          "autoDetect",
+          "${cwd}"
+        ],
+        "pattern": "$ahom-panic"
+      }
+    ]
   },
-  "dependencies": { "vscode-languageclient": "^9.0.1" }
+  "scripts": {
+    "test": "node ../test/extension.js",
+    "package": "vsce package --skip-license"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@vscode/vsce": "^3.6.0"
+  }
 }

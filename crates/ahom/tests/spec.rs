@@ -2271,6 +2271,184 @@ fn the_server_goes_on_after_a_panic() {
     assert!(out.contains("`missing` is not found"), "{out}");
 }
 
+/// An editor that only the server in Ahom is asked by. Its files are in a folder.
+struct Editor<'a> {
+    folder: &'a Path,
+    sent: String,
+    next: usize,
+}
+
+impl Editor<'_> {
+    fn send(&mut self, method: &str, file: &str, more: &str) -> usize {
+        self.next += 1;
+        // Only a question has a number.
+        let asks = !method.starts_with("did");
+        let id = if asks { format!("\"id\":{},", self.next) } else { String::new() };
+        let uri = ahom_lsp::to_uri(&self.folder.join(file));
+        let m = format!(
+            "{{{id}\"method\":\"textDocument/{method}\",\"params\":{{{more}\
+             \"textDocument\":{{\"uri\":\"{uri}\"}}}}}}"
+        );
+        self.sent += &format!("Content-Length: {}\r\n\r\n{m}", m.len());
+        self.next
+    }
+
+    fn change(&mut self, file: &str, text: &str) {
+        let text = ahom_lsp::json::Json::from(text).to_string();
+        self.send("didChange", file, &format!("\"contentChanges\":[{{\"text\":{text}}}],"));
+    }
+
+    /// Asks about the place where `what` starts in `text`.
+    fn ask(&mut self, method: &str, file: &str, text: &str, what: &str, more: &str) -> usize {
+        let at = text.find(what).unwrap();
+        let line = text[..at].matches('\n').count();
+        let column = at - text[..at].rfind('\n').map_or(0, |i| i + 1);
+        let position = format!("\"position\":{{\"line\":{line},\"character\":{column}}},{more}");
+        self.send(method, file, &position)
+    }
+
+    /// Everything that the server says.
+    fn end(self) -> Vec<ahom_lsp::json::Json> {
+        let mut c = Command::new(ahomc());
+        c.arg("lsp").env("AHOM_STD", root().canonicalize().unwrap().join("library"));
+        c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut server = c.spawn().unwrap();
+        let mut to = server.stdin.take().unwrap();
+        let sent = self.sent;
+        let writer = std::thread::spawn(move || drop(to.write_all(sent.as_bytes())));
+        let ran = server.wait_with_output().unwrap();
+        writer.join().unwrap();
+        let text = String::from_utf8(ran.stdout).unwrap();
+        let parts = text.split("Content-Length: ").skip(1);
+        parts.map(|m| ahom_lsp::json::Json::parse(m.split_once("\r\n\r\n").unwrap().1).unwrap()).collect()
+    }
+}
+
+/// The answer to a question of an `Editor`.
+fn answer(all: &[ahom_lsp::json::Json], id: usize) -> &ahom_lsp::json::Json {
+    all.iter().find(|m| m.get("id").num() == Some(id)).unwrap()
+}
+
+/// The server in Ahom only keeps one program, and checks another one again when somebody asks.
+#[test]
+fn questions_about_several_programs_are_answered() {
+    let f = Folder::new("programs");
+    let text = |name: &str| format!("fn {name}() {{}}\n\nfn main() {{\n    {name}();\n}}\n");
+    let (one, two, broken) = (text("one"), text("two"), "fn main() {");
+    let mut e = Editor { folder: &f.0, sent: String::new(), next: 0 };
+    e.change("one.ah", &one);
+    e.change("two.ah", &two);
+    e.change("broken.ah", broken);
+    let mut asked = Vec::new();
+    for _ in 0..2 {
+        asked.push((e.ask("hover", "one.ah", &one, "one();", ""), "fn one()"));
+        e.ask("hover", "broken.ah", broken, "main", "");
+        asked.push((e.ask("hover", "two.ah", &two, "two();", ""), "fn two()"));
+    }
+    // A change of a program that is not the last one.
+    let changed = text("another");
+    e.change("one.ah", &changed);
+    asked.push((e.ask("hover", "one.ah", &changed, "another();", ""), "fn another()"));
+    asked.push((e.ask("hover", "two.ah", &two, "two();", ""), "fn two()"));
+    let never = e.ask("hover", "closed.ah", &two, "two();", "");
+    let all = e.end();
+    for (id, wanted) in asked {
+        let found = answer(&all, id).get("result.contents.value").str().unwrap_or("nothing");
+        assert_eq!(found, format!("```ahom\n{wanted}\n```"));
+    }
+    assert_eq!(answer(&all, never).get("result"), &ahom_lsp::json::Json::Null);
+}
+
+/// The errors of a file go when it is closed, unless another file of its program is open. Then they
+/// are those of the text on the disk.
+#[test]
+fn errors_go_when_files_are_closed() {
+    let f = Folder::new("closed");
+    let main = "mod part;\n\nfn main() {\n    part::f();\n}\n";
+    let (good, bad) = ("pub fn f() {}\n", "pub fn f() {\n    missing();\n}\n");
+    f.write("alone.ah", "fn main() {");
+    f.write("src/main.ah", main);
+    f.write("src/part.ah", good);
+    let mut e = Editor { folder: &f.0, sent: String::new(), next: 0 };
+    let counts = |all: &[ahom_lsp::json::Json], file: &str| -> Vec<usize> {
+        let uri = ahom_lsp::to_uri(&f.0.join(file));
+        let mine = all.iter().filter(|m| m.get("params.uri").str() == Some(&uri));
+        mine.map(|m| m.get("params.diagnostics").list().len()).collect()
+    };
+    // One that does not parse, and one that does.
+    for text in ["fn main() {", bad] {
+        e.change("alone.ah", text);
+        e.send("didClose", "alone.ah", "");
+    }
+    e.change("src/main.ah", main);
+    e.change("src/part.ah", "pub fn f() {");
+    e.send("didClose", "src/part.ah", "");
+    let all = e.end();
+    assert_eq!(counts(&all, "alone.ah"), [1, 0, 2, 0]);
+    let part = counts(&all, "src/part.ah");
+    assert_eq!((part[0], part.last()), (1, Some(&0)), "{part:?}");
+
+    // What is wrong on the disk stays as long as the program is open.
+    f.write("src/part.ah", bad);
+    let mut e = Editor { folder: &f.0, sent: String::new(), next: 0 };
+    e.change("src/main.ah", main);
+    e.change("src/part.ah", bad);
+    e.send("didClose", "src/part.ah", "");
+    assert_eq!(counts(&e.end(), "src/part.ah").last(), Some(&1));
+    let mut e = Editor { folder: &f.0, sent: String::new(), next: 0 };
+    e.change("src/main.ah", main);
+    e.change("src/part.ah", bad);
+    e.send("didClose", "src/part.ah", "");
+    e.send("didClose", "src/main.ah", "");
+    assert_eq!(counts(&e.end(), "src/part.ah").last(), Some(&0));
+}
+
+/// A variable can be used with a format, and in one.
+#[test]
+fn names_in_formats_can_change() {
+    let f = Folder::new("formats");
+    let text = "fn main() {\n    let big = 3.5;\n    let wide = 9;\n    \
+                println(\"{big:>4} {big:>wide$.wide$} {big} {wide:?}\");\n}\n";
+    let mut e = Editor { folder: &f.0, sent: String::new(), next: 0 };
+    e.change("a.ah", text);
+    let new = "\"newName\":\"fresh\",";
+    let ids = ["big", "wide"].map(|n| e.ask("rename", "a.ah", text, n, new));
+    let hover = e.ask("hover", "a.ah", text, "big:>4", "");
+    let all = e.end();
+    for (id, count) in ids.into_iter().zip([4, 4]) {
+        let edits = answer(&all, id).get("result.changes").to_string();
+        assert_eq!(edits.matches("fresh").count(), count, "{edits}");
+    }
+    assert_eq!(answer(&all, hover).get("result.contents.value").str(), Some("```ahom\nbig: f64\n```"));
+}
+
+/// Words and bytes that only the compiler in Ahom knows have the colours of words and texts.
+#[test]
+fn newer_words_have_colours() {
+    let f = Folder::new("words");
+    let text = "gen fn up(is: i32) -> i32 {\n    yield is;\n}\n\nfn main() {\n    \
+                let g = gen { yield 1; };\n    if Some(b'x') is Some(_) {}\n    \
+                let yield = 1;\n    up(yield);\n}\n";
+    let mut e = Editor { folder: &f.0, sent: String::new(), next: 0 };
+    e.change("a.ah", text);
+    let id = e.send("semanticTokens/full", "a.ah", "");
+    let all = e.end();
+    let data = answer(&all, id).get("result.data");
+    let data: Vec<usize> = data.list().iter().map(|n| n.num().unwrap()).collect();
+    let (mut line, mut column, mut found) = (0, 0, Vec::new());
+    for t in data.chunks(5) {
+        column = if t[0] > 0 { t[1] } else { column + t[1] };
+        line += t[0];
+        let word = &text.lines().nth(line).unwrap()[column..column + t[2]];
+        if ["gen", "yield", "is", "b'x'"].contains(&word) {
+            found.push(format!("{word} {}", t[3]));
+        }
+    }
+    let wanted =
+        ["gen 0", "is 7", "yield 0", "is 7", "gen 0", "yield 0", "b'x' 1", "is 0", "yield 7", "yield 7"];
+    assert_eq!(found, wanted);
+}
+
 /// Both servers say the same about every program, right or wrong, at some places in it.
 #[test]
 fn both_servers_agree_about_all_programs() {

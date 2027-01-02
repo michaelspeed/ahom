@@ -1,0 +1,200 @@
+<templateSet group="Ahom">
+  <template name="main" value="fn main() {&#10;    $END$&#10;}" description="The function where a program starts" toReformat="false" toShortenFQNames="false">
+    <context>
+      <option name="AHOM" value="true"/>
+    </context>
+  </template>
+  <template name="fn" value="fn $F1$($F2$) -&gt; $F3$ {&#10;    $F0$$END$&#10;}" description="A function" toReformat="false" toShortenFQNames="false">
+    <variable name="F1" expression="" defaultValue="&quot;name&quot;" alwaysStopAt="true"/>
+    <variable name="F2" expression="" defaultValue="&quot;x: i32&quot;" alwaysStopAt="true"/>
+    <variable name="F3" expression="" defaultValue="&quot;i32&quot;" alwaysStopAt="true"/>
+    <variable name="F0" expression="" defaultValue="&quot;x&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="AHOM" value="true"/>
+    </context>
+  </template>
+  <template name="fnc" value="fn $F1$($F2$) -&gt; $F3$&#10;    requires $F4$&#10;    ensures $F5$&#10;{&#10;    $F0$$END$&#10;}" description="A function that says what it needs and promises" toReformat="false" toShortenFQNames="false">
+    <variable name="F1" expression="" defaultValue="&quot;name&quot;" alwaysStopAt="true"/>
+    <variable name="F2" expression="" defaultValue="&quot;x: i32&quot;" alwaysStopAt="true"/>
+    <variable name="F3" expression="" defaultValue="&quot;i32&quot;" alwaysStopAt="true"/>
+    <variable name="F4" expression="" defaultValue="&quot;x &gt; 0&quot;" alwaysStopAt="true"/>
+    <variable name="F5" expression="" defaultValue="&quot;result &gt;= x&quot;" alwaysStopAt="true"/>
+    <variable name="F0" expression="" defaultValue="&quot;x&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="AHOM" value="true"/>
+    </context>
+  </template>
+  <template name="edge" value="edge $F1$: $F2$ =&gt; $F3$" description="A kind of input that needs care, and what comes out for it" toReformat="false" toShortenFQNames="false">
+    <variable name="F1" expression="" defaultValue="&quot;empty&quot;" alwaysStopAt="true"/>
+    <variable name="F2" expression="" defaultValue="&quot;xs.is_empty()&quot;" alwaysStopAt="true"/>
+    <variable name="F3" expression="" defaultValue="&quot;result == 0&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="AHOM" value="true"/>
+    </context>
+  </template>
+  <template name="edgef" value="edge $F1$: $F2$ =&gt; fails $F3$" description="A kind of input for which the function fails" toReformat="false" toShortenFQNames="false">
+    <variable name="F1" expression="" defaultValue="&quot;empty&quot;" alwaysStopAt="true"/>
+    <variable name="F2" expression="" defaultValue="&quot;xs.is_empty()&quot;" alwaysStopAt="true"/>
+    <variable name="F3" expression="" defaultValue="&quot;Problem::Empty&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="AHOM" value="true"/>
+    </context>
+  </template>
+  <template name="example" value="example $F1$ == $F2$" description="A call and its result, which `ahom test` checks" toReformat="false" toShortenFQNames="false">
+    <variable name="F1" expression="" defaultValue="&quot;name(1)&quot;" alwaysStopAt="true"/>
+    <variable name="F2" expression="" defaultValue="&quot;1&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="AHOM" value="true"/>
+    </context>
+  </template>
+  <template name="test" value="test &quot;$F1$&quot; {&#10;    assert($F0$$END$);&#10;}" description="A test" toReformat="false" toShortenFQNames="false">
+    <variable name="F1" expression="" defaultValue="&quot;what it shows&quot;" alwaysStopAt="true"/>
+    <variable name="F0" expression="" defaultValue="&quot;1 + 1 == 2&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="AHOM" value="true"/>
+    </context>
+  </template>
+  <template name="testp" value="test &quot;$F1$&quot; ($F2$) {&#10;    assert($F0$$END$);&#10;}" description="A test that runs with many made-up values" toReformat="false" toShortenFQNames="false">
+    <variable name="F1" expression="" defaultValue="&quot;what it shows&quot;" alwaysStopAt="true"/>
+    <variable name="F2" expression="" defaultValue="&quot;n: u8&quot;" alwaysStopAt="true"/>
+    <variable name="F0" expression="" defaultValue="&quot;n &lt;= 255&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="AHOM" value="true"/>
+    </context>
+  </template>
+  <template name="bench" value="#[bench]&#10;test &quot;$F1$&quot; {&#10;    $F0$$END$&#10;}" description="A test that `ahom bench` measures" toReformat="false" toShortenFQNames="false">
+    <variable name="F1" expression="" defaultValue="&quot;what it measures&quot;" alwaysStopAt="true"/>
+    <variable name="F0" expression="" defaultValue="&quot;assert(1 + 1 == 2);&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="AHOM" value="true"/>
+    </context>
+  </template>
+  <template name="struct" value="struct $F1$ {&#10;    $F2$: $F3$,$END$&#10;}" description="A struct" toReformat="false" toShortenFQNames="false">
+    <variable name="F1" expression="" defaultValue="&quot;Name&quot;" alwaysStopAt="true"/>
+    <variable name="F2" expression="" defaultValue="&quot;field&quot;" alwaysStopAt="true"/>
+    <variable name="F3" expression="" defaultValue="&quot;i32&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="AHOM" value="true"/>
+    </context>
+  </template>
+  <template name="enum" value="enum $F1$ {&#10;    $F2$,$END$&#10;}" description="An enum" toReformat="false" toShortenFQNames="false">
+    <variable name="F1" expression="" defaultValue="&quot;Name&quot;" alwaysStopAt="true"/>
+    <variable name="F2" expression="" defaultValue="&quot;First&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="AHOM" value="true"/>
+    </context>
+  </template>
+  <template name="trait" value="trait $F1$ {&#10;    fn $F2$(&amp;self) -&gt; $F3$;$END$&#10;}" description="A trait" toReformat="false" toShortenFQNames="false">
+    <variable name="F1" expression="" defaultValue="&quot;Name&quot;" alwaysStopAt="true"/>
+    <variable name="F2" expression="" defaultValue="&quot;show&quot;" alwaysStopAt="true"/>
+    <variable name="F3" expression="" defaultValue="&quot;String&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="AHOM" value="true"/>
+    </context>
+  </template>
+  <template name="impl" value="impl $F1$ {&#10;    $END$&#10;}" description="Functions of a type" toReformat="false" toShortenFQNames="false">
+    <variable name="F1" expression="" defaultValue="&quot;Name&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="AHOM" value="true"/>
+    </context>
+  </template>
+  <template name="implt" value="impl $F1$ for $F2$ {&#10;    $END$&#10;}" description="A trait for a type" toReformat="false" toShortenFQNames="false">
+    <variable name="F1" expression="" defaultValue="&quot;Trait&quot;" alwaysStopAt="true"/>
+    <variable name="F2" expression="" defaultValue="&quot;Name&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="AHOM" value="true"/>
+    </context>
+  </template>
+  <template name="service" value="service $F1$ {&#10;    fn $F2$($F3$) -&gt; $F4$;$END$&#10;}" description="What a program needs from outside" toReformat="false" toShortenFQNames="false">
+    <variable name="F1" expression="" defaultValue="&quot;Name&quot;" alwaysStopAt="true"/>
+    <variable name="F2" expression="" defaultValue="&quot;get&quot;" alwaysStopAt="true"/>
+    <variable name="F3" expression="" defaultValue="&quot;id: i64&quot;" alwaysStopAt="true"/>
+    <variable name="F4" expression="" defaultValue="&quot;i64&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="AHOM" value="true"/>
+    </context>
+  </template>
+  <template name="layer" value="layer $F1$::$F2$($F3$) {&#10;    fn $F4$($F5$) -&gt; $F6$ {&#10;        $F0$$END$&#10;    }&#10;}" description="One way to provide a service" toReformat="false" toShortenFQNames="false">
+    <variable name="F1" expression="" defaultValue="&quot;Name&quot;" alwaysStopAt="true"/>
+    <variable name="F2" expression="" defaultValue="&quot;fixed&quot;" alwaysStopAt="true"/>
+    <variable name="F3" expression="" defaultValue="&quot;value: i64&quot;" alwaysStopAt="true"/>
+    <variable name="F4" expression="" defaultValue="&quot;get&quot;" alwaysStopAt="true"/>
+    <variable name="F5" expression="" defaultValue="&quot;id: i64&quot;" alwaysStopAt="true"/>
+    <variable name="F6" expression="" defaultValue="&quot;i64&quot;" alwaysStopAt="true"/>
+    <variable name="F0" expression="" defaultValue="&quot;value&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="AHOM" value="true"/>
+    </context>
+  </template>
+  <template name="provide" value="provide { $F1$ } {&#10;    $END$&#10;}" description="Runs a block with layers" toReformat="false" toShortenFQNames="false">
+    <variable name="F1" expression="" defaultValue="&quot;Name::fixed(1)&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="AHOM" value="true"/>
+    </context>
+  </template>
+  <template name="module" value="module $F1$ {&#10;    provide { $F2$ }&#10;    exports { $F3$ }&#10;}" description="A group of layers" toReformat="false" toShortenFQNames="false">
+    <variable name="F1" expression="" defaultValue="&quot;App&quot;" alwaysStopAt="true"/>
+    <variable name="F2" expression="" defaultValue="&quot;Name::fixed(1)&quot;" alwaysStopAt="true"/>
+    <variable name="F3" expression="" defaultValue="&quot;Name&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="AHOM" value="true"/>
+    </context>
+  </template>
+  <template name="match" value="match $F1$ {&#10;    $F2$ =&gt; $F0$$END$,&#10;}" description="A match" toReformat="false" toShortenFQNames="false">
+    <variable name="F1" expression="" defaultValue="&quot;x&quot;" alwaysStopAt="true"/>
+    <variable name="F2" expression="" defaultValue="&quot;_&quot;" alwaysStopAt="true"/>
+    <variable name="F0" expression="" defaultValue="&quot;{}&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="AHOM" value="true"/>
+    </context>
+  </template>
+  <template name="for" value="for $F1$ in $F2$ {&#10;    $END$&#10;}" description="A loop over items" toReformat="false" toShortenFQNames="false">
+    <variable name="F1" expression="" defaultValue="&quot;x&quot;" alwaysStopAt="true"/>
+    <variable name="F2" expression="" defaultValue="&quot;xs&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="AHOM" value="true"/>
+    </context>
+  </template>
+  <template name="while" value="while $F1$ {&#10;    $END$&#10;}" description="A loop with a condition" toReformat="false" toShortenFQNames="false">
+    <variable name="F1" expression="" defaultValue="&quot;true&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="AHOM" value="true"/>
+    </context>
+  </template>
+  <template name="iflet" value="if let $F1$ = $F2$ {&#10;    $END$&#10;}" description="A block for one pattern" toReformat="false" toShortenFQNames="false">
+    <variable name="F1" expression="" defaultValue="&quot;Some(x)&quot;" alwaysStopAt="true"/>
+    <variable name="F2" expression="" defaultValue="&quot;value&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="AHOM" value="true"/>
+    </context>
+  </template>
+  <template name="catch" value="$F1$ catch {&#10;    $F2$ =&gt; $F0$$END$,&#10;}" description="Answers to the failures of a call" toReformat="false" toShortenFQNames="false">
+    <variable name="F1" expression="" defaultValue="&quot;call()&quot;" alwaysStopAt="true"/>
+    <variable name="F2" expression="" defaultValue="&quot;e&quot;" alwaysStopAt="true"/>
+    <variable name="F0" expression="" defaultValue="&quot;{}&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="AHOM" value="true"/>
+    </context>
+  </template>
+  <template name="genfn" value="gen fn $F1$($F2$) -&gt; $F3$ {&#10;    yield $F0$$END$;&#10;}" description="A function that gives one item after another" toReformat="false" toShortenFQNames="false">
+    <variable name="F1" expression="" defaultValue="&quot;name&quot;" alwaysStopAt="true"/>
+    <variable name="F2" expression="" defaultValue="&quot;n: i32&quot;" alwaysStopAt="true"/>
+    <variable name="F3" expression="" defaultValue="&quot;i32&quot;" alwaysStopAt="true"/>
+    <variable name="F0" expression="" defaultValue="&quot;n&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="AHOM" value="true"/>
+    </context>
+  </template>
+  <template name="scope" value="scope {&#10;    spawn(|| $F0$$END$);&#10;}" description="Tasks that end before the block does" toReformat="false" toShortenFQNames="false">
+    <variable name="F0" expression="" defaultValue="&quot;{}&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="AHOM" value="true"/>
+    </context>
+  </template>
+  <template name="p" value="println(&quot;{$F1$}&quot;);" description="Prints a line" toReformat="false" toShortenFQNames="false">
+    <variable name="F1" expression="" defaultValue="&quot;x&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="AHOM" value="true"/>
+    </context>
+  </template>
+</templateSet>

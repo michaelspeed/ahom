@@ -1,0 +1,15 @@
+<idea-plugin>
+  <id>org.ahom-lang.check</id>
+  <name>Ahom Check</name>
+  <version>1</version>
+  <vendor>Ahom</vendor>
+  <description>Looks at the Ahom plugin inside of an IDE without windows. It is not published.</description>
+  <idea-version since-build="261"/>
+  <depends>com.intellij.modules.platform</depends>
+  <depends>com.intellij.modules.lsp</depends>
+  <depends>org.jetbrains.plugins.textmate</depends>
+  <depends>org.ahom-lang.intellij</depends>
+  <extensions defaultExtensionNs="com.intellij">
+    <appStarter id="ahomCheck" implementation="org.ahomlang.check.Check"/>
+  </extensions>
+</idea-plugin>

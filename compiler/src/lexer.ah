@@ -105,8 +105,8 @@ pub struct Form {
 #[derive(Clone, Debug)]
 pub enum Count {
     Given(usize),
-    /// `width$` takes the value of a variable.
-    Name(String),
+    /// `width$` takes the value of a variable, whose name is at the place.
+    Name(String, Span),
 }
 
 #[derive(Clone, Debug)]
@@ -673,6 +673,9 @@ impl Lexer {
         let len = self.rest().find("}}").unwrap_or(0);
         let given = self.rest()[..len].to_string();
         self.pos += len;
+        let (file, end) = (self.file, self.pos);
+        // What is left of it ends at the same place.
+        let place = |left: &str| Span::new(file, end - left.len(), end);
         let mut f = Form {
             fill: ' ',
             side: None,
@@ -701,9 +704,9 @@ impl Lexer {
             f.zeros = true;
             left = &left[1..];
         }
-        (f.width, left) = count(left);
+        (f.width, left) = count(left, place(left));
         if left.starts_with(".") {
-            (f.digits, left) = count(&left[1..]);
+            (f.digits, left) = count(&left[1..], place(&left[1..]));
             if f.digits.is_none() {
                 left = ".";
             }
@@ -805,12 +808,13 @@ impl Lexer {
     }
 }
 
-/// A number, or a name and `$`, at the start of a text, and what follows.
-fn count(text: &str) -> (Option<Count>, &str) {
+/// A number, or a name and `$`, at the start of a text, and what follows. The text is at a place.
+fn count(text: &str, at: Span) -> (Option<Count>, &str) from text {
     let word = text.chars().take_while(|&c| ident_part(c)).map(|c| c.len_utf8()).sum();
     let rest = &text[word..];
     if rest.starts_with("$") && word > 0 {
-        return (Some(Count::Name(text[..word].to_string())), &rest[1..]);
+        let name = Span { hi: at.lo + word as u32, ..at };
+        return (Some(Count::Name(text[..word].to_string(), name)), &rest[1..]);
     }
     let digits = text.chars().take_while(|c| c.is_ascii_digit()).count();
     match text[..digits].parse::<usize>() {
