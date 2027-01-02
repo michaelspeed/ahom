@@ -1,0 +1,73 @@
+//# an_item_leaves_its_list: error E0405 `v` was moved away before
+fn main() {
+    let v = ["a".to_string(), "b".to_string()];
+    let [a, _] = v;
+    println("{a} {v:?}");
+}
+
+//# an_item_leaves_only_once: error E0405 was moved away before
+fn main() {
+    let v = [Box::new(1), Box::new(2)];
+    let [a, _] = v;
+    let [b, _] = v;
+    println("{a} {b}");
+}
+
+//# an_item_leaves_in_every_turn: error E0405 it moves here in every turn of the loop
+fn main() {
+    let v = ["a".to_string(), "b".to_string()];
+    for _ in 0..2 {
+        let [a, _] = v;
+        println("{a}");
+    }
+}
+
+//# an_item_leaves_a_list_in_a_field: error E0405 `o.names` was moved away before
+struct Two {
+    names: [String; 2],
+    n: i32,
+}
+
+fn main() {
+    let o = Two { names: ["a".to_string(), "b".to_string()], n: 3 };
+    let Two { names: [a, _], n } = o;
+    println("{a} {n} {o.names:?}");
+}
+
+//# a_borrowed_item_stays: error E0407 cannot be moved while it is borrowed
+fn main() {
+    let v = ["a".to_string(), "b".to_string()];
+    let first = &v[0];
+    let [a, _] = v;
+    println("{a} {first}");
+}
+
+//# an_item_does_not_go_back_alone: error E0405 was moved away before
+fn main() {
+    let mut v = ["a".to_string(), "b".to_string()];
+    let [a, _] = v;
+    v[0] = a;
+    println("{v:?}");
+}
+
+//# items_leave_their_list: run
+struct Two {
+    names: [String; 2],
+    n: i32,
+}
+
+fn main() {
+    let o = Two { names: ["a".to_string(), "b".to_string()], n: 3 };
+    let Two { names: [_, b], .. } = o;
+    println("{b} {o.n}");
+    let mut v = [["c".to_string(), "d".to_string()], ["e".to_string(), "f".to_string()]];
+    let [[c, _], [_, f]] = v;
+    v = [["g".to_string(), c], [f, "h".to_string()]];
+    println("{v:?}");
+    let pairs = [(1, "i".to_string()), (2, "j".to_string())];
+    let [(one, _), (two, _)] = pairs;
+    println("{one} {two} {pairs:?}");
+}
+//= b 3
+//= [["g", "c"], ["f", "h"]]
+//= 1 2 [(1, "i"), (2, "j")]

@@ -5,6 +5,7 @@
 //! acts that disturb something while it is borrowed.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use crate::check::finish::moving;
 use crate::check::repeat;
 use crate::check::defs::Checker;
 use crate::check::region::{has_calls, rest, Region, Regs, Shared, shares, Slot};
@@ -77,6 +78,10 @@ pub enum Kind {
     Hold,
     /// Code of the program runs because the value ends, unless it was moved away.
     Drop,
+    /// A pattern moves one item out of a list, and may move others. Holds the same as `Move`.
+    Take(bool),
+    /// The list that `Take` took from is not whole any more. What is left in it ends with it.
+    Torn(bool),
     /// A pattern took a linear value apart.
     Spent,
     /// The variable only looks at a linear value, while a guard decides.
@@ -317,7 +322,7 @@ impl Flow {
 
     fn act(&mut self, kind: Kind, p: &Place, span: Span) {
         if (match kind {
-                Kind::Move(_) => true,
+                Kind::Move(_) | Kind::Take(_) => true,
                 _ => false,
             })
                 && self.guarded.contains(&p.root) {
@@ -481,6 +486,8 @@ impl Flow {
     fn read(&mut self, p: &Place, ty: &Ty, moves: bool, span: Span) -> Regs {
         let kind = if moves && p.exact == p.path.len() {
             Kind::Move(self.ck.has(ty, Cap::Clone, false))
+        } else if moves && is_item(p.path[p.exact]) {
+            Kind::Take(self.ck.has(ty, Cap::Clone, false))
         } else {
             Kind::Copy
         };
@@ -1311,13 +1318,13 @@ impl Flow {
                 let back = back.iter().flat_map(
                     |(middle, back)| middle.iter().map(|m| &**m).chain(back),
                 );
-                let known = !p.path.contains(&INDEX) && front.len() + 1 < MANY_ITEMS;
+                let known = !p.path.contains(&INDEX);
                 self.patterns += 1;
                 let first = ITEMS | self.patterns << 16;
                 let each = front.iter().chain(back).enumerate();
                 each.map(|(i, s)| {
                     // After an index, the same pattern can see the same items at another place.
-                    let step = if known && i < MANY_ITEMS { first | i } else { INDEX };
+                    let step = if known { first | i.min(MANY_ITEMS) } else { INDEX };
                     (s, self.part(p, step, p.regs.clone()))
                 }).collect()
             }
@@ -1388,6 +1395,12 @@ impl Flow {
                 }
                 if whole {
                     self.act(Kind::Spent, p, pat.span);
+                }
+                if moves
+                    && let PatKind::Slice(..) = pat.kind
+                    && p.exact == p.path.len()
+                    && let Some((span, ty, _)) = moving(pat, false) {
+                    self.act(Kind::Torn(self.ck.has(&ty, Cap::Clone, false)), p, span);
                 }
             }
             PatKind::Or(ps) => {

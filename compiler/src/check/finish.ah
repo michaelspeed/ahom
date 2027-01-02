@@ -780,7 +780,7 @@ fn binds(p: &Pat) -> bool {
 }
 
 /// The first name that moves its value, and whether it stands behind a reference.
-fn moving(p: &Pat, borrowed: bool) -> Option<(Span, Ty, bool)> {
+pub fn moving(p: &Pat, borrowed: bool) -> Option<(Span, Ty, bool)> {
     match &p.kind {
         PatKind::Bind(_, Bind::Move, _) => Some((p.span, p.ty.clone(), borrowed)),
         PatKind::Bind(_, _, Some(p)) => moving(p, borrowed),

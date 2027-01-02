@@ -80,11 +80,14 @@ impl Flow {
         let p = (act.root, act.path[..act.exact].to_vec());
         let exact = act.exact == act.path.len();
         match act.kind {
-            Kind::Copy | Kind::Borrow(_) => self.missing(s, &p, true, act.span, out),
+            Kind::Copy | Kind::Borrow(_) | Kind::Take(_) => {
+                self.missing(s, &p, true, act.span, out);
+            }
             Kind::Move(clones) => {
                 self.missing(s, &p, true, act.span, out);
                 s.gone.insert(p, Gone::Moved(act.span, clones));
             }
+            Kind::Torn(clones) => drop(s.gone.insert(p, Gone::Moved(act.span, clones))),
             Kind::Spent => drop(s.gone.insert(p, Gone::Moved(act.span, false))),
             Kind::Look => self.missing(s, &p, false, act.span, out),
             // This changes something that a reference or list in the part leads to.
