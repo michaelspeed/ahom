@@ -1,3 +1,7 @@
 /target
 .DS_Store
 node_modules
+/editors/intellij/build
+/editors/intellij/.gradle
+/editors/intellij/.intellijPlatform
+*.vsix
