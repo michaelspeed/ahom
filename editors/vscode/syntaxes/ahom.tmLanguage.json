@@ -255,7 +255,7 @@
         },
         {
           "name": "keyword.other.origin.ahom",
-          "match": "(?<![\\p{L}\\p{N}_.])(?<!\\bif )(?<!\\bwhile )(?<!\\bmatch )(?<!\\bin )(?<!&)from(?=\\s*\\{|\\s+(?!(?:as|is|in|else)\\b)[\\p{L}_])"
+          "match": "(?<![\\p{L}\\p{N}_.])(?<!\\bif )(?<!\\bwhile )(?<!\\bmatch )(?<!\\bin )(?<!&)from(?=\\s*\\{[\\p{L}\\p{N}_,\\s]*\\}\\s*(?:[\\p{L}{;]|$)|\\s+(?!(?:as|is|in|else)\\b)[\\p{L}_])"
         },
         {
           "name": "keyword.control.ahom",

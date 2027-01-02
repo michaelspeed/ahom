@@ -103,8 +103,8 @@ public final class AhomServer implements LspIntegrationProvider {
 
     private static final LspSemanticTokensSupport COLOURS = new LspSemanticTokensSupport() {
         /**
-         * The grammar knows more about these: it sees escapes in strings, and the server takes words
-         * such as `yield` for variables.
+         * The grammar knows more about these: it sees escapes in strings, and the server of Ahom
+         * 0.2.1, the oldest one that this works with, takes words such as `yield` for variables.
          */
         private static final Set<String> OF_GRAMMAR = Set.of("string", "number", "comment", "variable", "operator");
 

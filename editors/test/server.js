@@ -1,5 +1,6 @@
 // Talks to `ahom lsp` as an editor does, and checks each answer that the plugins count on.
-// Run it with `AHOM=path/to/ahom node editors/test/server.js`.
+// Run it with `AHOM=path/to/ahom node editors/test/server.js`. With `--old` it leaves out what Ahom
+// 0.2.1 does wrong, which is the oldest one that the plugins work with.
 const assert = require("assert");
 const { spawn } = require("child_process");
 const fs = require("fs");
@@ -102,6 +103,62 @@ function find(text, what, into = 0) {
   return { line: before.length - 1, character: before.at(-1).length };
 }
 
+const SHOP = `/// Keeps things.
+service Store {
+    fn load(key: i32) -> i32;
+}
+
+layer Store::fixed(n: i32) {
+    fn load(key: i32) -> i32 { n + key }
+}
+
+struct Size { wide: i32, high: i32 }
+
+fn main() {
+    let size = Size { wide: 1, high: 2 };
+    provide { Store::fixed(size.wide) } {
+        let big = size.high;
+        println("{big:>3} {Store::load(3)}");
+    }
+}
+
+test "adds" {}
+`;
+
+// What the server does right since the version after 0.2.1. The program at `first` is open as well.
+async function newer(c, folder, first, check) {
+  const file = path.join(folder, "shop.ah");
+  fs.writeFileSync(file, SHOP);
+  const uri = pathToFileURL(file).href;
+  const textDocument = { uri };
+  const open = (text) =>
+    c.tell("textDocument/didOpen", { textDocument: { uri, languageId: "ahom", version: 1, text } });
+  const at = async (method, what, more = {}) =>
+    (await c.ask(method, { textDocument, position: find(SHOP, what), ...more })).result;
+  open(SHOP);
+  check("no errors in a program with a service", (await c.errors(uri)).length === 0);
+  const other = { textDocument: { uri: first }, position: find(PROGRAM, "add(shape") };
+  const back = (await c.ask("textDocument/hover", other)).result;
+  check("hover in a program that was not checked last", back && /fn add/.test(back.contents.value), back);
+  const symbols = (await c.ask("textDocument/documentSymbol", { textDocument })).result.map((s) => s.name);
+  check("symbols for services, layers and tests", ["Store", "Store::fixed", 'test "adds"'].every((n) => symbols.includes(n)), symbols);
+  const load = await at("textDocument/definition", "load(3");
+  check("definition of a function of a service", load && load.range.start.line === 2, load);
+  const fixed = await at("textDocument/hover", "fixed(size");
+  check("hover for a layer", fixed.contents.value.includes("layer Store::fixed(n: i32)\n"), fixed);
+  const high = await at("textDocument/hover", "high: 2");
+  check("hover for a field", high.contents.value.includes("\nhigh: i32\n"), high);
+  const rename = await at("textDocument/rename", "big = size", { newName: "tall" });
+  check("rename with a format", rename && JSON.stringify(rename).split("tall").length === 3, rename);
+  const library = await at("textDocument/prepareRename", "println(");
+  check("no rename for the library", library === null, library);
+  c.tell("textDocument/didClose", { textDocument });
+  open("fn main() {");
+  check("an error in a file", (await c.errors(uri)).length > 0);
+  c.tell("textDocument/didClose", { textDocument });
+  check("no errors once it is closed", (await c.errors(uri)).length === 0);
+}
+
 async function main() {
   const folder = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ahom-lsp-")));
   const file = path.join(folder, "main.ah");
@@ -193,6 +250,8 @@ async function main() {
     await c.ask("textDocument/formatting", { textDocument, options: { tabSize: 4, insertSpaces: true } })
   ).result;
   check("formatting", edits.length === 1 && edits[0].newText === PROGRAM, edits);
+
+  if (!process.argv.includes("--old")) await newer(c, folder, uri, check);
 
   const unknown = await c.ask("textDocument/foldingRange", { textDocument });
   check("an unknown question gets an error", unknown.error && unknown.error.code === -32601, unknown);

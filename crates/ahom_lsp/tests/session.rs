@@ -635,7 +635,7 @@ fn services_have_names() {
 fn words_have_colours_where_they_are_words() {
     let text = "mod linear;\nfn f(a: &str, service: i32) -> &str from a {\n    \
                 let Some(x) = service else {\n    derive::x\n}\n\
-                service Clock {\n";
+                service Clock {\nfn g(a: &str) -> Option<Option<&str>> from a {\n";
     let mut s = Session::new("words", &[("a.ah", text)]);
     s.open("a.ah", text);
     let document = map([("textDocument", s.document("a.ah", ""))]);
@@ -660,6 +660,7 @@ fn words_have_colours_where_they_are_words() {
         ("service", 7),
         ("derive", 7),
         ("service", 0),
+        ("from", 0),
     ];
     assert_eq!(found, wanted);
 }

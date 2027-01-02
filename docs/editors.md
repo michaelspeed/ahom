@@ -62,6 +62,7 @@ AHOM=$(which ahom) TEXTMATE=FOLDER node editors/test/grammar.js examples library
 node editors/intellij/templates.js --check
 ```
 
-The first asks the server all that the editors need. The second checks the extension for VS Code without VS Code. The third compares the
+The first asks the server all that the editors need. With Ahom 0.2.1, whose server still makes some mistakes, the first and the third
+need `--old`. The second checks the extension for VS Code without VS Code. The third compares the
 grammar with the colours of the server; `FOLDER` has `vscode-textmate` and `vscode-oniguruma` in it, such as `node_modules` inside of VS Code.
 [The plugin for JetBrains](../editors/intellij/README.md) has a check of its own, inside of a real IDE without windows.

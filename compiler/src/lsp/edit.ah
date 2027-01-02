@@ -421,7 +421,9 @@ fn is_word(tokens: &[Token], i: usize) -> bool {
                 || !RESERVED.contains(&name.as_str())
                 || ["self", "Self", "true", "false"].contains(&name.as_str())
         }
-        Some(Tok::P(_)) => before.is_some_and(|t| [")", "]", ">", "?"].iter().any(|m| is(t, m))),
+        Some(
+            Tok::P(_),
+        ) => before.is_some_and(|t| [")", "]", ">", ">>", "?"].iter().any(|m| is(t, m))),
         Some(Tok::Label(_)) | None => false,
         Some(_) => true,
     };

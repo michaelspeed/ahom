@@ -1,8 +1,10 @@
 // The grammar knows more than the server about some parts of a text, so their colours stay.
 
-/// The grammar sees escapes, formats and `b'x'` in these, and the server only the whole.
+/// The grammar sees escapes and formats in these, and the server only the whole. Up to Ahom 0.2.1, it
+/// also takes `b'x'` for a number.
 const WHOLE = ["string", "number", "comment"];
-/// The server takes these for variables. The grammar sees where they are more than that.
+/// The server of Ahom 0.2.1, the oldest one that this works with, takes these for variables. Later
+/// ones do not, and the grammar sees where they are more than that.
 const WORDS = ["gen", "yield", "is", "from"];
 
 /// Takes those parts out of the numbers of a semantic answer. `word` gives the text at a place.

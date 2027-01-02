@@ -1,6 +1,7 @@
 // Checks the grammar: first with small samples, then against the colours of `ahom lsp` for all files
 // in the folders that are named. It needs `vscode-textmate` and `vscode-oniguruma`, from
 // `node_modules`, or from the folder in TEXTMATE, such as the `node_modules` inside of VS Code.
+// With `--old`, what the server of Ahom 0.2.1 takes for something else is no mistake.
 // Run it with `AHOM=path/to/ahom TEXTMATE=folder node editors/test/grammar.js examples library`.
 const fs = require("fs");
 const path = require("path");
@@ -38,6 +39,8 @@ const SAMPLES = [
   ["    modifies { self.a } decreases n example f(1) == 2", [["modifies", "contract"], ["decreases", "contract"], ["example", "contract"]]],
   ["fn f() needs { Net } fails { E } {", [["needs", "effect"], ["fails", "effect"]]],
   ["fn f(a: &str) -> &str from a {", [["from", "origin"]]],
+  ["fn f(a: &str, b: &str) -> Vec<&str> from { a, b } {", [["from", "origin"]]],
+  ["if i > from {", [["from", "-"]]],
   ["layer Count::from(mut n: i64) {", [["layer", "storage"], ["Count", "entity.name.type"], ["from", "entity.name.function"]]],
   ["pub service Clock {", [["service", "storage"], ["Clock", "entity.name.type"]]],
   ["let service = layer(module);", [["service", "-"], ["layer", "function"], ["module", "-"]]],
@@ -174,9 +177,10 @@ function colours(all, each) {
 }
 
 async function main() {
+  const old = process.argv.includes("--old");
   const grammar = await load();
   let bad = samples(grammar);
-  const all = process.argv.slice(2).flatMap(files);
+  const all = process.argv.slice(2).filter((a) => a !== "--old").flatMap(files);
   if (all.length > 0) {
     let [compared, without, slowest] = [0, 0, 0];
     await colours(all, (file, data, types) => {
@@ -199,11 +203,11 @@ async function main() {
         const word = lines[line] && text.split("\n")[line].slice(column, column + data[i + 2]);
         const fits =
           got === want ||
-          // The server takes these for names, and `b'x'` for a number.
-          (want === "name" && ["gen", "yield", "is", "from"].includes(word)) ||
-          (want === "number" && word.startsWith("b'")) ||
+          // The old server takes these for names, and `b'x'` for a number.
+          (old && want === "name" && ["gen", "yield", "is", "from"].includes(word)) ||
+          (old && want === "number" && word.startsWith("b'")) ||
           // It takes these for keywords in `derive::x`, `mod linear` and `service else`.
-          (want === "keyword" && got === "name" && /^(::|;| else)/.test(text.split("\n")[line].slice(column + word.length))) ||
+          (old && want === "keyword" && got === "name" && /^(::|;| else)/.test(text.split("\n")[line].slice(column + word.length))) ||
           (want === "name" && got === "code") ||
           (want === "string" && ["code", "format"].includes(got) && token.scopes.some((s) => s.startsWith("string")));
         if (!fits && bad++ < 40) {

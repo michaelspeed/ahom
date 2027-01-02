@@ -347,7 +347,7 @@ fn is_word(tokens: &[Token], i: usize) -> bool {
         Some(Tok::Ident { name, raw }) => {
             free(name, *raw) || ["self", "Self", "true", "false"].contains(&name.as_str())
         }
-        Some(Tok::P(p)) => [")", "]", ">", "?"].contains(p),
+        Some(Tok::P(p)) => [")", "]", ">", ">>", "?"].contains(p),
         Some(Tok::Label(_)) | None => false,
         Some(_) => true,
     };
