@@ -1,0 +1,7 @@
+.vscode/**
+.gitignore
+**/*.map
+**/*.ts
+node_modules/**/test/**
+node_modules/**/README.md
+*.vsix
